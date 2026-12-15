@@ -1,0 +1,23 @@
+# Private h2c listener. Requires ngx_http_v2_module and ngx_http_grpc_module.
+# Replace addresses and the location prefix with the service name in the proto.
+
+upstream example_grpc_backend {
+    server 127.0.0.1:19551;
+}
+
+server {
+    listen 127.0.0.1:19443;
+    http2 on;
+    server_name _;
+
+    grpc_connect_timeout 5s;
+    grpc_send_timeout 120s;
+    grpc_read_timeout 120s;
+
+    location ^~ /example.inventory.v1.InventoryService/ {
+        grpc_pass grpc://example_grpc_backend;
+    }
+    location / {
+        return 404;
+    }
+}

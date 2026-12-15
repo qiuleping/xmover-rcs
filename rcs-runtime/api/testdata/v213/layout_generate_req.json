@@ -1,0 +1,96 @@
+{
+  "requestId": "rack-auto-1793182413595",
+  "status": {
+    "type": "SUCCESS",
+    "code": 0,
+    "message": "全部区域布局生成成功"
+  },
+  "summary": {
+    "regionCount": 1,
+    "totalSlotCount": 204,
+    "totalDockCount": 6,
+    "totalBusinessPointCount": 4,
+    "elapsedMs": 5
+  },
+  "type": "IMPORT_MAP_GROUP",
+  "generateNewVersion": true,
+  "hash": "18dfbaee8802152a430e57b536a4123a",
+  "mapGroupId": "fc4c97f7-6e43-4b2f-b7fa-47688bc59b6e",
+  "mapGroupName": "rack-auto-1793182413595",
+  "warehouseContext": {
+    "whsId": "EZ",
+    "whsAreaId": "WH-03"
+  },
+  "addressRuleVersion": "warehouse-area-type-group-column-row-layer/v2",
+  "businessPoints": [
+    {"id": "WH-03-SH-01", "role": "SH"},
+    {"id": "WH-03-JL-01", "role": "JL"},
+    {"id": "WH-03-SC-01", "role": "SC"},
+    {"id": "WH-03-FH-01", "role": "FH"}
+  ],
+  "regionStatuses": [
+    {
+      "regionId": "RACK-DEMO",
+      "type": "SUCCESS",
+      "code": 0,
+      "message": "布局生成成功",
+      "warnings": [],
+      "selectedForklifts": [
+        {
+          "modelName": "XCS101",
+          "vehicleType": "侧向叉式",
+          "oneSideAisleWidthM": 1.85,
+          "turningAisleWidthM": 2.216,
+          "selectionMode": "auto",
+          "role": "all",
+          "servedGroups": ["AUTO-rack"]
+        }
+      ]
+    }
+  ],
+  "maps": [
+    {
+      "id": "map",
+      "name": "rack-auto-1793182413595",
+      "floor": 1,
+      "hash": "3e1a116adb6f4f4f09af14fe884c5c7a",
+      "regions": [],
+      "robotTypes": [
+        {
+          "id": "XCS101",
+          "envelope2d": [[-0.636, -0.825], [0.636, -0.825], [0.636, 0.825], [-0.636, 0.825]],
+          "vaildLoadTypes": ["PLT"]
+        }
+      ],
+      "loadTypes": [
+        {
+          "id": "PLT",
+          "envelope2d": [[-0.6, -0.5], [0.6, -0.5], [0.6, 0.5], [-0.6, 0.5]]
+        }
+      ],
+      "content": {
+        "message": "生成成功",
+        "thetaUnit": "degree",
+        "coordinateSystem": {
+          "origin": "layout-bottom-left",
+          "xAxis": "right",
+          "yAxis": "up",
+          "translation": {"x": 1.624, "y": 2.216}
+        },
+        "points": [],
+        "lines": [],
+        "storageLocations": [],
+        "chargingStations": [
+          {
+            "id": "100132",
+            "pointId": "100132",
+            "theta": 180.0,
+            "allowRobotGroupList": ["XCS101"]
+          }
+        ],
+        "devicePoints": [],
+        "restPoints": []
+      }
+    }
+  ]
+}

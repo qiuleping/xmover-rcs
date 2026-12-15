@@ -1,0 +1,75 @@
+# RCS 应用工程
+
+本工程对应 [D00 工程初始化](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境) 和 [D01 契约生成与固定样例](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)。六个生产服务和独立仿真器均可独立构建。当前入口提供配置校验、JSON 日志、进程健康检查和信号关闭；内部 gRPC 代码已由 [D01 契约生成](../rcs-architecture/proto/README.md) 生成到 `internal/gen/rcsv1`。
+
+## 工程目录
+
+| 构建目标 | 实现目录 | 职责 |
+| --- | --- | --- |
+| `./cmd/rcs-api` | `internal/api` | API 网关、WMS V2.13 适配和任务回传 |
+| `./cmd/rcs-core` | `internal/core` | 任务与流程状态机、调度与发令 |
+| `./cmd/rcs-map` | `internal/maps` | 地图草稿、地图与流程发布 |
+| `./cmd/rcs-periph` | `internal/periph` | 外设通信、遥测和诊断 |
+| `./cmd/rcs-vda5050` | `internal/vda5050` | 机器人通信、任务执行和监控 |
+| `./cmd/rcs-lua` | `internal/lua` | Lua 调度流程求值 |
+| `./cmd/rcs-simulator` | `internal/simulator` | 独立的 WMS、车辆和外设仿真 |
+
+`internal/platform` 放共享启动逻辑，`internal/gen/rcsv1` 接收 D01 生成结果。`api/testdata`、`migrations`、`web/map-editor`、`tests/integration`、`tests/e2e`、`deploy` 和 `scripts` 已按 [软件开发方案](../rcs-architecture/10软件开发方案.md#2-工程结构与构建约定) 预留。
+
+## 构建与启动
+
+本地开发和测试环境为本机 WSL（Ubuntu 18.04）。日常编码、构建、单元测试、集成测试和仿真测试均在该 WSL 发行版内进行。生产服务节点使用 Ubuntu Server 24.04。 [生产部署版本清单](../scheduling-design/doc/03部署版本与目录清单.md#1-操作系统与数据库)
+
+Go 基线为 `1.27.5`。当前 Go module 路径为 `rcs.local/runtime`，待确定正式仓库地址后统一调整 `go.mod`、内部导入及 Proto 生成映射。 [Go 官方下载](https://go.dev/dl/)
+
+在 WSL Ubuntu 18.04 的 Bash 终端进入 `rcs-runtime/` 后执行以下命令。
+
+```bash
+cat /etc/os-release
+go version
+go vet ./...
+go test ./...
+go build ./cmd/...
+```
+
+在同一 WSL 环境启动本地 API 服务。
+
+```bash
+RCS_SITE_ID=dev-site RCS_HTTP_ADDR=127.0.0.1:8080 go run ./cmd/rcs-api
+```
+
+同时运行多个进程时分别配置本地端口。使用 `127.0.0.1:0` 可由系统分配端口，实际地址见日志的 `address` 字段。配置缺失或端口绑定失败时，进程报告对应配置项并以非零状态退出。
+
+另开终端访问 `http://127.0.0.1:8080/healthz` 和 `http://127.0.0.1:8080/readyz`。前者返回进程存活状态，后者返回当前健康监听的就绪状态。两处探针和日志均以 `service` 提供固定服务 ID，启动显示文字由日志字段 `displayName` 提供。D00 探针范围是本地进程，业务依赖检查随对应模块实现。前台运行时使用 Ctrl+C 停止，Linux 服务管理器可用 SIGTERM 通知退出。
+
+## D02 开发依赖与测试入口
+
+本地开发依赖（PostgreSQL、Redis、Mosquitto）由 [deploy/compose.dev.yaml](deploy/compose.dev.yaml) 编排，项目名 `rcs-dev`，与生产及本机已装服务隔离。
+
+| 服务 | 镜像版本 | 宿主端口 | 说明 |
+| --- | --- | --- | --- |
+| PostgreSQL | `postgres:17.12-alpine` | `127.0.0.1:15432` | 用户 `rcs`，开发凭据 `rcs-dev-secret`，库 `rcs` |
+| Redis | `redis:8.2-alpine` | `127.0.0.1:16379` | 关闭 RDB/AOF，数据可重建 |
+| Mosquitto | `eclipse-mosquitto:2.0.20` | `127.0.0.1:11883` | 部署基线 2.1.4，Docker Hub 官方镜像仅到 2.0.20 |
+
+```bash
+docker compose -f deploy/compose.dev.yaml up -d --wait   # 启动并等待健康
+docker compose -f deploy/compose.dev.yaml down            # 回收容器（卷保留）
+./scripts/migrate.sh                                      # 迁移入口（D03 起落地 SQL）
+./scripts/test-integration.sh                             # 集成门禁与执行（无场景时明确失败）
+./scripts/test-e2e.sh                                     # e2e 门禁与执行（依赖 D07 仿真器）
+```
+
+Linux CI 定义见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：契约可复现性、`go vet/test/build`、编排校验与依赖健康门禁。集成/e2e 场景就绪前对应步骤按验收要求明确失败，并以 `continue-on-error` 标记已知失败，仓库初始化后随 push/PR 生效。
+
+## D00 验证记录
+
+2026-12-15 使用 Go 1.27.5 完成 Windows amd64 构建和 Linux amd64 交叉构建。在 Windows 本机回环环境逐个运行七个二进制，验证缺少必填配置时会报告字段并退出，健康及就绪探针返回固定服务 ID，接收 Ctrl+Break 后正常退出。
+
+## D01 验证记录
+
+2026-12-15 使用 protoc 25.1 + protoc-gen-go v1.34.2 + protoc-gen-go-grpc 1.6.1 从五个原始 Proto 生成 Go/gRPC 代码到 `internal/gen/rcsv1`（工具链说明见 [生成脚本](scripts/generate-proto.sh)）。系统自带 protoc 3.13 与 3.0 均无法转发插件参数或解析 proto3 optional，故工具基线固定为 25.1。五个契约文件按 proto README 注册 `go_package`。`scripts/check-generated.sh` 在空临时目录重建同一份代码并逐字节比对通过。`tests/contract` 覆盖 JSON lowerCamelCase 映射、关键字段编号与 `rcs.v1` 服务方法名。V2.13 契约样例见 [api/testdata/v213](api/testdata/v213/README.md)。`go vet ./...`、`go test ./...`、`go build ./cmd/...` 全部通过。
+
+## D02 验证记录
+
+2026-12-15 在本机 WSL 验证 `deploy/compose.dev.yaml`：`docker compose config -q` 通过；`up -d --wait` 后三个服务健康检查全部通过（`rcs-dev-postgres-1`、`rcs-dev-redis-1`、`rcs-dev-mosquitto-1` Healthy）；宿主隔离端口 `15432/16379/11883` 实测可达，Redis PING 返回 `+PONG`。`./scripts/migrate.sh` 在无迁移文件时提示并正常退出。`./scripts/test-integration.sh`、`./scripts/test-e2e.sh` 在依赖健康但无场景时按验收要求明确失败（exit 1 并报告原因），退出时回收容器、保留命名卷。环境约束：本机已运行 PostgreSQL/Redis/Mosquitto（占用 5432/6379/1883），故开发端口采用隔离映射；Docker Hub 官方 mosquitto 镜像最高 2.0.20，开发用 2.0.20，生产仍按基线 2.1.4。Linux CI 已定义，待仓库初始化后随 push/PR 生效。

@@ -1,0 +1,16 @@
+version: '3'
+
+services:
+  nginx-ui:
+    container_name: nginx-ui
+    image: nginx-ui-3.1.0:latest
+    environment:
+      TZ: Asia/Shanghai
+    restart: always
+    network_mode: host
+    volumes:
+      - /etc/nginx:/etc/nginx
+      - /etc/nginx-ui:/etc/nginx-ui
+      - /var/log/nginx:/var/log/nginx
+      - /var/cache/nginx:/var/cache/nginx
+    privileged: true

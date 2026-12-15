@@ -1,0 +1,58 @@
+# RCS 应用工程 Linux CI。
+#
+# D02 接入。覆盖：契约可复现性、单元测试与构建、开发依赖编排校验、集成与 e2e 门禁。
+# 集成/e2e 场景依赖 D03 与 D07 落地，场景就绪前脚本按验收要求明确失败，
+# 对应步骤使用 continue-on-error 标记已知失败，避免阻塞主流程。
+name: rcs-runtime-ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-contract:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rcs-runtime
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: rcs-runtime/go.mod
+
+      - name: 安装 protoc 25.1 与 Go 生成插件
+        run: |
+          curl -sL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-x86_64.zip
+          unzip -q /tmp/protoc.zip -d "$HOME/tools/protoc-25.1"
+          echo "$HOME/tools/protoc-25.1/bin" >> "$GITHUB_PATH"
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.34.2
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@1.6.1
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: 契约可复现性检查
+        run: ./scripts/check-generated.sh
+
+      - name: 构建与单元测试
+        run: |
+          go vet ./...
+          go test ./...
+          go build ./cmd/...
+
+      - name: 开发依赖编排校验
+        run: docker compose -f deploy/compose.dev.yaml config -q
+
+      - name: 依赖健康与集成门禁
+        # 场景就绪前允许失败，脚本按验收要求明确报告缺失原因。
+        continue-on-error: true
+        run: |
+          docker compose -f deploy/compose.dev.yaml up -d --wait
+          ./scripts/test-integration.sh
+
+      - name: e2e 门禁
+        # 场景依赖 D07 仿真器，就绪前允许失败。
+        continue-on-error: true
+        run: |
+          docker compose -f deploy/compose.dev.yaml up -d --wait
+          ./scripts/test-e2e.sh

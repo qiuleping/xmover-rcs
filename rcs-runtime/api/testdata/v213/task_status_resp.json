@@ -1,0 +1,14 @@
+{
+  "IsSuccess": true,
+  "ReqId": "REQ-1003",
+  "ErrorCode": 0,
+  "Message": "",
+  "Data": {
+    "VehicleId": "AGV-01",
+    "Station": "PICK-01",
+    "Layer": 1,
+    "Status": "dispatch",
+    "OpTime": "2026-12-15T16:08:12.34",
+    "Id": "TASK-1001"
+  }
+}

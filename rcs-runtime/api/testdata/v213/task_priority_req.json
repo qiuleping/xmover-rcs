@@ -1,0 +1,9 @@
+{
+  "ReqId": "REQ-1004",
+  "ClientId": "WMS-01",
+  "ReqTime": "2026-12-15T16:20:00",
+  "Data": {
+    "Id": "TASK-1001",
+    "Priority": "high"
+  }
+}

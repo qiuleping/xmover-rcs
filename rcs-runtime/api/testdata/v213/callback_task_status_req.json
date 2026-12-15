@@ -1,0 +1,13 @@
+{
+  "Data": {
+    "VehicleId": "AGV-01",
+    "Station": "DROP-01",
+    "Layer": 2,
+    "Status": "finished",
+    "OpTime": "2026-12-15T16:30:58.3799038",
+    "Id": "TASK-1001"
+  },
+  "ReqTime": "2026-12-15T16:30:58.3907141",
+  "ReqId": "TASK-1001-9c8f2d1e",
+  "ClientId": "RCS-01"
+}

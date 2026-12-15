@@ -1,0 +1,70 @@
+# RCS 本地开发依赖编排：PostgreSQL、Redis、Mosquitto。
+#
+# D02 开发环境。与生产隔离：项目名固定 rcs-dev、宿主端口使用非默认隔离端口
+# （本机已运行 PG/Redis/MQTT 时避免冲突，容器内仍为标准端口）、独立命名卷与开发凭据。
+# 启动：docker compose -f deploy/compose.dev.yaml up -d --wait
+# 停止并回收：docker compose -f deploy/compose.dev.yaml down [-v]
+name: rcs-dev
+
+services:
+  # 执行域与制品域的本地数据库，版本与部署清单保持一致。
+  postgres:
+    image: postgres:17.12-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: rcs
+      POSTGRES_PASSWORD: rcs-dev-secret
+      POSTGRES_DB: rcs
+    ports:
+      # 宿主隔离端口 15432，避免与本机已有 PostgreSQL 冲突。
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - rcs-pg-data:/var/lib/postgresql/data
+    healthcheck:
+      # 就绪探针：以应用账号连接目标库。
+      test: ["CMD-SHELL", "pg_isready -U rcs -d rcs"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
+  # 可重建的缓存与会话；按部署清单口径关闭 RDB/AOF 持久化。
+  redis:
+    image: redis:8.2-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      # 宿主隔离端口 16379，避免与本机已有 Redis 冲突。
+      - "127.0.0.1:16379:6379"
+    volumes:
+      - rcs-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  # 机器人与设施的 MQTT 消息代理。部署基线为 2.1.4，Docker Hub 官方镜像
+  # 仅发布到 2.0.20（2.1.x 未上 Hub），开发环境用 2.0.20，生产按基线部署 2.1.4。
+  mosquitto:
+    image: eclipse-mosquitto:2.0.20
+    restart: unless-stopped
+    ports:
+      # 宿主隔离端口 11883，避免与本机已有 Mosquitto 冲突。
+      - "127.0.0.1:11883:1883"
+    volumes:
+      - rcs-mqtt-data:/mosquitto/data
+      - rcs-mqtt-log:/mosquitto/log
+    healthcheck:
+      # 订阅 broker 启动即发布的 $SYS/broker/version 验证发布订阅可用。
+      test: ["CMD-SHELL", "mosquitto_sub -h 127.0.0.1 -t '$$SYS/broker/version' -C 1 -W 3"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+volumes:
+  rcs-pg-data:
+  rcs-redis-data:
+  rcs-mqtt-data:
+  rcs-mqtt-log:

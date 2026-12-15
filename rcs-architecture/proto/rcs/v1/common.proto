@@ -1,0 +1,70 @@
+syntax = "proto3";
+
+package rcs.v1;
+
+// Go 生成目录由 rcs-runtime 构建脚本按此路径剥离 module 前缀生成。
+option go_package = "rcs.local/runtime/internal/gen/rcsv1";
+
+import "google/protobuf/timestamp.proto";
+
+// Caller identity comes from the transport. IDs in this message do not grant access.
+message RequestContext {
+  string siteId = 1;
+  string requestId = 2;
+  optional uint64 dispatchEpoch = 3;
+}
+
+// rcs-api supplies the principal after authenticating WMS or an operator.
+message BusinessActor {
+  string principalId = 1;
+}
+
+message Issue {
+  string code = 1;
+  string subject = 2;
+  string message = 3;
+}
+
+// Used as a gRPC error detail. reason is a stable RCS business error code.
+message ErrorDetail {
+  string reason = 1;
+  string requestId = 2;
+  repeated Issue issues = 3;
+  optional uint32 retryAfterMs = 4;
+}
+
+message VersionSet {
+  string releaseId = 1;
+  string mapRevision = 2;
+  string domainRevision = 3;
+  string deviceProfileRevision = 4;
+  string workflowRevision = 5;
+  string policyRevision = 6;
+}
+
+message Pose {
+  string mapId = 1;
+  string mapRevision = 2;
+  string frameId = 3;
+  double xM = 4;
+  double yM = 5;
+  optional double headingRad = 6;
+}
+
+message LoadReference {
+  string loadId = 1;
+  string loadType = 2;
+  optional double massKg = 3;
+}
+
+message ObservedLoad {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    UNKNOWN = 1;
+    EMPTY = 2;
+    PRESENT = 3;
+  }
+  State state = 1;
+  LoadReference load = 2;
+  google.protobuf.Timestamp observedAt = 3;
+}

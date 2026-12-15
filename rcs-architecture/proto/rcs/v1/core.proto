@@ -1,0 +1,366 @@
+syntax = "proto3";
+
+package rcs.v1;
+
+// Go 生成目录由 rcs-runtime 构建脚本按此路径剥离 module 前缀生成。
+option go_package = "rcs.local/runtime/internal/gen/rcsv1";
+
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/struct.proto";
+import "rcs/v1/common.proto";
+import "rcs/v1/device.proto";
+import "rcs/v1/release.proto";
+
+// The following four gRPC services are implemented by rcs-core.
+service TaskControl {
+  rpc SubmitTask(SubmitTaskRequest) returns (SubmitTaskReply);
+  rpc SubmitBatch(SubmitBatchRequest) returns (SubmitBatchReply);
+  rpc GetTask(GetTaskRequest) returns (TaskView);
+  rpc GetBatch(GetBatchRequest) returns (BatchView);
+  rpc ControlTask(ControlTaskRequest) returns (OperationView);
+  rpc GetOperation(GetOperationRequest) returns (OperationView);
+  rpc ListTaskHandovers(ListTaskHandoversRequest) returns (ListTaskHandoversReply);
+}
+
+service DeviceEvents {
+  rpc GetDeviceSession(DeviceRequest) returns (DeviceSession);
+  rpc StartDeviceSession(StartDeviceSessionRequest) returns (StartDeviceSessionReply);
+  rpc CheckCommandPermit(CheckCommandPermitRequest) returns (CheckCommandPermitReply);
+  rpc ReportControlEvent(ReportControlEventRequest) returns (ReportControlEventReply);
+  rpc ReportDeviceState(ReportDeviceStateRequest) returns (ReportDeviceStateReply);
+}
+
+service CallbackOutbox {
+  rpc ClaimEvents(ClaimEventsRequest) returns (ClaimEventsReply);
+  rpc RecordDelivery(RecordDeliveryRequest) returns (RecordDeliveryReply);
+}
+
+service ReleaseActivation {
+  rpc ActivateRelease(ActivateReleaseRequest) returns (ReleaseView);
+  rpc GetActivationStatus(GetActivationStatusRequest) returns (ReleaseView);
+}
+
+message TaskEndpoint {
+  oneof target {
+    string stationPointId = 1;
+    string allowedAreaId = 2;
+  }
+}
+
+message TaskDependency {
+  oneof predecessor {
+    string taskId = 1;
+    string batchExternalTaskId = 2;
+  }
+}
+
+enum TaskPriorityClass {
+  TASK_PRIORITY_CLASS_UNSPECIFIED = 0;
+  TASK_PRIORITY_HIGH = 1;
+  TASK_PRIORITY_NORMAL = 2;
+  TASK_PRIORITY_LOW = 3;
+  TASK_PRIORITY_NONE = 4;
+}
+
+message TaskAction {
+  enum Type {
+    TYPE_UNSPECIFIED = 0;
+    WAIT = 1;
+    STANDBY = 2;
+    LOAD = 3;
+    UNLOAD = 4;
+    CHARGE = 5;
+    SCAN = 6;
+    WEIGHT = 7;
+    MODIFY_VEHICLE_TOKEN = 8;
+    WAIT_COUNT_DOWN = 9;
+  }
+  Type type = 1;
+  string externalStationCode = 2;
+  uint32 layer = 3;
+  string vehicleTokenRef = 4;
+  string actionProfileId = 5;
+  google.protobuf.Struct validatedOptions = 6;
+}
+
+message TaskProgram {
+  repeated TaskAction actions = 1;
+  string requestedVehicleId = 2;
+  string requiredMachineType = 3;
+  string vehicleSelectorRef = 4;
+  repeated string carrierNos = 5;
+}
+
+message TaskSpec {
+  string externalTaskId = 1;
+  string taskType = 2;
+  string businessOrderId = 3;
+  TaskEndpoint origin = 4;
+  TaskEndpoint destination = 5;
+  LoadReference load = 6;
+  optional int32 priority = 7;
+  google.protobuf.Timestamp dueAt = 8;
+  repeated TaskDependency dependencies = 9;
+  TaskProgram program = 10;
+  TaskPriorityClass priorityClass = 11;
+}
+
+enum TaskState {
+  TASK_STATE_UNSPECIFIED = 0;
+  TASK_ACCEPTED = 1;
+  TASK_WAITING_DEPENDENCY = 2;
+  TASK_READY = 3;
+  TASK_ASSIGNED = 4;
+  TASK_RUNNING = 5;
+  TASK_PAUSED = 6;
+  TASK_CANCELING = 7;
+  TASK_RECONCILING = 8;
+  TASK_SUCCEEDED = 9;
+  TASK_FAILED = 10;
+  TASK_CANCELED = 11;
+}
+
+message WmsTaskStatus {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    WAIT = 1;
+    DISPATCH = 2;
+    LOAD = 3;
+    UNLOAD = 4;
+    FINISHED = 5;
+    FINISHED_MANUAL = 6;
+    FAILED = 7;
+    CANCEL = 8;
+  }
+  State state = 1;
+  optional string externalStationCode = 2;
+  optional uint32 layer = 3;
+  optional string vehicleId = 4;
+  google.protobuf.Timestamp operationAt = 5;
+}
+
+message TaskView {
+  string taskId = 1;
+  string externalTaskId = 2;
+  uint64 taskVersion = 3;
+  TaskState state = 4;
+  VersionSet versions = 5;
+  string currentStepId = 6;
+  Issue reason = 7;
+  google.protobuf.Timestamp updatedAt = 8;
+  string lastConfirmedLoadPointId = 9;
+  repeated string blockedByTaskIds = 10;
+  WmsTaskStatus wmsStatus = 11;
+}
+
+message BatchView {
+  string batchId = 1;
+  string externalBatchId = 2;
+  repeated TaskView tasks = 3;
+}
+
+enum SubmissionDisposition {
+  SUBMISSION_DISPOSITION_UNSPECIFIED = 0;
+  SUBMISSION_CREATED = 1;
+  SUBMISSION_REPLAYED = 2;
+}
+
+message SubmitTaskRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  TaskSpec task = 3;
+}
+
+message SubmitTaskReply {
+  SubmissionDisposition disposition = 1;
+  TaskView task = 2;
+}
+
+message SubmitBatchRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string externalBatchId = 3;
+  repeated TaskSpec tasks = 4;
+}
+
+message SubmitBatchReply {
+  SubmissionDisposition disposition = 1;
+  BatchView batch = 2;
+}
+
+message GetTaskRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  oneof lookup {
+    string taskId = 3;
+    string externalTaskId = 4;
+  }
+}
+
+message GetBatchRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  oneof lookup {
+    string batchId = 3;
+    string externalBatchId = 4;
+  }
+}
+
+message ControlTaskRequest {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    CANCEL = 1;
+    PAUSE = 2;
+    RESUME = 3;
+    CHANGE_PRIORITY = 4;
+    ARCHIVE = 5;
+  }
+  enum Condition {
+    CONDITION_UNSPECIFIED = 0;
+    WAIT_ONLY = 1;
+  }
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string operationId = 3;
+  string taskId = 4;
+  Action action = 5;
+  optional uint64 expectedTaskVersion = 6;
+  string reason = 7;
+  Condition condition = 8;
+  TaskPriorityClass newPriorityClass = 9;
+}
+
+message OperationView {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    ACCEPTED = 1;
+    APPLYING = 2;
+    SUCCEEDED = 3;
+    FAILED = 4;
+  }
+  string operationId = 1;
+  string taskId = 2;
+  State state = 3;
+  TaskView task = 4;
+  Issue reason = 5;
+}
+
+message GetOperationRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string taskId = 3;
+  string operationId = 4;
+}
+
+message HandoverResult {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    CONFIRMED = 1;
+    FAILED = 2;
+    NEEDS_RECONCILIATION = 3;
+  }
+  string handoverId = 1;
+  string stepId = 2;
+  string loadId = 3;
+  string fromPointId = 4;
+  string toPointId = 5;
+  Outcome outcome = 6;
+  google.protobuf.Timestamp occurredAt = 7;
+  Issue reason = 8;
+  string confirmedLoadPointId = 9;
+}
+
+message ListTaskHandoversRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string taskId = 3;
+  uint32 pageSize = 4;
+  string pageToken = 5;
+}
+
+message ListTaskHandoversReply {
+  repeated HandoverResult handovers = 1;
+  string nextPageToken = 2;
+}
+
+message WmsResourceCommand {
+  enum ResourceType {
+    RESOURCE_TYPE_UNSPECIFIED = 0;
+    LOCATION = 1;
+    STATION = 2;
+  }
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    FREE = 1;
+    OCCUPIED = 2;
+    LOCK = 3;
+    RELEASE = 4;
+  }
+  string operator = 1;
+  ResourceType resourceType = 2;
+  string externalResourceId = 3;
+  Action action = 4;
+  string handoverId = 5;
+}
+
+message CallbackEvent {
+  string eventId = 1;
+  string siteId = 2;
+  string taskId = 3;
+  string externalTaskId = 4;
+  uint64 taskVersion = 5;
+  google.protobuf.Timestamp occurredAt = 6;
+  oneof payload {
+    TaskView statusChanged = 7;
+    HandoverResult handover = 8;
+    WmsResourceCommand resourceControl = 9;
+  }
+}
+
+message ClaimEventsRequest {
+  RequestContext context = 1;
+  string claimId = 2;
+  string workerId = 3;
+  string destinationId = 4;
+  uint32 limit = 5;
+}
+
+message ClaimedEvent {
+  CallbackEvent event = 1;
+  string destinationId = 2;
+  string leaseToken = 3;
+  google.protobuf.Timestamp leaseExpiresAt = 4;
+  uint32 deliveryAttempt = 5;
+}
+
+message ClaimEventsReply {
+  repeated ClaimedEvent events = 1;
+}
+
+message RecordDeliveryRequest {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    ACKNOWLEDGED = 1;
+    RETRYABLE_FAILURE = 2;
+    PERMANENT_FAILURE = 3;
+  }
+  RequestContext context = 1;
+  string workerId = 2;
+  string eventId = 3;
+  string leaseToken = 4;
+  Outcome outcome = 5;
+  optional uint32 httpStatus = 6;
+  Issue reason = 7;
+  optional uint32 retryAfterMs = 8;
+}
+
+message RecordDeliveryReply {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    DELIVERED = 1;
+    RETRY_SCHEDULED = 2;
+    NEEDS_REVIEW = 3;
+  }
+  State state = 1;
+  google.protobuf.Timestamp nextAttemptAt = 2;
+}

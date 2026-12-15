@@ -1,0 +1,257 @@
+syntax = "proto3";
+
+package rcs.v1;
+
+// Go 生成目录由 rcs-runtime 构建脚本按此路径剥离 module 前缀生成。
+option go_package = "rcs.local/runtime/internal/gen/rcsv1";
+
+import "google/protobuf/struct.proto";
+import "rcs/v1/common.proto";
+
+// Implemented by rcs-map. Artifact reads are limited to authorized services.
+service MapRelease {
+  rpc CreateDraft(CreateDraftRequest) returns (DraftView);
+  rpc GetDraft(GetDraftRequest) returns (DraftView);
+  rpc GetDraftDocument(GetDraftDocumentRequest) returns (DraftDocument);
+  rpc UpdateDraftDocument(UpdateDraftDocumentRequest) returns (DraftView);
+  rpc ValidateDraft(ValidateDraftRequest) returns (ValidationReport);
+  rpc RequestRelease(RequestReleaseRequest) returns (ReleaseView);
+  rpc GetRelease(GetReleaseRequest) returns (ReleaseView);
+  rpc FetchReleaseArtifact(FetchReleaseArtifactRequest) returns (stream ArtifactChunk);
+}
+
+message MapNode {
+  string nodeId = 1;
+  Pose pose = 2;
+  uint32 waitingCapacity = 3;
+  string stationPointId = 4;
+  repeated string allowedActions = 5;
+}
+
+message MapEdge {
+  enum RoadClass {
+    ROAD_CLASS_UNSPECIFIED = 0;
+    MAIN = 1;
+    BRANCH = 2;
+  }
+  string edgeId = 1;
+  string fromNodeId = 2;
+  string toNodeId = 3;
+  RoadClass roadClass = 4;
+  double lengthM = 5;
+  uint32 nominalTravelMs = 6;
+  repeated string allowedVehicleTypes = 7;
+  repeated string conflictGroupIds = 8;
+  optional double maxLoadKg = 9;
+}
+
+message ConflictGroup {
+  string conflictGroupId = 1;
+  string physicalResourceId = 2;
+  string ownerDomainId = 3;
+  uint32 capacity = 4;
+}
+
+message MapConnection {
+  string connectionId = 1;
+  string fromMapId = 2;
+  string fromNodeId = 3;
+  string toMapId = 4;
+  string toNodeId = 5;
+  string fromDomainId = 6;
+  string toDomainId = 7;
+  repeated string physicalResourceIds = 8;
+  repeated string allowedVehicleTypes = 9;
+}
+
+message ExternalStationBinding {
+  string sourceId = 1;
+  string externalStationCode = 2;
+  uint32 layer = 3;
+  string stationPointId = 4;
+  optional string externalResourceId = 5;
+}
+
+message MapDocument {
+  string mapId = 1;
+  string floorId = 2;
+  string areaId = 3;
+  string domainId = 4;
+  string frameId = 5;
+  repeated MapNode nodes = 6;
+  repeated MapEdge edges = 7;
+  repeated ConflictGroup conflictGroups = 8;
+  repeated MapConnection connections = 9;
+  repeated ExternalStationBinding externalStations = 10;
+}
+
+message DeviceProfileDocument {
+  string profileId = 1;
+  string gatewayService = 2;
+  string protocolVersion = 3;
+  repeated string deviceIds = 4;
+  repeated string physicalResourceIds = 5;
+  string parametersSchemaId = 6;
+  google.protobuf.Struct parameters = 7;
+}
+
+message WorkflowDocument {
+  string workflowId = 1;
+  string runtimeAbi = 2;
+  bytes luaSourceUtf8 = 3;
+  repeated string requiredActionTypes = 4;
+}
+
+message StrategyDocument {
+  string strategyId = 1;
+  string implementationVersion = 2;
+  string fallbackStrategyId = 3;
+  string fallbackImplementationVersion = 4;
+  string parameterSchemaId = 5;
+  google.protobuf.Struct parameters = 6;
+}
+
+message DraftDocument {
+  string documentId = 1;
+  oneof content {
+    MapDocument mapDocument = 2;
+    DeviceProfileDocument deviceProfile = 3;
+    WorkflowDocument workflow = 4;
+    StrategyDocument strategy = 5;
+  }
+}
+
+message CreateDraftRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string operationId = 3;
+  optional string baseReleaseId = 4;
+}
+
+message GetDraftRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string draftId = 3;
+}
+
+message GetDraftDocumentRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string draftId = 3;
+  uint64 draftRevision = 4;
+  string documentId = 5;
+}
+
+message UpdateDraftDocumentRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string operationId = 3;
+  string draftId = 4;
+  uint64 expectedDraftRevision = 5;
+  oneof change {
+    DraftDocument putDocument = 6;
+    string removeDocumentId = 7;
+  }
+}
+
+message DraftView {
+  string draftId = 1;
+  uint64 draftRevision = 2;
+  string baseReleaseId = 3;
+  repeated string documentIds = 4;
+}
+
+message ValidateDraftRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string draftId = 3;
+  uint64 draftRevision = 4;
+}
+
+message ValidationReport {
+  string draftId = 1;
+  uint64 draftRevision = 2;
+  bool passed = 3;
+  repeated Issue issues = 4;
+}
+
+message DraftRevision {
+  string draftId = 1;
+  uint64 draftRevision = 2;
+}
+
+message RequestReleaseRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string operationId = 3;
+  // An empty value explicitly expects no active activation.
+  optional string expectedActiveActivationId = 4;
+  oneof target {
+    DraftRevision draft = 5;
+    string rollbackReleaseId = 6;
+  }
+}
+
+message GetReleaseRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string activationId = 3;
+}
+
+message ArtifactRef {
+  string artifactId = 1;
+  bytes sha256 = 2;
+  uint64 sizeBytes = 3;
+  string contentType = 4;
+}
+
+message ReleaseManifest {
+  VersionSet versions = 1;
+  repeated ArtifactRef artifacts = 2;
+}
+
+message ActivateReleaseRequest {
+  RequestContext context = 1;
+  string activationId = 2;
+  string releaseId = 3;
+  ArtifactRef manifest = 4;
+  optional string expectedActiveActivationId = 5;
+  BusinessActor requestedBy = 6;
+}
+
+message GetActivationStatusRequest {
+  RequestContext context = 1;
+  string activationId = 2;
+}
+
+message ReleaseView {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    PENDING = 1;
+    VALIDATING = 2;
+    WAITING_DRAIN = 3;
+    ACTIVE = 4;
+    REJECTED = 5;
+    SUPERSEDED = 6;
+  }
+  string activationId = 1;
+  string releaseId = 2;
+  State state = 3;
+  repeated Issue issues = 4;
+  string activeActivationId = 5;
+}
+
+message FetchReleaseArtifactRequest {
+  RequestContext context = 1;
+  string releaseId = 2;
+  string artifactId = 3;
+  bytes expectedSha256 = 4;
+  string deviceId = 5;
+  string prepareCommandId = 6;
+  bytes artifactReadGrant = 7;
+}
+
+message ArtifactChunk {
+  uint64 offset = 1;
+  bytes data = 2;
+}

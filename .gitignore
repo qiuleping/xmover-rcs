@@ -1,0 +1,25 @@
+# RCS 2.0 仓库忽略规则
+#
+# 排除项说明：
+# - 第三方 vendored 源码与上游克隆：固定版本从上游获取，不纳入本仓库，
+#   避免引入嵌套 .git 与大体积源码。
+# - 编译与镜像产物：可重新生成或由发布流程管理。
+# - 临时/本地运行产物。
+
+# 临时与本地产物
+tmp/
+.screenshots/
+deb/
+
+# 第三方源码基线（固定版本，见 scheduling-design/doc/03部署版本与目录清单.md）
+scheduling-design/upstream/
+monitor-ops/nginx/nginx-ui-source/
+monitor-ops/nginx/nginx-ui-3.1.0.tar
+monitor-ops/remote-ops/frp-source/
+monitor-ops/remote-ops/keyway-source/
+monitor-ops/monitor/beszel-source/
+
+# Go 构建与测试产物
+rcs-runtime/bin/
+*.test
+*.out

@@ -1,0 +1,17 @@
+{
+  "ReqId": "REQ-1001",
+  "ClientId": "WMS-01",
+  "ReqTime": "2026-12-15 16:00:00",
+  "Data": {
+    "Id": "TASK-1001",
+    "Priority": "normal",
+    "VehicleId": "AGV-01",
+    "MachineType": "XCS101",
+    "CarrierNo": "CAR-001",
+    "Tasks": [
+      {"Type": "load", "Station": "PICK-01", "Layer": 1},
+      {"Type": "wait", "Station": "PICK-01", "Layer": 1},
+      {"Type": "unload", "Station": "DROP-01", "Layer": 2}
+    ]
+  }
+}

@@ -1,0 +1,295 @@
+syntax = "proto3";
+
+package rcs.v1;
+
+// Go 生成目录由 rcs-runtime 构建脚本按此路径剥离 module 前缀生成。
+option go_package = "rcs.local/runtime/internal/gen/rcsv1";
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "rcs/v1/common.proto";
+
+// Implemented by rcs-vda5050. Only robot payloads are accepted.
+service RobotAdapter {
+  rpc SendCommand(SendCommandRequest) returns (SendCommandReply);
+  rpc QueryExecution(QueryExecutionRequest) returns (QueryExecutionReply);
+  rpc GetCapabilities(DeviceRequest) returns (DeviceCapabilities);
+  rpc GetDeviceState(DeviceRequest) returns (DeviceSnapshot);
+}
+
+// Implemented by rcs-periph. Only peripheral payloads are accepted for commands.
+service PeripheralAdapter {
+  rpc SendCommand(SendCommandRequest) returns (SendCommandReply);
+  rpc QueryExecution(QueryExecutionRequest) returns (QueryExecutionReply);
+  rpc GetCapabilities(DeviceRequest) returns (DeviceCapabilities);
+  rpc GetDeviceState(DeviceRequest) returns (DeviceSnapshot);
+  rpc ReportTelemetry(ReportTelemetryRequest) returns (ReportTelemetryReply);
+  rpc QueryDiagnostics(QueryDiagnosticsRequest) returns (QueryDiagnosticsReply);
+}
+
+message DeviceRequest {
+  RequestContext context = 1;
+  string deviceId = 2;
+}
+
+message StartDeviceSessionRequest {
+  RequestContext context = 1;
+  string deviceId = 2;
+  string connectionId = 3;
+  uint64 expectedSessionGeneration = 4;
+  string deviceProfileRevision = 5;
+}
+
+message StartDeviceSessionReply {
+  uint64 sessionGeneration = 1;
+  bool current = 2;
+}
+
+message DeviceSession {
+  string deviceId = 1;
+  uint64 sessionGeneration = 2;
+}
+
+message SupportedAction {
+  string actionType = 1;
+  string parameterSchemaId = 2;
+  bool canQueryResult = 3;
+  bool canDeduplicate = 4;
+}
+
+message DeviceCapabilities {
+  string deviceId = 1;
+  string profileRevision = 2;
+  string protocolVersion = 3;
+  repeated SupportedAction actions = 4;
+  repeated string mapRevisions = 5;
+}
+
+enum OccupancyState {
+  OCCUPANCY_STATE_UNSPECIFIED = 0;
+  OCCUPANCY_UNKNOWN = 1;
+  OCCUPANCY_CLEAR = 2;
+  OCCUPANCY_OCCUPIED = 3;
+}
+
+message ResourceObservation {
+  string resourceId = 1;
+  OccupancyState occupancy = 2;
+  optional uint64 authorizationVersion = 3;
+  string sensorOrSourceId = 4;
+  google.protobuf.Timestamp observedAt = 5;
+}
+
+message DeviceSnapshot {
+  enum OperatingMode {
+    OPERATING_MODE_UNSPECIFIED = 0;
+    AUTOMATIC = 1;
+    MANUAL = 2;
+    OFFLINE = 3;
+    FAULTED = 4;
+  }
+  DeviceSession session = 1;
+  uint64 snapshotSeq = 2;
+  google.protobuf.Timestamp observedAt = 3;
+  OperatingMode mode = 4;
+  Pose pose = 5;
+  optional double socPercent = 6;
+  ObservedLoad load = 7;
+  repeated ResourceObservation resourceObservations = 8;
+  repeated ProtocolCommandRef activeProtocolCommands = 9;
+  repeated Issue faults = 10;
+}
+
+message ResourceAuthorization {
+  string reservationId = 1;
+  string resourceId = 2;
+  uint64 authorizationVersion = 3;
+}
+
+message RouteNode {
+  string nodeId = 1;
+  Pose pose = 2;
+}
+
+message RouteEdge {
+  string edgeId = 1;
+  string startNodeId = 2;
+  string endNodeId = 3;
+}
+
+message RobotOrder {
+  string robotOrderKey = 1;
+  uint32 updateIndex = 2;
+  repeated RouteNode nodes = 3;
+  repeated RouteEdge edges = 4;
+}
+
+message DeviceAction {
+  string actionType = 1;
+  string parameterSchemaId = 2;
+  google.protobuf.Struct parameters = 3;
+  // Used by actions such as cancel, which target an existing order or command.
+  string relatedCommandId = 4;
+}
+
+message PrepareRobotMap {
+  string releaseId = 1;
+  string mapId = 2;
+  string mapRevision = 3;
+  string artifactId = 4;
+  bytes sha256 = 5;
+  bytes artifactReadGrant = 6;
+}
+
+message SendCommandRequest {
+  RequestContext context = 1;
+  DeviceSession target = 2;
+  string commandId = 3;
+  uint32 attemptNo = 4;
+  string taskId = 5;
+  string stepId = 6;
+  uint64 deviceControlVersion = 7;
+  string deviceProfileRevision = 8;
+  repeated ResourceAuthorization authorizations = 9;
+  google.protobuf.Timestamp expiresAt = 10;
+  oneof payload {
+    RobotOrder robotOrder = 11;
+    DeviceAction robotAction = 12;
+    DeviceAction peripheralAction = 13;
+    PrepareRobotMap prepareRobotMap = 14;
+  }
+}
+
+message CheckCommandPermitRequest {
+  RequestContext context = 1;
+  DeviceSession target = 2;
+  string commandId = 3;
+  uint32 attemptNo = 4;
+  uint64 deviceControlVersion = 5;
+}
+
+message CheckCommandPermitReply {
+  google.protobuf.Timestamp permittedUntil = 1;
+}
+
+message ProtocolCommandRef {
+  string protocolVersion = 1;
+  string orderId = 2;
+  optional uint32 orderUpdateId = 3;
+  string actionId = 4;
+  string peripheralRequestId = 5;
+}
+
+message SendCommandReply {
+  enum Disposition {
+    DISPOSITION_UNSPECIFIED = 0;
+    ATTEMPTED = 1;
+    REJECTED_BEFORE_SEND = 2;
+    RESULT_UNKNOWN = 3;
+  }
+  string commandId = 1;
+  uint32 attemptNo = 2;
+  Disposition disposition = 3;
+  ProtocolCommandRef protocolRef = 4;
+  Issue reason = 5;
+}
+
+enum ExecutionState {
+  EXECUTION_STATE_UNSPECIFIED = 0;
+  EXECUTION_UNKNOWN = 1;
+  EXECUTION_CONFIRMED_NOT_EXECUTED = 2;
+  EXECUTION_ACCEPTED = 3;
+  EXECUTION_RUNNING = 4;
+  EXECUTION_SUCCEEDED = 5;
+  EXECUTION_FAILED = 6;
+  EXECUTION_CANCELED = 7;
+  EXECUTION_REJECTED = 8;
+}
+
+message ExecutionEvidence {
+  string commandId = 1;
+  ProtocolCommandRef protocolRef = 2;
+  ExecutionState state = 3;
+  google.protobuf.Timestamp observedAt = 4;
+  string evidenceSource = 5;
+  Issue reason = 6;
+}
+
+message QueryExecutionRequest {
+  RequestContext context = 1;
+  DeviceSession target = 2;
+  string commandId = 3;
+  ProtocolCommandRef protocolRef = 4;
+}
+
+message QueryExecutionReply {
+  ExecutionEvidence evidence = 1;
+  DeviceSnapshot snapshot = 2;
+}
+
+message ReportDeviceStateRequest {
+  RequestContext context = 1;
+  DeviceSnapshot snapshot = 2;
+  // Controls whether this is the baseline for a newly registered session.
+  bool fullSnapshot = 3;
+}
+
+message ReportDeviceStateReply {
+  uint64 latestSnapshotSeq = 1;
+}
+
+message ReportControlEventRequest {
+  RequestContext context = 1;
+  DeviceSession session = 2;
+  string eventId = 3;
+  uint64 controlSeq = 4;
+  google.protobuf.Timestamp observedAt = 5;
+  oneof evidence {
+    ExecutionEvidence execution = 6;
+    ResourceObservation occupancy = 7;
+    DeviceSnapshot modeOrFault = 8;
+    ObservedLoad load = 9;
+  }
+}
+
+message ReportControlEventReply {
+  string eventId = 1;
+  uint64 committedControlSeq = 2;
+  bool duplicate = 3;
+}
+
+message TelemetrySample {
+  string subjectId = 1;
+  string metricName = 2;
+  google.protobuf.Timestamp sampledAt = 3;
+  double value = 4;
+  map<string, string> labels = 5;
+}
+
+message ReportTelemetryRequest {
+  RequestContext context = 1;
+  string batchId = 2;
+  repeated TelemetrySample samples = 3;
+}
+
+message ReportTelemetryReply {
+  uint32 acceptedCount = 1;
+  uint32 droppedCount = 2;
+}
+
+message QueryDiagnosticsRequest {
+  RequestContext context = 1;
+  string subjectId = 2;
+  string metricName = 3;
+  google.protobuf.Timestamp fromTime = 4;
+  google.protobuf.Timestamp toTime = 5;
+  uint32 pageSize = 6;
+  string pageToken = 7;
+}
+
+message QueryDiagnosticsReply {
+  repeated TelemetrySample samples = 1;
+  string nextPageToken = 2;
+  google.protobuf.Timestamp lastSampleAt = 3;
+  bool incomplete = 4;
+}

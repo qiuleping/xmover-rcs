@@ -1,0 +1,99 @@
+syntax = "proto3";
+
+package rcs.v1;
+
+// Go 生成目录由 rcs-runtime 构建脚本按此路径剥离 module 前缀生成。
+option go_package = "rcs.local/runtime/internal/gen/rcsv1";
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "rcs/v1/common.proto";
+
+// Implemented by rcs-lua. Calls evaluate an intent without changing business state.
+service LuaRuntime {
+  rpc LoadWorkflow(LoadWorkflowRequest) returns (LoadWorkflowReply);
+  rpc EvaluateNextStep(EvaluateNextStepRequest) returns (EvaluateNextStepReply);
+}
+
+message WorkflowRef {
+  string workflowId = 1;
+  string workflowRevision = 2;
+  string runtimeAbi = 3;
+  bytes sourceSha256 = 4;
+}
+
+message LoadWorkflowRequest {
+  RequestContext context = 1;
+  WorkflowRef workflow = 2;
+  bytes luaSourceUtf8 = 3;
+}
+
+message LoadWorkflowReply {
+  WorkflowRef workflow = 1;
+}
+
+message WorkflowEvent {
+  string eventId = 1;
+  string eventType = 2;
+  string subjectId = 3;
+  google.protobuf.Struct payload = 4;
+}
+
+message EvaluateNextStepRequest {
+  RequestContext context = 1;
+  WorkflowRef workflow = 2;
+  string taskId = 3;
+  uint64 taskVersion = 4;
+  uint64 checkpointVersion = 5;
+  string evaluationId = 6;
+  VersionSet versions = 7;
+  google.protobuf.Struct inputs = 8;
+  google.protobuf.Struct checkpoint = 9;
+  repeated WorkflowEvent confirmedEvents = 10;
+  google.protobuf.Timestamp evaluationTime = 11;
+  uint64 replaySeed = 12;
+  uint32 budgetMs = 13;
+}
+
+message StepKey {
+  string key = 1;
+  uint32 iteration = 2;
+}
+
+message WorkflowActionIntent {
+  string actionType = 1;
+  string targetResourceId = 2;
+  string parameterSchemaId = 3;
+  google.protobuf.Struct parameters = 4;
+  optional string compensatesStepId = 5;
+}
+
+message WorkflowReservationIntent {
+  repeated string resourceIds = 1;
+  google.protobuf.Timestamp waitUntil = 2;
+}
+
+message WorkflowWaitIntent {
+  string eventType = 1;
+  string subjectId = 2;
+  google.protobuf.Timestamp waitUntil = 3;
+}
+
+message WorkflowCompletionIntent {
+  optional bool succeeded = 1;
+  Issue reason = 2;
+}
+
+message EvaluateNextStepReply {
+  string evaluationId = 1;
+  uint64 expectedTaskVersion = 2;
+  uint64 expectedCheckpointVersion = 3;
+  StepKey step = 4;
+  google.protobuf.Struct nextCheckpoint = 5;
+  oneof intent {
+    WorkflowActionIntent action = 6;
+    WorkflowReservationIntent reserve = 7;
+    WorkflowWaitIntent wait = 8;
+    WorkflowCompletionIntent complete = 9;
+  }
+}
