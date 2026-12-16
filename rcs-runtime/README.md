@@ -61,7 +61,7 @@ docker compose -f deploy/compose.dev.yaml down            # 回收容器（卷�
 ./scripts/test-e2e.sh                                     # e2e 门禁与执行（依赖 D07 仿真器）
 ```
 
-Linux CI 定义见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：契约可复现性、`go vet/test/build`、编排校验与依赖健康门禁。集成/e2e 场景就绪前对应步骤按验收要求明确失败，并以 `continue-on-error` 标记已知失败，仓库初始化后随 push/PR 生效。
+Linux CI 定义见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：契约可复现性、`go vet/test/build`、编排校验与依赖健康门禁。集成/e2e 场景由 D03/D07 落地后，对应步骤为硬门禁（依赖不健康或无场景时脚本明确失败）。
 
 ## D00 验证记录
 

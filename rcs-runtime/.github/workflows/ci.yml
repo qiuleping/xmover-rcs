@@ -1,8 +1,7 @@
 # RCS 应用工程 Linux CI。
 #
 # D02 接入。覆盖：契约可复现性、单元测试与构建、开发依赖编排校验、集成与 e2e 门禁。
-# 集成/e2e 场景依赖 D03 与 D07 落地，场景就绪前脚本按验收要求明确失败，
-# 对应步骤使用 continue-on-error 标记已知失败，避免阻塞主流程。
+# 集成/e2e 场景由 D03 与 D07 落地，对应步骤为硬门禁：依赖不健康或无场景时脚本明确失败。
 name: rcs-runtime-ci
 
 on:
@@ -44,15 +43,13 @@ jobs:
         run: docker compose -f deploy/compose.dev.yaml config -q
 
       - name: 依赖健康与集成门禁
-        # 场景就绪前允许失败，脚本按验收要求明确报告缺失原因。
-        continue-on-error: true
+        # 硬门禁：真实 PostgreSQL 上运行 D03/D05/D06/D07 集成套件（脚本在依赖不健康或无场景时明确失败）。
         run: |
           docker compose -f deploy/compose.dev.yaml up -d --wait
           ./scripts/test-integration.sh
 
       - name: e2e 门禁
-        # 场景依赖 D07 仿真器，就绪前允许失败。
-        continue-on-error: true
+        # 硬门禁：依赖健康后运行 D07 仿真器进程级场景。
         run: |
           docker compose -f deploy/compose.dev.yaml up -d --wait
           ./scripts/test-e2e.sh

@@ -8,6 +8,7 @@ package integration
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,9 +32,14 @@ func testPGURL(t *testing.T) string {
 }
 
 // newTestDB 用管理连接创建一次性临时库并返回其连接串，测试结束自动清理。
+// 库名按 URL 路径最后一段替换（兼容 /postgres 与 /rcs 等任意管理库），保证测试相互隔离。
 func newTestDB(t *testing.T, adminURL string) string {
 	t.Helper()
 	ctx := context.Background()
+	u, err := url.Parse(adminURL)
+	if err != nil {
+		t.Fatalf("解析管理库连接串失败: %v", err)
+	}
 	admin, err := pgx.Connect(ctx, adminURL)
 	if err != nil {
 		t.Fatalf("连接管理库失败: %v", err)
@@ -44,7 +50,8 @@ func newTestDB(t *testing.T, adminURL string) string {
 		t.Fatalf("创建测试库失败: %v", err)
 	}
 	// 测试库连接串沿用管理库的 host/port/user，仅替换库名。
-	testURL := strings.Replace(adminURL, "/postgres", "/"+dbName, 1)
+	u.Path = "/" + dbName
+	testURL := u.String()
 	t.Cleanup(func() {
 		dropDB(t, adminURL, dbName)
 	})
