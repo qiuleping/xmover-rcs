@@ -1,6 +1,6 @@
 # RCS 应用工程
 
-本工程对应 [D00 工程初始化](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D01 契约生成与固定样例](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境) 与 [D04 WMS 入口与报文映射](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)。六个生产服务和独立仿真器均可独立构建。内部 gRPC 代码已由 [D01 契约生成](../rcs-architecture/proto/README.md) 生成到 `internal/gen/rcsv1`；`rcs-api` 已承载 V2.13 五条任务路由与入口契约验证。
+本工程对应 [D00 工程初始化](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D01 契约生成与固定样例](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D04 WMS 入口与报文映射](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境) 与 [D05 核心任务状态机](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)。六个生产服务和独立仿真器均可独立构建。内部 gRPC 代码已由 [D01 契约生成](../rcs-architecture/proto/README.md) 生成到 `internal/gen/rcsv1`；`rcs-api` 已承载 V2.13 五条任务路由，`rcs-core` 已实现任务/批次状态机、等待态控制与事务 Outbox。
 
 ## 工程目录
 
@@ -70,6 +70,12 @@ Linux CI 定义见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：契约
 ## D01 验证记录
 
 2026-12-15 使用 protoc 25.1 + protoc-gen-go v1.34.2 + protoc-gen-go-grpc 1.6.1 从五个原始 Proto 生成 Go/gRPC 代码到 `internal/gen/rcsv1`（工具链说明见 [生成脚本](scripts/generate-proto.sh)）。系统自带 protoc 3.13 与 3.0 均无法转发插件参数或解析 proto3 optional，故工具基线固定为 25.1。五个契约文件按 proto README 注册 `go_package`。`scripts/check-generated.sh` 在空临时目录重建同一份代码并逐字节比对通过。`tests/contract` 覆盖 JSON lowerCamelCase 映射、关键字段编号与 `rcs.v1` 服务方法名。V2.13 契约样例见 [api/testdata/v213](api/testdata/v213/README.md)。`go vet ./...`、`go test ./...`、`go build ./cmd/...` 全部通过。
+
+## D05 验证记录
+
+2026-12-16 完成 D05 核心任务状态机。[internal/core](internal/core) 实现 `TaskControl`：单任务幂等受理（同键同参 `REPLAYED`、异参 `IDEMPOTENCY_CONFLICT`）、批次整组原子受理（任一非法整组拒绝）、依赖图校验（环与跨站点引用拒绝）、等待态控制（`WAIT_ONLY` 取消/调优先级）、内部暂停恢复、终态归档、任务/批次/操作/交接查询；状态投影与 Outbox 事件同事务提交。[migrations/core/0003_tasks.sql](migrations/core/0003_tasks.sql) 增加任务状态机数据模型；`cmd/rcs-core` 提供 gRPC 服务入口（站点隔离由服务实例持有单一站点 ID 保证）。
+
+真 PostgreSQL 集成测试 10 项全部通过：同键同参/异参、批次整组失败无部分受理、组内依赖环拒绝、跨站点依赖引用拒绝、`none` 暂缓与调整优先级恢复、活跃任务归档拒绝与终态归档成功、等待态取消与投影/Outbox 同事务、暂停恢复、组内依赖批次受理（依赖任务进入 `WAITING_DEPENDENCY`）、跨站点查询拒绝。`go vet ./...`、`go test ./...`、`go build ./cmd/...` 全部通过。发令与调度在 D13/D14 闭环。
 
 ## D04 验证记录
 
