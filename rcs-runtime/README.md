@@ -1,6 +1,6 @@
 # RCS 应用工程
 
-本工程对应 [D00 工程初始化](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D01 契约生成与固定样例](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D04 WMS 入口与报文映射](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D05 核心任务状态机](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D06 WMS 回传与投递](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境) 与 [D07 独立仿真器](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)。六个生产服务和独立仿真器均可独立构建。内部 gRPC 代码已由 [D01 契约生成](../rcs-architecture/proto/README.md) 生成到 `internal/gen/rcsv1`；`rcs-api` 承载 V2.13 五条任务路由与回传投递，`rcs-core` 实现任务/批次状态机、等待态控制与 Outbox 领取确认，`rcs-simulator` 提供固定种子、可重放故障注入的 WMS/车辆/设施仿真。
+本工程对应 [D00 工程初始化](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D01 契约生成与固定样例](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D04 WMS 入口与报文映射](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D05 核心任务状态机](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D06 WMS 回传与投递](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D07 独立仿真器](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境) 与 [D08 地图草稿与布局接收](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)。六个生产服务和独立仿真器均可独立构建。内部 gRPC 代码已由 [D01 契约生成](../rcs-architecture/proto/README.md) 生成到 `internal/gen/rcsv1`；`rcs-api` 承载 V2.13 五条任务路由与回传投递，`rcs-core` 实现任务/批次状态机、等待态控制与 Outbox 领取确认，`rcs-simulator` 提供固定种子、可重放故障注入的 WMS/车辆/设施仿真，`rcs-map` 提供布局接收与地图草稿。
 
 ## 工程目录
 
@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `./cmd/rcs-api` | `internal/api` | API 网关、WMS V2.13 适配和任务回传 |
 | `./cmd/rcs-core` | `internal/core` | 任务与流程状态机、调度与发令 |
-| `./cmd/rcs-map` | `internal/maps` | 地图草稿、地图与流程发布 |
+| `./cmd/rcs-map` | `internal/maps` | 布局接收、地图草稿与修订比较更新、发布制品管理 |
 | `./cmd/rcs-periph` | `internal/periph` | 外设通信、遥测和诊断 |
 | `./cmd/rcs-vda5050` | `internal/vda5050` | 机器人通信、任务执行和监控 |
 | `./cmd/rcs-lua` | `internal/lua` | Lua 调度流程求值 |
@@ -88,6 +88,12 @@ Linux CI 定义见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：契约
 2026-12-16 完成 D04 WMS 入口与报文映射。[internal/api](internal/api) 实现 V2.13 五条任务路由（`/ep/rcs/v2.0/task` 发布、`/cancel`、`/status`、`/priority`、`/clear`）：PascalCase 报文严格键校验、`ReqId`/`ClientId`/`ReqTime` 入口校验、站点登记鉴权（`RCS_WMS_CLIENT_ID`）、能力开关（`RCS_V213_ENABLE_PRIORITY`/`ENABLE_CLEAR`）、`Data.Tasks` 原序映射为一次 `SubmitTask`、错误映射为 V2.13 信封（业务失败 HTTP 200 + `IsSuccess:false`，鉴权与格式错误按 HTTP 状态）。`cmd/rcs-api` 组装站点配置与核心 gRPC 客户端。
 
 入口契约测试（替身核心经 bufconn，测试结果标记为入口契约验证）12 项全部通过：动作原序、幂等受理与同键异参冲突、无效输入（未知类型/优先级/缺动作/小写信封/非法时间）、`WAIT_ONLY` 取消、优先级与清除功能开关、状态查询投影、未登记客户端拒绝（403）、空格分隔时间、D01 样例文件驱动发布。`go vet ./...`、`go test ./...`、`go build ./cmd/...` 全部通过。核心持久实现由 D05 落地，D04 结果均来自替身核心。
+
+## D08 验证记录
+
+2026-12-16 完成 D08 地图草稿与布局接收。[internal/maps](internal/maps) 实现布局接收（`LayoutReceiver` 校验 `status.type=SUCCESS`、`maps` 非空、路网点非空；`requestId`/`mapGroupId`/原 `hash` 原样保存，hash 不重算；按 `mapGroupId+hash` 判定幂等重推或内容冲突）、草稿存储与修订比较更新（`Store`：`layout_receipts` 唯一收据、`map_drafts` 乐观锁版本、`draft_documents` 文档内容；收据/草稿/文档同事务整组写入，接收仅生成草稿）以及 `MapRelease` gRPC 草稿方法（`CreateDraft` 按 `operationId` 幂等、`UpdateDraftDocument` 按 `expectedDraftRevision` 比较更新并递增版本、`GetDraft`/`GetDraftDocument`/`ValidateDraft` 基础校验）。[cmd/rcs-map](cmd/rcs-map/main.go) 提供 `POST /api/v1/warehouse/layouts/generate`（响应仅 `code`/`msg`）与健康探针，以及 `MapRelease` gRPC 监听。[migrations/map/0002_layout_receipts.sql](migrations/map/0002_layout_receipts.sql) 增加布局收据与草稿文档表。发布/激活/制品读取由 D09 闭环。
+
+真 PostgreSQL 集成测试 6 项全部通过（布局样例由 fixture 驱动，闭合 D01 布局样例消费项）：fixture 原样（路网点为空）坏路网 400、注入有效路网后 200 且 `requestId/mapGroupId/hash` 原样保存、信封仅 `code/msg`、整组写入草稿且 `releases` 无记录（仅草稿）、同键幂等重推 200 不重复写、同 `mapGroupId` 内容冲突 409、`PARTIAL_SUCCESS` 与缺少 `maps` 400、非法 JSON 400、草稿修订比较更新（版本不匹配 `FailedPrecondition`、匹配递增、删除文档、跨站点拒绝）。`scripts/check-generated.sh`、`go vet ./...`、`go test ./...`（含真 PG 集成套件 41s）与 `go build ./cmd/...` 全部通过。布局接收路由的鉴权由 D17 落实。
 
 ## D07 验证记录
 
