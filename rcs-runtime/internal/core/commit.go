@@ -92,27 +92,56 @@ func (c *CommitCoordinator) keyLock(key string) *sync.Mutex {
 
 // Submit 占用全部冲突键（固定顺序）后执行事务提交；独立资源有界并行。
 func (c *CommitCoordinator) Submit(ctx context.Context, in *CommitIntent) (*CommitResult, error) {
-	keys := c.conflictKeys(in)
 	select {
 	case c.workers <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 	defer func() { <-c.workers }()
+	ms := c.acquireLocks(c.conflictKeys(in))
+	defer c.releaseLocks(ms)
+	return c.store.CommitFirstSegment(ctx, in)
+}
 
+// SubmitCharging 占用冲突键后提交补电预约（桩位 + 供电配额，D15 充电建模为资源预约）。
+func (c *CommitCoordinator) SubmitCharging(ctx context.Context, in *ChargingIntent) (*CommitResult, error) {
+	select {
+	case c.workers <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-c.workers }()
+	keys := make(map[string]bool)
+	keys["veh:"+in.SiteID+":"+in.VehicleID] = true
+	for _, g := range in.Grants {
+		keys["res:"+in.SiteID+":"+g.ResourceID] = true
+	}
+	ordered := make([]string, 0, len(keys))
+	for k := range keys {
+		ordered = append(ordered, k)
+	}
+	sort.Strings(ordered)
+	ms := c.acquireLocks(ordered)
+	defer c.releaseLocks(ms)
+	return c.store.CommitChargingReservation(ctx, in)
+}
+
+// acquireLocks 按固定顺序占用冲突键的进程内锁（与事务内锁序一致，防进程内死锁）。
+func (c *CommitCoordinator) acquireLocks(keys []string) []*sync.Mutex {
 	ms := make([]*sync.Mutex, 0, len(keys))
 	for _, k := range keys {
 		m := c.keyLock(k)
 		m.Lock()
 		ms = append(ms, m)
 	}
-	// 固定顺序获取、逆序释放（与事务内锁序一致，避免进程内死锁）。
-	defer func() {
-		for i := len(ms) - 1; i >= 0; i-- {
-			ms[i].Unlock()
-		}
-	}()
-	return c.store.CommitFirstSegment(ctx, in)
+	return ms
+}
+
+// releaseLocks 逆序释放冲突键锁（与获取顺序一致）。
+func (c *CommitCoordinator) releaseLocks(ms []*sync.Mutex) {
+	for i := len(ms) - 1; i >= 0; i-- {
+		ms[i].Unlock()
+	}
 }
 
 // CommitFirstSegment 事务内提交首段进入许可（固定锁序复核，13 §4.3）。
@@ -317,6 +346,145 @@ func (s *Store) CommitFirstSegment(ctx context.Context, in *CommitIntent) (*Comm
 		return nil, err
 	}
 
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// ChargingIntent 是补电预约提交意图（D15：充电建模为资源预约，桩位 + 供电配额）。
+type ChargingIntent struct {
+	SiteID                   string
+	DomainID                 string
+	VehicleID                string
+	ExpectedOwnershipVersion uint64
+	VehicleMode              int32
+	VehicleObservedAt        time.Time
+	DispatchEpoch            uint64
+	Grants                   []SegmentGrant
+}
+
+// CommitChargingReservation 事务内提交补电预约：锁车辆（归属/交接冻结）与桩位/
+// 供电配额资源父行（固定锁序），复核容量并写预约（task_id 为空，不改变任务分配）。
+func (s *Store) CommitChargingReservation(ctx context.Context, in *ChargingIntent) (*CommitResult, error) {
+	if in == nil || in.VehicleID == "" || len(in.Grants) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 补电意图缺少车辆或桩位")
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// 锁车辆行：复核归属域与交接冻结（充电车辆保持在途保护）。
+	var curDomain string
+	var ownVer int64
+	if err := tx.QueryRow(ctx,
+		`SELECT current_domain_id, ownership_version FROM rcs_core.vehicles
+		 WHERE vehicle_id=$1 AND site_id=$2 FOR UPDATE`,
+		in.VehicleID, in.SiteID).Scan(&curDomain, &ownVer); err == store.ErrNoRows {
+		return nil, status.Error(codes.NotFound, "VEHICLE_NOT_FOUND")
+	} else if err != nil {
+		return nil, err
+	}
+	if curDomain != in.DomainID {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"DOMAIN_MISMATCH: 车辆归属域 %s 与提交域 %s 不符", curDomain, in.DomainID)
+	}
+	if uint64(ownVer) != in.ExpectedOwnershipVersion {
+		return nil, versionConflict("车辆所有权版本已推进")
+	}
+	var hoState string
+	if err := tx.QueryRow(ctx,
+		`SELECT state FROM rcs_core.cross_domain_handoffs
+		 WHERE vehicle_id=$1 AND site_id=$2 AND state IN ('TRANSFERRING','RECONCILING','ABORTED')
+		 LIMIT 1`, in.VehicleID, in.SiteID).Scan(&hoState); err == nil {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"VEHICLE_IN_TRANSFER: 车辆交接 %s 冻结充电提交", hoState)
+	} else if err != store.ErrNoRows {
+		return nil, err
+	}
+
+	// 桩位与供电配额资源父行（固定锁序）：容量复核后写预约并推进授权版本。
+	grants := append([]SegmentGrant(nil), in.Grants...)
+	sort.Slice(grants, func(i, j int) bool { return grants[i].ResourceID < grants[j].ResourceID })
+	res := &CommitResult{ResourceVersions: make(map[string]uint64)}
+	for _, g := range grants {
+		var authState string
+		var authVer, capacity int64
+		created := false
+		err = tx.QueryRow(ctx,
+			`SELECT state, authorization_version, capacity_unit
+			 FROM rcs_core.resource_authorizations WHERE site_id=$1 AND physical_resource_id=$2 FOR UPDATE`,
+			in.SiteID, g.ResourceID).Scan(&authState, &authVer, &capacity)
+		switch {
+		case err == store.ErrNoRows:
+			if g.ExpectedAuthVersion != 0 {
+				return nil, versionConflict("资源授权版本已推进: " + g.ResourceID)
+			}
+			created = true
+		case err != nil:
+			return nil, err
+		}
+		if !created && uint64(authVer) != g.ExpectedAuthVersion {
+			return nil, versionConflict("资源授权版本已推进: " + g.ResourceID)
+		}
+		if !created && (authState == "OCCUPIED" || authState == "UNKNOWN") {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"RESOURCE_PROTECTED: 桩位资源 %s 处于 %s 保护", g.ResourceID, authState)
+		}
+		var newVer uint64
+		if created {
+			capacity = int64(g.ExpectedCapacity)
+			if capacity < 1 {
+				capacity = 1
+			}
+			if _, err := tx.Exec(ctx,
+				`INSERT INTO rcs_core.resource_authorizations
+				 (site_id, physical_resource_id, authorization_version, state, reserved_by,
+				  capacity_unit, owner_domain_id, conflict_group_id)
+				 VALUES ($1,$2,1,'RESERVED',$3,$4,$5,$6)`,
+				in.SiteID, g.ResourceID, in.VehicleID, capacity,
+				nullableString(in.DomainID), g.ConflictGroupID); err != nil {
+				return nil, err
+			}
+			newVer = 1
+		} else {
+			used, err := activeResourceCapacity(ctx, tx, in.SiteID, g.ResourceID)
+			if err != nil {
+				return nil, err
+			}
+			if used+int64(g.CapacityUnit) > capacity {
+				return nil, status.Errorf(codes.FailedPrecondition,
+					"CAPACITY_CONFLICT: 桩位资源 %s 容量不足（%d/%d）",
+					g.ResourceID, used+int64(g.CapacityUnit), capacity)
+			}
+			newVer = uint64(authVer) + 1
+		}
+		reservationID := newID()
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO rcs_core.resource_reservations
+			 (reservation_id, site_id, domain_id, physical_resource_id, conflict_group_id,
+			  vehicle_id, capacity_unit, window_start, window_end, wait_point_id, state, authorization_version)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'RESERVED',$11)`,
+			reservationID, in.SiteID, in.DomainID, g.ResourceID, g.ConflictGroupID,
+			in.VehicleID, g.CapacityUnit, g.WindowStart, g.WindowEnd,
+			nullableString(g.WaitPointID), newVer); err != nil {
+			return nil, err
+		}
+		res.ReservationIDs = append(res.ReservationIDs, reservationID)
+		res.ResourceVersions[g.ResourceID] = newVer
+		if !created {
+			newState := strongestState(authState, "RESERVED")
+			if _, err := tx.Exec(ctx,
+				`UPDATE rcs_core.resource_authorizations
+				 SET authorization_version=$3, state=$4, reserved_by=$5, updated_at=now()
+				 WHERE site_id=$1 AND physical_resource_id=$2`,
+				in.SiteID, g.ResourceID, newVer, newState, in.VehicleID); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}

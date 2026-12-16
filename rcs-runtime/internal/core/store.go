@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"rcs.local/runtime/internal/core/policy"
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 	"rcs.local/runtime/internal/store"
 	"rcs.local/runtime/internal/store/postgres"
@@ -21,8 +22,10 @@ import (
 // Store 是 rcs-core 的执行存储：任务、批次、操作、交接、Outbox 与激活。
 // 任务状态更新与对应 Outbox 事件在同一事务提交（02任务模型 §4）；
 // 数据库访问经适配层接口（D03-1），不依赖具体驱动类型。
+// policyReg 是 D15 策略注册表（配置校验用，调度器启动装配后注入）。
 type Store struct {
-	db store.DB
+	db        store.DB
+	policyReg *policy.Registry
 }
 
 // NewStore 建立 PostgreSQL 连接池并返回存储（兼容既有调用，D03-1 前行为不变）。
@@ -96,6 +99,8 @@ func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID string, task *r
 	taskID := newID()
 	// 新任务锁定当前激活版本（03统一资源交通与地图.md §5，受理事务内读取）。
 	activationID, _ := s.currentActivation(ctx, tx, siteID)
+	// 新任务固定当前策略版本组合（D15 热加载：受理后保持原版本）。
+	policyRevision, _ := currentPolicyRevision(ctx, tx, siteID)
 	if len(task.GetDependencies()) > 0 {
 		// 单任务依赖校验：前驱同站点且无环；有依赖的任务进入等待依赖态。
 		graph, err := resolveDependencies(ctx, tx, siteID, []*rcsv1.TaskSpec{task},
@@ -107,7 +112,7 @@ func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID string, task *r
 			state = int32(rcsv1.TaskState_TASK_WAITING_DEPENDENCY)
 		}
 	}
-	if err := insertTask(ctx, tx, siteID, sourceID, task, taskID, state, digest, activationID); err != nil {
+	if err := insertTask(ctx, tx, siteID, sourceID, task, taskID, state, digest, activationID, policyRevision); err != nil {
 		return nil, err
 	}
 	if err := insertDependencies(ctx, tx, taskID, task.GetDependencies()); err != nil {
@@ -219,13 +224,14 @@ func (s *Store) SubmitBatch(ctx context.Context, siteID, sourceID, externalBatch
 	}
 	// 批量受理：组内任务同事务锁定当前激活版本（03 §5）。
 	activationID, _ := s.currentActivation(ctx, tx, siteID)
+	policyRevision, _ := currentPolicyRevision(ctx, tx, siteID)
 	for _, t := range tasks {
 		taskID := ids[t.GetExternalTaskId()]
 		state := int32(rcsv1.TaskState_TASK_ACCEPTED)
 		if len(graph[taskID]) > 0 {
 			state = int32(rcsv1.TaskState_TASK_WAITING_DEPENDENCY)
 		}
-		if err := insertTask(ctx, tx, siteID, sourceID, t, taskID, state, "", activationID); err != nil {
+		if err := insertTask(ctx, tx, siteID, sourceID, t, taskID, state, "", activationID, policyRevision); err != nil {
 			return nil, err
 		}
 		if _, err := tx.Exec(ctx,
@@ -262,9 +268,10 @@ func validateTask(t *rcsv1.TaskSpec) error {
 	return nil
 }
 
-// insertTask 插入任务与有序动作（受理事务内）；activationID 为受理时锁定的激活版本。
+// insertTask 插入任务与有序动作（受理事务内）；activationID 为受理时锁定的激活版本，
+// policyRevision 为受理时固定的策略版本组合（D15 热加载：旧任务保持原版本）。
 func insertTask(ctx context.Context, tx store.Tx, siteID, sourceID string,
-	t *rcsv1.TaskSpec, taskID string, state int32, digest, activationID string) error {
+	t *rcsv1.TaskSpec, taskID string, state int32, digest, activationID string, policyRevision uint64) error {
 	if digest == "" {
 		var err error
 		if digest, err = requestDigest(t); err != nil {
@@ -280,10 +287,11 @@ func insertTask(ctx context.Context, tx store.Tx, siteID, sourceID string,
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO rcs_core.tasks
 		 (task_id, site_id, source_id, external_task_id, state, priority_class,
-		  task_version, request_digest, program, wms_state, wms_vehicle_id, wms_op_time, activation_id)
-		 VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,'wait',$9,$10,$11)`,
+		  task_version, request_digest, program, wms_state, wms_vehicle_id, wms_op_time, activation_id, policy_revision)
+		 VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,'wait',$9,$10,$11,$12)`,
 		taskID, siteID, sourceID, t.GetExternalTaskId(), state, priority,
-		digest, programJSON, nullableString(vehicleID), time.Now().UTC(), nullableString(activationID)); err != nil {
+		digest, programJSON, nullableString(vehicleID), time.Now().UTC(), nullableString(activationID),
+		policyRevision); err != nil {
 		return err
 	}
 	for i, a := range t.GetProgram().GetActions() {

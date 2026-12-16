@@ -6,7 +6,6 @@ package core
 // 版本或容量竞争返回明确错误，调用方丢弃旧候选重算。
 
 import (
-	"container/heap"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -17,6 +16,8 @@ import (
 
 	"google.golang.org/protobuf/encoding/protojson"
 
+	"rcs.local/runtime/internal/core/policy"
+	"rcs.local/runtime/internal/core/policy/contract"
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 )
 
@@ -30,94 +31,31 @@ const (
 	maxRouteAlternates = 2 // 有界备选条数（含主路径）
 )
 
-// ---------- 调度快照 ----------
+// ---------- 调度快照（类型定义在 policy/contract，D15 起核心与策略共享） ----------
 
 // DomainState 是调度域在快照中的状态（可单独冻结/排空）。
-type DomainState struct {
-	DomainID      string
-	Frozen        bool
-	DispatchEpoch uint64
-}
+type DomainState = contract.DomainState
 
 // TaskState 是快照中的任务视图（版本与需求固定，提交时复核）。
-type TaskState struct {
-	TaskID              string
-	Version             uint64
-	State               rcsv1.TaskState
-	Priority            rcsv1.TaskPriorityClass
-	RequestedVehicle    string
-	RequiredMachineType string
-	StationNode         string // 基线终点：首动作外部站点码
-	AssignedVehicle     string
-}
+type TaskState = contract.TaskState
 
 // VehicleState 是快照中的车辆可信状态（位置/模式/电量来自最新设备状态样本）。
-type VehicleState struct {
-	VehicleID            string
-	DomainID             string
-	MachineType          string
-	OwnershipVersion     uint64
-	DeviceControlVersion uint64
-	Mode                 rcsv1.DeviceSnapshot_OperatingMode
-	PositionNode         string
-	SocPercent           *float64
-	ObservedAt           time.Time
-	AssignedTask         string
-	InTransfer           string // 进行中的交接状态（空表示无交接）
-}
+type VehicleState = contract.VehicleState
 
 // GraphEdge 是调度图的一条有向边（路径基线的代价与物理资源关联）。
-type GraphEdge struct {
-	EdgeID          string
-	StartNode       string
-	EndNode         string
-	Cost            time.Duration
-	ResourceID      string
-	ConflictGroupID string
-	WaitPointID     string
-	WaitCapacity    int32
-	MachineType     string
-}
+type GraphEdge = contract.GraphEdge
 
 // Holder 是资源活跃预约的持有者（等待图阻塞者来源）。
-type Holder struct {
-	TaskID    string
-	VehicleID string
-}
+type Holder = contract.Holder
 
-// ResourceView 是资源在快照中的容量视图。
-// 容量水位 = 有效预约 + 已授权进入 + 实占 + 未知（同一授权只计一次，03 §2）。
-type ResourceView struct {
-	ResourceID           string
-	ConflictGroupID      string
-	OwnerDomainID        string
-	Capacity             int32
-	AuthorizationVersion uint64
-	State                string // 当前授权状态（最高保护级别）
-	Used                 int32
-	Holders              []Holder
-}
+// ResourceView 是资源在快照中的容量视图（容量水位 = 预约+授权+实占+未知）。
+type ResourceView = contract.ResourceView
 
 // WaitPointView 是段末等待点的容量视图（放行需段末合法等待点）。
-type WaitPointView struct {
-	WaitPointID string
-	Used        int32
-}
+type WaitPointView = contract.WaitPointView
 
 // Snapshot 是一轮调度的只读输入：同一轮搜索复用同一份输入（15 §2.3）。
-type Snapshot struct {
-	SnapshotID     string
-	SiteID         string
-	DispatchEpoch  uint64
-	BuiltAt        time.Time
-	Domains        map[string]*DomainState
-	Tasks          map[string]*TaskState
-	Vehicles       map[string]*VehicleState
-	GraphEdges     map[string]*GraphEdge
-	Resources      map[string]*ResourceView
-	WaitPoints     map[string]*WaitPointView
-	ConflictGroups map[string][]string // 互斥空间 → 组内资源列表
-}
+type Snapshot = contract.Snapshot
 
 // BuildSnapshot 从数据库加载站点调度快照：域、任务、车辆可信状态、调度图、
 // 资源容量视图、等待点与在途交接。候选计算阶段只读此快照，不访问数据库。
@@ -132,6 +70,7 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 		Resources:      make(map[string]*ResourceView),
 		WaitPoints:     make(map[string]*WaitPointView),
 		ConflictGroups: make(map[string][]string),
+		Chargers:       make(map[string]*contract.ChargerView),
 	}
 
 	// 调度域与派发代次。
@@ -157,10 +96,10 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 		return nil, err
 	}
 
-	// 受影响任务（状态、版本、需求与终点节点）。
+	// 受影响任务（状态、版本、需求、终点节点与策略版本）。
 	if len(taskIDs) > 0 {
 		trows, err := s.db.Query(ctx,
-			`SELECT task_id, task_version, state, priority_class, program
+			`SELECT task_id, task_version, state, priority_class, program, policy_revision
 			 FROM rcs_core.tasks WHERE site_id=$1 AND task_id = ANY($2)`,
 			siteID, taskIDs)
 		if err != nil {
@@ -171,15 +110,17 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 			var id string
 			var ver, state int64
 			var priority int32
+			var policyRev int64
 			var program []byte
-			if err := trows.Scan(&id, &ver, &state, &priority, &program); err != nil {
+			if err := trows.Scan(&id, &ver, &state, &priority, &program, &policyRev); err != nil {
 				return nil, err
 			}
 			t := &TaskState{
-				TaskID:   id,
-				Version:  uint64(ver),
-				State:    rcsv1.TaskState(state),
-				Priority: rcsv1.TaskPriorityClass(priority),
+				TaskID:         id,
+				Version:        uint64(ver),
+				State:          rcsv1.TaskState(state),
+				Priority:       rcsv1.TaskPriorityClass(priority),
+				PolicyRevision: uint64(policyRev),
 			}
 			parseTaskProgram(program, t)
 			snap.Tasks[id] = t
@@ -448,6 +389,39 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 		return nil, err
 	}
 
+	// 充电桩视图（桩位资源容量 + 兼容车型 + 共享供电配额，05 §1）。
+	crows, err := s.db.Query(ctx,
+		`SELECT charger_id, resource_id, machine_types, power_quota_id
+		 FROM rcs_core.chargers WHERE site_id=$1`, siteID)
+	if err != nil {
+		return nil, err
+	}
+	defer crows.Close()
+	for crows.Next() {
+		var cid, rid string
+		var machineTypes []string
+		var quota *string
+		if err := crows.Scan(&cid, &rid, &machineTypes, &quota); err != nil {
+			return nil, err
+		}
+		cv := &contract.ChargerView{ChargerID: cid, ResourceID: rid, MachineTypes: machineTypes}
+		if quota != nil {
+			cv.PowerQuotaID = *quota
+		}
+		if rv := snap.Resources[rid]; rv != nil {
+			cv.Capacity = rv.Capacity
+			cv.Used = rv.Used
+			cv.State = rv.State
+		} else {
+			cv.Capacity = 1
+			cv.State = "RELEASED"
+		}
+		snap.Chargers[cid] = cv
+	}
+	if err := crows.Err(); err != nil {
+		return nil, err
+	}
+
 	// 冲突组索引（组内资源跨版本统一互斥，03 §1）。
 	for rid, rv := range snap.Resources {
 		if rv.ConflictGroupID != "" {
@@ -578,18 +552,51 @@ func itoa64(v uint64) string {
 	return string(b[i:])
 }
 
-// ---------- 分域调度 ----------
+// ---------- 分域调度（D15 接入四类策略插件） ----------
 
-// Scheduler 是 rcs-core 的调度引擎：按域增量调度，基线选车、Dijkstra 路径与
-// 首段交通管制在内存快照上计算，提交经冲突键队列（commit.go）限制并发。
+// Scheduler 是 rcs-core 的调度引擎：按域增量调度，四类策略（分配/路径/交通/充电）
+// 经注册表选用（站点默认 + 域覆盖），主策略失败/超时/非法转基线；候选计算只读
+// 内存快照，提交经冲突键队列（commit.go）限制并发（13 §2、§4）。
 type Scheduler struct {
-	store *Store
-	coord *CommitCoordinator
+	store        *Store
+	coord        *CommitCoordinator
+	reg          *policy.Registry
+	exec         *policy.Executor
+	policyBudget time.Duration // 单次策略调用预算（有界执行）
 }
 
+// 默认策略调用预算与交通规划时域（D15 有界执行，13 §4.1）。
+const (
+	defaultPolicyBudget = 200 * time.Millisecond
+	trafficHorizon      = 5 * time.Minute
+	chargingHorizon     = 30 * time.Minute
+)
+
 // NewScheduler 构造调度引擎；writeWorkers 为提交事务并发上限（数据库连接预算内）。
+// 注册内置基线与主策略实现；重复注册视为装配错误。
 func NewScheduler(store *Store, writeWorkers int) *Scheduler {
-	return &Scheduler{store: store, coord: NewCommitCoordinator(store, writeWorkers)}
+	reg := policy.NewRegistry()
+	if err := policy.RegisterDefaults(reg); err != nil {
+		panic("ASSEMBLY_ERROR: 内置策略注册失败: " + err.Error())
+	}
+	store.SetPolicyRegistry(reg)
+	return &Scheduler{
+		store: store, coord: NewCommitCoordinator(store, writeWorkers),
+		reg: reg, exec: policy.NewExecutor(),
+		policyBudget: defaultPolicyBudget,
+	}
+}
+
+// RegisterPolicy 追加注册策略实现（测试注入与扩展实现，重复键返回装配错误）。
+func (sc *Scheduler) RegisterPolicy(impl policy.Implementation) error {
+	return sc.reg.Register(impl)
+}
+
+// SetPolicyBudget 设置单次策略调用预算（有界执行，测试与调参入口）。
+func (sc *Scheduler) SetPolicyBudget(budget time.Duration) {
+	if budget > 0 {
+		sc.policyBudget = budget
+	}
 }
 
 // TaskDecision 是单个任务在本轮的结果。
@@ -661,17 +668,29 @@ const (
 	decisionRetry   = "retry"
 )
 
-// scheduleDomainOnSnapshot 在给定快照上执行单个域一轮：选车 → 路径 → 首段交通 → 提交。
+// scheduleDomainOnSnapshot 在给定快照上执行单个域一轮：按任务绑定的策略版本
+// 分组调度（同轮共享同一快照容量视图，新旧策略同轮按统一容量争用，13 §5.2）。
 func (sc *Scheduler) scheduleDomainOnSnapshot(ctx context.Context, snap *Snapshot, domainID string, taskIDs []string) *DomainResult {
 	dr := &DomainResult{DomainID: domainID}
 	dom := snap.Domains[domainID]
 	if dom == nil {
-		dr.Tasks = append(dr.Tasks, &TaskDecision{
-			TaskID: taskIDs[0], Status: decisionSkip, Reason: "调度域未登记",
-		})
+		if len(taskIDs) > 0 {
+			dr.Tasks = append(dr.Tasks, &TaskDecision{
+				TaskID: taskIDs[0], Status: decisionSkip, Reason: "调度域未登记",
+			})
+		}
 		return dr
 	}
 	now := time.Now().UTC()
+	// 当前策略版本（任务绑定 0 = 无配置时使用当前版本）。
+	currentCfg, err := sc.store.LoadPolicyConfig(ctx, snap.SiteID, 0)
+	if err != nil {
+		dr.Tasks = append(dr.Tasks, &TaskDecision{
+			TaskID: taskIDs[0], Status: decisionRetry, Reason: "策略配置加载失败: " + err.Error(),
+		})
+		return dr
+	}
+	groups := make(map[uint64][]*TaskState)
 	for _, taskID := range taskIDs {
 		dec := &TaskDecision{TaskID: taskID, Status: decisionWait}
 		t := snap.Tasks[taskID]
@@ -686,55 +705,477 @@ func (sc *Scheduler) scheduleDomainOnSnapshot(ctx context.Context, snap *Snapsho
 			dec.Status = decisionSkip
 			dec.Reason = "任务已有车辆分配"
 		default:
-			sc.decideTask(ctx, snap, domainID, t, dec, now)
+			rev := t.PolicyRevision
+			if rev == 0 {
+				rev = currentCfg.Revision
+			}
+			groups[rev] = append(groups[rev], t)
+			continue
 		}
 		dr.Tasks = append(dr.Tasks, dec)
+	}
+	revs := make([]uint64, 0, len(groups))
+	for rev := range groups {
+		revs = append(revs, rev)
+	}
+	sort.Slice(revs, func(i, j int) bool { return revs[i] < revs[j] })
+	for _, rev := range revs {
+		cfg, err := sc.store.LoadPolicyConfig(ctx, snap.SiteID, rev)
+		if err != nil {
+			for _, t := range groups[rev] {
+				dr.Tasks = append(dr.Tasks, &TaskDecision{
+					TaskID: t.TaskID, Status: decisionRetry,
+					Reason: "策略版本配置加载失败: " + err.Error(),
+				})
+			}
+			continue
+		}
+		sc.scheduleGroup(ctx, snap, domainID, cfg, groups[rev], dr, now)
 	}
 	return dr
 }
 
-// decideTask 为单个任务完成选车、路径与首段交通，并在成功时提交意图。
-func (sc *Scheduler) decideTask(ctx context.Context, snap *Snapshot, domainID string, t *TaskState, dec *TaskDecision, now time.Time) {
-	// 基线选车：空闲车匹配（车型/位置/模式/电量/归属过滤，13 §3.1）。
-	v := matchVehicleBaseline(snap, domainID, t)
-	if v == nil {
-		dec.Reason = "无可用候选车辆（车型/位置/模式/电量/归属不符或无空闲）"
-		return
+// scheduleGroup 按版本配置调度一组任务：充电先行 → 批量分配 → 分层路径 →
+// 滚动时窗 → 提交（主策略失败转基线，13 §4.2）。
+func (sc *Scheduler) scheduleGroup(ctx context.Context, snap *Snapshot, domainID string,
+	cfg *policy.Config, tasks []*TaskState, dr *DomainResult, now time.Time) {
+	// 1. 充电策略先行：强制补电车辆排除业务分配（05 §1）。
+	forced := sc.chargingRound(ctx, snap, cfg, domainID, now)
+
+	// 2. 批量分配：每任务候选车辆与代价矩阵（只读快照预计算）。
+	ready := make([]*TaskState, 0, len(tasks))
+	for _, t := range tasks {
+		ready = append(ready, t)
 	}
-	// 基线路径：Dijkstra 出有界备选（合法等待点与资源需求，13 §3.2）。
-	routes := planRoutesBaseline(snap, v, t)
-	if len(routes) == 0 {
-		dec.Reason = "无可行路径（封路或目标不可达）"
-		return
-	}
-	// 首段交通：按备选顺序尝试容量与时窗（只读快照，03 §3.2）。
-	var grant *SegmentGrant
-	var trafficErr *TrafficError
-	for _, route := range routes {
-		g, err := firstSegmentGrant(snap, route, t, v, now)
-		if err == nil {
-			grant = g
-			break
-		}
-		if te, ok := err.(*TrafficError); ok {
-			trafficErr = te
-		} else {
-			trafficErr = &TrafficError{Code: "UNKNOWN", ResourceID: route[0].ResourceID}
+	assignments, unassigned := sc.assignRound(ctx, snap, cfg, domainID, ready, forced, now)
+	for _, t := range ready {
+		if reason, ok := unassigned[t.TaskID]; ok {
+			dr.Tasks = append(dr.Tasks, &TaskDecision{
+				TaskID: t.TaskID, Status: decisionWait, Reason: reason,
+			})
 		}
 	}
-	if grant == nil {
-		dec.Reason = trafficErr.Error()
+
+	// 3. 分层路径：为匹配生成有界备选（保护资源封路，13 §3.2）。
+	requests := make([]*contract.TrafficRequest, 0, len(assignments))
+	type routePair struct {
+		taskID    string
+		vehicleID string
+		route     *contract.Route
+	}
+	pairs := make([]routePair, 0, len(assignments))
+	for _, a := range assignments {
+		t := snap.Tasks[a.TaskID]
+		v := snap.Vehicles[a.VehicleID]
+		if t == nil || v == nil {
+			continue
+		}
+		routeRes := sc.planRoutes(ctx, snap, cfg, v, t, now)
+		if len(routeRes.Routes) == 0 {
+			dr.Tasks = append(dr.Tasks, &TaskDecision{
+				TaskID: a.TaskID, Status: decisionWait, Reason: routeRes.Reason,
+			})
+			continue
+		}
+		pairs = append(pairs, routePair{taskID: a.TaskID, vehicleID: a.VehicleID, route: routeRes.Routes[0]})
+		requests = append(requests, &contract.TrafficRequest{
+			TaskID: a.TaskID, VehicleID: a.VehicleID, Route: routeRes.Routes[0],
+			Priority: int32(t.Priority), WaitAge: 0,
+		})
+	}
+
+	// 4. 滚动时窗交通：进入顺序、首段时窗与等待方案（13 §3.3）。
+	trafficRes := sc.scheduleTraffic(ctx, snap, cfg, domainID, requests, now)
+	grantByTask := make(map[string]*contract.TrafficGrant)
+	for _, g := range trafficRes.Grants {
+		grantByTask[g.TaskID] = g
+	}
+	vehicleByTask := make(map[string]string, len(requests))
+	for _, r := range requests {
+		vehicleByTask[r.TaskID] = r.VehicleID
+	}
+	for _, w := range trafficRes.Waits {
+		dr.Tasks = append(dr.Tasks, &TaskDecision{
+			TaskID: w.TaskID, Status: decisionWait, Reason: w.Reason,
+		})
 		// 记录等待边（容量不足且存在持有者，03 §3.4 死锁检测输入）。
-		if trafficErr.Code == trafficErrCapacity && trafficErr.BlockerTaskID != "" {
-			if err := sc.store.RecordWaitEdge(ctx, snap.SiteID, domainID, t.TaskID, v.VehicleID,
-				trafficErr.ResourceID, trafficErr.BlockerTaskID, trafficErr.BlockerVehicleID,
-				"capacity"); err != nil {
-				dec.Reason += "（等待边登记失败: " + err.Error() + "）"
+		if w.BlockerTaskID != "" {
+			_ = sc.store.RecordWaitEdge(ctx, snap.SiteID, domainID, w.TaskID,
+				vehicleByTask[w.TaskID], w.ResourceID,
+				w.BlockerTaskID, w.BlockerVehicleID, "capacity")
+		}
+	}
+
+	// 5. 提交首段进入许可（核心事务复核版本、容量与观测新鲜度，13 §4.3）。
+	for _, p := range pairs {
+		g := grantByTask[p.taskID]
+		if g == nil {
+			continue // 已在 waits 中记录
+		}
+		sc.commitGrant(ctx, snap, domainID, p.taskID, p.vehicleID, g.Grant, dr)
+	}
+}
+
+// resolveKindConfig 解析某类策略的有效配置（域覆盖优先、站点默认补齐；无配置用基线）。
+func resolveKindConfig(cfg *policy.Config, domainID string, kind contract.PolicyKind) policy.KindConfig {
+	if kc, ok := cfg.Resolve(domainID, kind); ok {
+		return kc
+	}
+	// 无配置：用内置基线（D14 基线行为，13 §4.2 主策略失败回退基线）。
+	return baselineKindConfig(kind)
+}
+
+// baselineKindConfig 返回内置基线策略引用（无配置时的默认行为）。
+func baselineKindConfig(kind contract.PolicyKind) policy.KindConfig {
+	kc := policy.KindConfig{Kind: kind, Enabled: true}
+	switch kind {
+	case contract.KindAssignment:
+		kc.PolicyID, kc.ImplementationVersion = "baseline.greedy", "1.0"
+	case contract.KindRoute:
+		kc.PolicyID, kc.ImplementationVersion = "baseline.dijkstra", "1.0"
+	case contract.KindTraffic:
+		kc.PolicyID, kc.ImplementationVersion = "baseline.sequential", "1.0"
+	case contract.KindCharging:
+		kc.PolicyID, kc.ImplementationVersion = "baseline.fixed", "1.0"
+	}
+	return kc
+}
+
+// ---------- 充电先行 ----------
+
+// chargingRound 执行充电策略并提交补电预约（桩位 + 供电配额），返回已提交的
+// 强制补电车辆集合（05 §1：先安排逼近保护下限的车辆，主策略失败转基线）。
+func (sc *Scheduler) chargingRound(ctx context.Context, snap *Snapshot, cfg *policy.Config,
+	domainID string, now time.Time) map[string]bool {
+	forced := make(map[string]bool)
+	kc := resolveKindConfig(cfg, domainID, contract.KindCharging)
+	main, ok := sc.reg.Lookup(contract.KindCharging, kc.PolicyID, kc.ImplementationVersion, kc.InterfaceVersion)
+	if !ok {
+		return forced
+	}
+	baseline, bok := sc.reg.Lookup(contract.KindCharging,
+		kc.FallbackPolicyID, kc.FallbackImplementationVersion, kc.InterfaceVersion)
+	if !bok {
+		baseline, _ = sc.reg.Lookup(contract.KindCharging, "baseline.fixed", "1.0", "v1")
+	}
+	// 域内车辆（稳定排序）与站点充电桩（共享容量，03 §4）。
+	vehicles := make([]*contract.VehicleState, 0, len(snap.Vehicles))
+	for _, v := range snap.Vehicles {
+		if v.DomainID == domainID {
+			vehicles = append(vehicles, v)
+		}
+	}
+	sort.Slice(vehicles, func(i, j int) bool { return vehicles[i].VehicleID < vehicles[j].VehicleID })
+	chargers := make([]*contract.ChargerView, 0, len(snap.Chargers))
+	for _, cv := range snap.Chargers {
+		chargers = append(chargers, cv)
+	}
+	sort.Slice(chargers, func(i, j int) bool { return chargers[i].ChargerID < chargers[j].ChargerID })
+	in := contract.ChargingInput{
+		SiteID: snap.SiteID, DomainID: domainID, Vehicles: vehicles, Chargers: chargers,
+		Params: policy.ChargingParamsOf(kc.Parameters),
+		Budget: sc.policyBudget, Seed: 0, Now: now,
+	}
+	mainKey := contract.PolicyID{Kind: contract.KindCharging, PolicyID: kc.PolicyID,
+		ImplementationVersion: kc.ImplementationVersion, InterfaceVersion: kc.InterfaceVersion}.Key()
+	var result contract.ChargingResult
+	if kc.Enabled {
+		res, outcome, err := sc.exec.Charging(ctx, mainKey, sc.policyBudget, func(ctx context.Context) (contract.ChargingResult, error) {
+			return main.Charging.Recommend(ctx, in)
+		})
+		if policy.FallbackNeeded(outcome) {
+			res, outcome, err = sc.exec.Charging(ctx, baselineKey(kc), sc.policyBudget, func(ctx context.Context) (contract.ChargingResult, error) {
+				return baseline.Charging.Recommend(ctx, in)
+			})
+		}
+		if err != nil {
+			return forced // 基线也失败：充电禁用，本域仍可调度（独立冲突组继续）
+		}
+		result = res
+	} else {
+		// 主实现停用：直接启用兼容基线（13 §5.1）。
+		res, _, err := sc.exec.Charging(ctx, baselineKey(kc), sc.policyBudget, func(ctx context.Context) (contract.ChargingResult, error) {
+			return baseline.Charging.Recommend(ctx, in)
+		})
+		if err != nil {
+			return forced
+		}
+		result = res
+	}
+	// 强制补电车辆一律排除业务分配（05 §1 先标记逼近保护下限的车辆为强制补电；
+	// 无可行充电目标时保持等待并告警）。
+	for _, d := range result.Decisions {
+		if d.Forced {
+			forced[d.VehicleID] = true
+		}
+	}
+	for _, rj := range result.Rejected {
+		if rj.Forced {
+			forced[rj.VehicleID] = true
+		}
+	}
+	// 提交补电预约（桩位 + 供电配额）。
+	for _, d := range result.Decisions {
+		v := snap.Vehicles[d.VehicleID]
+		cv := snap.Chargers[d.ChargerID]
+		if v == nil || cv == nil {
+			continue
+		}
+		grants := make([]SegmentGrant, 0, 2)
+		rv := snap.Resources[cv.ResourceID]
+		if rv == nil {
+			rv = &ResourceView{ResourceID: cv.ResourceID, Capacity: 1, State: "RELEASED"}
+		}
+		grants = append(grants, SegmentGrant{
+			ResourceID: cv.ResourceID, ConflictGroupID: rv.ConflictGroupID,
+			CapacityUnit: 1, WindowStart: now,
+			WindowEnd:           now.Add(policy.ChargingParamsOf(kc.Parameters).MinChargeTime + trafficClearance),
+			ExpectedAuthVersion: rv.AuthorizationVersion, ExpectedCapacity: rv.Capacity,
+		})
+		if cv.PowerQuotaID != "" {
+			qr := snap.Resources[cv.PowerQuotaID]
+			if qr == nil {
+				qr = &ResourceView{ResourceID: cv.PowerQuotaID, Capacity: 1, State: "RELEASED"}
+			}
+			grants = append(grants, SegmentGrant{
+				ResourceID: cv.PowerQuotaID, ConflictGroupID: qr.ConflictGroupID,
+				CapacityUnit: 1, WindowStart: now, WindowEnd: now.Add(chargingHorizon),
+				ExpectedAuthVersion: qr.AuthorizationVersion, ExpectedCapacity: qr.Capacity,
+			})
+		}
+		if _, err := sc.coord.SubmitCharging(ctx, &ChargingIntent{
+			SiteID: snap.SiteID, DomainID: domainID, VehicleID: d.VehicleID,
+			ExpectedOwnershipVersion: v.OwnershipVersion,
+			VehicleMode:              int32(v.Mode), VehicleObservedAt: v.ObservedAt,
+			DispatchEpoch: snap.DispatchEpoch, Grants: grants,
+		}); err != nil {
+			continue // 容量/版本竞争：本次补电未提交，下一轮重算
+		}
+	}
+	return forced
+}
+
+// baselineKey 返回基线实现键（无配置时用内置基线）。
+func baselineKey(kc policy.KindConfig) string {
+	fb := kc.FallbackPolicyID
+	fbVer := kc.FallbackImplementationVersion
+	if fb == "" {
+		return ""
+	}
+	if fbVer == "" {
+		fbVer = "1.0"
+	}
+	return contract.PolicyID{Kind: kc.Kind, PolicyID: fb,
+		ImplementationVersion: fbVer, InterfaceVersion: kc.InterfaceVersion}.Key()
+}
+
+// ---------- 批量分配 ----------
+
+// assignRound 批量匹配任务与车辆（主策略最小费用最大流，基线贪心；失败转基线）。
+func (sc *Scheduler) assignRound(ctx context.Context, snap *Snapshot, cfg *policy.Config,
+	domainID string, tasks []*TaskState, forced map[string]bool, now time.Time) ([]*contract.Assignment, map[string]string) {
+	kc := resolveKindConfig(cfg, domainID, contract.KindAssignment)
+	main, ok := sc.reg.Lookup(contract.KindAssignment, kc.PolicyID, kc.ImplementationVersion, kc.InterfaceVersion)
+	baseline, bok := sc.reg.Lookup(contract.KindAssignment, kc.FallbackPolicyID, kc.FallbackImplementationVersion, kc.InterfaceVersion)
+	if !ok {
+		return nil, nil
+	}
+	if !bok {
+		baseline, _ = sc.reg.Lookup(contract.KindAssignment, "baseline.greedy", "1.0", "v1")
+	}
+	// 候选车辆与代价矩阵（只读快照预计算，策略不发起路径搜索，13 §3.1）。
+	candidates, costs := sc.buildAssignmentMatrix(snap, domainID, tasks, forced, now)
+	in := contract.AssignmentInput{
+		SiteID: snap.SiteID, DomainID: domainID,
+		Tasks: tasks, Vehicles: sc.domainVehicles(snap, domainID),
+		Candidates: candidates, Costs: costs,
+		Params: policy.AssignmentParamsOf(kc.Parameters),
+		Budget: sc.policyBudget, Seed: 0, Now: now,
+	}
+	mainKey := contract.PolicyID{Kind: contract.KindAssignment, PolicyID: kc.PolicyID,
+		ImplementationVersion: kc.ImplementationVersion, InterfaceVersion: kc.InterfaceVersion}.Key()
+	var result contract.AssignmentResult
+	if kc.Enabled {
+		res, outcome, err := sc.exec.Assignment(ctx, mainKey, sc.policyBudget, func(ctx context.Context) (contract.AssignmentResult, error) {
+			return main.Assignment.Assign(ctx, in)
+		})
+		if policy.FallbackNeeded(outcome) {
+			res, outcome, err = sc.exec.Assignment(ctx, baselineKey(kc), sc.policyBudget, func(ctx context.Context) (contract.AssignmentResult, error) {
+				return baseline.Assignment.Assign(ctx, in)
+			})
+		}
+		if err != nil {
+			return nil, nil // 分配失败：本轮保持等待
+		}
+		result = res
+	} else {
+		res, _, err := sc.exec.Assignment(ctx, baselineKey(kc), sc.policyBudget, func(ctx context.Context) (contract.AssignmentResult, error) {
+			return baseline.Assignment.Assign(ctx, in)
+		})
+		if err != nil {
+			return nil, nil
+		}
+		result = res
+	}
+	reasons := make(map[string]string, len(result.Unassigned))
+	for _, u := range result.Unassigned {
+		reasons[u.TaskID] = u.Reason
+	}
+	return result.Assignments, reasons
+}
+
+// buildAssignmentMatrix 构建每任务的候选车辆与代价矩阵（过滤归属/车型/模式/新鲜/
+// 空闲/在途/强制补电；代价 = 路径基线最短到达时间）。
+func (sc *Scheduler) buildAssignmentMatrix(snap *Snapshot, domainID string, tasks []*TaskState,
+	forced map[string]bool, now time.Time) (map[string][]string, map[string]map[string]time.Duration) {
+	blocked := protectedResources(snap)
+	candidates := make(map[string][]string, len(tasks))
+	costs := make(map[string]map[string]time.Duration, len(tasks))
+	for _, t := range tasks {
+		var cands []string
+		costs[t.TaskID] = make(map[string]time.Duration)
+		// 指定车辆约束。
+		if t.RequestedVehicle != "" {
+			if v := snap.Vehicles[t.RequestedVehicle]; v != nil &&
+				vehicleEligible(v, domainID, t, now) && !forced[v.VehicleID] {
+				if cost, ok := policy.PathCost(snap, v.PositionNode, t.StationNode, v.MachineType, blocked); ok {
+					costs[t.TaskID][v.VehicleID] = cost
+					cands = append(cands, v.VehicleID)
+				}
+			}
+		} else {
+			for _, v := range snap.Vehicles {
+				if !vehicleEligible(v, domainID, t, now) || forced[v.VehicleID] {
+					continue
+				}
+				if cost, ok := policy.PathCost(snap, v.PositionNode, t.StationNode, v.MachineType, blocked); ok {
+					costs[t.TaskID][v.VehicleID] = cost
+					cands = append(cands, v.VehicleID)
+				}
 			}
 		}
+		sort.Strings(cands)
+		if k := int(policy.AssignmentParamsOf(nil).MaxCandidatesPerTask); len(cands) > k {
+			cands = cands[:k]
+		}
+		candidates[t.TaskID] = cands
+	}
+	return candidates, costs
+}
+
+// domainVehicles 返回域内车辆列表（稳定排序）。
+func (sc *Scheduler) domainVehicles(snap *Snapshot, domainID string) []*contract.VehicleState {
+	var out []*contract.VehicleState
+	for _, v := range snap.Vehicles {
+		if v.DomainID == domainID {
+			out = append(out, v)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].VehicleID < out[j].VehicleID })
+	return out
+}
+
+// ---------- 分层路径 ----------
+
+// planRoutes 为匹配生成有界备选路径（主策略 A*，基线 Dijkstra；失败转基线）。
+func (sc *Scheduler) planRoutes(ctx context.Context, snap *Snapshot, cfg *policy.Config,
+	v *VehicleState, t *TaskState, now time.Time) contract.RouteResult {
+	kc := resolveKindConfig(cfg, v.DomainID, contract.KindRoute)
+	main, ok := sc.reg.Lookup(contract.KindRoute, kc.PolicyID, kc.ImplementationVersion, kc.InterfaceVersion)
+	baseline, bok := sc.reg.Lookup(contract.KindRoute, kc.FallbackPolicyID, kc.FallbackImplementationVersion, kc.InterfaceVersion)
+	if !ok {
+		return contract.RouteResult{}
+	}
+	if !bok {
+		baseline, _ = sc.reg.Lookup(contract.KindRoute, "baseline.dijkstra", "1.0", "v1")
+	}
+	in := contract.RouteInput{
+		SiteID: snap.SiteID, Snapshot: snap, Vehicle: v, GoalNode: t.StationNode,
+		MachineType: v.MachineType, Blocked: protectedResources(snap), K: maxRouteAlternates,
+		Budget: sc.policyBudget, Seed: 0, Now: now,
+	}
+	mainKey := contract.PolicyID{Kind: contract.KindRoute, PolicyID: kc.PolicyID,
+		ImplementationVersion: kc.ImplementationVersion, InterfaceVersion: kc.InterfaceVersion}.Key()
+	var result contract.RouteResult
+	if kc.Enabled {
+		res, outcome, err := sc.exec.Route(ctx, mainKey, sc.policyBudget, func(ctx context.Context) (contract.RouteResult, error) {
+			return main.Route.Plan(ctx, in)
+		})
+		if policy.FallbackNeeded(outcome) {
+			res, outcome, err = sc.exec.Route(ctx, baselineKey(kc), sc.policyBudget, func(ctx context.Context) (contract.RouteResult, error) {
+				return baseline.Route.Plan(ctx, in)
+			})
+		}
+		if err != nil {
+			return contract.RouteResult{Reason: "路径策略执行失败，保持等待"}
+		}
+		result = res
+	} else {
+		res, _, err := sc.exec.Route(ctx, baselineKey(kc), sc.policyBudget, func(ctx context.Context) (contract.RouteResult, error) {
+			return baseline.Route.Plan(ctx, in)
+		})
+		if err != nil {
+			return contract.RouteResult{Reason: "路径基线执行失败，保持等待"}
+		}
+		result = res
+	}
+	return result
+}
+
+// ---------- 滚动时窗交通 ----------
+
+// scheduleTraffic 整批请求在滚动时域内协调进入顺序（主策略滚动时窗，基线逐车）。
+func (sc *Scheduler) scheduleTraffic(ctx context.Context, snap *Snapshot, cfg *policy.Config,
+	domainID string, requests []*contract.TrafficRequest, now time.Time) contract.TrafficResult {
+	kc := resolveKindConfig(cfg, domainID, contract.KindTraffic)
+	main, ok := sc.reg.Lookup(contract.KindTraffic, kc.PolicyID, kc.ImplementationVersion, kc.InterfaceVersion)
+	baseline, bok := sc.reg.Lookup(contract.KindTraffic, kc.FallbackPolicyID, kc.FallbackImplementationVersion, kc.InterfaceVersion)
+	if !ok {
+		return contract.TrafficResult{}
+	}
+	if !bok {
+		baseline, _ = sc.reg.Lookup(contract.KindTraffic, "baseline.sequential", "1.0", "v1")
+	}
+	in := contract.TrafficInput{
+		SiteID: snap.SiteID, DomainID: domainID, Snapshot: snap,
+		Requests: requests, Now: now, Horizon: trafficHorizon,
+	}
+	mainKey := contract.PolicyID{Kind: contract.KindTraffic, PolicyID: kc.PolicyID,
+		ImplementationVersion: kc.ImplementationVersion, InterfaceVersion: kc.InterfaceVersion}.Key()
+	var result contract.TrafficResult
+	if kc.Enabled {
+		res, outcome, err := sc.exec.Traffic(ctx, mainKey, sc.policyBudget, func(ctx context.Context) (contract.TrafficResult, error) {
+			return main.Traffic.Schedule(ctx, in)
+		})
+		if policy.FallbackNeeded(outcome) {
+			res, outcome, err = sc.exec.Traffic(ctx, baselineKey(kc), sc.policyBudget, func(ctx context.Context) (contract.TrafficResult, error) {
+				return baseline.Traffic.Schedule(ctx, in)
+			})
+		}
+		if err != nil {
+			return contract.TrafficResult{}
+		}
+		result = res
+	} else {
+		res, _, err := sc.exec.Traffic(ctx, baselineKey(kc), sc.policyBudget, func(ctx context.Context) (contract.TrafficResult, error) {
+			return baseline.Traffic.Schedule(ctx, in)
+		})
+		if err != nil {
+			return contract.TrafficResult{}
+		}
+		result = res
+	}
+	return result
+}
+
+// commitGrant 提交单个首段进入许可（版本/容量竞争 → retry，13 §4.2 丢弃旧候选重算）。
+func (sc *Scheduler) commitGrant(ctx context.Context, snap *Snapshot, domainID, taskID, vehicleID string,
+	g *SegmentGrant, dr *DomainResult) {
+	t := snap.Tasks[taskID]
+	v := snap.Vehicles[vehicleID]
+	if t == nil || v == nil {
 		return
 	}
-	// 提交意图：核心事务复核版本、容量与观测新鲜度（13 §4.3）。
 	intent := &CommitIntent{
 		SiteID:                   snap.SiteID,
 		DomainID:                 domainID,
@@ -746,73 +1187,34 @@ func (sc *Scheduler) decideTask(ctx context.Context, snap *Snapshot, domainID st
 		VehicleObservedAt:        v.ObservedAt,
 		DispatchEpoch:            snap.DispatchEpoch,
 		SnapshotID:               snap.SnapshotID,
-		Grants:                   []SegmentGrant{*grant},
+		Grants:                   []SegmentGrant{*g},
 	}
 	res, err := sc.coord.Submit(ctx, intent)
-	if err != nil {
-		switch {
-		case isVersionConflict(err):
-			dec.Status = decisionRetry
-			dec.Reason = "版本竞争：快照已过期，丢弃旧候选重算"
-		case isCapacityConflict(err):
-			dec.Status = decisionRetry
-			dec.Reason = "容量竞争：提交时容量已满，丢弃旧候选重算"
-		default:
-			dec.Reason = err.Error()
+	dec := &TaskDecision{TaskID: taskID, Status: decisionWait}
+	switch {
+	case err == nil:
+		dec.Status = decisionGranted
+		dec.ReservationIDs = res.ReservationIDs
+		if res.AlreadyCommitted {
+			dec.Reason = "意图已提交（幂等重放）"
 		}
-		return
+	case isVersionConflict(err):
+		dec.Status = decisionRetry
+		dec.Reason = "版本竞争：快照已过期，丢弃旧候选重算"
+	case isCapacityConflict(err):
+		dec.Status = decisionRetry
+		dec.Reason = "容量竞争：提交时容量已满，丢弃旧候选重算"
+	default:
+		dec.Reason = err.Error()
 	}
-	dec.Status = decisionGranted
-	dec.ReservationIDs = res.ReservationIDs
-	if res.AlreadyCommitted {
-		dec.Reason = "意图已提交（幂等重放）"
-	}
+	dr.Tasks = append(dr.Tasks, dec)
 }
 
-// schedulableState 判断任务可参与本轮调度：已受理或就绪（等待依赖与执行中除外）。
-func schedulableState(st rcsv1.TaskState) bool {
-	switch st {
-	case rcsv1.TaskState_TASK_ACCEPTED, rcsv1.TaskState_TASK_READY:
-		return true
-	}
-	return false
-}
-
-// ---------- 基线选车与路径 ----------
-
-// matchVehicleBaseline 基线选车：指定车辆优先，否则按预计到达时间取最小候选
-// （同分按车辆 ID 稳定排序，13 §3.1 可重复计算）。
-func matchVehicleBaseline(snap *Snapshot, domainID string, t *TaskState) *VehicleState {
-	if t.RequestedVehicle != "" {
-		v := snap.Vehicles[t.RequestedVehicle]
-		if v == nil || !vehicleEligible(v, domainID, t) {
-			return nil
-		}
-		return v
-	}
-	blocked := protectedResources(snap)
-	var best *VehicleState
-	var bestCost int64 = -1
-	for _, v := range snap.Vehicles {
-		if !vehicleEligible(v, domainID, t) {
-			continue
-		}
-		cost := pathCost(snap, v.PositionNode, t.StationNode, v.MachineType, blocked)
-		if cost < 0 {
-			continue
-		}
-		if bestCost < 0 || cost < bestCost ||
-			(cost == bestCost && v.VehicleID < best.VehicleID) {
-			best = v
-			bestCost = cost
-		}
-	}
-	return best
-}
+// ---------- 车辆资格与就绪判断 ----------
 
 // vehicleEligible 车辆资格：归属本域、空闲未分配、无在途交接、自动模式、
 // 车型匹配且观测新鲜（13 §3.1 排除非自动、状态过期与已有互斥任务的车辆）。
-func vehicleEligible(v *VehicleState, domainID string, t *TaskState) bool {
+func vehicleEligible(v *VehicleState, domainID string, t *TaskState, now time.Time) bool {
 	if v.DomainID != domainID || v.AssignedTask != "" || v.InTransfer != "" {
 		return false
 	}
@@ -822,7 +1224,7 @@ func vehicleEligible(v *VehicleState, domainID string, t *TaskState) bool {
 	if t.RequiredMachineType != "" && v.MachineType != t.RequiredMachineType {
 		return false
 	}
-	if !vehicleFresh(v, time.Now()) {
+	if !vehicleFresh(v, now) {
 		return false
 	}
 	return true
@@ -844,126 +1246,11 @@ func protectedResources(snap *Snapshot) map[string]bool {
 	return blocked
 }
 
-// planRoutesBaseline 基线路径：非负代价 Dijkstra，至多 maxRouteAlternates 条有界
-// 备选（排除主路径首段资源后的重算，13 §3.2）。保护资源所在边视为封路。
-func planRoutesBaseline(snap *Snapshot, v *VehicleState, t *TaskState) [][]*GraphEdge {
-	blocked := protectedResources(snap)
-	path := dijkstra(snap, v.PositionNode, t.StationNode, v.MachineType, blocked)
-	if path == nil || len(path) == 0 {
-		return nil
+// schedulableState 判断任务可参与本轮调度：已受理或就绪（等待依赖与执行中除外）。
+func schedulableState(st rcsv1.TaskState) bool {
+	switch st {
+	case rcsv1.TaskState_TASK_ACCEPTED, rcsv1.TaskState_TASK_READY:
+		return true
 	}
-	routes := [][]*GraphEdge{path}
-	if maxRouteAlternates < 2 {
-		return routes
-	}
-	altBlocked := make(map[string]bool, len(blocked)+1)
-	for rid := range blocked {
-		altBlocked[rid] = true
-	}
-	altBlocked[path[0].ResourceID] = true
-	if alt := dijkstra(snap, v.PositionNode, t.StationNode, v.MachineType, altBlocked); alt != nil {
-		routes = append(routes, alt)
-	}
-	return routes
-}
-
-// pathCost 返回起点到终点的最短路径代价；不可达返回 -1。
-func pathCost(snap *Snapshot, start, goal, machineType string, blocked map[string]bool) int64 {
-	path := dijkstra(snap, start, goal, machineType, blocked)
-	if path == nil {
-		return -1
-	}
-	var total time.Duration
-	for _, e := range path {
-		total += e.Cost
-	}
-	return int64(total)
-}
-
-// distItem 是 Dijkstra 优先队列元素。
-type distItem struct {
-	node string
-	dist time.Duration
-	idx  int
-}
-
-type distHeap []*distItem
-
-func (h distHeap) Len() int           { return len(h) }
-func (h distHeap) Less(i, j int) bool { return h[i].dist < h[j].dist }
-func (h distHeap) Swap(i, j int) {
-	h[i], h[j] = h[j], h[i]
-	h[i].idx = i
-	h[j].idx = j
-}
-func (h *distHeap) Push(x any) {
-	it := x.(*distItem)
-	it.idx = len(*h)
-	*h = append(*h, it)
-}
-func (h *distHeap) Pop() any {
-	old := *h
-	n := len(old)
-	it := old[n-1]
-	old[n-1] = nil
-	*h = old[:n-1]
-	return it
-}
-
-// dijkstra 非负代价最短路径；返回按边顺序的路径（稳定确定性：同层按边 ID 排序）。
-func dijkstra(snap *Snapshot, start, goal, machineType string, blocked map[string]bool) []*GraphEdge {
-	if start == goal {
-		return []*GraphEdge{}
-	}
-	adj := make(map[string][]*GraphEdge)
-	for _, e := range snap.GraphEdges {
-		if blocked[e.ResourceID] {
-			continue
-		}
-		if e.MachineType != "" && e.MachineType != machineType {
-			continue
-		}
-		adj[e.StartNode] = append(adj[e.StartNode], e)
-	}
-	for _, es := range adj {
-		sort.Slice(es, func(i, j int) bool { return es[i].EdgeID < es[j].EdgeID })
-	}
-	dist := map[string]time.Duration{start: 0}
-	prevEdge := make(map[string]string) // 到达节点使用的边
-	h := &distHeap{{node: start, dist: 0}}
-	heap.Init(h)
-	steps := 0
-	for h.Len() > 0 {
-		steps++
-		if steps > maxDijkstraSteps {
-			return nil
-		}
-		it := heap.Pop(h).(*distItem)
-		if d, ok := dist[it.node]; ok && it.dist > d {
-			continue
-		}
-		if it.node == goal {
-			break
-		}
-		for _, e := range adj[it.node] {
-			nd := it.dist + e.Cost
-			if d, ok := dist[e.EndNode]; !ok || nd < d {
-				dist[e.EndNode] = nd
-				prevEdge[e.EndNode] = e.EdgeID
-				heap.Push(h, &distItem{node: e.EndNode, dist: nd})
-			}
-		}
-	}
-	if _, ok := prevEdge[goal]; !ok {
-		return nil
-	}
-	var path []*GraphEdge
-	node := goal
-	for node != start {
-		eid := prevEdge[node]
-		e := snap.GraphEdges[eid]
-		path = append([]*GraphEdge{e}, path...)
-		node = e.StartNode
-	}
-	return path
+	return false
 }

@@ -13,61 +13,28 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"rcs.local/runtime/internal/core/policy/contract"
 	"rcs.local/runtime/internal/store"
 )
 
-// 交通拒绝原因代码。
+// 交通拒绝原因代码（类型定义在 policy/contract，策略与核心共享）。
 const (
-	trafficErrNoRoute         = "NO_ROUTE"
-	trafficErrCapacity        = "CAPACITY"
-	trafficErrWaitPointFull   = "WAIT_POINT_FULL"
-	trafficErrProtected       = "PROTECTED"
-	trafficErrConflictGroup   = "CONFLICT_GROUP_BLOCKED"
-	trafficErrResourceUnknown = "RESOURCE_UNKNOWN"
+	trafficErrNoRoute         = contract.TrafficErrNoRoute
+	trafficErrCapacity        = contract.TrafficErrCapacity
+	trafficErrWaitPointFull   = contract.TrafficErrWaitPointFull
+	trafficErrProtected       = contract.TrafficErrProtected
+	trafficErrConflictGroup   = contract.TrafficErrConflictGroup
+	trafficErrResourceUnknown = contract.TrafficErrResourceUnknown
 )
 
 // 交通管制清空时间（进入许可时窗覆盖车辆与载荷通过及必要清空时间，13 §3.3.2）。
 const trafficClearance = 2 * time.Second
 
 // TrafficError 是首段交通管制拒绝的结构化原因（等待图输入与诊断）。
-type TrafficError struct {
-	Code             string
-	ResourceID       string
-	WaitPointID      string
-	BlockerTaskID    string
-	BlockerVehicleID string
-}
-
-func (e *TrafficError) Error() string {
-	switch e.Code {
-	case trafficErrCapacity:
-		return "资源容量不足: " + e.ResourceID
-	case trafficErrWaitPointFull:
-		return "等待点已满: " + e.WaitPointID
-	case trafficErrProtected:
-		return "资源保护中（实占/未知）: " + e.ResourceID
-	case trafficErrConflictGroup:
-		return "冲突组互斥保护: " + e.ResourceID
-	case trafficErrResourceUnknown:
-		return "资源未登记: " + e.ResourceID
-	case trafficErrNoRoute:
-		return "无可行路径"
-	}
-	return "交通管制拒绝: " + e.Code
-}
+type TrafficError = contract.TrafficError
 
 // SegmentGrant 是首段进入许可候选（窗口覆盖路段占用与清空时间）。
-type SegmentGrant struct {
-	ResourceID          string
-	ConflictGroupID     string
-	WaitPointID         string
-	WaitPointCapacity   int32
-	CapacityUnit        int32
-	WindowStart         time.Time
-	WindowEnd           time.Time
-	ExpectedAuthVersion uint64
-	ExpectedCapacity    int32
-}
+type SegmentGrant = contract.SegmentGrant
 
 // firstSegmentGrant 对候选路径首段生成可预约的进入许可候选（只读快照，03 §3.2）。
 // 放行条件：资源容量水位、冲突组互斥、段末合法等待点容量与时窗。
