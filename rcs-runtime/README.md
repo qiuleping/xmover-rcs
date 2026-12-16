@@ -1,6 +1,6 @@
 # RCS 应用工程
 
-本工程对应 [D00 工程初始化](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D01 契约生成与固定样例](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D04 WMS 入口与报文映射](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D05 核心任务状态机](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境) 与 [D06 WMS 回传与投递](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)。六个生产服务和独立仿真器均可独立构建。内部 gRPC 代码已由 [D01 契约生成](../rcs-architecture/proto/README.md) 生成到 `internal/gen/rcsv1`；`rcs-api` 承载 V2.13 五条任务路由与回传投递，`rcs-core` 实现任务/批次状态机、等待态控制与 Outbox 领取确认。
+本工程对应 [D00 工程初始化](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D01 契约生成与固定样例](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D04 WMS 入口与报文映射](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D05 核心任务状态机](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D06 WMS 回传与投递](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境) 与 [D07 独立仿真器](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)。六个生产服务和独立仿真器均可独立构建。内部 gRPC 代码已由 [D01 契约生成](../rcs-architecture/proto/README.md) 生成到 `internal/gen/rcsv1`；`rcs-api` 承载 V2.13 五条任务路由与回传投递，`rcs-core` 实现任务/批次状态机、等待态控制与 Outbox 领取确认，`rcs-simulator` 提供固定种子、可重放故障注入的 WMS/车辆/设施仿真。
 
 ## 工程目录
 
@@ -12,10 +12,10 @@
 | `./cmd/rcs-periph` | `internal/periph` | 外设通信、遥测和诊断 |
 | `./cmd/rcs-vda5050` | `internal/vda5050` | 机器人通信、任务执行和监控 |
 | `./cmd/rcs-lua` | `internal/lua` | Lua 调度流程求值 |
-| `./cmd/rcs-simulator` | `internal/simulator` | 独立的 WMS、车辆和外设仿真 |
+| `./cmd/rcs-simulator` | `internal/simulator` | 固定种子 WMS 驱动/回调接收端、VDA 5050 2.1.0/3.0.1 车辆与门/电梯/滚筒线/充电桩模拟，可重放故障注入 |
 | `./cmd/migrate` | `internal/store` | 数据库迁移发布步骤（core/map 域分组，事务化执行） |
 
-`internal/platform` 放共享启动逻辑，`internal/gen/rcsv1` 接收 D01 生成结果。`api/testdata`、`migrations`、`web/map-editor`、`tests/integration`、`tests/e2e`、`deploy` 和 `scripts` 已按 [软件开发方案](../rcs-architecture/10软件开发方案.md#2-工程结构与构建约定) 预留。
+`internal/platform` 放共享启动逻辑，`internal/gen/rcsv1` 接收 D01 生成结果。`tests/contract`、`tests/integration`（真 PG + 嵌入式 MQTT）与 `tests/e2e`（进程级）已落地测试场景；`api/testdata`、`migrations`、`web/map-editor`、`deploy` 和 `scripts` 按 [软件开发方案](../rcs-architecture/10软件开发方案.md#2-工程结构与构建约定) 组织。
 
 ## 构建与启动
 
@@ -88,6 +88,12 @@ Linux CI 定义见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：契约
 2026-12-16 完成 D04 WMS 入口与报文映射。[internal/api](internal/api) 实现 V2.13 五条任务路由（`/ep/rcs/v2.0/task` 发布、`/cancel`、`/status`、`/priority`、`/clear`）：PascalCase 报文严格键校验、`ReqId`/`ClientId`/`ReqTime` 入口校验、站点登记鉴权（`RCS_WMS_CLIENT_ID`）、能力开关（`RCS_V213_ENABLE_PRIORITY`/`ENABLE_CLEAR`）、`Data.Tasks` 原序映射为一次 `SubmitTask`、错误映射为 V2.13 信封（业务失败 HTTP 200 + `IsSuccess:false`，鉴权与格式错误按 HTTP 状态）。`cmd/rcs-api` 组装站点配置与核心 gRPC 客户端。
 
 入口契约测试（替身核心经 bufconn，测试结果标记为入口契约验证）12 项全部通过：动作原序、幂等受理与同键异参冲突、无效输入（未知类型/优先级/缺动作/小写信封/非法时间）、`WAIT_ONLY` 取消、优先级与清除功能开关、状态查询投影、未登记客户端拒绝（403）、空格分隔时间、D01 样例文件驱动发布。`go vet ./...`、`go test ./...`、`go build ./cmd/...` 全部通过。核心持久实现由 D05 落地，D04 结果均来自替身核心。
+
+## D07 验证记录
+
+2026-12-16 完成 D07 独立仿真器。[internal/simulator](internal/simulator) 实现固定种子记录器（`Recorder`：消息/状态/物理动作计数 + 全局序号事件）、WMS 驱动（`WMSDriver` 按 V2.13 发送发布/取消/查询/优先级/清除，`ReqId` 由固定种子派生）、回调接收端（`CallbackReceiver` 实现 `/external/v2.0/task/status` 与 `/external/v2.0/resource/ctrl`，可配置前 N 次业务失败与同任务同状态去重入账）、VDA 5050 车辆模拟（`VehicleSim` 支持 2.1.0 与 3.0.1 主题命名，3.0.1 增加 `/v3` 前缀；订阅订单/即时动作主题，发布状态/连接报文并计数动作；重复消息按 `orderId+orderUpdateId` 去重、低更新号旧订单忽略）以及门/电梯/滚筒线/充电桩模拟（`FacilitySim` 有限状态机 + 物理动作计数）。故障注入：`duplicate_state`（状态重复发布）、`out_of_order`（终态后补发旧更新号迟到状态）、`drop_receipt`（执行后丢回执）、`disconnect`（执行后 OFFLINE 并重连）、电梯卡住与桩故障（命令被拒且不计数）。[cmd/rcs-simulator](cmd/rcs-simulator/main.go) 提供控制 API（`/api/v1/sim/*`：统计/记录/故障注入/场景重放）与健康探针，`RCS_SIM_PRINT_ADDRS=1` 时打印实际监听地址供脚本读取。场景经 `RunScenario` 按固定种子重放：重复消息、乱序、执行后丢回执、断网、电梯卡住、桩故障、回调失败、回调去重与 WMS 正常闭环。MQTT 依赖 `eclipse/paho.mqtt.golang` v1.5.2；测试使用嵌入式 broker（`mochi-mqtt/server/v2` v2.7.9），不依赖外部 Mosquitto。
+
+验证结果（Go 1.27.5，本机 WSL）：集成测试 13 项通过——2.1.0/3.0.1 车辆订单执行与动作计数、重复消息去重与固定种子重放一致（按 kind|subject 计数不变量）、乱序迟到状态、丢回执无终态、断网 OFFLINE→ONLINE、门/滚筒线动作计数、电梯卡住与桩故障注入与恢复、回调前 2 次失败后成功、回调去重只入账一次、重复状态故障报文翻倍、旧订单低更新号忽略、以及真 PostgreSQL 上的 WMS 驱动→rcs-api→真核心→Outbox→回调接收端闭环（入账一次、无重复报文）。进程级 e2e（[tests/e2e](tests/e2e/simulator_e2e_test.go)）以独立二进制验证车辆订单执行、控制 API 统计、设施故障注入（409）与场景重放。`scripts/check-generated.sh`、`go vet ./...`、`go test ./...`（集成套件含真 PG 用时 32.8s）与 `go build ./cmd/...` 全部通过。`scripts/test-e2e.sh` 依赖 Docker Compose 的依赖健康门禁，本机 Docker daemon 不可用，e2e 场景以 `go test ./tests/e2e/...` 直接验证；车辆/外设故障与回调策略在 D11/D12/D13 联调时复用本仿真器。
 
 ## D03 验证记录
 

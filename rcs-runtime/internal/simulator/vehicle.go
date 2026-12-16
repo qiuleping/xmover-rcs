@@ -1,0 +1,445 @@
+package simulator
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	mqtt "github.com/eclipse/paho.mqtt.golang"
+)
+
+// 车辆可注入的故障模式（通过控制 API 或场景设置）。
+const (
+	faultDuplicateState = "duplicate_state" // 每个状态报文重复发布
+	faultOutOfOrder     = "out_of_order"    // 终态后补发旧更新号迟到状态
+	faultDropReceipt    = "drop_receipt"    // 执行动作但不回执终态（执行后丢回执）
+	faultDisconnect     = "disconnect"      // 执行后断网再重连
+)
+
+// orderMessage 是 VDA 5050 订单报文（2.1.0 与 3.0.1 共用结构）。
+type orderMessage struct {
+	HeaderId      int64             `json:"headerId"`
+	Timestamp     string            `json:"timestamp"`
+	Version       string            `json:"version"`
+	OrderId       string            `json:"orderId"`
+	OrderUpdateId int               `json:"orderUpdateId"`
+	Nodes         []nodeMessage     `json:"nodes"`
+	Edges         []json.RawMessage `json:"edges"`
+	Actions       []actionMessage   `json:"actions"`
+}
+
+// nodeMessage 是路径节点。
+type nodeMessage struct {
+	NodeId     string     `json:"nodeId"`
+	SequenceId int        `json:"sequenceId"`
+	Released   bool       `json:"released"`
+	Position   posMessage `json:"position"`
+}
+
+// posMessage 是车辆位姿。
+type posMessage struct {
+	X     float64 `json:"x"`
+	Y     float64 `json:"y"`
+	Theta float64 `json:"theta"`
+	MapId string  `json:"mapId"`
+}
+
+// actionMessage 是订单动作。
+type actionMessage struct {
+	ActionId         string         `json:"actionId"`
+	ActionType       string         `json:"actionType"`
+	BlockingType     string         `json:"blockingType"`
+	ActionParameters map[string]any `json:"actionParameters"`
+}
+
+// actionStateMsg 是状态报文中的动作进度。
+type actionStateMsg struct {
+	ActionId     string `json:"actionId"`
+	ActionType   string `json:"actionType"`
+	ActionStatus string `json:"actionStatus"`
+}
+
+// stateMsg 是 VDA 5050 状态报文。
+type stateMsg struct {
+	HeaderId       int                `json:"headerId"`
+	Timestamp      string             `json:"timestamp"`
+	Version        string             `json:"version"`
+	OrderId        string             `json:"orderId"`
+	OrderUpdateId  int                `json:"orderUpdateId"`
+	Driving        bool               `json:"driving"`
+	ActionStates   []actionStateMsg   `json:"actionStates"`
+	AgvPosition    posMessage         `json:"agvPosition"`
+	Velocity       map[string]float64 `json:"velocity"`
+	Load           map[string]any     `json:"load"`
+	OperatingMode  string             `json:"operatingMode"`
+	Errors         []any              `json:"errors"`
+	Paused         bool               `json:"paused"`
+	NewBaseRequest bool               `json:"newBaseRequest"`
+}
+
+// connectionMsg 是连接状态报文。
+type connectionMsg struct {
+	HeaderId        int    `json:"headerId"`
+	Timestamp       string `json:"timestamp"`
+	Version         string `json:"version"`
+	ConnectionState string `json:"connectionState"`
+}
+
+// StatePayload 是状态报文的导出视图（与 stateMsg 同结构，供测试解析）。
+type StatePayload = stateMsg
+
+// Finished 判断是否为全部动作 FINISHED 且停止行驶的终态报文。
+func (s stateMsg) Finished() bool {
+	if len(s.ActionStates) == 0 || s.Driving {
+		return false
+	}
+	for _, a := range s.ActionStates {
+		if a.ActionStatus != "FINISHED" {
+			return false
+		}
+	}
+	return true
+}
+
+// VehicleSim 模拟一台 VDA 5050 车辆：订阅订单/即时动作主题，发布状态/连接报文。
+// 2.1.0 与 3.0.1 的差异在于主题命名空间（3.0.1 增加 /v3 前缀）与版本号字段。
+type VehicleSim struct {
+	id      string
+	version string
+	ns      string
+	broker  string
+	rec     *Recorder
+	logger  *slog.Logger
+
+	mu          sync.Mutex
+	client      mqtt.Client
+	connected   bool
+	lastOrderID string
+	lastUpdate  int
+	headerID    int
+	fault       string
+}
+
+// NewVehicle 构造仿真车辆。
+func NewVehicle(id, version, ns, broker string, rec *Recorder, logger *slog.Logger) *VehicleSim {
+	return &VehicleSim{id: id, version: version, ns: ns, broker: broker, rec: rec, logger: logger}
+}
+
+// prefix 返回主题命名空间：3.0.1 增加 /v3。
+func (v *VehicleSim) prefix() string {
+	if v.version == VersionVDA301 {
+		return v.ns + "/v3"
+	}
+	return v.ns
+}
+
+// Topics 返回车辆使用的主题。
+func (v *VehicleSim) Topics() map[string]string {
+	p := v.prefix()
+	return map[string]string{
+		"order":          p + "/order/" + v.id,
+		"state":          p + "/state/" + v.id,
+		"connection":     p + "/connection/" + v.id,
+		"instantActions": p + "/instantActions/" + v.id,
+	}
+}
+
+// Connect 连接 MQTT broker（测试环境）；onConnect 时订阅主题并发布 ONLINE。
+func (v *VehicleSim) Connect(ctx context.Context) error {
+	opts := mqtt.NewClientOptions().
+		AddBroker(v.broker).
+		SetClientID(v.id).
+		SetConnectTimeout(5 * time.Second).
+		SetKeepAlive(30 * time.Second).
+		SetAutoReconnect(false)
+	opts.SetDefaultPublishHandler(v.handleMessage)
+	opts.SetOnConnectHandler(v.onConnect)
+	opts.SetConnectionLostHandler(v.onConnectionLost)
+	cl := mqtt.NewClient(opts)
+	v.mu.Lock()
+	v.client = cl
+	v.mu.Unlock()
+	tok := cl.Connect()
+	if !tok.WaitTimeout(5 * time.Second) {
+		return fmt.Errorf("车辆 %s 连接 MQTT 超时: %s", v.id, v.broker)
+	}
+	if err := tok.Error(); err != nil {
+		return fmt.Errorf("车辆 %s 连接 MQTT 失败: %w", v.id, err)
+	}
+	return nil
+}
+
+// Disconnect 主动断开（断网故障与关闭场景使用）。
+func (v *VehicleSim) Disconnect() {
+	v.mu.Lock()
+	cl := v.client
+	v.connected = false
+	v.mu.Unlock()
+	if cl != nil && cl.IsConnected() {
+		cl.Disconnect(50)
+	}
+}
+
+// onConnect 订阅订单与即时动作主题，并发布连接上线。
+func (v *VehicleSim) onConnect(cl mqtt.Client) {
+	topics := map[string]byte{
+		v.topicOrder():          1,
+		v.topicInstantActions(): 1,
+	}
+	if tok := cl.SubscribeMultiple(topics, nil); !tok.WaitTimeout(5 * time.Second) {
+		v.logger.Warn("vehicle subscribe failed", "vehicle", v.id)
+		return
+	}
+	v.mu.Lock()
+	v.connected = true
+	v.mu.Unlock()
+	v.publishConnection("ONLINE")
+	v.logger.Info("vehicle online", "vehicle", v.id, "version", v.version)
+}
+
+// onConnectionLost 记录连接丢失。
+func (v *VehicleSim) onConnectionLost(_ mqtt.Client, err error) {
+	v.mu.Lock()
+	v.connected = false
+	v.mu.Unlock()
+	v.rec.Record("connection", v.id, "OFFLINE:"+err.Error())
+}
+
+// SetFault 注入车辆故障；空字符串清除。
+func (v *VehicleSim) SetFault(fault string) {
+	v.mu.Lock()
+	v.fault = fault
+	v.mu.Unlock()
+	if fault != "" {
+		v.rec.Bump("fault", v.id)
+		v.rec.Record("fault", v.id, fault)
+	}
+}
+
+// Fault 返回当前故障。
+func (v *VehicleSim) Fault() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.fault
+}
+
+// Status 返回车辆状态快照。
+func (v *VehicleSim) Status() map[string]any {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return map[string]any{
+		"id": v.id, "version": v.version, "connected": v.connected,
+		"orderId": v.lastOrderID, "orderUpdateId": v.lastUpdate, "fault": v.fault,
+		"actions": v.rec.Count("action", v.id), "states": v.rec.Count("state", v.id),
+	}
+}
+
+// handleMessage 按主题路由收到的报文。
+func (v *VehicleSim) handleMessage(_ mqtt.Client, msg mqtt.Message) {
+	switch msg.Topic() {
+	case v.topicOrder():
+		v.handleOrder(msg.Payload())
+	case v.topicInstantActions():
+		v.rec.Bump("msg_recv", "instant:"+v.id)
+		v.rec.Record("instant", v.id, string(msg.Payload()))
+	default:
+		v.rec.Bump("msg_recv", msg.Topic())
+	}
+}
+
+// handleOrder 校验订单：同订单低更新号去重或忽略，新订单异步执行。
+func (v *VehicleSim) handleOrder(payload []byte) {
+	var om orderMessage
+	if err := json.Unmarshal(payload, &om); err != nil {
+		v.rec.Record("order_bad", v.id, err.Error())
+		return
+	}
+	v.rec.Bump("msg_recv", "order:"+v.id)
+	v.rec.Record("order", v.id, fmt.Sprintf("%s@%d", om.OrderId, om.OrderUpdateId))
+	v.mu.Lock()
+	switch {
+	case om.OrderId == v.lastOrderID && om.OrderUpdateId <= v.lastUpdate:
+		// 重复消息：同订单同更新号，不重复执行。
+		v.mu.Unlock()
+		v.rec.Bump("duplicate", v.id)
+		v.rec.Record("duplicate", v.id, fmt.Sprintf("%s@%d", om.OrderId, om.OrderUpdateId))
+		return
+	case om.OrderId == v.lastOrderID && om.OrderUpdateId < v.lastUpdate:
+		v.mu.Unlock()
+		v.rec.Record("stale_order", v.id, fmt.Sprintf("%s@%d", om.OrderId, om.OrderUpdateId))
+		return
+	}
+	v.lastOrderID = om.OrderId
+	v.lastUpdate = om.OrderUpdateId
+	fault := v.fault
+	v.mu.Unlock()
+	go v.execute(om, fault)
+}
+
+// execute 执行订单：逐节点行驶、逐动作完成并计数，最后回执终态。
+func (v *VehicleSim) execute(om orderMessage, fault string) {
+	pos := posMessage{X: 1, Y: 1, Theta: 0, MapId: "map-sim"}
+	if len(om.Nodes) > 0 {
+		pos = om.Nodes[0].Position
+	}
+	for _, n := range om.Nodes {
+		v.delayStep()
+		pos = n.Position
+		v.publishState(stateMsg{
+			OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId, Driving: true,
+			AgvPosition: pos, ActionStates: runningStates(om.Actions),
+			Velocity: map[string]float64{"vx": 1, "vy": 0, "omega": 0},
+			Load:     map[string]any{"loads": []any{}, "loadState": "EMPTY"},
+		})
+	}
+	for _, a := range om.Actions {
+		// 动作 RUNNING → 完成（物理动作计数）→ FINISHED。
+		v.delayStep()
+		v.publishState(stateMsg{
+			OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId, Driving: false,
+			AgvPosition: pos, ActionStates: []actionStateMsg{{ActionId: a.ActionId, ActionType: a.ActionType, ActionStatus: "RUNNING"}},
+		})
+		v.delayStep()
+		v.rec.Bump("action", v.id)
+		v.rec.Record("action", v.id, a.ActionType)
+		v.publishState(stateMsg{
+			OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId, Driving: false,
+			AgvPosition: pos, ActionStates: []actionStateMsg{{ActionId: a.ActionId, ActionType: a.ActionType, ActionStatus: "FINISHED"}},
+		})
+	}
+	// 终态：全部动作完成、停止行驶；drop_receipt 故障不回执终态。
+	if fault != faultDropReceipt {
+		v.publishState(stateMsg{
+			OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId, Driving: false,
+			AgvPosition: pos, ActionStates: finishedStates(om.Actions),
+		})
+	}
+	switch fault {
+	case faultOutOfOrder:
+		// 乱序：终态后补发一条旧更新号的迟到状态。
+		v.publishState(stateMsg{
+			OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId - 1, Driving: false,
+			AgvPosition: pos, ActionStates: finishedStates(om.Actions),
+		})
+		v.rec.Bump("out_of_order", v.id)
+	case faultDisconnect:
+		// 断网：发布 OFFLINE，短暂后主动断开并重连。
+		v.publishConnection("OFFLINE")
+		delay := time.Duration(v.rec.RandIntn(50)+20) * time.Millisecond
+		time.AfterFunc(delay, func() {
+			v.Disconnect()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := v.Connect(ctx); err != nil {
+				v.logger.Warn("vehicle reconnect failed", "vehicle", v.id, "reason", err.Error())
+			}
+		})
+	}
+}
+
+// delayStep 用固定种子产生短时延，保证同种子下步骤节奏可重放。
+func (v *VehicleSim) delayStep() {
+	time.Sleep(time.Duration(v.rec.RandIntn(15)+5) * time.Millisecond)
+}
+
+// runningStates 返回全部动作 RUNNING 进度。
+func runningStates(actions []actionMessage) []actionStateMsg {
+	out := make([]actionStateMsg, 0, len(actions))
+	for _, a := range actions {
+		out = append(out, actionStateMsg{ActionId: a.ActionId, ActionType: a.ActionType, ActionStatus: "RUNNING"})
+	}
+	return out
+}
+
+// finishedStates 返回全部动作 FINISHED 进度。
+func finishedStates(actions []actionMessage) []actionStateMsg {
+	out := make([]actionStateMsg, 0, len(actions))
+	for _, a := range actions {
+		out = append(out, actionStateMsg{ActionId: a.ActionId, ActionType: a.ActionType, ActionStatus: "FINISHED"})
+	}
+	return out
+}
+
+// publishState 发布状态报文并计数、记录。
+func (v *VehicleSim) publishState(s stateMsg) {
+	v.mu.Lock()
+	v.headerID++
+	s.HeaderId = v.headerID
+	v.mu.Unlock()
+	s.Timestamp = nowString()
+	s.Version = v.version
+	raw, _ := json.Marshal(s)
+	v.publishRaw(v.topicState(), raw)
+	v.rec.Bump("state", v.id)
+}
+
+// publishConnection 发布连接状态报文。
+func (v *VehicleSim) publishConnection(state string) {
+	v.mu.Lock()
+	v.headerID++
+	header := v.headerID
+	v.mu.Unlock()
+	raw, _ := json.Marshal(connectionMsg{
+		HeaderId: header, Timestamp: nowString(), Version: v.version, ConnectionState: state,
+	})
+	v.publishRaw(v.topicConnection(), raw)
+	v.rec.Bump("connection", v.id)
+	v.rec.Record("connection", v.id, state)
+}
+
+// publishRaw 发布报文并记录消息（duplicate_state 故障重复发布一次）。
+func (v *VehicleSim) publishRaw(topic string, payload []byte) {
+	v.mu.Lock()
+	fault := v.fault
+	cl := v.client
+	v.mu.Unlock()
+	if cl == nil || !cl.IsConnected() {
+		return
+	}
+	cl.Publish(topic, 1, false, payload)
+	v.rec.Bump("msg_pub", topic)
+	v.rec.Record("msg_pub", topic, string(payload))
+	if fault == faultDuplicateState {
+		cl.Publish(topic, 1, false, payload)
+		v.rec.Bump("msg_pub", topic)
+		v.rec.Record("msg_pub", topic, string(payload))
+		v.rec.Bump("duplicate", v.id)
+		v.rec.Record("duplicate", v.id, "state-repeat:"+topic)
+	}
+}
+
+// nowString 生成 VDA 5050 时间戳（UTC，毫秒精度）。
+func nowString() string {
+	return time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+}
+
+// 主题便捷方法。
+func (v *VehicleSim) topicOrder() string          { return v.prefix() + "/order/" + v.id }
+func (v *VehicleSim) topicState() string          { return v.prefix() + "/state/" + v.id }
+func (v *VehicleSim) topicConnection() string     { return v.prefix() + "/connection/" + v.id }
+func (v *VehicleSim) topicInstantActions() string { return v.prefix() + "/instantActions/" + v.id }
+
+// buildOrder 构造可发布的订单报文（场景与测试复用）。
+func buildOrder(orderID string, updateID int, version string, actions ...actionMessage) orderMessage {
+	return orderMessage{
+		HeaderId: 1, Timestamp: nowString(), Version: version,
+		OrderId: orderID, OrderUpdateId: updateID,
+		Nodes: []nodeMessage{{
+			NodeId: "N1", SequenceId: 0, Released: true,
+			Position: posMessage{X: 1, Y: 1, Theta: 0, MapId: "map-sim"},
+		}, {
+			NodeId: "N2", SequenceId: 1, Released: true,
+			Position: posMessage{X: 5, Y: 1, Theta: 0, MapId: "map-sim"},
+		}},
+		Actions: actions,
+	}
+}
+
+// OrderMessageFor 构造指定版本的单动作订单报文（供测试与场景发布）。
+func OrderMessageFor(version, orderID string, updateID int, actionType string) orderMessage {
+	return buildOrder(orderID, updateID, version,
+		actionMessage{ActionId: "a1", ActionType: actionType, BlockingType: "HARD"})
+}
