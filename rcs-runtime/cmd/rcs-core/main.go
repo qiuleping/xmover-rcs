@@ -1,7 +1,9 @@
-// rcs-core 服务入口：连接 PostgreSQL，提供 TaskControl gRPC 服务（D05）。
+// rcs-core 服务入口：连接 PostgreSQL（适配层驱动配置），提供 TaskControl、
+// CallbackOutbox 与 ReleaseActivation gRPC 服务（D05/D06/D09）。
 //
 // 站点隔离由服务实例持有单一站点 ID 保证；迁移由发布步骤 cmd/migrate 执行，
-// 本入口不自动迁移。启动前需完成对应站点迁移并配置 RCS_SITE_ID / RCS_PG_URL / RCS_GRPC_ADDR。
+// 本入口不自动迁移。启动前需完成对应站点迁移并配置 RCS_SITE_ID 与数据库连接
+// （RCS_DB_DRIVER/RCS_DB_DSN 选型，RCS_PG_URL 兼容入口）及 RCS_GRPC_ADDR。
 package main
 
 import (
@@ -17,19 +19,17 @@ import (
 
 	"rcs.local/runtime/internal/core"
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/store"
+	"rcs.local/runtime/internal/store/postgres"
 )
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil)).With("service", "rcs-core")
 	siteID := os.Getenv("RCS_SITE_ID")
-	pgURL := os.Getenv("RCS_PG_URL")
 	grpcAddr := os.Getenv("RCS_GRPC_ADDR")
 	var missing []string
 	if siteID == "" {
 		missing = append(missing, "RCS_SITE_ID")
-	}
-	if pgURL == "" {
-		missing = append(missing, "RCS_PG_URL")
 	}
 	if grpcAddr == "" {
 		missing = append(missing, "RCS_GRPC_ADDR")
@@ -40,13 +40,21 @@ func main() {
 	}
 	logger = logger.With("siteId", siteID)
 
+	// 数据库适配层配置：driver 选型与连接串（RCS_PG_URL 兼容既有部署）。
+	dbCfg, err := store.LoadDBConfig(os.Getenv)
+	if err != nil {
+		logger.Error("database configuration", "error", err)
+		os.Exit(1)
+	}
 	ctx := context.Background()
-	store, err := core.NewStore(ctx, pgURL)
+	adapter, err := postgres.Open(ctx, dbCfg.DSN)
 	if err != nil {
 		logger.Error("connect database", "error", err)
 		os.Exit(1)
 	}
-	defer store.Close()
+	defer adapter.Close()
+	st := core.NewStoreWithDB(adapter)
+	defer st.Close()
 
 	listener, err := net.Listen("tcp", grpcAddr)
 	if err != nil {
@@ -54,8 +62,9 @@ func main() {
 		os.Exit(1)
 	}
 	grpcServer := grpc.NewServer()
-	svc := core.NewService(store, siteID)
+	svc := core.NewService(st, siteID)
 	rcsv1.RegisterTaskControlServer(grpcServer, svc)
+	rcsv1.RegisterCallbackOutboxServer(grpcServer, svc)
 	rcsv1.RegisterReleaseActivationServer(grpcServer, svc)
 	logger.Info("rcs-core listening", "address", listener.Addr().String())
 

@@ -17,6 +17,8 @@ import (
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 	"rcs.local/runtime/internal/maps"
+	"rcs.local/runtime/internal/store"
+	storepostgres "rcs.local/runtime/internal/store/postgres"
 )
 
 func main() {
@@ -31,16 +33,24 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	store, err := maps.NewStore(ctx, cfg.PGURL)
+	// 数据库适配层配置：driver 选型与连接串（RCS_PG_URL 兼容既有部署）。
+	dbCfg, err := store.LoadDBConfig(os.Getenv)
+	if err != nil {
+		logger.Error("database configuration", "error", err)
+		os.Exit(1)
+	}
+	adapter, err := storepostgres.Open(ctx, dbCfg.DSN)
 	if err != nil {
 		logger.Error("connect database", "error", err)
 		os.Exit(1)
 	}
-	defer store.Close()
+	defer adapter.Close()
+	st := maps.NewStoreWithDB(adapter)
+	defer st.Close()
 
 	// HTTP：布局接收路由与健康/就绪探针。
 	httpServer := &http.Server{
-		Handler:           maps.NewHandler(maps.NewLayoutReceiver(store), logger),
+		Handler:           maps.NewHandler(maps.NewLayoutReceiver(st), logger),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       30 * time.Second,
 	}
@@ -69,7 +79,7 @@ func main() {
 		logger.Info("rcs-map core client ready", "coreAddr", cfg.CoreAddr)
 	}
 	grpcServer := grpc.NewServer()
-	rcsv1.RegisterMapReleaseServer(grpcServer, maps.NewService(store, cfg.SiteID, core))
+	rcsv1.RegisterMapReleaseServer(grpcServer, maps.NewService(st, cfg.SiteID, core))
 	grpcListener, err := net.Listen("tcp", cfg.GRPCAddr)
 	if err != nil {
 		logger.Error("listen grpc", "addr", cfg.GRPCAddr, "error", err)

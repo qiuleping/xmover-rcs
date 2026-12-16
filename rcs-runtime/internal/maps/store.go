@@ -7,12 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/store"
+	"rcs.local/runtime/internal/store/postgres"
 )
 
 // LayoutDisposition 是布局接收结果。
@@ -55,30 +55,36 @@ type DraftChange struct {
 	RemoveId string         // 删除文档
 }
 
-// Store 是 rcs-map 的制品域存储：布局收据、地图草稿与草稿文档。
-// 布局接收的收据、草稿与文档在同一事务整组写入（07服务化架构 §3 配置草稿权威记录）。
+// Store 是 rcs-map 的制品域存储：布局收据、地图草稿、草稿文档与发布制品。
+// 布局接收的收据、草稿与文档在同一事务整组写入（07服务化架构 §3 配置草稿权威记录）；
+// 数据库访问经适配层接口（D03-1），不依赖具体驱动类型。
 type Store struct {
-	pool *pgxpool.Pool
+	db store.DB
 }
 
-// NewStore 连接制品域数据库并建立连接池。
+// NewStore 连接制品域 PostgreSQL 并建立连接池（兼容既有调用）。
 func NewStore(ctx context.Context, pgURL string) (*Store, error) {
-	pool, err := pgxpool.New(ctx, pgURL)
+	adapter, err := postgres.Open(ctx, pgURL)
 	if err != nil {
 		return nil, err
 	}
-	return &Store{pool: pool}, nil
+	return NewStoreWithDB(adapter), nil
 }
 
-// Close 关闭连接池。
+// NewStoreWithDB 用适配层数据库连接构造存储（驱动由调用方按配置选择）。
+func NewStoreWithDB(db store.DB) *Store {
+	return &Store{db: db}
+}
+
+// Close 关闭数据库连接。
 func (s *Store) Close() {
-	s.pool.Close()
+	s.db.Close()
 }
 
 // ReceiveLayout 接收布局结果：按 mapGroupId 判定幂等或冲突，新建时整组写入草稿。
 // 收据、草稿与文档在同一事务提交，保证无部分写入（整组写入）。
 func (s *Store) ReceiveLayout(ctx context.Context, rec LayoutReceipt, docs []DraftDocument) (LayoutDisposition, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -89,7 +95,7 @@ func (s *Store) ReceiveLayout(ctx context.Context, rec LayoutReceipt, docs []Dra
 		`SELECT group_hash FROM rcs_map.layout_receipts WHERE map_group_id=$1 FOR UPDATE`,
 		rec.MapGroupId).Scan(&storedHash)
 	switch {
-	case errors.Is(err, pgx.ErrNoRows):
+	case errors.Is(err, store.ErrNoRows):
 		// 新地图组：收据 + 草稿 + 文档整组写入。
 		whsCtx, _ := json.Marshal(map[string]string{"whsId": rec.WhsId, "whsAreaId": rec.WhsAreaId})
 		if _, err := tx.Exec(ctx,
@@ -129,7 +135,7 @@ func (s *Store) ReceiveLayout(ctx context.Context, rec LayoutReceipt, docs []Dra
 }
 
 // writeDraft 写入草稿：map_drafts 登记文档清单，draft_documents 保存文档内容。
-func (s *Store) writeDraft(ctx context.Context, tx pgx.Tx, draftID string, docs []DraftDocument) error {
+func (s *Store) writeDraft(ctx context.Context, tx store.Tx, draftID string, docs []DraftDocument) error {
 	docIDs := make([]string, 0, len(docs))
 	for _, d := range docs {
 		docIDs = append(docIDs, d.DocumentId)
@@ -158,11 +164,11 @@ func (s *Store) GetDraft(ctx context.Context, draftID string) (*rcsv1.DraftView,
 	var rev int64
 	var base string
 	var docIDsJSON []byte
-	err := s.pool.QueryRow(ctx,
+	err := s.db.QueryRow(ctx,
 		`SELECT draft_revision, COALESCE(base_release_id,''), document_ids
 		 FROM rcs_map.map_drafts WHERE draft_id=$1`, draftID).
 		Scan(&rev, &base, &docIDsJSON)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, store.ErrNoRows) {
 		return nil, status.Error(codes.NotFound, "DRAFT_NOT_FOUND")
 	}
 	if err != nil {
@@ -178,7 +184,7 @@ func (s *Store) GetDraft(ctx context.Context, draftID string) (*rcsv1.DraftView,
 
 // CreateDraft 创建空草稿（幂等：同 draftId 返回已有草稿）。
 func (s *Store) CreateDraft(ctx context.Context, draftID, baseReleaseID string) (*rcsv1.DraftView, error) {
-	if _, err := s.pool.Exec(ctx,
+	if _, err := s.db.Exec(ctx,
 		`INSERT INTO rcs_map.map_drafts (draft_id, draft_revision, base_release_id, document_ids)
 		 VALUES ($1,1,$2,$3) ON CONFLICT (draft_id) DO NOTHING`,
 		draftID, baseReleaseID, `[]`); err != nil {
@@ -190,11 +196,11 @@ func (s *Store) CreateDraft(ctx context.Context, draftID, baseReleaseID string) 
 // GetDraftDocument 按草稿版本与文档 ID 返回文档内容。
 func (s *Store) GetDraftDocument(ctx context.Context, draftID string, revision uint64, documentID string) ([]byte, error) {
 	var content []byte
-	err := s.pool.QueryRow(ctx,
+	err := s.db.QueryRow(ctx,
 		`SELECT content FROM rcs_map.draft_documents
 		 WHERE draft_id=$1 AND document_id=$2 AND draft_revision=$3`,
 		draftID, documentID, revision).Scan(&content)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, store.ErrNoRows) {
 		return nil, status.Error(codes.NotFound, "DOCUMENT_NOT_FOUND")
 	}
 	if err != nil {
@@ -207,7 +213,7 @@ func (s *Store) GetDraftDocument(ctx context.Context, draftID string, revision u
 // 匹配时递增草稿版本并应用 put/remove 变更（08契约 §5 并发修改返回 409）。
 func (s *Store) UpdateDraftDocument(ctx context.Context, draftID string, expectedRevision uint64,
 	change DraftChange) (*rcsv1.DraftView, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -218,7 +224,7 @@ func (s *Store) UpdateDraftDocument(ctx context.Context, draftID string, expecte
 	err = tx.QueryRow(ctx,
 		`SELECT draft_revision, document_ids FROM rcs_map.map_drafts WHERE draft_id=$1 FOR UPDATE`,
 		draftID).Scan(&rev, &docIDsJSON)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, store.ErrNoRows) {
 		return nil, status.Error(codes.NotFound, "DRAFT_NOT_FOUND")
 	}
 	if err != nil {

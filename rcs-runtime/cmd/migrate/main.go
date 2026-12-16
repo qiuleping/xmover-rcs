@@ -1,8 +1,9 @@
-// 迁移入口：作为独立发布步骤应用数据库迁移（10软件开发方案 §5）。
+// 迁移入口：作为独立发布步骤应用数据库迁移（10软件开发方案 §5，D03-1 适配层）。
 //
-// 应用启动只校验数据库版本，迁移由本命令在发布步骤执行：
+// 驱动与连接串由适配层配置解析：RCS_DB_DRIVER/RCS_DB_DSN 选型，RCS_PG_URL 兼容；
+// 迁移经 postgres 适配器执行，新增引擎按同一接口接入独立迁移目录。
 //
-//	go run ./cmd/migrate -domain core -url "$RCS_PG_URL"
+//	go run ./cmd/migrate -domain core
 //
 // 迁移目录缺省为当前工作目录下 migrations/<domain>，脚本从模块根运行即可。
 package main
@@ -14,14 +15,12 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/jackc/pgx/v5"
-
 	"rcs.local/runtime/internal/store"
+	"rcs.local/runtime/internal/store/postgres"
 )
 
 func main() {
 	domain := flag.String("domain", "", "迁移域：core 或 map")
-	url := flag.String("url", os.Getenv("RCS_PG_URL"), "PostgreSQL 连接串（缺省取 RCS_PG_URL）")
 	dir := flag.String("dir", "", "迁移目录（缺省为当前工作目录 migrations/<domain>）")
 	flag.Parse()
 
@@ -29,8 +28,10 @@ func main() {
 		fmt.Fprintln(os.Stderr, "参数 -domain 必须为 core 或 map")
 		os.Exit(1)
 	}
-	if *url == "" {
-		fmt.Fprintln(os.Stderr, "缺少 PostgreSQL 连接串：-url 或环境变量 RCS_PG_URL")
+	// 适配层配置：driver 选型 + 连接串（RCS_DB_DSN 优先，RCS_PG_URL 兼容）。
+	dbCfg, err := store.LoadDBConfig(os.Getenv)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "数据库配置错误: %v\n", err)
 		os.Exit(1)
 	}
 	migDir := *dir
@@ -39,16 +40,16 @@ func main() {
 	}
 
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, *url)
+	adapter, err := postgres.Open(ctx, dbCfg.DSN)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "连接数据库失败: %v\n", err)
 		os.Exit(1)
 	}
-	defer conn.Close(ctx)
+	defer adapter.Close()
 
-	if err := store.Migrate(ctx, conn, *domain, migDir); err != nil {
+	if err := store.Migrate(ctx, adapter, *domain, migDir); err != nil {
 		fmt.Fprintf(os.Stderr, "迁移失败: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Printf("%s 域迁移完成\n", *domain)
+	fmt.Printf("%s 域迁移完成（driver=%s）\n", *domain, dbCfg.Driver)
 }

@@ -13,9 +13,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/jackc/pgx/v5"
-
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/store"
 )
 
 // requestDigest 对任务参数做归一化摘要：有序动作、优先级与派车约束。
@@ -87,7 +86,7 @@ func wmsStateFor(s rcsv1.TaskState) string {
 
 // resolveDependencies 校验依赖图：前驱存在且同站点，并检测循环。
 // 组内任务用预分配的 taskId 组成依赖图；批次前驱解析为同站点已受理批次。
-func resolveDependencies(ctx context.Context, tx pgx.Tx, siteID string,
+func resolveDependencies(ctx context.Context, tx store.Tx, siteID string,
 	tasks []*rcsv1.TaskSpec, ids map[string]string) (map[string][]string, error) {
 	graph := make(map[string][]string) // taskId → 前驱 taskId 列表
 	for _, t := range tasks {
@@ -172,7 +171,7 @@ func detectCycle(graph map[string][]string) error {
 }
 
 // taskExistsInSite 检查任务在同站点存在（跨站点引用被拒绝）。
-func taskExistsInSite(ctx context.Context, tx pgx.Tx, siteID, taskID string) (bool, error) {
+func taskExistsInSite(ctx context.Context, tx store.Tx, siteID, taskID string) (bool, error) {
 	var ok bool
 	err := tx.QueryRow(ctx,
 		`SELECT EXISTS (SELECT 1 FROM rcs_core.tasks WHERE task_id = $1 AND site_id = $2)`,
@@ -181,7 +180,7 @@ func taskExistsInSite(ctx context.Context, tx pgx.Tx, siteID, taskID string) (bo
 }
 
 // batchExistsInSite 检查批次在同站点存在。
-func batchExistsInSite(ctx context.Context, tx pgx.Tx, siteID, externalBatchID string) (bool, error) {
+func batchExistsInSite(ctx context.Context, tx store.Tx, siteID, externalBatchID string) (bool, error) {
 	var ok bool
 	err := tx.QueryRow(ctx,
 		`SELECT EXISTS (SELECT 1 FROM rcs_core.batches WHERE external_batch_id = $1 AND site_id = $2)`,

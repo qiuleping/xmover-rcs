@@ -5,12 +5,12 @@ import (
 	"context"
 	"encoding/json"
 
-	"github.com/jackc/pgx/v5"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/store"
 )
 
 // 激活状态（rcsv1.ReleaseView.State 对应 pending/validating/waiting_drain/active/rejected/superseded）。
@@ -44,7 +44,7 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 		return nil, status.Errorf(codes.Internal, "INTERNAL_ERROR: 清单引用编码失败: %v", err)
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +75,7 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 			return activationView(storedState, activationID, releaseID, activeID), nil
 		}
 		proceed = true // 原参且在途（waiting_drain/pending）：继续推进切换。
-	case err != pgx.ErrNoRows:
+	case err != store.ErrNoRows:
 		return nil, err
 	}
 
@@ -158,10 +158,10 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 // GetActivationStatus 按激活 ID 查询激活状态与当前生效指针（配置服务对账入口）。
 func (s *Store) GetActivationStatus(ctx context.Context, siteID, activationID string) (*rcsv1.ReleaseView, error) {
 	var releaseID, state string
-	err := s.pool.QueryRow(ctx,
+	err := s.db.QueryRow(ctx,
 		`SELECT release_id, state FROM rcs_core.activations
 		 WHERE activation_id=$1 AND site_id=$2`, activationID, siteID).Scan(&releaseID, &state)
-	if err == pgx.ErrNoRows {
+	if err == store.ErrNoRows {
 		return nil, status.Error(codes.NotFound, "ACTIVATION_NOT_FOUND")
 	}
 	if err != nil {
@@ -172,28 +172,28 @@ func (s *Store) GetActivationStatus(ctx context.Context, siteID, activationID st
 }
 
 // currentActivation 返回当前生效激活版本；tx 为空时用连接池查询（读操作无锁）。
-func (s *Store) currentActivation(ctx context.Context, tx pgx.Tx, siteID string) (string, error) {
+func (s *Store) currentActivation(ctx context.Context, tx store.Tx, siteID string) (string, error) {
 	var id string
 	var err error
 	if tx != nil {
 		err = tx.QueryRow(ctx,
 			`SELECT activation_id FROM rcs_core.active_activation WHERE site_id=$1`, siteID).Scan(&id)
 	} else {
-		err = s.pool.QueryRow(ctx,
+		err = s.db.QueryRow(ctx,
 			`SELECT activation_id FROM rcs_core.active_activation WHERE site_id=$1`, siteID).Scan(&id)
 	}
-	if err == pgx.ErrNoRows {
+	if err == store.ErrNoRows {
 		return "", nil
 	}
 	return id, err
 }
 
 // lockActiveRow 锁定生效指针行（并发发布串行化），无行返回空串。
-func lockActiveRow(ctx context.Context, tx pgx.Tx, siteID string) (string, error) {
+func lockActiveRow(ctx context.Context, tx store.Tx, siteID string) (string, error) {
 	var id string
 	err := tx.QueryRow(ctx,
 		`SELECT activation_id FROM rcs_core.active_activation WHERE site_id=$1 FOR UPDATE`, siteID).Scan(&id)
-	if err == pgx.ErrNoRows {
+	if err == store.ErrNoRows {
 		return "", nil
 	}
 	return id, err

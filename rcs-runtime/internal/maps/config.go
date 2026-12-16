@@ -19,6 +19,7 @@ type MapConfig struct {
 }
 
 // LoadConfig 从环境变量加载 rcs-map 配置，缺失必填项时报告字段名。
+// 数据库连接由适配层配置（store.LoadDBConfig，RCS_DB_DSN/RCS_PG_URL）负责。
 func LoadConfig(getenv func(string) string) (MapConfig, error) {
 	cfg := MapConfig{
 		SiteID:   strings.TrimSpace(getenv("RCS_SITE_ID")),
@@ -30,9 +31,6 @@ func LoadConfig(getenv func(string) string) (MapConfig, error) {
 	var problems []error
 	if cfg.SiteID == "" {
 		problems = append(problems, errors.New("RCS_SITE_ID is required"))
-	}
-	if cfg.PGURL == "" {
-		problems = append(problems, errors.New("RCS_PG_URL is required"))
 	}
 	if len(problems) > 0 {
 		return MapConfig{}, errors.Join(problems...)

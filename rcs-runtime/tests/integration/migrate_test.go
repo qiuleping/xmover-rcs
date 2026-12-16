@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"rcs.local/runtime/internal/store"
+	"rcs.local/runtime/internal/store/postgres"
 )
 
 // testPGURL 返回测试管理连接串（指向可建库的实例），未设置 RCS_TEST_PG_URL 时跳过。
@@ -101,7 +102,7 @@ func applyRealMigrations(t *testing.T, conn *pgx.Conn) {
 	ctx := context.Background()
 	root := migrateRoot(t)
 	for _, domain := range []string{"core", "map"} {
-		if err := store.Migrate(ctx, conn, domain, filepath.Join(root, "migrations", domain)); err != nil {
+		if err := store.Migrate(ctx, postgres.WrapConn(conn), domain, filepath.Join(root, "migrations", domain)); err != nil {
 			t.Fatalf("%s 域迁移失败: %v", domain, err)
 		}
 	}
@@ -170,7 +171,7 @@ func TestMigrateUpgradeSample(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(v1Dir, "0001_init.sql"), data, 0o644); err != nil {
 		t.Fatalf("写入 0001 迁移失败: %v", err)
 	}
-	if err := store.Migrate(ctx, conn, "core", v1Dir); err != nil {
+	if err := store.Migrate(ctx, postgres.WrapConn(conn), "core", v1Dir); err != nil {
 		t.Fatalf("应用 0001 失败: %v", err)
 	}
 
@@ -182,7 +183,7 @@ func TestMigrateUpgradeSample(t *testing.T) {
 	}
 
 	// 第二步：应用完整迁移目录（0001 跳过、0002 增量）。
-	if err := store.Migrate(ctx, conn, "core", coreDir); err != nil {
+	if err := store.Migrate(ctx, postgres.WrapConn(conn), "core", coreDir); err != nil {
 		t.Fatalf("升级迁移失败: %v", err)
 	}
 
@@ -230,10 +231,10 @@ CREATE TABLE rcs_core.this_is_broken (id int, 语法错误);
 
 	// 先应用正常 0001（建 schema），再应用坏迁移应失败。
 	root := migrateRoot(t)
-	if err := store.Migrate(ctx, conn, "core", filepath.Join(root, "migrations", "core")); err != nil {
+	if err := store.Migrate(ctx, postgres.WrapConn(conn), "core", filepath.Join(root, "migrations", "core")); err != nil {
 		t.Fatalf("正常迁移失败: %v", err)
 	}
-	if err := store.Migrate(ctx, conn, "core", badDir); err == nil {
+	if err := store.Migrate(ctx, postgres.WrapConn(conn), "core", badDir); err == nil {
 		t.Fatal("坏迁移应失败")
 	}
 

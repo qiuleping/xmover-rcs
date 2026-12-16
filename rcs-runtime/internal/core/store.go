@@ -5,37 +5,42 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"sort"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/store"
+	"rcs.local/runtime/internal/store/postgres"
 )
 
-// Store 是 rcs-core 的 PostgreSQL 存储：任务、批次、操作、交接与 Outbox。
-// 任务状态更新与对应 Outbox 事件在同一事务提交（02任务模型 §4）。
+// Store 是 rcs-core 的执行存储：任务、批次、操作、交接、Outbox 与激活。
+// 任务状态更新与对应 Outbox 事件在同一事务提交（02任务模型 §4）；
+// 数据库访问经适配层接口（D03-1），不依赖具体驱动类型。
 type Store struct {
-	pool *pgxpool.Pool
+	db store.DB
 }
 
-// NewStore 建立连接池并返回存储。
+// NewStore 建立 PostgreSQL 连接池并返回存储（兼容既有调用，D03-1 前行为不变）。
 func NewStore(ctx context.Context, url string) (*Store, error) {
-	pool, err := pgxpool.New(ctx, url)
+	adapter, err := postgres.Open(ctx, url)
 	if err != nil {
-		return nil, fmt.Errorf("创建连接池失败: %w", err)
+		return nil, err
 	}
-	return &Store{pool: pool}, nil
+	return NewStoreWithDB(adapter), nil
 }
 
-// Close 关闭连接池。
-func (s *Store) Close() { s.pool.Close() }
+// NewStoreWithDB 用适配层数据库连接构造存储（驱动由调用方按配置选择）。
+func NewStoreWithDB(db store.DB) *Store {
+	return &Store{db: db}
+}
+
+// Close 关闭数据库连接。
+func (s *Store) Close() { s.db.Close() }
 
 // newID 生成内部稳定 ID（任务、批次、操作、事件）。
 func newID() string {
@@ -66,7 +71,7 @@ func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID string, task *r
 		return nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: %v", err)
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +168,7 @@ func (s *Store) SubmitBatch(ctx context.Context, siteID, sourceID, externalBatch
 		}
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +196,7 @@ func (s *Store) SubmitBatch(ctx context.Context, siteID, sourceID, externalBatch
 			Disposition: rcsv1.SubmissionDisposition_SUBMISSION_REPLAYED,
 			Batch:       view,
 		}, nil
-	} else if err != pgx.ErrNoRows {
+	} else if err != store.ErrNoRows {
 		return nil, err
 	}
 
@@ -258,7 +263,7 @@ func validateTask(t *rcsv1.TaskSpec) error {
 }
 
 // insertTask 插入任务与有序动作（受理事务内）；activationID 为受理时锁定的激活版本。
-func insertTask(ctx context.Context, tx pgx.Tx, siteID, sourceID string,
+func insertTask(ctx context.Context, tx store.Tx, siteID, sourceID string,
 	t *rcsv1.TaskSpec, taskID string, state int32, digest, activationID string) error {
 	if digest == "" {
 		var err error
@@ -293,7 +298,7 @@ func insertTask(ctx context.Context, tx pgx.Tx, siteID, sourceID string,
 }
 
 // insertDependencies 写入任务依赖关系（受理事务内，与任务同事务）。
-func insertDependencies(ctx context.Context, tx pgx.Tx, taskID string, deps []*rcsv1.TaskDependency) error {
+func insertDependencies(ctx context.Context, tx store.Tx, taskID string, deps []*rcsv1.TaskDependency) error {
 	for _, dep := range deps {
 		var pt, pb string
 		switch d := dep.GetPredecessor().(type) {
@@ -315,7 +320,7 @@ func insertDependencies(ctx context.Context, tx pgx.Tx, taskID string, deps []*r
 
 // writeTaskEvent 写状态变更 Outbox 事件（与业务状态同事务）。
 // 事件携带完整 WMS 投影快照，回传按快照重投并沿用原 ReqId（09WMS对接架构 §4）。
-func writeTaskEvent(ctx context.Context, tx pgx.Tx, siteID, destinationID, sourceID, taskID, externalTaskID string,
+func writeTaskEvent(ctx context.Context, tx store.Tx, siteID, destinationID, sourceID, taskID, externalTaskID string,
 	taskVersion uint64, ws *rcsv1.WmsTaskStatus) error {
 	event := &rcsv1.CallbackEvent{
 		EventId:        newID(),
@@ -372,7 +377,7 @@ type taskRow struct {
 }
 
 // scanTaskRow 扫描一行任务（含 request_digest）。
-func scanTaskRow(row pgx.Row) (taskRow, error) {
+func scanTaskRow(row store.Row) (taskRow, error) {
 	var r taskRow
 	err := row.Scan(&r.taskID, &r.externalID, &r.taskVersion, &r.state, &r.priorityClass,
 		&r.digest, &r.wmsState, &r.wmsStation, &r.wmsLayer, &r.wmsVehicle, &r.wmsOpTime, &r.updatedAt)
@@ -429,7 +434,7 @@ func wmsStateEnum(s string) int32 {
 }
 
 // lockTaskByExternal 按外部任务键加锁读取任务（幂等受理用）。
-func lockTaskByExternal(ctx context.Context, tx pgx.Tx, siteID, sourceID, externalID string) (taskRow, bool, error) {
+func lockTaskByExternal(ctx context.Context, tx store.Tx, siteID, sourceID, externalID string) (taskRow, bool, error) {
 	row := tx.QueryRow(ctx,
 		`SELECT task_id, external_task_id, task_version, state, priority_class, request_digest,
 		        wms_state, wms_station, wms_layer, wms_vehicle_id, wms_op_time, updated_at
@@ -437,7 +442,7 @@ func lockTaskByExternal(ctx context.Context, tx pgx.Tx, siteID, sourceID, extern
 		 WHERE site_id=$1 AND source_id=$2 AND external_task_id=$3 FOR UPDATE`,
 		siteID, sourceID, externalID)
 	r, err := scanTaskRow(row)
-	if err == pgx.ErrNoRows {
+	if err == store.ErrNoRows {
 		return taskRow{}, false, nil
 	}
 	if err != nil {
@@ -448,15 +453,15 @@ func lockTaskByExternal(ctx context.Context, tx pgx.Tx, siteID, sourceID, extern
 
 // GetTask 按内部或外部任务键查询（同站点隔离）。
 func (s *Store) GetTask(ctx context.Context, siteID string, req *rcsv1.GetTaskRequest) (*rcsv1.TaskView, error) {
-	var row pgx.Row
+	var row store.Row
 	switch l := req.GetLookup().(type) {
 	case *rcsv1.GetTaskRequest_TaskId:
-		row = s.pool.QueryRow(ctx,
+		row = s.db.QueryRow(ctx,
 			`SELECT task_id, external_task_id, task_version, state, priority_class, request_digest,
 		         wms_state, wms_station, wms_layer, wms_vehicle_id, wms_op_time, updated_at
 		 FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2`, l.TaskId, siteID)
 	case *rcsv1.GetTaskRequest_ExternalTaskId:
-		row = s.pool.QueryRow(ctx,
+		row = s.db.QueryRow(ctx,
 			`SELECT task_id, external_task_id, task_version, state, priority_class, request_digest,
 		         wms_state, wms_station, wms_layer, wms_vehicle_id, wms_op_time, updated_at
 		 FROM rcs_core.tasks WHERE external_task_id=$1 AND site_id=$2`, l.ExternalTaskId, siteID)
@@ -464,7 +469,7 @@ func (s *Store) GetTask(ctx context.Context, siteID string, req *rcsv1.GetTaskRe
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少查询键")
 	}
 	r, err := scanTaskRow(row)
-	if err == pgx.ErrNoRows {
+	if err == store.ErrNoRows {
 		return nil, status.Error(codes.NotFound, "TASK_NOT_FOUND")
 	}
 	if err != nil {
@@ -478,17 +483,17 @@ func (s *Store) GetBatch(ctx context.Context, siteID string, req *rcsv1.GetBatch
 	var batchID string
 	switch l := req.GetLookup().(type) {
 	case *rcsv1.GetBatchRequest_BatchId:
-		if err := s.pool.QueryRow(ctx,
+		if err := s.db.QueryRow(ctx,
 			`SELECT batch_id FROM rcs_core.batches WHERE batch_id=$1 AND site_id=$2`,
-			l.BatchId, siteID).Scan(&batchID); err == pgx.ErrNoRows {
+			l.BatchId, siteID).Scan(&batchID); err == store.ErrNoRows {
 			return nil, status.Error(codes.NotFound, "TASK_NOT_FOUND")
 		} else if err != nil {
 			return nil, err
 		}
 	case *rcsv1.GetBatchRequest_ExternalBatchId:
-		if err := s.pool.QueryRow(ctx,
+		if err := s.db.QueryRow(ctx,
 			`SELECT batch_id FROM rcs_core.batches WHERE external_batch_id=$1 AND site_id=$2`,
-			l.ExternalBatchId, siteID).Scan(&batchID); err == pgx.ErrNoRows {
+			l.ExternalBatchId, siteID).Scan(&batchID); err == store.ErrNoRows {
 			return nil, status.Error(codes.NotFound, "TASK_NOT_FOUND")
 		} else if err != nil {
 			return nil, err
@@ -496,7 +501,7 @@ func (s *Store) GetBatch(ctx context.Context, siteID string, req *rcsv1.GetBatch
 	default:
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少批次查询键")
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -505,7 +510,7 @@ func (s *Store) GetBatch(ctx context.Context, siteID string, req *rcsv1.GetBatch
 }
 
 // buildBatchView 读取批次及任务视图。
-func (s *Store) buildBatchView(ctx context.Context, tx pgx.Tx, batchID, siteID string) (*rcsv1.BatchView, error) {
+func (s *Store) buildBatchView(ctx context.Context, tx store.Tx, batchID, siteID string) (*rcsv1.BatchView, error) {
 	var externalBatchID string
 	if err := tx.QueryRow(ctx,
 		`SELECT external_batch_id FROM rcs_core.batches WHERE batch_id=$1`,
@@ -542,7 +547,7 @@ func (s *Store) ControlTask(ctx context.Context, req *rcsv1.ControlTaskRequest, 
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少 operationId")
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -556,7 +561,7 @@ func (s *Store) ControlTask(ctx context.Context, req *rcsv1.ControlTaskRequest, 
 		var view rcsv1.OperationView
 		_ = json.Unmarshal([]byte(existingReason), &view)
 		return &view, nil
-	} else if err != pgx.ErrNoRows {
+	} else if err != store.ErrNoRows {
 		return nil, err
 	}
 
@@ -648,14 +653,14 @@ func (s *Store) ControlTask(ctx context.Context, req *rcsv1.ControlTaskRequest, 
 }
 
 // lockTaskByID 按内部任务 ID 加锁读取（控制操作用）。
-func lockTaskByID(ctx context.Context, tx pgx.Tx, siteID, taskID string) (taskRow, error) {
+func lockTaskByID(ctx context.Context, tx store.Tx, siteID, taskID string) (taskRow, error) {
 	row := tx.QueryRow(ctx,
 		`SELECT task_id, external_task_id, task_version, state, priority_class, request_digest,
 		        wms_state, wms_station, wms_layer, wms_vehicle_id, wms_op_time, updated_at
 		 FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2 FOR UPDATE`,
 		taskID, siteID)
 	r, err := scanTaskRow(row)
-	if err == pgx.ErrNoRows {
+	if err == store.ErrNoRows {
 		return taskRow{}, status.Error(codes.NotFound, "TASK_NOT_FOUND")
 	}
 	return r, err
@@ -703,11 +708,11 @@ func applyControl(before rcsv1.TaskState, action rcsv1.ControlTaskRequest_Action
 // GetOperation 查询控制操作结果（按任务与操作 ID）。
 func (s *Store) GetOperation(ctx context.Context, siteID, taskID, operationID string) (*rcsv1.OperationView, error) {
 	var opJSON string
-	err := s.pool.QueryRow(ctx,
+	err := s.db.QueryRow(ctx,
 		`SELECT reason FROM rcs_core.operations
 		 WHERE operation_id=$1 AND task_id=$2 AND site_id=$3`,
 		operationID, taskID, siteID).Scan(&opJSON)
-	if err == pgx.ErrNoRows {
+	if err == store.ErrNoRows {
 		return nil, status.Error(codes.NotFound, "OPERATION_NOT_FOUND")
 	}
 	if err != nil {
@@ -729,7 +734,7 @@ func (s *Store) ListTaskHandovers(ctx context.Context, siteID, taskID string,
 		pageSize = 20
 	}
 	// D05 使用 occurred_at 游标分页；nextPageToken 留待数据量增长后落地。
-	rows, err := s.pool.Query(ctx,
+	rows, err := s.db.Query(ctx,
 		`SELECT handover_id, step_id, COALESCE(load_id,''), COALESCE(from_point_id,''),
 		         COALESCE(to_point_id,''), outcome, occurred_at, COALESCE(reason,'')
 		 FROM rcs_core.handovers

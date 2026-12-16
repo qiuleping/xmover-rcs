@@ -13,7 +13,7 @@
 | `./cmd/rcs-vda5050` | `internal/vda5050` | 机器人通信、任务执行和监控 |
 | `./cmd/rcs-lua` | `internal/lua` | Lua 调度流程求值 |
 | `./cmd/rcs-simulator` | `internal/simulator` | 固定种子 WMS 驱动/回调接收端、VDA 5050 2.1.0/3.0.1 车辆与门/电梯/滚筒线/充电桩模拟，可重放故障注入 |
-| `./cmd/migrate` | `internal/store` | 数据库迁移发布步骤（core/map 域分组，事务化执行） |
+| `./cmd/migrate` | `internal/store` | 数据库迁移发布步骤（适配层驱动配置，core/map 域分组，事务化执行） |
 
 `internal/platform` 放共享启动逻辑，`internal/gen/rcsv1` 接收 D01 生成结果。`tests/contract`、`tests/integration`（真 PG + 嵌入式 MQTT）与 `tests/e2e`（进程级）已落地测试场景；`api/testdata`、`migrations`、`web/map-editor`、`deploy` 和 `scripts` 按 [软件开发方案](../rcs-architecture/10软件开发方案.md#2-工程结构与构建约定) 组织。**每个代码文件的功能与登记规则见 [代码描述](代码描述.md)**（新增代码文件必须在该文件登记，规则写入 rcs-development skill）。
 
@@ -112,6 +112,12 @@ Linux CI 定义见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：契约
 2026-12-16 完成 D03 数据迁移与事务基础。`migrations/` 按执行域（`core`）与制品域（`map`）分组；[internal/store/migrate.go](internal/store/migrate.go) 在单个事务中应用每个迁移并记录到 `rcs_meta.schema_migrations`（`domain+name+checksum`），失败整体回滚，无半笔提交；`cmd/migrate` 提供独立发布步骤入口，[scripts/migrate.sh](scripts/migrate.sh) 接入两域执行。[deploy/init-db.sql](deploy/init-db.sql) 建立 `rcs_core`/`rcs_map` 独立角色与最小权限授权。
 
 集成测试在真实 PostgreSQL 上通过（本机隔离实例 10.23，trust 认证，端口 15432；Docker daemon 今日不可达，dev compose 的 17.12 留待环境恢复后复验）：空库初始化、已有样本升级（0001→0002 数据保留且新索引可用）、失败迁移半笔回滚、资源授权乐观锁并发冲突（两并发更新仅一行成功）、外部任务唯一性约束、执行域与制品域权限隔离（core 角色访问 map 域表被拒）。`cmd/migrate` 实测首次迁移、幂等跳过与版本记录正确。`go vet ./...`、`go test ./...`、`go build ./cmd/...` 全部通过。
+
+## D03-1 验证记录
+
+2026-12-16 完成 D03-1 数据库适配层（[16数据库适配层设计](../rcs-architecture/16数据库适配层设计与实现方案.md)）。[internal/store/db.go](internal/store/db.go) 定义适配层接口（`DB`/`Tx`/`Querier`/`Row`/`Rows`/`CommandTag`）与可移植错误类别（`Classify` 把 SQLSTATE 转换为 NotFound/Unique/VersionConflict/Unavailable），业务模块经接口访问、不依赖驱动类型；[internal/store/dbconfig.go](internal/store/dbconfig.go) 解析 `RCS_DB_DRIVER`/`RCS_DB_DSN` 选型并兼容 `RCS_PG_URL`（新旧配置指向不同数据库时启动报冲突，未知驱动可定位）；[internal/store/postgres/postgres.go](internal/store/postgres/postgres.go) 以 pgx 连接池封装首个适配器（pgx.Tx/*pgx.Conn 包装为适配层接口，凭据仅在此进入）。`rcs-core` 与 `rcs-map` 的 Store 改为持有适配层 `DB`（新增 `NewStoreWithDB`，`NewStore(url)` 兼容既有调用）；`cmd/migrate`、`cmd/rcs-core`、`cmd/rcs-map` 经适配层配置选择驱动；迁移执行改经适配层 `DB` 接口（`postgres.WrapConn` 兼容既有测试连接）。
+
+验证结果：适配层单测 6 项通过（兼容入口、选型优先、配置冲突、未知驱动、缺配置、错误类别转换）；真 PostgreSQL 集成测试 2 项通过——经适配层驱动创建核心存储后受理/幂等/异参/Outbox 领取与既有语义一致（回归样本对照），真实 SQLSTATE（重复键/缺失行）按类别转换。既有全量集成套件（D03/D05/D06/D08/D09 等，含迁移空库/存量升级、并发、Outbox 顺序）经适配层后全部通过（85s），`go vet ./...`、`go test ./...`、`go build ./cmd/...` 全部通过。提交不明与主备恢复联验（D18）、性能与容量回归（D19）及新增引擎准入按计划后续执行。
 
 ## D02 验证记录
 

@@ -78,7 +78,7 @@ func (s *Store) FreezeRelease(ctx context.Context, draftID string, revision uint
 	activationID := newReleaseID("act")
 	refJSON, _ := protojson.Marshal(manifestRef)
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +118,7 @@ func (s *Store) FreezeRelease(ctx context.Context, draftID string, revision uint
 // ReleaseForRollback 读取已发布版本的清单引用（回退目标）。
 func (s *Store) ReleaseForRollback(ctx context.Context, releaseID string) (*rcsv1.ArtifactRef, error) {
 	var manifestJSON []byte
-	err := s.pool.QueryRow(ctx,
+	err := s.db.QueryRow(ctx,
 		`SELECT manifest FROM rcs_map.release_requests WHERE release_id=$1`, releaseID).
 		Scan(&manifestJSON)
 	if err != nil {
@@ -136,7 +136,7 @@ func (s *Store) GetArtifact(ctx context.Context, releaseID, artifactID string) (
 	var sha string
 	var size int64
 	var content []byte
-	err := s.pool.QueryRow(ctx,
+	err := s.db.QueryRow(ctx,
 		`SELECT sha256, size_bytes, content FROM rcs_map.release_artifacts
 		 WHERE release_id=$1 AND artifact_id=$2`, releaseID, artifactID).
 		Scan(&sha, &size, &content)

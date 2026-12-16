@@ -4,13 +4,13 @@ import (
 	"context"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/store"
 )
 
 // 回传参数：租约时长与重试上限（08服务间接口契约 §3）。
@@ -27,7 +27,7 @@ func (s *Store) ClaimEvents(ctx context.Context, siteID, claimID, workerID, dest
 	if limit == 0 || limit > 100 {
 		limit = 20
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +103,7 @@ func (s *Store) ClaimEvents(ctx context.Context, siteID, claimID, workerID, dest
 func (s *Store) RecordDelivery(ctx context.Context, siteID, workerID, eventID, leaseToken string,
 	outcome rcsv1.RecordDeliveryRequest_Outcome, httpStatus uint32, reason string,
 	retryAfterMs uint32) (*rcsv1.RecordDeliveryReply, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +115,7 @@ func (s *Store) RecordDelivery(ctx context.Context, siteID, workerID, eventID, l
 	if err := tx.QueryRow(ctx,
 		`SELECT lease_token, status, delivery_attempt FROM rcs_core.outbox
 		 WHERE event_key=$1 AND site_id=$2 FOR UPDATE`,
-		eventID, siteID).Scan(&storedToken, &statusText, &attempt); err == pgx.ErrNoRows {
+		eventID, siteID).Scan(&storedToken, &statusText, &attempt); err == store.ErrNoRows {
 		return nil, status.Error(codes.NotFound, "EVENT_NOT_FOUND")
 	} else if err != nil {
 		return nil, err
