@@ -1,6 +1,6 @@
 # RCS 应用工程
 
-本工程对应 [D00 工程初始化](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D01 契约生成与固定样例](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D04 WMS 入口与报文映射](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境) 与 [D05 核心任务状态机](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)。六个生产服务和独立仿真器均可独立构建。内部 gRPC 代码已由 [D01 契约生成](../rcs-architecture/proto/README.md) 生成到 `internal/gen/rcsv1`；`rcs-api` 已承载 V2.13 五条任务路由，`rcs-core` 已实现任务/批次状态机、等待态控制与事务 Outbox。
+本工程对应 [D00 工程初始化](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D01 契约生成与固定样例](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D04 WMS 入口与报文映射](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D05 核心任务状态机](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境) 与 [D06 WMS 回传与投递](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)。六个生产服务和独立仿真器均可独立构建。内部 gRPC 代码已由 [D01 契约生成](../rcs-architecture/proto/README.md) 生成到 `internal/gen/rcsv1`；`rcs-api` 承载 V2.13 五条任务路由与回传投递，`rcs-core` 实现任务/批次状态机、等待态控制与 Outbox 领取确认。
 
 ## 工程目录
 
@@ -70,6 +70,12 @@ Linux CI 定义见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：契约
 ## D01 验证记录
 
 2026-12-15 使用 protoc 25.1 + protoc-gen-go v1.34.2 + protoc-gen-go-grpc 1.6.1 从五个原始 Proto 生成 Go/gRPC 代码到 `internal/gen/rcsv1`（工具链说明见 [生成脚本](scripts/generate-proto.sh)）。系统自带 protoc 3.13 与 3.0 均无法转发插件参数或解析 proto3 optional，故工具基线固定为 25.1。五个契约文件按 proto README 注册 `go_package`。`scripts/check-generated.sh` 在空临时目录重建同一份代码并逐字节比对通过。`tests/contract` 覆盖 JSON lowerCamelCase 映射、关键字段编号与 `rcs.v1` 服务方法名。V2.13 契约样例见 [api/testdata/v213](api/testdata/v213/README.md)。`go vet ./...`、`go test ./...`、`go build ./cmd/...` 全部通过。
+
+## D06 验证记录
+
+2026-12-16 完成 D06 WMS 回传与投递。[internal/core/outbox.go](internal/core/outbox.go) 实现 `CallbackOutbox`：`ClaimEvents` 按目的端原子分配租约（`lease_token`/到期时间/尝试号，`SKIP LOCKED` 保序领取），`RecordDelivery` 核对租约后登记送达/重试/转待处置（退避 `attempt×2s`，超过 5 次转 `NEEDS_REVIEW`，旧租约确认被拒）。Outbox 事件改为携带完整 WMS 投影快照（protojson `CallbackEvent`，按 `event_key` 定位）。[internal/api/outbox_worker.go](internal/api/outbox_worker.go) 实现回传工作者：领取 → 构造 V2.13 状态/资源控制回调（重投沿用原 `ReqId`/`ReqTime`）→ 按 `IsSuccess` 确认送达；资源控制回传按开关启用，未启用不做网络调用。`cmd/rcs-api` 配置回调地址与 RCS 身份后启动工作者（独立于入站 handler）。
+
+真 PostgreSQL 集成测试 7 项全部通过：成功闭环（受理→回调→送达且不再领取）、业务拒绝重试（重投保留 ReqId/ReqTime、尝试号递增）、非法回执退避、回调超时退避、租约过期重领与旧租约确认被拒、慢回调期间入站受理可用、未启用资源控制回传无网络调用。`go vet ./...`、`go test ./...`、`go build ./cmd/...` 全部通过。可选异常/心跳/任务信号订阅与 WMS 约定后接入；资源控制事件来源由 D13 闭环。
 
 ## D05 验证记录
 

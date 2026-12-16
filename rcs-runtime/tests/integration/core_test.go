@@ -18,8 +18,8 @@ import (
 )
 
 // startCoreOn 在给定临时库上启动指定站点的真实 rcs-core gRPC 服务。
-// 多个站点可共享同一数据库实例（tasks 按 site_id 隔离）。
-func startCoreOn(t *testing.T, testURL, siteID string) rcsv1.TaskControlClient {
+// 返回 TaskControl 与 CallbackOutbox 客户端；多个站点可共享同一数据库实例。
+func startCoreOn(t *testing.T, testURL, siteID string) (rcsv1.TaskControlClient, rcsv1.CallbackOutboxClient) {
 	t.Helper()
 	ctx := context.Background()
 	store, err := core.NewStore(ctx, testURL)
@@ -31,6 +31,7 @@ func startCoreOn(t *testing.T, testURL, siteID string) rcsv1.TaskControlClient {
 	lis := bufconn.Listen(1 << 20)
 	gs := grpc.NewServer()
 	rcsv1.RegisterTaskControlServer(gs, core.NewService(store, siteID))
+	rcsv1.RegisterCallbackOutboxServer(gs, core.NewService(store, siteID))
 	go func() { _ = gs.Serve(lis) }()
 	t.Cleanup(gs.Stop)
 	conn, err := grpc.NewClient("passthrough:///bufconn",
@@ -42,15 +43,16 @@ func startCoreOn(t *testing.T, testURL, siteID string) rcsv1.TaskControlClient {
 		t.Fatalf("连接核心失败: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	return rcsv1.NewTaskControlClient(conn)
+	return rcsv1.NewTaskControlClient(conn), rcsv1.NewCallbackOutboxClient(conn)
 }
 
 // startCore 建临时库、跑全部迁移并启动指定站点服务。
-func startCore(t *testing.T, siteID string) (rcsv1.TaskControlClient, string) {
+func startCore(t *testing.T, siteID string) (rcsv1.TaskControlClient, rcsv1.CallbackOutboxClient, string) {
 	t.Helper()
 	testURL := newTestDB(t, testPGURL(t))
 	applyRealMigrations(t, pgxMustConn(t, testURL))
-	return startCoreOn(t, testURL, siteID), testURL
+	taskClient, callbackClient := startCoreOn(t, testURL, siteID)
+	return taskClient, callbackClient, testURL
 }
 
 // pgxMustConn 建立 pgx 连接并在测试结束关闭。
@@ -91,7 +93,7 @@ func ctxSite(siteID, requestID string) *rcsv1.RequestContext {
 // TestSubmitTaskIdempotent 验证同键同参幂等受理与同键异参业务冲突。
 func TestSubmitTaskIdempotent(t *testing.T) {
 	ctx := context.Background()
-	client, _ := startCore(t, "site-a")
+	client, _, _ := startCore(t, "site-a")
 
 	rep1, err := client.SubmitTask(ctx, &rcsv1.SubmitTaskRequest{
 		Context: ctxSite("site-a", "R1"),
@@ -135,7 +137,7 @@ func TestSubmitTaskIdempotent(t *testing.T) {
 // TestSubmitBatchAtomicFailure 验证整组失败无部分受理。
 func TestSubmitBatchAtomicFailure(t *testing.T) {
 	ctx := context.Background()
-	client, testURL := startCore(t, "site-a")
+	client, _, testURL := startCore(t, "site-a")
 
 	// 组内第二个任务缺少动作 → 整组拒绝。
 	_, err := client.SubmitBatch(ctx, &rcsv1.SubmitBatchRequest{
@@ -162,7 +164,7 @@ func TestSubmitBatchAtomicFailure(t *testing.T) {
 // TestSubmitBatchDependencyCycle 验证组内依赖环被拒绝。
 func TestSubmitBatchDependencyCycle(t *testing.T) {
 	ctx := context.Background()
-	client, _ := startCore(t, "site-a")
+	client, _, _ := startCore(t, "site-a")
 
 	// A 依赖 B、B 依赖 A：成环。
 	a := taskSpec("T-A", rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL, actionSpec(rcsv1.TaskAction_LOAD, "P-A"))
@@ -186,8 +188,8 @@ func TestSubmitBatchCrossSiteDependency(t *testing.T) {
 	// 共享数据库启动两个站点实例，验证依赖引用按站点隔离。
 	testURL := newTestDB(t, testPGURL(t))
 	applyRealMigrations(t, pgxMustConn(t, testURL))
-	clientA := startCoreOn(t, testURL, "site-a")
-	clientB := startCoreOn(t, testURL, "site-b")
+	clientA, _ := startCoreOn(t, testURL, "site-a")
+	clientB, _ := startCoreOn(t, testURL, "site-b")
 
 	// 其他站点（site-b）已受理任务 B-X，本站任务引用其内部 taskId 应被拒。
 	rep, err := clientB.SubmitTask(ctx, &rcsv1.SubmitTaskRequest{
@@ -226,7 +228,7 @@ func TestSubmitBatchCrossSiteDependency(t *testing.T) {
 // TestNonePriorityHoldAndResume 验证 none 暂缓与调整优先级恢复。
 func TestNonePriorityHoldAndResume(t *testing.T) {
 	ctx := context.Background()
-	client, _ := startCore(t, "site-a")
+	client, _, _ := startCore(t, "site-a")
 
 	rep, err := client.SubmitTask(ctx, &rcsv1.SubmitTaskRequest{
 		Context: ctxSite("site-a", "R1"),
@@ -267,7 +269,7 @@ func TestNonePriorityHoldAndResume(t *testing.T) {
 // TestArchiveRules 验证活跃任务归档拒绝、终态归档成功。
 func TestArchiveRules(t *testing.T) {
 	ctx := context.Background()
-	client, testURL := startCore(t, "site-a")
+	client, _, testURL := startCore(t, "site-a")
 
 	rep, err := client.SubmitTask(ctx, &rcsv1.SubmitTaskRequest{
 		Context: ctxSite("site-a", "R1"),
@@ -316,7 +318,7 @@ func TestArchiveRules(t *testing.T) {
 // TestCancelWaitOnlyAndOutbox 验证等待态取消、非等待态拒绝及投影/Outbox 同事务。
 func TestCancelWaitOnlyAndOutbox(t *testing.T) {
 	ctx := context.Background()
-	client, testURL := startCore(t, "site-a")
+	client, _, testURL := startCore(t, "site-a")
 
 	rep, err := client.SubmitTask(ctx, &rcsv1.SubmitTaskRequest{
 		Context: ctxSite("site-a", "R1"),
@@ -363,11 +365,11 @@ func TestCancelWaitOnlyAndOutbox(t *testing.T) {
 		t.Errorf("非等待态取消应拒绝，实际 %v", err)
 	}
 
-	// 投影与 Outbox 事件同事务：取消后库中存在对应事件。
+	// 投影与 Outbox 事件同事务：取消后库中存在对应任务事件（按外部任务键定位）。
 	conn := pgxMustConn(t, testURL)
 	var cancelEvents int
 	_ = conn.QueryRow(ctx,
-		`SELECT count(*) FROM rcs_core.outbox WHERE payload::text LIKE '%cancel%'`).Scan(&cancelEvents)
+		`SELECT count(*) FROM rcs_core.outbox WHERE payload::text LIKE '%T-CAN%'`).Scan(&cancelEvents)
 	if cancelEvents == 0 {
 		t.Error("取消事件未写入 Outbox")
 	}
@@ -376,7 +378,7 @@ func TestCancelWaitOnlyAndOutbox(t *testing.T) {
 // TestPauseResume 验证内部暂停与恢复。
 func TestPauseResume(t *testing.T) {
 	ctx := context.Background()
-	client, _ := startCore(t, "site-a")
+	client, _, _ := startCore(t, "site-a")
 
 	rep, err := client.SubmitTask(ctx, &rcsv1.SubmitTaskRequest{
 		Context: ctxSite("site-a", "R1"),
@@ -429,7 +431,7 @@ func TestPauseResume(t *testing.T) {
 // TestSubmitBatchGroupDependency 验证批次受理成功且组内依赖任务进入等待依赖态。
 func TestSubmitBatchGroupDependency(t *testing.T) {
 	ctx := context.Background()
-	client, _ := startCore(t, "site-a")
+	client, _, _ := startCore(t, "site-a")
 
 	// B 依赖 A（组内按外部键引用）；A 无依赖。
 	a := taskSpec("T-BA", rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL, actionSpec(rcsv1.TaskAction_LOAD, "P-A"))
@@ -468,7 +470,7 @@ func TestSubmitBatchGroupDependency(t *testing.T) {
 // TestCrossSiteQueryDenied 验证跨站点查询被拒。
 func TestCrossSiteQueryDenied(t *testing.T) {
 	ctx := context.Background()
-	client, _ := startCore(t, "site-a")
+	client, _, _ := startCore(t, "site-a")
 	rep, err := client.SubmitTask(ctx, &rcsv1.SubmitTaskRequest{
 		Context: ctxSite("site-a", "R1"),
 		Task:    taskSpec("T-XS", rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL, actionSpec(rcsv1.TaskAction_LOAD, "P-01")),

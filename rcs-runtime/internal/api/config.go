@@ -7,21 +7,28 @@ import (
 
 // Config 是 rcs-api 网关配置：站点与 V2.13 入口的登记信息及能力开关。
 type Config struct {
-	SiteID         string // 站点标识，映射内部 siteId
-	WMSClientID    string // 登记的 WMS ClientId，请求声明必须匹配
-	CoreAddr       string // rcs-core gRPC 地址
-	HTTPAddr       string // 对外 HTTP 监听地址
-	EnablePriority bool   // /ep/rcs/v2.0/task/priority 开关
-	EnableClear    bool   // /ep/rcs/v2.0/task/clear 开关
+	SiteID              string // 站点标识，映射内部 siteId
+	WMSClientID         string // 登记的 WMS ClientId，请求声明必须匹配
+	CoreAddr            string // rcs-core gRPC 地址
+	HTTPAddr            string // 对外 HTTP 监听地址
+	EnablePriority      bool   // /ep/rcs/v2.0/task/priority 开关
+	EnableClear         bool   // /ep/rcs/v2.0/task/clear 开关
+	StatusCallbackURL   string // /external/v2.0/task/status 回调地址
+	ResourceCallbackURL string // /external/v2.0/resource/ctrl 回调地址
+	CallbackClientID    string // 回传报文 ClientId（RCS 身份）
+	EnableResourceCtrl  bool   // 可选资源控制回传开关
 }
 
 // LoadConfig 从环境变量加载 rcs-api 配置，缺失必填项时报告字段名。
 func LoadConfig(getenv func(string) string) (Config, error) {
 	cfg := Config{
-		SiteID:      getenv("RCS_SITE_ID"),
-		WMSClientID: getenv("RCS_WMS_CLIENT_ID"),
-		CoreAddr:    getenv("RCS_CORE_ADDR"),
-		HTTPAddr:    getenv("RCS_HTTP_ADDR"),
+		SiteID:              getenv("RCS_SITE_ID"),
+		WMSClientID:         getenv("RCS_WMS_CLIENT_ID"),
+		CoreAddr:            getenv("RCS_CORE_ADDR"),
+		HTTPAddr:            getenv("RCS_HTTP_ADDR"),
+		StatusCallbackURL:   getenv("RCS_WMS_CALLBACK_STATUS_URL"),
+		ResourceCallbackURL: getenv("RCS_WMS_CALLBACK_RESOURCE_URL"),
+		CallbackClientID:    getenv("RCS_WMS_CALLBACK_CLIENT_ID"),
 	}
 	if cfg.HTTPAddr == "" {
 		cfg.HTTPAddr = "127.0.0.1:8080"
@@ -39,13 +46,20 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	if len(missing) > 0 {
 		return Config{}, fmt.Errorf("缺少必填配置: %v", missing)
 	}
-	// 能力开关默认关闭，站点启用后才开放对应路由（09WMS对接架构 §1）。
-	var err error
-	if cfg.EnablePriority, err = envBool(getenv, "RCS_V213_ENABLE_PRIORITY", false); err != nil {
-		return Config{}, err
-	}
-	if cfg.EnableClear, err = envBool(getenv, "RCS_V213_ENABLE_CLEAR", false); err != nil {
-		return Config{}, err
+	// 能力开关默认关闭，站点启用后才开放对应能力（09WMS对接架构 §1）。
+	for _, item := range []struct {
+		key string
+		dst *bool
+	}{
+		{"RCS_V213_ENABLE_PRIORITY", &cfg.EnablePriority},
+		{"RCS_V213_ENABLE_CLEAR", &cfg.EnableClear},
+		{"RCS_V213_ENABLE_RESOURCE_CTRL", &cfg.EnableResourceCtrl},
+	} {
+		b, err := envBool(getenv, item.key, false)
+		if err != nil {
+			return Config{}, err
+		}
+		*item.dst = b
 	}
 	return cfg, nil
 }

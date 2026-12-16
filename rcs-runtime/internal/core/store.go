@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
@@ -43,6 +44,14 @@ func newID() string {
 		panic(err) // crypto/rand 失败属运行环境异常
 	}
 	return hex.EncodeToString(b)
+}
+
+// nullableString 把空字符串转为 SQL NULL，供可空列写入。
+func nullableString(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }
 
 // ---------- 受理 ----------
@@ -97,8 +106,8 @@ func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID string, task *r
 	if err := insertDependencies(ctx, tx, taskID, task.GetDependencies()); err != nil {
 		return nil, err
 	}
-	if err := writeTaskEvent(ctx, tx, siteID, sourceID, task.GetExternalTaskId(),
-		state, "wait"); err != nil {
+	if err := writeTaskEvent(ctx, tx, siteID, siteID, sourceID, taskID, task.GetExternalTaskId(),
+		1, admittedWmsStatus(task)); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -219,12 +228,8 @@ func (s *Store) SubmitBatch(ctx context.Context, siteID, sourceID, externalBatch
 			return nil, err
 		}
 		// 每任务受理事件与状态同事务写入。
-		ws := "wait"
-		if state == int32(rcsv1.TaskState_TASK_WAITING_DEPENDENCY) {
-			ws = "wait"
-		}
-		if err := writeTaskEvent(ctx, tx, siteID, sourceID, t.GetExternalTaskId(),
-			state, ws); err != nil {
+		if err := writeTaskEvent(ctx, tx, siteID, siteID, sourceID, taskID, t.GetExternalTaskId(),
+			1, admittedWmsStatus(t)); err != nil {
 			return nil, err
 		}
 	}
@@ -262,13 +267,14 @@ func insertTask(ctx context.Context, tx pgx.Tx, siteID, sourceID string,
 		return err
 	}
 	priority := int32(t.GetPriorityClass())
+	vehicleID := t.GetProgram().GetRequestedVehicleId()
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO rcs_core.tasks
 		 (task_id, site_id, source_id, external_task_id, state, priority_class,
-		  task_version, request_digest, program, wms_state, wms_op_time)
-		 VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,'wait',$9)`,
+		  task_version, request_digest, program, wms_state, wms_vehicle_id, wms_op_time)
+		 VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,'wait',$9,$10)`,
 		taskID, siteID, sourceID, t.GetExternalTaskId(), state, priority,
-		digest, programJSON, time.Now().UTC()); err != nil {
+		digest, programJSON, nullableString(vehicleID), time.Now().UTC()); err != nil {
 		return err
 	}
 	for i, a := range t.GetProgram().GetActions() {
@@ -304,26 +310,43 @@ func insertDependencies(ctx context.Context, tx pgx.Tx, taskID string, deps []*r
 }
 
 // writeTaskEvent 写状态变更 Outbox 事件（与业务状态同事务）。
-// 事件含受理或状态变化后的 WMS 投影快照，供 D06 回传领取。
-func writeTaskEvent(ctx context.Context, tx pgx.Tx, siteID, sourceID, externalTaskID string,
-	state int32, wmsState string) error {
-	event := map[string]any{
-		"eventId":        newID(),
-		"siteId":         siteID,
-		"sourceId":       sourceID,
-		"externalTaskId": externalTaskID,
-		"taskState":      state,
-		"occurredAt":     time.Now().UTC(),
-		"statusChanged":  map[string]any{"wmsStatus": map[string]any{"state": wmsState}},
+// 事件携带完整 WMS 投影快照，回传按快照重投并沿用原 ReqId（09WMS对接架构 §4）。
+func writeTaskEvent(ctx context.Context, tx pgx.Tx, siteID, destinationID, sourceID, taskID, externalTaskID string,
+	taskVersion uint64, ws *rcsv1.WmsTaskStatus) error {
+	event := &rcsv1.CallbackEvent{
+		EventId:        newID(),
+		SiteId:         siteID,
+		TaskId:         taskID,
+		ExternalTaskId: externalTaskID,
+		TaskVersion:    taskVersion,
+		OccurredAt:     timestamppb.Now(),
+		Payload: &rcsv1.CallbackEvent_StatusChanged{
+			StatusChanged: &rcsv1.TaskView{
+				TaskId:         taskID,
+				ExternalTaskId: externalTaskID,
+				TaskVersion:    taskVersion,
+				State:          rcsv1.TaskState_TASK_STATE_UNSPECIFIED,
+				WmsStatus:      ws,
+			},
+		},
 	}
-	payload, err := json.Marshal(event)
+	payload, err := protojson.Marshal(event)
 	if err != nil {
 		return err
 	}
 	_, err = tx.Exec(ctx,
-		`INSERT INTO rcs_core.outbox (site_id, destination_id, payload) VALUES ($1,$2,$3)`,
-		siteID, siteID, payload)
+		`INSERT INTO rcs_core.outbox (site_id, destination_id, event_key, payload) VALUES ($1,$2,$3,$4)`,
+		siteID, destinationID, event.GetEventId(), payload)
 	return err
+}
+
+// admittedWmsStatus 构造受理后的 WMS 投影：wait + 已登记车辆（若有）。
+func admittedWmsStatus(t *rcsv1.TaskSpec) *rcsv1.WmsTaskStatus {
+	ws := &rcsv1.WmsTaskStatus{State: rcsv1.WmsTaskStatus_WAIT}
+	if v := t.GetProgram().GetRequestedVehicleId(); v != "" {
+		ws.VehicleId = &v
+	}
+	return ws
 }
 
 // ---------- 查询 ----------
@@ -561,15 +584,38 @@ func (s *Store) ControlTask(ctx context.Context, req *rcsv1.ControlTaskRequest, 
 		}
 	default:
 		if after != before {
-			wms := wmsStateFor(after)
-			if _, err := tx.Exec(ctx,
+			// 状态变更：递增任务版本并回读完整 WMS 投影快照。
+			newWms := wmsStateFor(after)
+			var newVersion int64
+			var wmsStation *string
+			var wmsLayer *int32
+			var wmsVehicle *string
+			var wmsOpTime *time.Time
+			if err := tx.QueryRow(ctx,
 				`UPDATE rcs_core.tasks
-				 SET state=$1, wms_state=$2, wms_op_time=$3, updated_at=now()
-				 WHERE task_id=$4`,
-				int32(after), wms, time.Now().UTC(), r.taskID); err != nil {
+				 SET state=$1, task_version=task_version+1, wms_state=$2, wms_op_time=$3, updated_at=now()
+				 WHERE task_id=$4
+				 RETURNING task_version, wms_state, wms_station, wms_layer, wms_vehicle_id, wms_op_time`,
+				int32(after), newWms, time.Now().UTC(), r.taskID).Scan(
+				&newVersion, &newWms, &wmsStation, &wmsLayer, &wmsVehicle, &wmsOpTime); err != nil {
 				return nil, err
 			}
-			if err := writeTaskEvent(ctx, tx, siteID, "", r.externalID, int32(after), wms); err != nil {
+			ws := &rcsv1.WmsTaskStatus{State: rcsv1.WmsTaskStatus_State(wmsStateEnum(newWms))}
+			if wmsStation != nil {
+				ws.ExternalStationCode = wmsStation
+			}
+			if wmsLayer != nil {
+				l := uint32(*wmsLayer)
+				ws.Layer = &l
+			}
+			if wmsVehicle != nil {
+				ws.VehicleId = wmsVehicle
+			}
+			if wmsOpTime != nil {
+				ws.OperationAt = timestamppb.New(*wmsOpTime)
+			}
+			if err := writeTaskEvent(ctx, tx, siteID, siteID, "", r.taskID, r.externalID,
+				uint64(newVersion), ws); err != nil {
 				return nil, err
 			}
 		}

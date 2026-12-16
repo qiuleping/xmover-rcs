@@ -9,10 +9,11 @@ import (
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 )
 
-// Service 是 rcs-core 的 TaskControl gRPC 实现（D05）。
+// Service 是 rcs-core 的 TaskControl 与 CallbackOutbox gRPC 实现（D05/D06）。
 // 站点隔离：请求 context.siteId 必须等于本服务站点，否则拒绝。
 type Service struct {
 	rcsv1.UnimplementedTaskControlServer
+	rcsv1.UnimplementedCallbackOutboxServer
 	store  *Store
 	siteID string
 }
@@ -100,4 +101,26 @@ func (s *Service) ListTaskHandovers(ctx context.Context, req *rcsv1.ListTaskHand
 	}
 	return s.store.ListTaskHandovers(ctx, s.siteID, req.GetTaskId(),
 		req.GetPageSize(), req.GetPageToken())
+}
+
+// ClaimEvents 领取站点目的端的 Outbox 事件（D06 回传投递）。
+func (s *Service) ClaimEvents(ctx context.Context, req *rcsv1.ClaimEventsRequest) (*rcsv1.ClaimEventsReply, error) {
+	if err := s.checkSite(req.GetContext()); err != nil {
+		return nil, err
+	}
+	if req.GetDestinationId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少 destinationId")
+	}
+	return s.store.ClaimEvents(ctx, s.siteID, req.GetClaimId(), req.GetWorkerId(),
+		req.GetDestinationId(), req.GetLimit())
+}
+
+// RecordDelivery 登记 Outbox 投递结果（租约核对与重试退避）。
+func (s *Service) RecordDelivery(ctx context.Context, req *rcsv1.RecordDeliveryRequest) (*rcsv1.RecordDeliveryReply, error) {
+	if err := s.checkSite(req.GetContext()); err != nil {
+		return nil, err
+	}
+	return s.store.RecordDelivery(ctx, s.siteID, req.GetWorkerId(), req.GetEventId(),
+		req.GetLeaseToken(), req.GetOutcome(), req.GetHttpStatus(), req.GetReason().GetMessage(),
+		req.GetRetryAfterMs())
 }
