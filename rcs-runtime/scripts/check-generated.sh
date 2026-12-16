@@ -9,8 +9,8 @@ RUNTIME_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_OUT="$(mktemp -d)"
 trap 'rm -rf "$TMP_OUT"' EXIT
 
-# 用同一套生成脚本和锁定工具写入临时根目录。
-GEN_OUT_ROOT="$TMP_OUT" "$RUNTIME_ROOT/scripts/generate-proto.sh" >/dev/null
+# 用同一套生成脚本和锁定工具写入临时根目录（显式 bash 调用，不依赖文件执行位）。
+GEN_OUT_ROOT="$TMP_OUT" bash "$RUNTIME_ROOT/scripts/generate-proto.sh" >/dev/null
 
 # 对比生成代码与描述符集；diff 不一致时列出差异并退出。
 diff -r "$TMP_OUT/internal/gen/rcsv1" "$RUNTIME_ROOT/internal/gen/rcsv1"

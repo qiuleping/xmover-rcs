@@ -352,8 +352,10 @@ func writeTaskEvent(ctx context.Context, tx store.Tx, siteID, destinationID, sou
 		return err
 	}
 	_, err = tx.Exec(ctx,
-		`INSERT INTO rcs_core.outbox (site_id, destination_id, event_key, payload) VALUES ($1,$2,$3,$4)`,
-		siteID, destinationID, event.GetEventId(), payload)
+		`INSERT INTO rcs_core.outbox
+		 (site_id, destination_id, event_key, task_id, projection_version, payload)
+		 VALUES ($1,$2,$3,$4,$5,$6)`,
+		siteID, destinationID, event.GetEventId(), taskID, taskVersion, payload)
 	return err
 }
 

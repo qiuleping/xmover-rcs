@@ -7,8 +7,10 @@ set -euo pipefail
 
 RUNTIME_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COMPOSE_FILE="$RUNTIME_ROOT/deploy/compose.dev.yaml"
+TEST_LOG="$(mktemp)"
 
 cleanup() {
+  rm -f "$TEST_LOG"
   if [ "${RCS_DEV_KEEP:-}" != "1" ]; then
     # 回收本次启动的容器；清理失败不影响测试结果与退出码。
     docker compose -f "$COMPOSE_FILE" down >/dev/null 2>&1 || true
@@ -45,6 +47,17 @@ if [ "${#scenes[@]}" -eq 0 ]; then
   exit 1
 fi
 
-# 场景存在时运行 e2e 测试。
-go test -count=1 ./tests/e2e/...
-echo "e2e 测试通过"
+# 场景存在时运行 e2e 测试；必需用例被跳过时门禁明确失败。
+set +e
+go test -count=1 -v ./tests/e2e/... 2>&1 | tee "$TEST_LOG"
+status=${PIPESTATUS[0]}
+set -e
+if [ "$status" -ne 0 ]; then
+  exit "$status"
+fi
+if grep -q -- '--- SKIP' "$TEST_LOG"; then
+  echo "存在被跳过的必需 e2e 用例，e2e 门禁失败：" >&2
+  grep -- '--- SKIP' "$TEST_LOG" >&2
+  exit 1
+fi
+echo "e2e 测试通过（0 跳过）"

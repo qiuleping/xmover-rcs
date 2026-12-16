@@ -7,8 +7,10 @@ set -euo pipefail
 
 RUNTIME_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COMPOSE_FILE="$RUNTIME_ROOT/deploy/compose.dev.yaml"
+TEST_LOG="$(mktemp)"
 
 cleanup() {
+  rm -f "$TEST_LOG"
   if [ "${RCS_DEV_KEEP:-}" != "1" ]; then
     # 回收本次启动的容器；清理失败不影响测试结果与退出码。
     docker compose -f "$COMPOSE_FILE" down >/dev/null 2>&1 || true
@@ -47,5 +49,17 @@ fi
 
 # 场景存在时在已就绪依赖上运行集成测试；数据库连接缺省指向开发编排。
 export RCS_TEST_PG_URL="${RCS_TEST_PG_URL:-postgres://rcs:rcs-dev-secret@127.0.0.1:15432/rcs}"
-go test -count=1 ./tests/integration/...
-echo "集成测试通过"
+# 逐条输出并保留日志：必需用例被跳过（例如缺少数据库环境）时门禁必须明确失败。
+set +e
+go test -count=1 -v ./tests/integration/... 2>&1 | tee "$TEST_LOG"
+status=${PIPESTATUS[0]}
+set -e
+if [ "$status" -ne 0 ]; then
+  exit "$status"
+fi
+if grep -q -- '--- SKIP' "$TEST_LOG"; then
+  echo "存在被跳过的必需集成用例，集成门禁失败：" >&2
+  grep -- '--- SKIP' "$TEST_LOG" >&2
+  exit 1
+fi
+echo "集成测试通过（0 跳过）"

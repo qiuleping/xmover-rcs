@@ -488,3 +488,283 @@ func TestGatewayRestartResumesOutbox(t *testing.T) {
 		t.Errorf("投递尝试号 %d，期望 2（首次领取 + 重启续投）", attempt)
 	}
 }
+
+// TestOutboxProjectionOrderBlocksLaterVersion 验证同目的端同任务按投影版本约束队首（Q05）：
+// 前序事件处于退避或租约中时后续版本不出队；不同任务不受阻塞；前序送达后后续版本按序出队。
+func TestOutboxProjectionOrderBlocksLaterVersion(t *testing.T) {
+	ctx := context.Background()
+	taskClient, callbackClient, testURL := startCore(t, "site-a")
+	conn := pgxMustConn(t, testURL)
+
+	// 受理任务生成投影版本 1 的状态事件。
+	if _, err := taskClient.SubmitTask(ctx, &rcsv1.SubmitTaskRequest{
+		Context: ctxSite("site-a", "R1"),
+		Task:    taskSpec("T-ORD", rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL, actionSpec(rcsv1.TaskAction_LOAD, "P-01")),
+	}); err != nil {
+		t.Fatalf("受理失败: %v", err)
+	}
+	var ev1Key string
+	if err := conn.QueryRow(ctx,
+		`SELECT event_key FROM rcs_core.outbox
+		 WHERE site_id='site-a' AND payload::text LIKE '%T-ORD%' ORDER BY event_id LIMIT 1`).Scan(&ev1Key); err != nil {
+		t.Fatalf("查询首事件失败: %v", err)
+	}
+
+	// 领取并登记可重试失败：事件进入退避（retry_at 在未来）。
+	claim1, err := callbackClient.ClaimEvents(ctx, &rcsv1.ClaimEventsRequest{
+		Context: ctxSite("site-a", "R2"), ClaimId: "claim-ord-1", WorkerId: "w1",
+		DestinationId: "site-a", Limit: 10,
+	})
+	if err != nil || len(claim1.GetEvents()) == 0 {
+		t.Fatalf("首次领取失败: %v %+v", err, claim1)
+	}
+	ev1 := claim1.GetEvents()[0]
+	if ev1.GetEvent().GetEventId() != ev1Key {
+		t.Fatalf("首事件键 %s，期望 %s", ev1.GetEvent().GetEventId(), ev1Key)
+	}
+	if _, err := callbackClient.RecordDelivery(ctx, &rcsv1.RecordDeliveryRequest{
+		Context: ctxSite("site-a", "R3"), WorkerId: "w1", EventId: ev1Key,
+		LeaseToken: ev1.GetLeaseToken(), Outcome: rcsv1.RecordDeliveryRequest_RETRYABLE_FAILURE,
+		Reason: &rcsv1.Issue{Message: "模拟 WMS 拒绝"},
+	}); err != nil {
+		t.Fatalf("登记重试失败: %v", err)
+	}
+
+	// 注入同任务投影版本 2 的事件（后续版本，负载沿用首事件并替换事件 ID）。
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO rcs_core.outbox (site_id, destination_id, event_key, task_id, projection_version, payload)
+		 SELECT site_id, destination_id, 'ev-ord-v2', task_id, 2,
+		        jsonb_set(payload, '{eventId}', '"ev-ord-v2"')
+		 FROM rcs_core.outbox WHERE event_key=$1`, ev1Key); err != nil {
+		t.Fatalf("注入后续版本事件失败: %v", err)
+	}
+
+	// 版本 1 处于退避时：并行领取不得拿到版本 2（防同任务状态回调乱序）。
+	blocked, err := callbackClient.ClaimEvents(ctx, &rcsv1.ClaimEventsRequest{
+		Context: ctxSite("site-a", "R4"), ClaimId: "claim-ord-2", WorkerId: "w2",
+		DestinationId: "site-a", Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("并行领取失败: %v", err)
+	}
+	if len(blocked.GetEvents()) != 0 {
+		t.Fatalf("前序退避中后续版本出队（乱序）: %d 个事件", len(blocked.GetEvents()))
+	}
+
+	// 不同任务的事件不受同任务阻塞影响。
+	if _, err := taskClient.SubmitTask(ctx, &rcsv1.SubmitTaskRequest{
+		Context: ctxSite("site-a", "R5"),
+		Task:    taskSpec("T-ORD-OTHER", rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL, actionSpec(rcsv1.TaskAction_LOAD, "P-01")),
+	}); err != nil {
+		t.Fatalf("受理其他任务失败: %v", err)
+	}
+	other, err := callbackClient.ClaimEvents(ctx, &rcsv1.ClaimEventsRequest{
+		Context: ctxSite("site-a", "R6"), ClaimId: "claim-ord-3", WorkerId: "w2",
+		DestinationId: "site-a", Limit: 10,
+	})
+	if err != nil || len(other.GetEvents()) != 1 {
+		t.Fatalf("其他任务应可领取: %v %+v", err, other)
+	}
+	if other.GetEvents()[0].GetEvent().GetExternalTaskId() != "T-ORD-OTHER" {
+		t.Errorf("领取到错误任务事件: %+v", other.GetEvents()[0].GetEvent())
+	}
+	if _, err := callbackClient.RecordDelivery(ctx, &rcsv1.RecordDeliveryRequest{
+		Context: ctxSite("site-a", "R7"), WorkerId: "w2",
+		EventId:    other.GetEvents()[0].GetEvent().GetEventId(),
+		LeaseToken: other.GetEvents()[0].GetLeaseToken(),
+		Outcome:    rcsv1.RecordDeliveryRequest_ACKNOWLEDGED,
+	}); err != nil {
+		t.Fatalf("确认其他任务失败: %v", err)
+	}
+
+	// 解除版本 1 退避后：只领取版本 1（版本 2 仍被队首阻塞）。
+	if _, err := conn.Exec(ctx,
+		`UPDATE rcs_core.outbox SET retry_at=NULL WHERE event_key=$1`, ev1Key); err != nil {
+		t.Fatalf("解除退避失败: %v", err)
+	}
+	head, err := callbackClient.ClaimEvents(ctx, &rcsv1.ClaimEventsRequest{
+		Context: ctxSite("site-a", "R8"), ClaimId: "claim-ord-4", WorkerId: "w2",
+		DestinationId: "site-a", Limit: 10,
+	})
+	if err != nil || len(head.GetEvents()) != 1 || head.GetEvents()[0].GetEvent().GetEventId() != ev1Key {
+		t.Fatalf("应仅领取版本 1: %v %+v", err, head)
+	}
+	// 版本 1 在租约中但仍未送达：版本 2 继续阻塞。
+	still, err := callbackClient.ClaimEvents(ctx, &rcsv1.ClaimEventsRequest{
+		Context: ctxSite("site-a", "R9"), ClaimId: "claim-ord-5", WorkerId: "w3",
+		DestinationId: "site-a", Limit: 10,
+	})
+	if err != nil || len(still.GetEvents()) != 0 {
+		t.Fatalf("版本 1 租约中时版本 2 不应出队: %v %+v", err, still)
+	}
+	// 版本 1 确认送达后版本 2 才可领取。
+	if _, err := callbackClient.RecordDelivery(ctx, &rcsv1.RecordDeliveryRequest{
+		Context: ctxSite("site-a", "R10"), WorkerId: "w2",
+		EventId: ev1Key, LeaseToken: head.GetEvents()[0].GetLeaseToken(),
+		Outcome: rcsv1.RecordDeliveryRequest_ACKNOWLEDGED,
+	}); err != nil {
+		t.Fatalf("确认版本 1 失败: %v", err)
+	}
+	next, err := callbackClient.ClaimEvents(ctx, &rcsv1.ClaimEventsRequest{
+		Context: ctxSite("site-a", "R11"), ClaimId: "claim-ord-6", WorkerId: "w3",
+		DestinationId: "site-a", Limit: 10,
+	})
+	if err != nil || len(next.GetEvents()) != 1 || next.GetEvents()[0].GetEvent().GetEventId() != "ev-ord-v2" {
+		t.Fatalf("版本 1 送达后应领取版本 2: %v %+v", err, next)
+	}
+}
+
+// TestOutboxLeaseExpiryWithoutTakeoverRejected 验证租约到期但未被接管时确认被拒（Q05）：
+// 同凭据在租约到期后不能再修改投递状态，事件保持 claimed 等待重新领取。
+func TestOutboxLeaseExpiryWithoutTakeoverRejected(t *testing.T) {
+	ctx := context.Background()
+	taskClient, callbackClient, testURL := startCore(t, "site-a")
+	conn := pgxMustConn(t, testURL)
+
+	if _, err := taskClient.SubmitTask(ctx, &rcsv1.SubmitTaskRequest{
+		Context: ctxSite("site-a", "R1"),
+		Task:    taskSpec("T-EXP", rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL, actionSpec(rcsv1.TaskAction_LOAD, "P-01")),
+	}); err != nil {
+		t.Fatalf("受理失败: %v", err)
+	}
+	claim, err := callbackClient.ClaimEvents(ctx, &rcsv1.ClaimEventsRequest{
+		Context: ctxSite("site-a", "R2"), ClaimId: "claim-exp-1", WorkerId: "w1",
+		DestinationId: "site-a", Limit: 10,
+	})
+	if err != nil || len(claim.GetEvents()) == 0 {
+		t.Fatalf("领取失败: %v %+v", err, claim)
+	}
+	ev := claim.GetEvents()[0]
+	// 仅租约到期、尚无其他工作者接管（租约令牌未变化）。
+	if _, err := conn.Exec(ctx,
+		`UPDATE rcs_core.outbox SET lease_expires_at=now()-interval '1 second'
+		 WHERE event_key=$1`, ev.GetEvent().GetEventId()); err != nil {
+		t.Fatalf("模拟租约到期失败: %v", err)
+	}
+	_, err = callbackClient.RecordDelivery(ctx, &rcsv1.RecordDeliveryRequest{
+		Context: ctxSite("site-a", "R3"), WorkerId: "w1",
+		EventId: ev.GetEvent().GetEventId(), LeaseToken: ev.GetLeaseToken(),
+		Outcome: rcsv1.RecordDeliveryRequest_ACKNOWLEDGED,
+	})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("过期未接管确认应被拒(LEASE_EXPIRED)，实际 %v", err)
+	}
+	var st string
+	var leased int
+	_ = conn.QueryRow(ctx,
+		`SELECT status, (lease_token IS NOT NULL)::int FROM rcs_core.outbox WHERE event_key=$1`,
+		ev.GetEvent().GetEventId()).Scan(&st, &leased)
+	if st != "claimed" || leased != 1 {
+		t.Errorf("过期确认不应改变事件状态: status=%s lease=%d", st, leased)
+	}
+}
+
+// TestOutboxAckReplayStable 验证确认响应丢失后的重复确认（Q05 回归）：
+// 首次确认成功后原凭据重复确认返回稳定 DELIVERED，不再因租约为空报 Unknown。
+func TestOutboxAckReplayStable(t *testing.T) {
+	ctx := context.Background()
+	taskClient, callbackClient, testURL := startCore(t, "site-a")
+	conn := pgxMustConn(t, testURL)
+
+	if _, err := taskClient.SubmitTask(ctx, &rcsv1.SubmitTaskRequest{
+		Context: ctxSite("site-a", "R1"),
+		Task:    taskSpec("T-REPLAY", rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL, actionSpec(rcsv1.TaskAction_LOAD, "P-01")),
+	}); err != nil {
+		t.Fatalf("受理失败: %v", err)
+	}
+	claim, err := callbackClient.ClaimEvents(ctx, &rcsv1.ClaimEventsRequest{
+		Context: ctxSite("site-a", "R2"), ClaimId: "claim-replay-1", WorkerId: "w1",
+		DestinationId: "site-a", Limit: 10,
+	})
+	if err != nil || len(claim.GetEvents()) == 0 {
+		t.Fatalf("领取失败: %v %+v", err, claim)
+	}
+	ev := claim.GetEvents()[0]
+	req := &rcsv1.RecordDeliveryRequest{
+		Context: ctxSite("site-a", "R3"), WorkerId: "w1",
+		EventId: ev.GetEvent().GetEventId(), LeaseToken: ev.GetLeaseToken(),
+		Outcome: rcsv1.RecordDeliveryRequest_ACKNOWLEDGED,
+	}
+	first, err := callbackClient.RecordDelivery(ctx, req)
+	if err != nil || first.GetState() != rcsv1.RecordDeliveryReply_DELIVERED {
+		t.Fatalf("首次确认失败: %v %+v", err, first)
+	}
+	// 原凭据重复确认：返回稳定 DELIVERED（此前因 NULL 租约扫描失败报 Unknown）。
+	second, err := callbackClient.RecordDelivery(ctx, req)
+	if err != nil {
+		t.Fatalf("重复确认应稳定返回，实际 %v", err)
+	}
+	if second.GetState() != rcsv1.RecordDeliveryReply_DELIVERED {
+		t.Errorf("重复确认状态 %v，期望 DELIVERED", second.GetState())
+	}
+	var st string
+	_ = conn.QueryRow(ctx,
+		`SELECT status FROM rcs_core.outbox WHERE event_key=$1`, ev.GetEvent().GetEventId()).Scan(&st)
+	if st != "delivered" {
+		t.Errorf("重复确认后状态 %s，期望 delivered", st)
+	}
+}
+
+// TestOutboxClaimReplayByClaimID 验证同一 claimId 在租约有效期内重放返回原租约（Q05）：
+// 领取响应丢失后按原 claimId 查询得到同一 leaseToken 与尝试号；租约到期后按新领取处理。
+func TestOutboxClaimReplayByClaimID(t *testing.T) {
+	ctx := context.Background()
+	taskClient, callbackClient, testURL := startCore(t, "site-a")
+	conn := pgxMustConn(t, testURL)
+
+	if _, err := taskClient.SubmitTask(ctx, &rcsv1.SubmitTaskRequest{
+		Context: ctxSite("site-a", "R1"),
+		Task:    taskSpec("T-CLAIM", rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL, actionSpec(rcsv1.TaskAction_LOAD, "P-01")),
+	}); err != nil {
+		t.Fatalf("受理失败: %v", err)
+	}
+	claimReq := &rcsv1.ClaimEventsRequest{
+		Context: ctxSite("site-a", "R2"), ClaimId: "claim-replay-id",
+		WorkerId: "w1", DestinationId: "site-a", Limit: 10,
+	}
+	first, err := callbackClient.ClaimEvents(ctx, claimReq)
+	if err != nil || len(first.GetEvents()) != 1 {
+		t.Fatalf("首次领取失败: %v %+v", err, first)
+	}
+	// 原 claimId 重放：返回同一租约与尝试号，不递增尝试次数。
+	replay, err := callbackClient.ClaimEvents(ctx, &rcsv1.ClaimEventsRequest{
+		Context: ctxSite("site-a", "R3"), ClaimId: "claim-replay-id",
+		WorkerId: "w1", DestinationId: "site-a", Limit: 10,
+	})
+	if err != nil || len(replay.GetEvents()) != 1 {
+		t.Fatalf("claimId 重放失败: %v %+v", err, replay)
+	}
+	if replay.GetEvents()[0].GetLeaseToken() != first.GetEvents()[0].GetLeaseToken() {
+		t.Errorf("重放租约令牌变化: %s != %s",
+			replay.GetEvents()[0].GetLeaseToken(), first.GetEvents()[0].GetLeaseToken())
+	}
+	if replay.GetEvents()[0].GetDeliveryAttempt() != 1 {
+		t.Errorf("重放尝试号 %d，期望 1", replay.GetEvents()[0].GetDeliveryAttempt())
+	}
+	var attempt int32
+	_ = conn.QueryRow(ctx,
+		`SELECT delivery_attempt FROM rcs_core.outbox WHERE event_key=$1`,
+		first.GetEvents()[0].GetEvent().GetEventId()).Scan(&attempt)
+	if attempt != 1 {
+		t.Errorf("重放后投递尝试号 %d，期望 1（不重复递增）", attempt)
+	}
+	// 租约到期后同 claimId 按新领取处理：新租约、尝试号递增。
+	if _, err := conn.Exec(ctx,
+		`UPDATE rcs_core.outbox SET lease_expires_at=now()-interval '1 second'
+		 WHERE event_key=$1`, first.GetEvents()[0].GetEvent().GetEventId()); err != nil {
+		t.Fatalf("模拟租约到期失败: %v", err)
+	}
+	reclaimed, err := callbackClient.ClaimEvents(ctx, &rcsv1.ClaimEventsRequest{
+		Context: ctxSite("site-a", "R4"), ClaimId: "claim-replay-id",
+		WorkerId: "w1", DestinationId: "site-a", Limit: 10,
+	})
+	if err != nil || len(reclaimed.GetEvents()) != 1 {
+		t.Fatalf("到期后重新领取失败: %v %+v", err, reclaimed)
+	}
+	if reclaimed.GetEvents()[0].GetLeaseToken() == first.GetEvents()[0].GetLeaseToken() {
+		t.Errorf("租约到期后应分配新租约")
+	}
+	if reclaimed.GetEvents()[0].GetDeliveryAttempt() != 2 {
+		t.Errorf("到期重领尝试号 %d，期望 2", reclaimed.GetEvents()[0].GetDeliveryAttempt())
+	}
+}

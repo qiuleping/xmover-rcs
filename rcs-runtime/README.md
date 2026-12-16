@@ -61,7 +61,7 @@ docker compose -f deploy/compose.dev.yaml down            # 回收容器（卷�
 ./scripts/test-e2e.sh                                     # e2e 门禁与执行（依赖 D07 仿真器）
 ```
 
-Linux CI 定义见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：契约可复现性、`go vet/test/build`、编排校验与依赖健康门禁。集成/e2e 场景由 D03/D07 落地后，对应步骤为硬门禁（依赖不健康或无场景时脚本明确失败）。
+Linux CI 定义见 [.github/workflows/ci.yml](../.github/workflows/ci.yml)（Q09 修复后位于仓库根，GitHub 仅识别仓库根工作流）：契约可复现性、`go vet/test/build`、编排校验与依赖健康门禁；脚本以显式 `bash` 调用且 Git 记录可执行位，集成/e2e 脚本在依赖不健康、无场景或必需用例被跳过（`--- SKIP`）时明确失败。
 
 ## D00 验证记录
 
@@ -170,3 +170,13 @@ Linux CI 定义见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：契约
 ## D02 验证记录
 
 2026-12-15 在本机 WSL 验证 `deploy/compose.dev.yaml`：`docker compose config -q` 通过；`up -d --wait` 后三个服务健康检查全部通过（`rcs-dev-postgres-1`、`rcs-dev-redis-1`、`rcs-dev-mosquitto-1` Healthy）；宿主隔离端口 `15432/16379/11883` 实测可达，Redis PING 返回 `+PONG`。`./scripts/migrate.sh` 在无迁移文件时提示并正常退出。`./scripts/test-integration.sh`、`./scripts/test-e2e.sh` 在依赖健康但无场景时按验收要求明确失败（exit 1 并报告原因），退出时回收容器、保留命名卷。环境约束：本机已运行 PostgreSQL/Redis/Mosquitto（占用 5432/6379/1883），故开发端口采用隔离映射；Docker Hub 官方 mosquitto 镜像最高 2.0.20，开发用 2.0.20，生产仍按基线 2.1.4。Linux CI 已定义，待仓库初始化后随 push/PR 生效。
+
+## Q05、Q09 修复验证记录
+
+2026-12-16 按代码质量评估队列修复 Q09（CI 门禁）与 Q05（回传排序、租约与确认重放）。
+
+**Q09**：工作流从 `rcs-runtime/.github/workflows/ci.yml` 移至仓库根 `.github/workflows/ci.yml`（GitHub 仅识别仓库根工作流），覆盖契约可复现性、`go vet/test/build`、编排校验、真实 PostgreSQL 集成与 e2e；`scripts/*.sh` 在 Git 索引统一记录为 `100755`；CI 与 `check-generated.sh` 统一以显式 `bash` 调用子脚本，不依赖检出后的文件执行位；`test-integration.sh`/`test-e2e.sh` 以 `-v` 输出并保留日志，检测到 `--- SKIP` 即门禁失败（核对必需用例未跳过），Q05 回传回归随集成门禁执行。
+
+**Q05**：新增 [migrations/core/0012_outbox_ordering.sql](migrations/core/0012_outbox_ordering.sql)（outbox 增补 `task_id`/`projection_version`/`claim_id`/`worker_id` 并回填存量负载，建立保序与重放索引）；[store.go](internal/core/store.go) 写入任务事件时落任务键与投影版本；[outbox.go](internal/core/outbox.go) 的 `ClaimEvents` 以同目的端同任务 `(projection_version, event_id)` 约束队首（前序事件处于退避或租约中时后续版本不出队），绑定 `claim_id`/`worker_id`，并支持同一 `claimId` 在租约有效期内重放返回原租约（到期按新领取处理）；`RecordDelivery` 以 `COALESCE`/指针读取可空租约字段，已送达重复确认稳定返回 `DELIVERED`（不再因 NULL 扫描报 Unknown），仅在状态为 `claimed`、令牌一致、工作者一致且租约未到期时允许登记结果，过期未接管与被接管旧确认均以 `LEASE_EXPIRED` 拒绝。
+
+验证结果：真 PostgreSQL 集成测试 `callback_test.go` 12 项通过（原 8 项全量回归 + 4 项 Q05 回归：同任务投影版本保序阻塞且不同任务不受影响、租约过期未接管确认拒绝且状态不变、首次确认后原凭据重复确认稳定返回 `DELIVERED`、同 `claimId` 重放返回原租约且到期后尝试号递增重领）；`scripts/*.sh` 全部 `bash -n` 通过，`git ls-files -s scripts/` 确认 5 个脚本为 `100755`，旧 `rcs-runtime/.github` 已移除；`gofmt`、`go vet ./...`、`go test ./...`（含真 PG 集成套件）与 `go build ./cmd/...` 全部通过。本机 Docker daemon 不可用，`test-integration.sh`/`test-e2e.sh` 的 Compose 健康门禁待 CI 环境执行；集成套件以 `RCS_TEST_PG_URL` 直连真 PostgreSQL 验证。
