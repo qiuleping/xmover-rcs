@@ -41,10 +41,11 @@ echo "依赖健康: postgres / redis / mosquitto"
 shopt -s nullglob
 scenes=("$RUNTIME_ROOT"/tests/integration/*_test.go)
 if [ "${#scenes[@]}" -eq 0 ]; then
-  echo "无集成场景：tests/integration 尚无用例（D03 起随数据与状态机模块落地），按验收要求明确失败" >&2
+  echo "无集成场景：tests/integration 尚无用例，按验收要求明确失败" >&2
   exit 1
 fi
 
-# 场景存在时在已就绪依赖上运行集成测试。
+# 场景存在时在已就绪依赖上运行集成测试；数据库连接缺省指向开发编排。
+export RCS_TEST_PG_URL="${RCS_TEST_PG_URL:-postgres://rcs:rcs-dev-secret@127.0.0.1:15432/rcs}"
 go test -count=1 ./tests/integration/...
 echo "集成测试通过"

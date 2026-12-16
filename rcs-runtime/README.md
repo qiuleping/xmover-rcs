@@ -13,6 +13,7 @@
 | `./cmd/rcs-vda5050` | `internal/vda5050` | 机器人通信、任务执行和监控 |
 | `./cmd/rcs-lua` | `internal/lua` | Lua 调度流程求值 |
 | `./cmd/rcs-simulator` | `internal/simulator` | 独立的 WMS、车辆和外设仿真 |
+| `./cmd/migrate` | `internal/store` | 数据库迁移发布步骤（core/map 域分组，事务化执行） |
 
 `internal/platform` 放共享启动逻辑，`internal/gen/rcsv1` 接收 D01 生成结果。`api/testdata`、`migrations`、`web/map-editor`、`tests/integration`、`tests/e2e`、`deploy` 和 `scripts` 已按 [软件开发方案](../rcs-architecture/10软件开发方案.md#2-工程结构与构建约定) 预留。
 
@@ -69,6 +70,12 @@ Linux CI 定义见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：契约
 ## D01 验证记录
 
 2026-12-15 使用 protoc 25.1 + protoc-gen-go v1.34.2 + protoc-gen-go-grpc 1.6.1 从五个原始 Proto 生成 Go/gRPC 代码到 `internal/gen/rcsv1`（工具链说明见 [生成脚本](scripts/generate-proto.sh)）。系统自带 protoc 3.13 与 3.0 均无法转发插件参数或解析 proto3 optional，故工具基线固定为 25.1。五个契约文件按 proto README 注册 `go_package`。`scripts/check-generated.sh` 在空临时目录重建同一份代码并逐字节比对通过。`tests/contract` 覆盖 JSON lowerCamelCase 映射、关键字段编号与 `rcs.v1` 服务方法名。V2.13 契约样例见 [api/testdata/v213](api/testdata/v213/README.md)。`go vet ./...`、`go test ./...`、`go build ./cmd/...` 全部通过。
+
+## D03 验证记录
+
+2026-12-16 完成 D03 数据迁移与事务基础。`migrations/` 按执行域（`core`）与制品域（`map`）分组；[internal/store/migrate.go](internal/store/migrate.go) 在单个事务中应用每个迁移并记录到 `rcs_meta.schema_migrations`（`domain+name+checksum`），失败整体回滚，无半笔提交；`cmd/migrate` 提供独立发布步骤入口，[scripts/migrate.sh](scripts/migrate.sh) 接入两域执行。[deploy/init-db.sql](deploy/init-db.sql) 建立 `rcs_core`/`rcs_map` 独立角色与最小权限授权。
+
+集成测试在真实 PostgreSQL 上通过（本机隔离实例 10.23，trust 认证，端口 15432；Docker daemon 今日不可达，dev compose 的 17.12 留待环境恢复后复验）：空库初始化、已有样本升级（0001→0002 数据保留且新索引可用）、失败迁移半笔回滚、资源授权乐观锁并发冲突（两并发更新仅一行成功）、外部任务唯一性约束、执行域与制品域权限隔离（core 角色访问 map 域表被拒）。`cmd/migrate` 实测首次迁移、幂等跳过与版本记录正确。`go vet ./...`、`go test ./...`、`go build ./cmd/...` 全部通过。
 
 ## D02 验证记录
 
