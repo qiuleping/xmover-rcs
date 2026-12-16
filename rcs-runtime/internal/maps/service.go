@@ -7,6 +7,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 )
@@ -72,9 +73,17 @@ func (s *Service) GetDraftDocument(ctx context.Context, req *rcsv1.GetDraftDocum
 	}, nil
 }
 
-// convertMapDocument 把布局地图原始 JSON 转换为内部 MapDocument：
-// 路网点映射为节点，路线映射为边；库位/工位映射在 D09 落地。
+// convertMapDocument 把草稿文档转换为内部 MapDocument：编辑器保存的 MapDocument
+// 直接解包装返回；布局原始 JSON（路网点/路线）映射为节点与边；库位/工位映射
+// 由编辑器以 externalStations 维护（03统一资源交通与地图.md §5、08契约 §5）。
 func convertMapDocument(content []byte) (*rcsv1.MapDocument, error) {
+	// 编辑器保存格式：DraftDocument 包装（documentId + mapDocument oneof）。
+	var wrapped rcsv1.DraftDocument
+	if err := protojson.Unmarshal(content, &wrapped); err == nil {
+		if md := wrapped.GetMapDocument(); md != nil {
+			return md, nil
+		}
+	}
 	var raw struct {
 		Id      string `json:"id"`
 		Floor   int    `json:"floor"`
@@ -123,8 +132,8 @@ func (s *Service) UpdateDraftDocument(ctx context.Context, req *rcsv1.UpdateDraf
 	change := DraftChange{}
 	switch c := req.GetChange().(type) {
 	case *rcsv1.UpdateDraftDocumentRequest_PutDocument:
-		// put：文档内容序列化为 JSON 保存。
-		content, err := json.Marshal(c.PutDocument)
+		// put：文档内容以 protojson 序列化保存（与读取/校验的解包格式一致，D16）。
+		content, err := protojson.Marshal(c.PutDocument)
 		if err != nil {
 			return nil, status.Error(codes.Internal, "INTERNAL_ERROR: 文档编码失败")
 		}
@@ -167,10 +176,13 @@ func (s *Service) ValidateDraft(ctx context.Context, req *rcsv1.ValidateDraftReq
 	return report, nil
 }
 
-// validateMapDocument 检查布局地图文档的路网引用：线端点与库位 pointId 必须引用存在的路网点。
+// validateMapDocument 校验地图文档引用：兼容布局原始格式（content.points/lines）与
+// 编辑器保存的 MapDocument 格式（nodes/edges/connections/externalStations，D16）。
+// 线端点、库位与连接节点必须引用存在的路网点（03统一资源交通与地图.md §5.2）。
 func validateMapDocument(docID string, content []byte) []*rcsv1.Issue {
 	var issues []*rcsv1.Issue
-	var doc struct {
+	// 布局格式：内容含 points/lines/storageLocations 的路网引用检查（D08）。
+	var layout struct {
 		Content struct {
 			Points []struct {
 				Id string `json:"id"`
@@ -185,29 +197,80 @@ func validateMapDocument(docID string, content []byte) []*rcsv1.Issue {
 			} `json:"storageLocations"`
 		} `json:"content"`
 	}
-	if err := json.Unmarshal(content, &doc); err != nil {
-		return append(issues, &rcsv1.Issue{Code: "DOCUMENT_PARSE_FAILED", Message: "文档无法解析"})
+	if err := json.Unmarshal(content, &layout); err == nil && len(layout.Content.Points) > 0 {
+		pointIDs := make(map[string]bool, len(layout.Content.Points))
+		for _, p := range layout.Content.Points {
+			pointIDs[p.Id] = true
+		}
+		for _, l := range layout.Content.Lines {
+			if !pointIDs[l.StartPointId] || !pointIDs[l.EndPointId] {
+				issues = append(issues, &rcsv1.Issue{
+					Code:    "LINE_ENDPOINT_MISSING",
+					Message: "线端点引用不存在的路网点: " + l.StartPointId + "->" + l.EndPointId,
+				})
+			}
+		}
+		for _, s := range layout.Content.StorageLocations {
+			if !pointIDs[s.PointId] {
+				issues = append(issues, &rcsv1.Issue{
+					Code:    "LOCATION_POINT_MISSING",
+					Message: "库位 pointId 引用不存在的路网点: " + s.Id + "@" + s.PointId,
+				})
+			}
+		}
+		return issues
 	}
-	pointIDs := make(map[string]bool, len(doc.Content.Points))
-	for _, p := range doc.Content.Points {
-		pointIDs[p.Id] = true
+	// MapDocument 格式（D16 编辑器保存，含 DraftDocument 包装）：nodes/edges/
+	// connections/externalStations 引用检查。
+	var wrapped rcsv1.DraftDocument
+	if err := protojson.Unmarshal(content, &wrapped); err == nil && wrapped.GetMapDocument() != nil {
+		return validateMapDoc(wrapped.GetMapDocument())
 	}
-	if len(doc.Content.Points) == 0 {
+	var md rcsv1.MapDocument
+	if err := protojson.Unmarshal(content, &md); err == nil && len(md.GetNodes()) > 0 {
+		return validateMapDoc(&md)
+	}
+	return append(issues, &rcsv1.Issue{Code: "DOCUMENT_PARSE_FAILED", Message: "文档无法解析"})
+}
+
+// validateMapDoc 校验 MapDocument 引用：边端点、连接源节点与工位 pointId 必须
+// 引用存在的路网点（D16 校验定位，03 §5.2）。
+func validateMapDoc(md *rcsv1.MapDocument) []*rcsv1.Issue {
+	var issues []*rcsv1.Issue
+	nodeIDs := make(map[string]bool, len(md.GetNodes()))
+	for _, n := range md.GetNodes() {
+		nodeIDs[n.GetNodeId()] = true
+	}
+	if len(md.GetNodes()) == 0 {
 		issues = append(issues, &rcsv1.Issue{Code: "ROAD_NETWORK_EMPTY", Message: "路网点为空"})
 	}
-	for _, l := range doc.Content.Lines {
-		if !pointIDs[l.StartPointId] || !pointIDs[l.EndPointId] {
+	for _, e := range md.GetEdges() {
+		if !nodeIDs[e.GetFromNodeId()] || !nodeIDs[e.GetToNodeId()] {
 			issues = append(issues, &rcsv1.Issue{
-				Code:    "LINE_ENDPOINT_MISSING",
-				Message: "线端点引用不存在的路网点: " + l.StartPointId + "->" + l.EndPointId,
+				Code:    "EDGE_NODE_MISSING",
+				Message: "边端点引用不存在的节点: " + e.GetEdgeId() + " " + e.GetFromNodeId() + "->" + e.GetToNodeId(),
+			})
+		}
+		if e.GetFromNodeId() == e.GetToNodeId() {
+			issues = append(issues, &rcsv1.Issue{
+				Code:    "EDGE_SELF_LOOP",
+				Message: "边起点终点相同（自环）: " + e.GetEdgeId(),
 			})
 		}
 	}
-	for _, s := range doc.Content.StorageLocations {
-		if !pointIDs[s.PointId] {
+	for _, c := range md.GetConnections() {
+		if !nodeIDs[c.GetFromNodeId()] {
 			issues = append(issues, &rcsv1.Issue{
-				Code:    "LOCATION_POINT_MISSING",
-				Message: "库位 pointId 引用不存在的路网点: " + s.Id + "@" + s.PointId,
+				Code:    "CONNECTION_NODE_MISSING",
+				Message: "连接源节点引用不存在: " + c.GetConnectionId() + " " + c.GetFromNodeId(),
+			})
+		}
+	}
+	for _, s := range md.GetExternalStations() {
+		if !nodeIDs[s.GetStationPointId()] {
+			issues = append(issues, &rcsv1.Issue{
+				Code:    "STATION_POINT_MISSING",
+				Message: "工位 pointId 引用不存在的节点: " + s.GetExternalStationCode() + "@" + s.GetStationPointId(),
 			})
 		}
 	}

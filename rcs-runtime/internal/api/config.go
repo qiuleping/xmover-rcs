@@ -3,20 +3,24 @@ package api
 import (
 	"fmt"
 	"strconv"
+	"strings"
 )
 
-// Config 是 rcs-api 网关配置：站点与 V2.13 入口的登记信息及能力开关。
+// Config 是 rcs-api 网关配置：站点与 V2.13 入口的登记信息、能力开关，
+// 以及 D16 地图管理路由的 rcs-map 地址与管理令牌（token:siteId 登记）。
 type Config struct {
-	SiteID              string // 站点标识，映射内部 siteId
-	WMSClientID         string // 登记的 WMS ClientId，请求声明必须匹配
-	CoreAddr            string // rcs-core gRPC 地址
-	HTTPAddr            string // 对外 HTTP 监听地址
-	EnablePriority      bool   // /ep/rcs/v2.0/task/priority 开关
-	EnableClear         bool   // /ep/rcs/v2.0/task/clear 开关
-	StatusCallbackURL   string // /external/v2.0/task/status 回调地址
-	ResourceCallbackURL string // /external/v2.0/resource/ctrl 回调地址
-	CallbackClientID    string // 回传报文 ClientId（RCS 身份）
-	EnableResourceCtrl  bool   // 可选资源控制回传开关
+	SiteID              string            // 站点标识，映射内部 siteId
+	WMSClientID         string            // 登记的 WMS ClientId，请求声明必须匹配
+	CoreAddr            string            // rcs-core gRPC 地址
+	HTTPAddr            string            // 对外 HTTP 监听地址
+	EnablePriority      bool              // /ep/rcs/v2.0/task/priority 开关
+	EnableClear         bool              // /ep/rcs/v2.0/task/clear 开关
+	StatusCallbackURL   string            // /external/v2.0/task/status 回调地址
+	ResourceCallbackURL string            // /external/v2.0/resource/ctrl 回调地址
+	CallbackClientID    string            // 回传报文 ClientId（RCS 身份）
+	EnableResourceCtrl  bool              // 可选资源控制回传开关
+	MapAddr             string            // rcs-map gRPC 地址（配置后启用地图管理路由）
+	AdminTokens         map[string]string // 管理令牌 → 站点（Bearer 鉴权，08契约 §5）
 }
 
 // LoadConfig 从环境变量加载 rcs-api 配置，缺失必填项时报告字段名。
@@ -29,6 +33,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		StatusCallbackURL:   getenv("RCS_WMS_CALLBACK_STATUS_URL"),
 		ResourceCallbackURL: getenv("RCS_WMS_CALLBACK_RESOURCE_URL"),
 		CallbackClientID:    getenv("RCS_WMS_CALLBACK_CLIENT_ID"),
+		MapAddr:             getenv("RCS_MAP_ADDR"),
 	}
 	if cfg.HTTPAddr == "" {
 		cfg.HTTPAddr = "127.0.0.1:8080"
@@ -61,7 +66,26 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		}
 		*item.dst = b
 	}
+	// 管理令牌登记：RCS_API_ADMIN_TOKENS 格式 "token:siteId;token2:site2"（D16 授权管理路由）。
+	cfg.AdminTokens = parseAdminTokens(getenv("RCS_API_ADMIN_TOKENS"))
 	return cfg, nil
+}
+
+// parseAdminTokens 解析管理令牌登记，非法条目（缺站点）返回空并记录跳过。
+func parseAdminTokens(raw string) map[string]string {
+	tokens := make(map[string]string)
+	for _, item := range strings.Split(raw, ";") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		parts := strings.SplitN(item, ":", 2)
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			continue // 非法条目跳过（D17 审计记录）
+		}
+		tokens[parts[0]] = parts[1]
+	}
+	return tokens
 }
 
 // envBool 解析布尔环境变量，非法值返回错误。

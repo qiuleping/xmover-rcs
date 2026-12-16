@@ -193,12 +193,14 @@ func (s *Store) CreateDraft(ctx context.Context, draftID, baseReleaseID string) 
 	return s.GetDraft(ctx, draftID)
 }
 
-// GetDraftDocument 按草稿版本与文档 ID 返回文档内容。
+// GetDraftDocument 按草稿版本与文档 ID 返回文档内容：返回不高于指定版本的最新
+// 文档（草稿版本 N 的文档 = 该版本下各文档最新内容，08契约 §5 同一版本读取）。
 func (s *Store) GetDraftDocument(ctx context.Context, draftID string, revision uint64, documentID string) ([]byte, error) {
 	var content []byte
 	err := s.db.QueryRow(ctx,
 		`SELECT content FROM rcs_map.draft_documents
-		 WHERE draft_id=$1 AND document_id=$2 AND draft_revision=$3`,
+		 WHERE draft_id=$1 AND document_id=$2 AND draft_revision <= $3
+		 ORDER BY draft_revision DESC LIMIT 1`,
 		draftID, documentID, revision).Scan(&content)
 	if errors.Is(err, store.ErrNoRows) {
 		return nil, status.Error(codes.NotFound, "DOCUMENT_NOT_FOUND")

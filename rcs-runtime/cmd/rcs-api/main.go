@@ -40,6 +40,23 @@ func main() {
 	defer coreConn.Close()
 	core := rcsv1.NewTaskControlClient(coreConn)
 
+	// D16 地图管理路由：配置 rcs-map 地址时连接并挂载授权管理路由与地图编辑器界面。
+	root := http.NewServeMux()
+	root.Handle("/", api.NewHandler(cfg, core, logger))
+	if cfg.MapAddr != "" {
+		mapConn, err := grpc.NewClient(cfg.MapAddr,
+			grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			logger.Error("connect map", "error", err)
+			os.Exit(1)
+		}
+		defer mapConn.Close()
+		root.Handle("/api/", api.NewAdminHandler(cfg, rcsv1.NewMapReleaseClient(mapConn), logger))
+		root.Handle("/ui/", api.NewAdminHandler(cfg, rcsv1.NewMapReleaseClient(mapConn), logger))
+		logger.Info("map admin routes enabled", "mapAddr", cfg.MapAddr,
+			"tokens", len(cfg.AdminTokens))
+	}
+
 	// 回传工作者：状态回调地址与 RCS 身份配置齐备时启动（独立于入站 handler）。
 	workerCtx, workerCancel := context.WithCancel(context.Background())
 	defer workerCancel()
@@ -56,7 +73,7 @@ func main() {
 	}
 
 	server := &http.Server{
-		Handler:           api.NewHandler(cfg, core, logger),
+		Handler:           root,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       30 * time.Second,
 	}

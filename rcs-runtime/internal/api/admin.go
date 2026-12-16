@@ -1,0 +1,416 @@
+package api
+
+// D16 地图编辑界面的站点授权管理路由：管理界面经 rcs-api 的站点授权路由访问
+// rcs-map，路径相对 /api/v1/sites/{siteId}（08服务间接口契约.md §5）。
+// Bearer 令牌鉴权（token:siteId 登记，RCS_API_ADMIN_TOKENS），路径站点必须等于
+// 本服务站点；越权（无令牌/令牌站点不符）拒绝。路由代理 rcs-map 的 MapRelease
+// gRPC，错误按 08契约 §8 映射为 HTTP 状态（保存冲突 409、校验 400、发布受理 202）。
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+
+	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+)
+
+// maxAdminBody 限制管理路由请求体大小（地图文档含完整路网与库位）。
+const maxAdminBody = 64 << 20
+
+// AdminHandler 承载地图管理路由：鉴权、MapRelease 代理与错误映射。
+type AdminHandler struct {
+	cfg       Config
+	mapClient rcsv1.MapReleaseClient
+	logger    *slog.Logger
+}
+
+// NewAdminHandler 组装地图管理路由（rcs-map 未配置时返回依赖不可用）。
+func NewAdminHandler(cfg Config, mapClient rcsv1.MapReleaseClient, logger *slog.Logger) http.Handler {
+	h := &AdminHandler{cfg: cfg, mapClient: mapClient, logger: logger}
+	mux := http.NewServeMux()
+	// 草稿与发布（08契约 §5 路由表）。
+	mux.HandleFunc("POST /api/v1/sites/{siteId}/map-drafts", h.createDraft)
+	mux.HandleFunc("GET /api/v1/sites/{siteId}/map-drafts/{draftId}", h.getDraft)
+	mux.HandleFunc("GET /api/v1/sites/{siteId}/map-drafts/{draftId}/documents/{documentId}", h.getDocument)
+	mux.HandleFunc("PUT /api/v1/sites/{siteId}/map-drafts/{draftId}/documents/{documentId}", h.putDocument)
+	mux.HandleFunc("DELETE /api/v1/sites/{siteId}/map-drafts/{draftId}/documents/{documentId}", h.deleteDocument)
+	mux.HandleFunc("POST /api/v1/sites/{siteId}/map-drafts/{draftId}/validate", h.validateDraft)
+	mux.HandleFunc("POST /api/v1/sites/{siteId}/releases", h.requestRelease)
+	mux.HandleFunc("GET /api/v1/sites/{siteId}/releases/{activationId}", h.getRelease)
+	// 地图编辑器静态界面（D16 前端）。
+	mux.HandleFunc("GET /ui/", h.mapEditorUI)
+	return mux
+}
+
+// authorize 校验 Bearer 令牌与路径站点：未登记令牌 401，令牌站点或路径站点与
+// 本服务站点不符 403（08契约 §1 站点授权）。
+func (h *AdminHandler) authorize(r *http.Request, siteID string) (string, error) {
+	if h.mapClient == nil {
+		return "", status.Error(codes.Unavailable, "DEPENDENCY_UNAVAILABLE: 未配置 rcs-map 地址")
+	}
+	if siteID != h.cfg.SiteID {
+		return "", status.Error(codes.PermissionDenied, "SITE_ACCESS_DENIED: 路径站点与网关站点不符")
+	}
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, "Bearer ") {
+		return "", status.Error(codes.Unauthenticated, "UNAUTHORIZED: 缺少管理令牌")
+	}
+	token := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	registered, ok := h.cfg.AdminTokens[token]
+	if !ok {
+		return "", status.Error(codes.Unauthenticated, "UNAUTHORIZED: 管理令牌未登记")
+	}
+	if registered != siteID {
+		return "", status.Error(codes.PermissionDenied, "FORBIDDEN: 令牌站点与路径站点不符")
+	}
+	return token, nil
+}
+
+// reqContext 构造内部请求上下文与操作身份（D16 简化：principalId 为 admin:token，
+// D17 升级 mTLS 与完整操作审计）。
+func (h *AdminHandler) reqContext(siteID, token string, r *http.Request) (*rcsv1.RequestContext, *rcsv1.BusinessActor) {
+	requestID := r.Header.Get("X-Request-Id")
+	if requestID == "" {
+		requestID = adminRequestID()
+	}
+	return &rcsv1.RequestContext{SiteId: siteID, RequestId: requestID},
+		&rcsv1.BusinessActor{PrincipalId: "admin:" + token}
+}
+
+// adminRequestID 生成管理请求流水号（审计与幂等关联）。
+func adminRequestID() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 10)
+	}
+	return hex.EncodeToString(b)
+}
+
+// ---------- 草稿与文档 ----------
+
+// createDraft 创建草稿：body {operationId, baseReleaseId?}；返回 DraftView。
+func (h *AdminHandler) createDraft(w http.ResponseWriter, r *http.Request) {
+	siteID := r.PathValue("siteId")
+	token, err := h.authorize(r, siteID)
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	reqCtx, actor := h.reqContext(siteID, token, r)
+	body, err := readBody(w, r)
+	if err != nil {
+		h.writeErr(w, status.Error(codes.InvalidArgument, "INVALID_REQUEST: "+err.Error()))
+		return
+	}
+	var in struct {
+		OperationId   string `json:"operationId"`
+		BaseReleaseId string `json:"baseReleaseId"`
+	}
+	if err := json.Unmarshal(body, &in); err != nil || in.OperationId == "" {
+		h.writeErr(w, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少 operationId"))
+		return
+	}
+	req := &rcsv1.CreateDraftRequest{Context: reqCtx, Actor: actor, OperationId: in.OperationId}
+	if in.BaseReleaseId != "" {
+		req.BaseReleaseId = &in.BaseReleaseId
+	}
+	view, err := h.mapClient.CreateDraft(r.Context(), req)
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	h.logger.Info("admin draft created", "siteId", siteID, "draftId", view.GetDraftId())
+	h.writeJSON(w, http.StatusCreated, view)
+}
+
+// getDraft 返回草稿视图（前端刷新持久化加载入口）。
+func (h *AdminHandler) getDraft(w http.ResponseWriter, r *http.Request) {
+	siteID := r.PathValue("siteId")
+	token, err := h.authorize(r, siteID)
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	reqCtx, _ := h.reqContext(siteID, token, r)
+	view, err := h.mapClient.GetDraft(r.Context(), &rcsv1.GetDraftRequest{
+		Context: reqCtx, DraftId: r.PathValue("draftId"),
+	})
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	h.writeJSON(w, http.StatusOK, view)
+}
+
+// getDocument 按草稿版本返回文档内容（?revision=N，缺省用 0 表示未知版本由服务端处理）。
+func (h *AdminHandler) getDocument(w http.ResponseWriter, r *http.Request) {
+	siteID := r.PathValue("siteId")
+	token, err := h.authorize(r, siteID)
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	reqCtx, _ := h.reqContext(siteID, token, r)
+	revision, _ := strconv.ParseUint(r.URL.Query().Get("revision"), 10, 64)
+	doc, err := h.mapClient.GetDraftDocument(r.Context(), &rcsv1.GetDraftDocumentRequest{
+		Context: reqCtx, DraftId: r.PathValue("draftId"),
+		DraftRevision: revision, DocumentId: r.PathValue("documentId"),
+	})
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	h.writeJSON(w, http.StatusOK, doc)
+}
+
+// putDocument 保存/覆盖文档：body {operationId, expectedDraftRevision, document}，
+// document 为 MapDocument JSON；版本不匹配返回 409（保存冲突）。
+func (h *AdminHandler) putDocument(w http.ResponseWriter, r *http.Request) {
+	siteID := r.PathValue("siteId")
+	token, err := h.authorize(r, siteID)
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	reqCtx, actor := h.reqContext(siteID, token, r)
+	body, err := readBody(w, r)
+	if err != nil {
+		h.writeErr(w, status.Error(codes.InvalidArgument, "INVALID_REQUEST: "+err.Error()))
+		return
+	}
+	var in struct {
+		OperationId           string          `json:"operationId"`
+		ExpectedDraftRevision uint64          `json:"expectedDraftRevision"`
+		Document              json.RawMessage `json:"document"`
+	}
+	if err := json.Unmarshal(body, &in); err != nil || in.OperationId == "" || len(in.Document) == 0 {
+		h.writeErr(w, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少 operationId 或 document"))
+		return
+	}
+	var md rcsv1.MapDocument
+	if err := protojson.Unmarshal(in.Document, &md); err != nil {
+		h.writeErr(w, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 文档解析失败: "+err.Error()))
+		return
+	}
+	doc := &rcsv1.DraftDocument{
+		DocumentId: r.PathValue("documentId"),
+		Content:    &rcsv1.DraftDocument_MapDocument{MapDocument: &md},
+	}
+	view, err := h.mapClient.UpdateDraftDocument(r.Context(), &rcsv1.UpdateDraftDocumentRequest{
+		Context: reqCtx, Actor: actor, OperationId: in.OperationId, DraftId: r.PathValue("draftId"),
+		ExpectedDraftRevision: in.ExpectedDraftRevision,
+		Change:                &rcsv1.UpdateDraftDocumentRequest_PutDocument{PutDocument: doc},
+	})
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	h.logger.Info("admin document saved", "siteId", siteID, "draftId", r.PathValue("draftId"),
+		"revision", view.GetDraftRevision())
+	h.writeJSON(w, http.StatusOK, view)
+}
+
+// deleteDocument 删除文档：query operationId/expectedDraftRevision。
+func (h *AdminHandler) deleteDocument(w http.ResponseWriter, r *http.Request) {
+	siteID := r.PathValue("siteId")
+	token, err := h.authorize(r, siteID)
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	reqCtx, actor := h.reqContext(siteID, token, r)
+	expected, _ := strconv.ParseUint(r.URL.Query().Get("expectedDraftRevision"), 10, 64)
+	view, err := h.mapClient.UpdateDraftDocument(r.Context(), &rcsv1.UpdateDraftDocumentRequest{
+		Context: reqCtx, Actor: actor, OperationId: r.URL.Query().Get("operationId"),
+		DraftId: r.PathValue("draftId"), ExpectedDraftRevision: expected,
+		Change: &rcsv1.UpdateDraftDocumentRequest_RemoveDocumentId{
+			RemoveDocumentId: r.PathValue("documentId"),
+		},
+	})
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	h.writeJSON(w, http.StatusOK, view)
+}
+
+// validateDraft 校验指定草稿版本：body {draftRevision}；返回报告与定位问题。
+func (h *AdminHandler) validateDraft(w http.ResponseWriter, r *http.Request) {
+	siteID := r.PathValue("siteId")
+	token, err := h.authorize(r, siteID)
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	reqCtx, actor := h.reqContext(siteID, token, r)
+	body, err := readBody(w, r)
+	if err != nil {
+		h.writeErr(w, status.Error(codes.InvalidArgument, "INVALID_REQUEST: "+err.Error()))
+		return
+	}
+	var in struct {
+		DraftRevision uint64 `json:"draftRevision"`
+	}
+	if err := json.Unmarshal(body, &in); err != nil {
+		h.writeErr(w, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少 draftRevision"))
+		return
+	}
+	report, err := h.mapClient.ValidateDraft(r.Context(), &rcsv1.ValidateDraftRequest{
+		Context: reqCtx, Actor: actor, DraftId: r.PathValue("draftId"), DraftRevision: in.DraftRevision,
+	})
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	// 校验未通过按 422 返回报告（前端展示定位问题）。
+	statusCode := http.StatusOK
+	if !report.GetPassed() {
+		statusCode = http.StatusUnprocessableEntity
+	}
+	h.writeJSON(w, statusCode, report)
+}
+
+// ---------- 发布与回退 ----------
+
+// requestRelease 发布（引用草稿）或回退（rollbackReleaseId）；body 二选一。
+// 受理成功返回 202 + ReleaseView，后续按原 activationId 查询最终状态。
+func (h *AdminHandler) requestRelease(w http.ResponseWriter, r *http.Request) {
+	siteID := r.PathValue("siteId")
+	token, err := h.authorize(r, siteID)
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	reqCtx, actor := h.reqContext(siteID, token, r)
+	body, err := readBody(w, r)
+	if err != nil {
+		h.writeErr(w, status.Error(codes.InvalidArgument, "INVALID_REQUEST: "+err.Error()))
+		return
+	}
+	var in struct {
+		OperationId                string `json:"operationId"`
+		DraftId                    string `json:"draftId"`
+		DraftRevision              uint64 `json:"draftRevision"`
+		RollbackReleaseId          string `json:"rollbackReleaseId"`
+		ExpectedActiveActivationId string `json:"expectedActiveActivationId"`
+	}
+	if err := json.Unmarshal(body, &in); err != nil || in.OperationId == "" {
+		h.writeErr(w, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少 operationId"))
+		return
+	}
+	req := &rcsv1.RequestReleaseRequest{
+		Context: reqCtx, Actor: actor, OperationId: in.OperationId,
+	}
+	if in.ExpectedActiveActivationId != "" {
+		req.ExpectedActiveActivationId = &in.ExpectedActiveActivationId
+	}
+	switch {
+	case in.RollbackReleaseId != "":
+		req.Target = &rcsv1.RequestReleaseRequest_RollbackReleaseId{RollbackReleaseId: in.RollbackReleaseId}
+	case in.DraftId != "":
+		req.Target = &rcsv1.RequestReleaseRequest_Draft{
+			Draft: &rcsv1.DraftRevision{DraftId: in.DraftId, DraftRevision: in.DraftRevision},
+		}
+	default:
+		h.writeErr(w, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少发布目标（draftId 或 rollbackReleaseId）"))
+		return
+	}
+	view, err := h.mapClient.RequestRelease(r.Context(), req)
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	h.logger.Info("admin release requested", "siteId", siteID, "activationId", view.GetActivationId())
+	h.writeJSON(w, http.StatusAccepted, view)
+}
+
+// getRelease 按激活 ID 查询发布最终状态（前端轮询发布状态）。
+func (h *AdminHandler) getRelease(w http.ResponseWriter, r *http.Request) {
+	siteID := r.PathValue("siteId")
+	token, err := h.authorize(r, siteID)
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	reqCtx, actor := h.reqContext(siteID, token, r)
+	view, err := h.mapClient.GetRelease(r.Context(), &rcsv1.GetReleaseRequest{
+		Context: reqCtx, Actor: actor, ActivationId: r.PathValue("activationId"),
+	})
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	h.writeJSON(w, http.StatusOK, view)
+}
+
+// ---------- 通用 ----------
+
+// readBody 读取并限制请求体大小。
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxAdminBody)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
+// writeJSON 以 protojson 编码响应对象（lowerCamelCase 字段）。
+func (h *AdminHandler) writeJSON(w http.ResponseWriter, httpStatus int, msg proto.Message) {
+	raw, err := protojson.Marshal(msg)
+	if err != nil {
+		h.writeErr(w, status.Error(codes.Internal, "INTERNAL_ERROR: 响应编码失败"))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(httpStatus)
+	_, _ = w.Write(raw)
+}
+
+// writeErr 把 MapRelease 错误映射为 HTTP 状态与 code/msg 信封（08契约 §8）。
+func (h *AdminHandler) writeErr(w http.ResponseWriter, err error) {
+	st, ok := status.FromError(err)
+	if !ok {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"code":"INTERNAL","msg":"管理服务不可用"}`))
+		return
+	}
+	httpStatus := http.StatusInternalServerError
+	switch st.Code() {
+	case codes.NotFound:
+		httpStatus = http.StatusNotFound
+	case codes.InvalidArgument:
+		httpStatus = http.StatusBadRequest
+	case codes.AlreadyExists, codes.FailedPrecondition, codes.Aborted:
+		httpStatus = http.StatusConflict
+	case codes.PermissionDenied:
+		httpStatus = http.StatusForbidden
+	case codes.Unauthenticated:
+		httpStatus = http.StatusUnauthorized
+	case codes.Unavailable, codes.DeadlineExceeded:
+		httpStatus = http.StatusServiceUnavailable
+	}
+	h.logger.Warn("admin route rejected", "reason", st.Message(), "code", st.Code().String())
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(httpStatus)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"code": st.Code().String(), "msg": st.Message(),
+	})
+}
+
+// mapEditorUI 提供地图编辑器静态界面（D16 前端单页，源码见 ui_html.go）。
+func (h *AdminHandler) mapEditorUI(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(mapEditorHTML))
+}
