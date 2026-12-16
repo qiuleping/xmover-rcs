@@ -75,7 +75,7 @@ Linux CI 定义见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：契约
 
 2026-12-16 完成 D06 WMS 回传与投递。[internal/core/outbox.go](internal/core/outbox.go) 实现 `CallbackOutbox`：`ClaimEvents` 按目的端原子分配租约（`lease_token`/到期时间/尝试号，`SKIP LOCKED` 保序领取），`RecordDelivery` 核对租约后登记送达/重试/转待处置（退避 `attempt×2s`，超过 5 次转 `NEEDS_REVIEW`，旧租约确认被拒）。Outbox 事件改为携带完整 WMS 投影快照（protojson `CallbackEvent`，按 `event_key` 定位）。[internal/api/outbox_worker.go](internal/api/outbox_worker.go) 实现回传工作者：领取 → 构造 V2.13 状态/资源控制回调（重投沿用原 `ReqId`/`ReqTime`）→ 按 `IsSuccess` 确认送达；资源控制回传按开关启用，未启用不做网络调用。`cmd/rcs-api` 配置回调地址与 RCS 身份后启动工作者（独立于入站 handler）。
 
-真 PostgreSQL 集成测试 7 项全部通过：成功闭环（受理→回调→送达且不再领取）、业务拒绝重试（重投保留 ReqId/ReqTime、尝试号递增）、非法回执退避、回调超时退避、租约过期重领与旧租约确认被拒、慢回调期间入站受理可用、未启用资源控制回传无网络调用。`go vet ./...`、`go test ./...`、`go build ./cmd/...` 全部通过。可选异常/心跳/任务信号订阅与 WMS 约定后接入；资源控制事件来源由 D13 闭环。
+真 PostgreSQL 集成测试 8 项全部通过：成功闭环（受理→回调→送达且不再领取）、业务拒绝重试（重投保留 ReqId/ReqTime、尝试号递增）、非法回执退避、回调超时退避、租约过期重领与旧租约确认被拒、慢回调期间入站受理可用、未启用资源控制回传无网络调用、网关重启续投（领取后在途中止工作者，租约到期后重启网关按原 ReqId/ReqTime/负载续投并确认送达，受理数与尝试号核对）。`go vet ./...`、`go test ./...`、`go build ./cmd/...` 全部通过。可选异常/心跳/任务信号订阅与 WMS 约定后接入；资源控制事件来源由 D13 闭环。
 
 ## D05 验证记录
 

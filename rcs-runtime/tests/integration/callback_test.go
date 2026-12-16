@@ -372,3 +372,119 @@ func TestCallbackTimeout(t *testing.T) {
 		t.Errorf("超时后事件应处于退避中不可领取")
 	}
 }
+
+// TestGatewayRestartResumesOutbox 验证网关重启后的 Outbox 续投（D06 完成条件"重启"注入项，A17 证据）：
+// 事件被领取后在途时网关中止（投递结果未登记），租约到期后重启的网关按原 ReqId/ReqTime/负载
+// 续投并确认送达；受理数与动作只发生一次。
+func TestGatewayRestartResumesOutbox(t *testing.T) {
+	ctx := context.Background()
+	taskClient, callbackClient, testURL := startCore(t, "site-a")
+	conn := pgxMustConn(t, testURL)
+
+	// 慢 WMS：收到请求后阻塞 3 秒，保证首次投递在领取后仍处于在途状态。
+	wms := newFakeWMS(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(3 * time.Second):
+		case <-r.Context().Done():
+		}
+		ackHandler(w, nil)
+	})
+	wmsServer := httptest.NewServer(wms)
+	t.Cleanup(wmsServer.Close)
+	statusURL := wmsServer.URL + "/external/v2.0/task/status"
+
+	// 网关 A：领取事件并投递（在途）。
+	workerACtx, cancelA := context.WithCancel(ctx)
+	workerA := api.NewOutboxWorker(callbackClient, api.CallbackConfig{
+		SiteID: "site-a", StatusURL: statusURL, ClientID: "RCS-01", EnableResourceCtrl: false,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	go workerA.Run(workerACtx)
+
+	// 受理任务（只受理一次），Outbox 生成待投递事件。
+	if _, err := taskClient.SubmitTask(ctx, &rcsv1.SubmitTaskRequest{
+		Context: ctxSite("site-a", "R1"),
+		Task:    taskSpec("T-RST", rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL, actionSpec(rcsv1.TaskAction_LOAD, "P-01")),
+	}); err != nil {
+		t.Fatalf("受理失败: %v", err)
+	}
+	var taskCount int
+	_ = conn.QueryRow(ctx,
+		`SELECT count(*) FROM rcs_core.tasks WHERE external_task_id='T-RST'`).Scan(&taskCount)
+	if taskCount != 1 {
+		t.Fatalf("受理任务数 %d，期望 1", taskCount)
+	}
+
+	// 等待事件被领取（进入 claimed 且带租约）。
+	var leaseToken string
+	if !waitFor(t, 5*time.Second, func() bool {
+		err := conn.QueryRow(ctx,
+			`SELECT lease_token FROM rcs_core.outbox
+			 WHERE site_id='site-a' AND payload::text LIKE '%T-RST%' AND lease_token IS NOT NULL`).Scan(&leaseToken)
+		return err == nil
+	}) {
+		t.Fatal("事件未被领取（未产生租约）")
+	}
+
+	// 模拟网关 A 重启：中止工作者。在途投递的 RecordDelivery 因上下文取消而失败，
+	// 事件保持 claimed（租约未登记结果）。
+	cancelA()
+	if !waitFor(t, 6*time.Second, func() bool {
+		var st string
+		_ = conn.QueryRow(ctx,
+			`SELECT status FROM rcs_core.outbox WHERE lease_token=$1`, leaseToken).Scan(&st)
+		return st == "claimed"
+	}) {
+		t.Fatalf("重启前事件应保持 claimed（在途投递未登记）")
+	}
+	// 租约到期：模拟网关停机时间超过租约时长（D06 租约语义）。
+	if _, err := conn.Exec(ctx,
+		`UPDATE rcs_core.outbox SET lease_expires_at=now()-interval '1 second' WHERE lease_token=$1`, leaseToken); err != nil {
+		t.Fatalf("模拟租约到期失败: %v", err)
+	}
+
+	// 网关 B（重启后的网关）：重新领取并续投。
+	workerBCtx, cancelB := context.WithCancel(ctx)
+	t.Cleanup(cancelB)
+	workerB := api.NewOutboxWorker(callbackClient, api.CallbackConfig{
+		SiteID: "site-a", StatusURL: statusURL, ClientID: "RCS-01", EnableResourceCtrl: false,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	go workerB.Run(workerBCtx)
+
+	// 续投送达：事件转 delivered，且按原 ReqId/ReqTime/负载续投。
+	if !waitFor(t, 10*time.Second, func() bool {
+		var st string
+		_ = conn.QueryRow(ctx,
+			`SELECT status FROM rcs_core.outbox WHERE site_id='site-a' AND payload::text LIKE '%T-RST%'`).Scan(&st)
+		return st == "delivered"
+	}) {
+		var st string
+		_ = conn.QueryRow(ctx,
+			`SELECT status FROM rcs_core.outbox WHERE site_id='site-a' AND payload::text LIKE '%T-RST%'`).Scan(&st)
+		t.Fatalf("重启后事件未送达，当前状态 %s", st)
+	}
+	// WMS 收到两次回调（首次在途 + 重启后续投）。
+	if wms.count() < 2 {
+		t.Fatalf("WMS 回调次数 %d，期望至少 2（在途 + 续投）", wms.count())
+	}
+	first, second := wms.requests[0], wms.requests[1]
+	if first["ReqId"] != second["ReqId"] {
+		t.Errorf("续投 ReqId 变化: %v != %v", first["ReqId"], second["ReqId"])
+	}
+	if first["ReqTime"] != second["ReqTime"] {
+		t.Errorf("续投 ReqTime 变化: %v != %v", first["ReqTime"], second["ReqTime"])
+	}
+	// 负载一致：同一任务同一状态。
+	for i, req := range []map[string]any{first, second} {
+		data, _ := req["Data"].(map[string]any)
+		if data["Id"] != "T-RST" || data["Status"] != "wait" {
+			t.Errorf("第 %d 次回调负载不符: %+v", i+1, data)
+		}
+	}
+	// 投递尝试号递增（首次领取 1，重启续投 2）。
+	var attempt int32
+	_ = conn.QueryRow(ctx,
+		`SELECT delivery_attempt FROM rcs_core.outbox WHERE site_id='site-a' AND payload::text LIKE '%T-RST%'`).Scan(&attempt)
+	if attempt != 2 {
+		t.Errorf("投递尝试号 %d，期望 2（首次领取 + 重启续投）", attempt)
+	}
+}
