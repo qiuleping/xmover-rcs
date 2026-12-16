@@ -15,7 +15,7 @@
 | `./cmd/rcs-simulator` | `internal/simulator` | 固定种子 WMS 驱动/回调接收端、VDA 5050 2.1.0/3.0.1 车辆与门/电梯/滚筒线/充电桩模拟，可重放故障注入 |
 | `./cmd/migrate` | `internal/store` | 数据库迁移发布步骤（core/map 域分组，事务化执行） |
 
-`internal/platform` 放共享启动逻辑，`internal/gen/rcsv1` 接收 D01 生成结果。`tests/contract`、`tests/integration`（真 PG + 嵌入式 MQTT）与 `tests/e2e`（进程级）已落地测试场景；`api/testdata`、`migrations`、`web/map-editor`、`deploy` 和 `scripts` 按 [软件开发方案](../rcs-architecture/10软件开发方案.md#2-工程结构与构建约定) 组织。
+`internal/platform` 放共享启动逻辑，`internal/gen/rcsv1` 接收 D01 生成结果。`tests/contract`、`tests/integration`（真 PG + 嵌入式 MQTT）与 `tests/e2e`（进程级）已落地测试场景；`api/testdata`、`migrations`、`web/map-editor`、`deploy` 和 `scripts` 按 [软件开发方案](../rcs-architecture/10软件开发方案.md#2-工程结构与构建约定) 组织。**每个代码文件的功能与登记规则见 [代码描述](代码描述.md)**（新增代码文件必须在该文件登记，规则写入 rcs-development skill）。
 
 ## 构建与启动
 
