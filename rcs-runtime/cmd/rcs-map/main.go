@@ -1,5 +1,5 @@
-// rcs-map 服务入口（D08）：连接制品域 PostgreSQL，提供布局接收 HTTP 路由与
-// MapRelease gRPC 服务（草稿与修订比较更新）。迁移由发布步骤 cmd/migrate 执行。
+// rcs-map 服务入口（D08/D09）：连接制品域 PostgreSQL，提供布局接收 HTTP 路由与
+// MapRelease gRPC 服务（草稿、发布、制品读取；发布提交核心激活）。迁移由发布步骤 cmd/migrate 执行。
 package main
 
 import (
@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 	"rcs.local/runtime/internal/maps"
@@ -55,9 +56,20 @@ func main() {
 	}()
 	logger.Info("rcs-map http listening", "address", httpListener.Addr().String())
 
-	// gRPC：MapRelease（草稿与修订比较更新，D09 发布闭环）。
+	// gRPC：MapRelease（草稿、发布与制品读取；发布提交核心激活）。
+	var core rcsv1.ReleaseActivationClient
+	if cfg.CoreAddr != "" {
+		coreConn, err := grpc.NewClient(cfg.CoreAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			logger.Error("connect core", "error", err)
+			os.Exit(1)
+		}
+		defer coreConn.Close()
+		core = rcsv1.NewReleaseActivationClient(coreConn)
+		logger.Info("rcs-map core client ready", "coreAddr", cfg.CoreAddr)
+	}
 	grpcServer := grpc.NewServer()
-	rcsv1.RegisterMapReleaseServer(grpcServer, maps.NewService(store, cfg.SiteID))
+	rcsv1.RegisterMapReleaseServer(grpcServer, maps.NewService(store, cfg.SiteID, core))
 	grpcListener, err := net.Listen("tcp", cfg.GRPCAddr)
 	if err != nil {
 		logger.Error("listen grpc", "addr", cfg.GRPCAddr, "error", err)

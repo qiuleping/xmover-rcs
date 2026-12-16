@@ -30,8 +30,10 @@ func startCoreOn(t *testing.T, testURL, siteID string) (rcsv1.TaskControlClient,
 
 	lis := bufconn.Listen(1 << 20)
 	gs := grpc.NewServer()
-	rcsv1.RegisterTaskControlServer(gs, core.NewService(store, siteID))
-	rcsv1.RegisterCallbackOutboxServer(gs, core.NewService(store, siteID))
+	svc := core.NewService(store, siteID)
+	rcsv1.RegisterTaskControlServer(gs, svc)
+	rcsv1.RegisterCallbackOutboxServer(gs, svc)
+	rcsv1.RegisterReleaseActivationServer(gs, svc)
 	go func() { _ = gs.Serve(lis) }()
 	t.Cleanup(gs.Stop)
 	conn, err := grpc.NewClient("passthrough:///bufconn",

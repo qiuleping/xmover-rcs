@@ -1,14 +1,14 @@
 # RCS 应用工程
 
-本工程对应 [D00 工程初始化](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D01 契约生成与固定样例](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D04 WMS 入口与报文映射](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D05 核心任务状态机](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D06 WMS 回传与投递](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D07 独立仿真器](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境) 与 [D08 地图草稿与布局接收](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)。六个生产服务和独立仿真器均可独立构建。内部 gRPC 代码已由 [D01 契约生成](../rcs-architecture/proto/README.md) 生成到 `internal/gen/rcsv1`；`rcs-api` 承载 V2.13 五条任务路由与回传投递，`rcs-core` 实现任务/批次状态机、等待态控制与 Outbox 领取确认，`rcs-simulator` 提供固定种子、可重放故障注入的 WMS/车辆/设施仿真，`rcs-map` 提供布局接收与地图草稿。
+本工程对应 [D00 工程初始化](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D01 契约生成与固定样例](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D04 WMS 入口与报文映射](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D05 核心任务状态机](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D06 WMS 回传与投递](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D07 独立仿真器](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D08 地图草稿与布局接收](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境) 与 [D09 版本发布、激活和回退](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)。六个生产服务和独立仿真器均可独立构建。内部 gRPC 代码已由 [D01 契约生成](../rcs-architecture/proto/README.md) 生成到 `internal/gen/rcsv1`；`rcs-api` 承载 V2.13 五条任务路由与回传投递，`rcs-core` 实现任务/批次状态机、等待态控制、Outbox 领取确认与版本激活，`rcs-simulator` 提供固定种子、可重放故障注入的 WMS/车辆/设施仿真，`rcs-map` 提供布局接收、地图草稿与发布制品。
 
 ## 工程目录
 
 | 构建目标 | 实现目录 | 职责 |
 | --- | --- | --- |
 | `./cmd/rcs-api` | `internal/api` | API 网关、WMS V2.13 适配和任务回传 |
-| `./cmd/rcs-core` | `internal/core` | 任务与流程状态机、调度与发令 |
-| `./cmd/rcs-map` | `internal/maps` | 布局接收、地图草稿与修订比较更新、发布制品管理 |
+| `./cmd/rcs-core` | `internal/core` | 任务与流程状态机、调度与发令、版本激活 |
+| `./cmd/rcs-map` | `internal/maps` | 布局接收、地图草稿与修订比较更新、发布制品与激活提交 |
 | `./cmd/rcs-periph` | `internal/periph` | 外设通信、遥测和诊断 |
 | `./cmd/rcs-vda5050` | `internal/vda5050` | 机器人通信、任务执行和监控 |
 | `./cmd/rcs-lua` | `internal/lua` | Lua 调度流程求值 |
@@ -94,6 +94,12 @@ Linux CI 定义见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：契约
 2026-12-16 完成 D08 地图草稿与布局接收。[internal/maps](internal/maps) 实现布局接收（`LayoutReceiver` 校验 `status.type=SUCCESS`、`maps` 非空、路网点非空；`requestId`/`mapGroupId`/原 `hash` 原样保存，hash 不重算；按 `mapGroupId+hash` 判定幂等重推或内容冲突）、草稿存储与修订比较更新（`Store`：`layout_receipts` 唯一收据、`map_drafts` 乐观锁版本、`draft_documents` 文档内容；收据/草稿/文档同事务整组写入，接收仅生成草稿）以及 `MapRelease` gRPC 草稿方法（`CreateDraft` 按 `operationId` 幂等、`UpdateDraftDocument` 按 `expectedDraftRevision` 比较更新并递增版本、`GetDraft`/`GetDraftDocument`/`ValidateDraft` 基础校验）。[cmd/rcs-map](cmd/rcs-map/main.go) 提供 `POST /api/v1/warehouse/layouts/generate`（响应仅 `code`/`msg`）与健康探针，以及 `MapRelease` gRPC 监听。[migrations/map/0002_layout_receipts.sql](migrations/map/0002_layout_receipts.sql) 增加布局收据与草稿文档表。发布/激活/制品读取由 D09 闭环。
 
 真 PostgreSQL 集成测试 6 项全部通过（布局样例由 fixture 驱动，闭合 D01 布局样例消费项）：fixture 原样（路网点为空）坏路网 400、注入有效路网后 200 且 `requestId/mapGroupId/hash` 原样保存、信封仅 `code/msg`、整组写入草稿且 `releases` 无记录（仅草稿）、同键幂等重推 200 不重复写、同 `mapGroupId` 内容冲突 409、`PARTIAL_SUCCESS` 与缺少 `maps` 400、非法 JSON 400、草稿修订比较更新（版本不匹配 `FailedPrecondition`、匹配递增、删除文档、跨站点拒绝）。`scripts/check-generated.sh`、`go vet ./...`、`go test ./...`（含真 PG 集成套件 41s）与 `go build ./cmd/...` 全部通过。布局接收路由的鉴权由 D17 落实。
+
+## D09 验证记录
+
+2026-12-16 完成 D09 版本发布、激活和回退。[internal/maps/release.go](internal/maps/release.go) 实现发布闭环：`FreezeRelease` 冻结验证通过的草稿（生成不可变 `releaseId`，清单与制品按原始字节计算 SHA-256，事务整组保存到 `release_artifacts`）、`RequestRelease` 提交核心激活（新发布引用草稿版本、回退引用已发布 `rollbackReleaseId`，带稳定 `operationId` 与预期激活 ID）、`GetRelease` 转发核心状态对账、`FetchReleaseArtifact` 流式读取制品（按偏移分块交付，校验期望摘要与短期 `artifactReadGrant` 绑定：站点/设备/发布/制品/摘要/有效期）。[internal/core/activation.go](internal/core/activation.go) 实现 `ReleaseActivation`：`ActivateRelease` 持久登记激活请求（重复 `activationId` 原参幂等返回、异参 `ALREADY_EXISTS`）、校验清单引用（坏摘要拒绝）、生效指针行锁比较切换（并发发布串行化，预期激活不匹配 `VERSION_CONFLICT`）、排空等待（绑定其他版本的活跃任务时 `WAITING_DRAIN`，排空后按原 ID 续激活）、任务受理绑定激活版本（旧任务切换后仍绑定原版本）；`GetActivationStatus` 供配置服务重启后按原激活 ID 对账。迁移：[migrations/core/0006_activations.sql](migrations/core/0006_activations.sql)（激活请求/生效指针/任务绑定）、[migrations/map/0003_releases.sql](migrations/map/0003_releases.sql)（制品与发布请求）。
+
+真 PostgreSQL 集成测试 7 项全部通过（core 与 rcs-map 经 bufconn 互联）：发布闭环（草稿冻结→核心激活→任务绑定激活版本→清单/文档制品流式读取）、坏摘要与缺/过期授权拒绝（`INVALID_ARGUMENT`/`PERMISSION_DENIED`）、重复激活原参幂等与异参冲突、并发发布仅一个成功（生效指针行锁）、排空等待与回退（活跃任务清空后切换、回退引用已发布版本、旧任务保持原绑定）、配置服务停机（核心仍持久登记并按原激活 ID 查唯一状态）、跨站点激活与制品读取拒绝。`scripts/check-generated.sh`、`go vet ./...`、`go test ./...`（含真 PG 集成套件 46s）与 `go build ./cmd/...` 全部通过。车端地图准备（D11 装载授权）与真实车型兼容在 D11/D13/D20 联测；授权机制（mTLS/短期授权签发）由 D17 强化。
 
 ## D07 验证记录
 

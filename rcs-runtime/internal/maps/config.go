@@ -9,12 +9,13 @@ import (
 	"strings"
 )
 
-// MapConfig 是 rcs-map 配置：站点、制品域数据库与监听地址。
+// MapConfig 是 rcs-map 配置：站点、制品域数据库、监听地址与核心激活客户端地址。
 type MapConfig struct {
 	SiteID   string
 	PGURL    string
 	HTTPAddr string
 	GRPCAddr string
+	CoreAddr string
 }
 
 // LoadConfig 从环境变量加载 rcs-map 配置，缺失必填项时报告字段名。
@@ -24,6 +25,7 @@ func LoadConfig(getenv func(string) string) (MapConfig, error) {
 		PGURL:    strings.TrimSpace(getenv("RCS_PG_URL")),
 		HTTPAddr: envOr(getenv, "RCS_MAP_HTTP_ADDR", "127.0.0.1:9082"),
 		GRPCAddr: envOr(getenv, "RCS_MAP_GRPC_ADDR", "127.0.0.1:9083"),
+		CoreAddr: envOr(getenv, "RCS_CORE_ADDR", ""),
 	}
 	var problems []error
 	if cfg.SiteID == "" {

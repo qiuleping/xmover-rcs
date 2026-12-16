@@ -11,17 +11,19 @@ import (
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 )
 
-// Service 是 rcs-map 的 MapRelease gRPC 实现（D08 交付草稿与修订比较更新，
-// 发布/激活/制品读取由 D09 闭环）。站点隔离与授权在 D17 落实。
+// Service 是 rcs-map 的 MapRelease gRPC 实现（D08 草稿与修订比较更新，D09 发布闭环：
+// RequestRelease 冻结草稿并提交核心激活，FetchReleaseArtifact 校验摘要与短期读取授权）。
+// 站点隔离与授权在 D17 落实。
 type Service struct {
 	rcsv1.UnimplementedMapReleaseServer
 	store  *Store
 	siteID string
+	core   rcsv1.ReleaseActivationClient
 }
 
-// NewService 构造 MapRelease 服务。
-func NewService(store *Store, siteID string) *Service {
-	return &Service{store: store, siteID: siteID}
+// NewService 构造 MapRelease 服务；core 为 rcs-core 激活客户端（可为空，发布时校验）。
+func NewService(store *Store, siteID string, core rcsv1.ReleaseActivationClient) *Service {
+	return &Service{store: store, siteID: siteID, core: core}
 }
 
 // checkSite 校验请求站点归属。

@@ -89,6 +89,8 @@ func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID string, task *r
 
 	state := int32(rcsv1.TaskState_TASK_ACCEPTED)
 	taskID := newID()
+	// 新任务锁定当前激活版本（03统一资源交通与地图.md §5，受理事务内读取）。
+	activationID, _ := s.currentActivation(ctx, tx, siteID)
 	if len(task.GetDependencies()) > 0 {
 		// 单任务依赖校验：前驱同站点且无环；有依赖的任务进入等待依赖态。
 		graph, err := resolveDependencies(ctx, tx, siteID, []*rcsv1.TaskSpec{task},
@@ -100,7 +102,7 @@ func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID string, task *r
 			state = int32(rcsv1.TaskState_TASK_WAITING_DEPENDENCY)
 		}
 	}
-	if err := insertTask(ctx, tx, siteID, sourceID, task, taskID, state, digest); err != nil {
+	if err := insertTask(ctx, tx, siteID, sourceID, task, taskID, state, digest, activationID); err != nil {
 		return nil, err
 	}
 	if err := insertDependencies(ctx, tx, taskID, task.GetDependencies()); err != nil {
@@ -210,13 +212,15 @@ func (s *Store) SubmitBatch(ctx context.Context, siteID, sourceID, externalBatch
 		batchID, siteID, sourceID, externalBatchID); err != nil {
 		return nil, err
 	}
+	// 批量受理：组内任务同事务锁定当前激活版本（03 §5）。
+	activationID, _ := s.currentActivation(ctx, tx, siteID)
 	for _, t := range tasks {
 		taskID := ids[t.GetExternalTaskId()]
 		state := int32(rcsv1.TaskState_TASK_ACCEPTED)
 		if len(graph[taskID]) > 0 {
 			state = int32(rcsv1.TaskState_TASK_WAITING_DEPENDENCY)
 		}
-		if err := insertTask(ctx, tx, siteID, sourceID, t, taskID, state, ""); err != nil {
+		if err := insertTask(ctx, tx, siteID, sourceID, t, taskID, state, "", activationID); err != nil {
 			return nil, err
 		}
 		if _, err := tx.Exec(ctx,
@@ -253,9 +257,9 @@ func validateTask(t *rcsv1.TaskSpec) error {
 	return nil
 }
 
-// insertTask 插入任务与有序动作（受理事务内）。
+// insertTask 插入任务与有序动作（受理事务内）；activationID 为受理时锁定的激活版本。
 func insertTask(ctx context.Context, tx pgx.Tx, siteID, sourceID string,
-	t *rcsv1.TaskSpec, taskID string, state int32, digest string) error {
+	t *rcsv1.TaskSpec, taskID string, state int32, digest, activationID string) error {
 	if digest == "" {
 		var err error
 		if digest, err = requestDigest(t); err != nil {
@@ -271,10 +275,10 @@ func insertTask(ctx context.Context, tx pgx.Tx, siteID, sourceID string,
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO rcs_core.tasks
 		 (task_id, site_id, source_id, external_task_id, state, priority_class,
-		  task_version, request_digest, program, wms_state, wms_vehicle_id, wms_op_time)
-		 VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,'wait',$9,$10)`,
+		  task_version, request_digest, program, wms_state, wms_vehicle_id, wms_op_time, activation_id)
+		 VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,'wait',$9,$10,$11)`,
 		taskID, siteID, sourceID, t.GetExternalTaskId(), state, priority,
-		digest, programJSON, nullableString(vehicleID), time.Now().UTC()); err != nil {
+		digest, programJSON, nullableString(vehicleID), time.Now().UTC(), nullableString(activationID)); err != nil {
 		return err
 	}
 	for i, a := range t.GetProgram().GetActions() {

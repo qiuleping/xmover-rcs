@@ -46,7 +46,7 @@ func startMapService(t *testing.T, store *maps.Store, siteID string) rcsv1.MapRe
 	t.Helper()
 	lis := bufconn.Listen(1 << 20)
 	gs := grpc.NewServer()
-	rcsv1.RegisterMapReleaseServer(gs, maps.NewService(store, siteID))
+	rcsv1.RegisterMapReleaseServer(gs, maps.NewService(store, siteID, nil))
 	go func() { _ = gs.Serve(lis) }()
 	t.Cleanup(gs.Stop)
 	conn, err := grpc.NewClient("passthrough:///bufconn",

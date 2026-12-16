@@ -9,11 +9,12 @@ import (
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 )
 
-// Service 是 rcs-core 的 TaskControl 与 CallbackOutbox gRPC 实现（D05/D06）。
-// 站点隔离：请求 context.siteId 必须等于本服务站点，否则拒绝。
+// Service 是 rcs-core 的 TaskControl、CallbackOutbox 与 ReleaseActivation gRPC 实现
+// （D05/D06/D09）。站点隔离：请求 context.siteId 必须等于本服务站点，否则拒绝。
 type Service struct {
 	rcsv1.UnimplementedTaskControlServer
 	rcsv1.UnimplementedCallbackOutboxServer
+	rcsv1.UnimplementedReleaseActivationServer
 	store  *Store
 	siteID string
 }

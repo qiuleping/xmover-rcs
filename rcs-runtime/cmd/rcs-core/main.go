@@ -54,7 +54,9 @@ func main() {
 		os.Exit(1)
 	}
 	grpcServer := grpc.NewServer()
-	rcsv1.RegisterTaskControlServer(grpcServer, core.NewService(store, siteID))
+	svc := core.NewService(store, siteID)
+	rcsv1.RegisterTaskControlServer(grpcServer, svc)
+	rcsv1.RegisterReleaseActivationServer(grpcServer, svc)
 	logger.Info("rcs-core listening", "address", listener.Addr().String())
 
 	stop := make(chan os.Signal, 1)

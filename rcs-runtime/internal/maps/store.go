@@ -18,6 +18,14 @@ import (
 // LayoutDisposition 是布局接收结果。
 type LayoutDisposition int
 
+// nullableString 把空字符串转为 SQL NULL，供可空列写入。
+func nullableString(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
 // 布局接收结果分类（00布局结果接收接口.md §2）。
 const (
 	LayoutCreated  LayoutDisposition = iota // 新地图组，整组写入草稿
