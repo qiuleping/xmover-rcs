@@ -6,6 +6,7 @@ require (
 	github.com/eclipse/paho.mqtt.golang v1.5.2
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/mochi-mqtt/server/v2 v2.7.9
+	github.com/yuin/gopher-lua v1.1.2
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 )

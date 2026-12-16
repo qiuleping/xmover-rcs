@@ -1,6 +1,6 @@
 # RCS 应用工程
 
-本工程对应 [D00 工程初始化](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D01 契约生成与固定样例](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D04 WMS 入口与报文映射](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D05 核心任务状态机](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D06 WMS 回传与投递](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D07 独立仿真器](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D08 地图草稿与布局接收](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境) 与 [D09 版本发布、激活和回退](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)。六个生产服务和独立仿真器均可独立构建。内部 gRPC 代码已由 [D01 契约生成](../rcs-architecture/proto/README.md) 生成到 `internal/gen/rcsv1`；`rcs-api` 承载 V2.13 五条任务路由与回传投递，`rcs-core` 实现任务/批次状态机、等待态控制、Outbox 领取确认与版本激活，`rcs-simulator` 提供固定种子、可重放故障注入的 WMS/车辆/设施仿真，`rcs-map` 提供布局接收、地图草稿与发布制品。
+本工程对应 [D00 工程初始化](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D01 契约生成与固定样例](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D04 WMS 入口与报文映射](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D05 核心任务状态机](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D06 WMS 回传与投递](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D07 独立仿真器](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D08 地图草稿与布局接收](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D09 版本发布、激活和回退](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境) 与 [D10 Lua 工作流](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)。六个生产服务和独立仿真器均可独立构建。内部 gRPC 代码已由 [D01 契约生成](../rcs-architecture/proto/README.md) 生成到 `internal/gen/rcsv1`；`rcs-api` 承载 V2.13 五条任务路由与回传投递，`rcs-core` 实现任务/批次状态机、等待态控制、Outbox 领取确认、版本激活与 Lua 检查点/步骤/命令意图提交，`rcs-lua` 提供脚本加载与下一步意图求值，`rcs-simulator` 提供固定种子、可重放故障注入的 WMS/车辆/设施仿真，`rcs-map` 提供布局接收、地图草稿与发布制品。
 
 ## 工程目录
 
@@ -15,7 +15,7 @@
 | `./cmd/rcs-simulator` | `internal/simulator` | 固定种子 WMS 驱动/回调接收端、VDA 5050 2.1.0/3.0.1 车辆与门/电梯/滚筒线/充电桩模拟，可重放故障注入 |
 | `./cmd/migrate` | `internal/store` | 数据库迁移发布步骤（适配层驱动配置，core/map 域分组，事务化执行） |
 
-`internal/platform` 放共享启动逻辑，`internal/gen/rcsv1` 接收 D01 生成结果。`tests/contract`、`tests/integration`（真 PG + 嵌入式 MQTT）与 `tests/e2e`（进程级）已落地测试场景；`api/testdata`、`migrations`、`web/map-editor`、`deploy` 和 `scripts` 按 [软件开发方案](../rcs-architecture/10软件开发方案.md#2-工程结构与构建约定) 组织。**每个代码文件的功能与登记规则见 [代码描述](代码描述.md)**（新增代码文件必须在该文件登记，规则写入 rcs-development skill）。
+`internal/platform` 放共享启动逻辑，`internal/gen/rcsv1` 接收 D01 生成结果。`tests/contract`、`tests/integration`（真 PG + 嵌入式 MQTT）与 `tests/e2e`（进程级）已落地测试场景；`api/testdata`、`migrations`、`web/map-editor`、`deploy` 和 `scripts` 按 [软件开发方案](../rcs-architecture/10软件开发方案.md#2-工程结构与构建约定) 组织。**每个代码文件的功能与登记规则见 [代码描述](doc/00代码描述.md)**（新增代码文件必须在该文件登记，规则写入 rcs-development skill）。
 
 ## 构建与启动
 
@@ -100,6 +100,12 @@ Linux CI 定义见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：契约
 2026-12-16 完成 D09 版本发布、激活和回退。[internal/maps/release.go](internal/maps/release.go) 实现发布闭环：`FreezeRelease` 冻结验证通过的草稿（生成不可变 `releaseId`，清单与制品按原始字节计算 SHA-256，事务整组保存到 `release_artifacts`）、`RequestRelease` 提交核心激活（新发布引用草稿版本、回退引用已发布 `rollbackReleaseId`，带稳定 `operationId` 与预期激活 ID）、`GetRelease` 转发核心状态对账、`FetchReleaseArtifact` 流式读取制品（按偏移分块交付，校验期望摘要与短期 `artifactReadGrant` 绑定：站点/设备/发布/制品/摘要/有效期）。[internal/core/activation.go](internal/core/activation.go) 实现 `ReleaseActivation`：`ActivateRelease` 持久登记激活请求（重复 `activationId` 原参幂等返回、异参 `ALREADY_EXISTS`）、校验清单引用（坏摘要拒绝）、生效指针行锁比较切换（并发发布串行化，预期激活不匹配 `VERSION_CONFLICT`）、排空等待（绑定其他版本的活跃任务时 `WAITING_DRAIN`，排空后按原 ID 续激活）、任务受理绑定激活版本（旧任务切换后仍绑定原版本）；`GetActivationStatus` 供配置服务重启后按原激活 ID 对账。迁移：[migrations/core/0006_activations.sql](migrations/core/0006_activations.sql)（激活请求/生效指针/任务绑定）、[migrations/map/0003_releases.sql](migrations/map/0003_releases.sql)（制品与发布请求）。
 
 真 PostgreSQL 集成测试 7 项全部通过（core 与 rcs-map 经 bufconn 互联）：发布闭环（草稿冻结→核心激活→任务绑定激活版本→清单/文档制品流式读取）、坏摘要与缺/过期授权拒绝（`INVALID_ARGUMENT`/`PERMISSION_DENIED`）、重复激活原参幂等与异参冲突、并发发布仅一个成功（生效指针行锁）、排空等待与回退（活跃任务清空后切换、回退引用已发布版本、旧任务保持原绑定）、配置服务停机（核心仍持久登记并按原激活 ID 查唯一状态）、跨站点激活与制品读取拒绝。`scripts/check-generated.sh`、`go vet ./...`、`go test ./...`（含真 PG 集成套件 46s）与 `go build ./cmd/...` 全部通过。车端地图准备（D11 装载授权）与真实车型兼容在 D11/D13/D20 联测；授权机制（mTLS/短期授权签发）由 D17 强化。
+
+## D10 验证记录
+
+2026-12-16 完成 D10 Lua 工作流。[internal/lua](internal/lua) 实现 Lua 流程运行器：`Runtime.LoadWorkflow` 校验 ABI（`rcs.lua.v1`）与源码 SHA-256（坏摘要拒绝，同版本异内容 `IDEMPOTENCY_CONFLICT`）并按版本缓存；`Runtime.Evaluate` 在沙箱中求值下一步意图——仅打开受限语言库（base/table/string/math，禁用 `io`/`os`/`loadstring`/`load`/`dofile` 等入口），注册宿主业务函数 `rcs.step`/`rcs.compensate`/`rcs.reserve`/`rcs.wait`/`rcs.complete`，检查点/输入/已确认事件以 JSON 桥注入脚本可读写，预算经 context 截止时间强制（超时 `EVALUATION_TIMEOUT`，多意图/无意图/输出超限拒绝），单次求值仅产生一个意图。[internal/core/workflow.go](internal/core/workflow.go) 实现 `CommitWorkflowStep`：复核任务版本（`VERSION_CONFLICT`）与检查点版本（旧求值响应 `CHECKPOINT_CONFLICT`），稳定步骤键同键同意图幂等重放、异意图 `IDEMPOTENCY_CONFLICT`，检查点、步骤、等待记录与命令意图同事务提交；`GetWorkflowState` 供运行器重启后以持久化检查点恢复。[cmd/rcs-lua](cmd/rcs-lua/main.go) 提供 LuaRuntime gRPC 服务（允许调用站点白名单，越权 `SITE_ACCESS_DENIED`）。迁移：[migrations/core/0007_workflow_checkpoints.sql](migrations/core/0007_workflow_checkpoints.sql)（workflow_checkpoints/workflow_steps/command_intents）。
+
+真 PostgreSQL 集成测试 4 项全部通过（rcs-core 与 rcs-lua 经 bufconn 互联）：全链路与运行器重启恢复（第一步求值提交动作步骤与命令意图落库，提交响应丢失后原键重试幂等重放且命令意图条数不变——已提交动作只生效一次；以持久化检查点重新求值推进下一步 deliver，检查点版本递增）、重复步骤异意图与旧求值/任务版本冲突（`IDEMPOTENCY_CONFLICT`/`CHECKPOINT_CONFLICT`/`VERSION_CONFLICT`，冲突后检查点与步骤无部分写入）、wait 意图等待记录随检查点落库并可恢复（不产生命令意图）、脚本阻塞超预算（`EVALUATION_TIMEOUT`，核心无提交）与越权调用拒绝（非白名单站点加载/求值 `PERMISSION_DENIED`）。运行器单测 7 项通过（加载/缓存/坏摘要/ABI、四类意图提取与检查点改写、预算超时、多意图/无意图/输出超限、越权、事件与输入注入、沙箱无系统访问）。`scripts/check-generated.sh`、`go vet ./...`、`go test ./...`（含真 PG 集成套件）与 `go build ./cmd/...` 全部通过。流程编排驱动（核心调度器调用 rcs-lua）在 D13/D14 联调时闭环；指令数/内存预算与 mTLS 调用身份由 D17 强化。
 
 ## D07 验证记录
 
