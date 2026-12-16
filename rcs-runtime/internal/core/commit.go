@@ -1,0 +1,375 @@
+package core
+
+// 提交入口（15调度缓存与有界持久化优化方案.md §4）：按冲突键排队，独立意图有界
+// 并行；事务按固定锁序（任务 → 车辆 → 域 → 资源父行）复核生产角色、派发代次、
+// 任务/授权版本、容量与观测新鲜度。版本或容量竞争返回明确错误，调用方丢弃旧
+// 候选重算（13算法插件化设计与实现逻辑.md §4.2）。同一物理资源跨域按 resourceId
+// 统一争用键排队（03统一资源交通与地图.md §4 共享资源仲裁）。
+
+import (
+	"context"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"rcs.local/runtime/internal/store"
+)
+
+// CommitIntent 是一次首段进入许可提交意图（候选计算产物，事务内复核）。
+type CommitIntent struct {
+	SiteID                   string
+	DomainID                 string
+	TaskID                   string
+	ExpectedTaskVersion      uint64
+	VehicleID                string
+	ExpectedOwnershipVersion uint64
+	VehicleMode              int32
+	VehicleObservedAt        time.Time
+	DispatchEpoch            uint64
+	SnapshotID               string
+	Grants                   []SegmentGrant
+}
+
+// CommitResult 是提交结果。
+type CommitResult struct {
+	ReservationIDs   []string
+	ResourceVersions map[string]uint64 // 资源 → 提交后授权版本
+	AlreadyCommitted bool
+}
+
+// CommitCoordinator 按冲突键排队并限制数据库并发（15 §4.1 有界工作位）。
+type CommitCoordinator struct {
+	store   *Store
+	workers chan struct{}
+	mu      sync.Mutex
+	locks   map[string]*sync.Mutex
+}
+
+// NewCommitCoordinator 构造提交协调器；workers 为并发事务上限（连接预算内）。
+func NewCommitCoordinator(store *Store, workers int) *CommitCoordinator {
+	if workers < 1 {
+		workers = 1
+	}
+	return &CommitCoordinator{
+		store:   store,
+		workers: make(chan struct{}, workers),
+		locks:   make(map[string]*sync.Mutex),
+	}
+}
+
+// conflictKeys 生成意图冲突键：任务、车辆与物理资源（固定排序，进程内防死锁）。
+func (c *CommitCoordinator) conflictKeys(in *CommitIntent) []string {
+	keys := map[string]bool{
+		"task:" + in.SiteID + ":" + in.TaskID:   true,
+		"veh:" + in.SiteID + ":" + in.VehicleID: true,
+	}
+	for _, g := range in.Grants {
+		keys["res:"+in.SiteID+":"+g.ResourceID] = true
+	}
+	out := make([]string, 0, len(keys))
+	for k := range keys {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// keyLock 返回冲突键对应的进程内互斥锁。
+func (c *CommitCoordinator) keyLock(key string) *sync.Mutex {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m := c.locks[key]
+	if m == nil {
+		m = &sync.Mutex{}
+		c.locks[key] = m
+	}
+	return m
+}
+
+// Submit 占用全部冲突键（固定顺序）后执行事务提交；独立资源有界并行。
+func (c *CommitCoordinator) Submit(ctx context.Context, in *CommitIntent) (*CommitResult, error) {
+	keys := c.conflictKeys(in)
+	select {
+	case c.workers <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-c.workers }()
+
+	ms := make([]*sync.Mutex, 0, len(keys))
+	for _, k := range keys {
+		m := c.keyLock(k)
+		m.Lock()
+		ms = append(ms, m)
+	}
+	// 固定顺序获取、逆序释放（与事务内锁序一致，避免进程内死锁）。
+	defer func() {
+		for i := len(ms) - 1; i >= 0; i-- {
+			ms[i].Unlock()
+		}
+	}()
+	return c.store.CommitFirstSegment(ctx, in)
+}
+
+// CommitFirstSegment 事务内提交首段进入许可（固定锁序复核，13 §4.3）。
+// 幂等：同任务同资源同窗口的 RESERVED 预约已存在时复用（恢复重放，动作只生效一次）。
+func (s *Store) CommitFirstSegment(ctx context.Context, in *CommitIntent) (*CommitResult, error) {
+	if in == nil || in.TaskID == "" || in.VehicleID == "" || len(in.Grants) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 提交意图缺少任务、车辆或首段")
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// 1. 锁任务行复核版本。
+	var taskVersion int64
+	if err := tx.QueryRow(ctx,
+		`SELECT task_version FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2 FOR UPDATE`,
+		in.TaskID, in.SiteID).Scan(&taskVersion); err == store.ErrNoRows {
+		return nil, status.Error(codes.NotFound, "TASK_NOT_FOUND")
+	} else if err != nil {
+		return nil, err
+	}
+	if uint64(taskVersion) != in.ExpectedTaskVersion {
+		return nil, versionConflict("任务版本已推进")
+	}
+
+	// 2. 锁车辆行复核归属、所有权版本与唯一分配。
+	var curDomain string
+	var assigned *string
+	var ownVer, ctlVer int64
+	if err := tx.QueryRow(ctx,
+		`SELECT current_domain_id, assigned_task_id, ownership_version, device_control_version
+		 FROM rcs_core.vehicles WHERE vehicle_id=$1 AND site_id=$2 FOR UPDATE`,
+		in.VehicleID, in.SiteID).Scan(&curDomain, &assigned, &ownVer, &ctlVer); err == store.ErrNoRows {
+		return nil, status.Error(codes.NotFound, "VEHICLE_NOT_FOUND")
+	} else if err != nil {
+		return nil, err
+	}
+	if curDomain != in.DomainID {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"DOMAIN_MISMATCH: 车辆归属域 %s 与提交域 %s 不符", curDomain, in.DomainID)
+	}
+	if uint64(ownVer) != in.ExpectedOwnershipVersion {
+		return nil, versionConflict("车辆所有权版本已推进")
+	}
+	if assigned != nil && *assigned != "" && *assigned != in.TaskID {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"VEHICLE_ASSIGNED: 车辆已分配任务 %s", *assigned)
+	}
+
+	// 3. 交接冻结：TRANSFERRING/RECONCILING/ABORTED 期间双方新动作被冻结（03 §4）。
+	var hoState string
+	if err := tx.QueryRow(ctx,
+		`SELECT state FROM rcs_core.cross_domain_handoffs
+		 WHERE vehicle_id=$1 AND site_id=$2 AND state IN ('TRANSFERRING','RECONCILING','ABORTED')
+		 LIMIT 1`, in.VehicleID, in.SiteID).Scan(&hoState); err == nil {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"VEHICLE_IN_TRANSFER: 车辆交接 %s 冻结双方新动作", hoState)
+	} else if err != store.ErrNoRows {
+		return nil, err
+	}
+
+	// 4. 派发代次复核（域冻结或变更后旧候选失效）。
+	var epoch int64
+	if err := tx.QueryRow(ctx,
+		`SELECT dispatch_epoch FROM rcs_core.scheduling_domains WHERE site_id=$1 AND domain_id=$2`,
+		in.SiteID, in.DomainID).Scan(&epoch); err == store.ErrNoRows {
+		return nil, status.Errorf(codes.NotFound, "DOMAIN_NOT_FOUND: 调度域 %s 未登记", in.DomainID)
+	} else if err != nil {
+		return nil, err
+	}
+	if uint64(epoch) != in.DispatchEpoch {
+		return nil, versionConflict("派发代次已变化")
+	}
+
+	// 5. 资源父行（按 resourceId 固定锁序）：复核授权版本、保护状态与容量。
+	grants := append([]SegmentGrant(nil), in.Grants...)
+	sort.Slice(grants, func(i, j int) bool { return grants[i].ResourceID < grants[j].ResourceID })
+	res := &CommitResult{ResourceVersions: make(map[string]uint64)}
+	allAlready := len(grants) > 0
+	for _, g := range grants {
+		// 幂等：同任务同资源同窗口的 RESERVED 预约已存在 → 复用。
+		var existingID string
+		if err := tx.QueryRow(ctx,
+			`SELECT reservation_id FROM rcs_core.resource_reservations
+			 WHERE site_id=$1 AND task_id=$2 AND physical_resource_id=$3
+			   AND state='RESERVED' AND window_start=$4 AND window_end=$5`,
+			in.SiteID, in.TaskID, g.ResourceID, g.WindowStart, g.WindowEnd).Scan(&existingID); err == nil {
+			res.ReservationIDs = append(res.ReservationIDs, existingID)
+			continue
+		} else if err != store.ErrNoRows {
+			return nil, err
+		}
+		allAlready = false
+
+		var authState string
+		var authVer, capacity int64
+		created := false
+		err = tx.QueryRow(ctx,
+			`SELECT state, authorization_version, capacity_unit
+			 FROM rcs_core.resource_authorizations WHERE site_id=$1 AND physical_resource_id=$2 FOR UPDATE`,
+			in.SiteID, g.ResourceID).Scan(&authState, &authVer, &capacity)
+		switch {
+		case err == store.ErrNoRows:
+			if g.ExpectedAuthVersion != 0 {
+				return nil, versionConflict("资源授权版本已推进: " + g.ResourceID)
+			}
+			created = true
+		case err != nil:
+			return nil, err
+		}
+		if !created && uint64(authVer) != g.ExpectedAuthVersion {
+			return nil, versionConflict("资源授权版本已推进: " + g.ResourceID)
+		}
+		// 保护状态：实占/未知期间禁止新放行（既有授权与实占按现场证据推进）。
+		if !created && (authState == "OCCUPIED" || authState == "UNKNOWN") {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"RESOURCE_PROTECTED: 资源 %s 处于 %s 保护", g.ResourceID, authState)
+		}
+		var newVer uint64
+		if created {
+			// 资源首次登记：容量来自快照，插入最终父行（版本 1）。
+			capacity = int64(g.ExpectedCapacity)
+			if capacity < 1 {
+				capacity = 1
+			}
+			if _, err := tx.Exec(ctx,
+				`INSERT INTO rcs_core.resource_authorizations
+				 (site_id, physical_resource_id, authorization_version, state, reserved_by,
+				  capacity_unit, owner_domain_id, conflict_group_id)
+				 VALUES ($1,$2,1,'RESERVED',$3,$4,$5,$6)`,
+				in.SiteID, g.ResourceID, in.TaskID, capacity,
+				nullableString(in.DomainID), g.ConflictGroupID); err != nil {
+				return nil, err
+			}
+			newVer = 1
+		} else {
+			// 容量复核：预约+授权+实占+未知 + 本次。
+			used, err := activeResourceCapacity(ctx, tx, in.SiteID, g.ResourceID)
+			if err != nil {
+				return nil, err
+			}
+			if used+int64(g.CapacityUnit) > capacity {
+				return nil, status.Errorf(codes.FailedPrecondition,
+					"CAPACITY_CONFLICT: 资源 %s 容量不足（%d/%d）",
+					g.ResourceID, used+int64(g.CapacityUnit), capacity)
+			}
+			newVer = uint64(authVer) + 1
+		}
+		// 等待点容量复核（放行需段末合法等待点）。
+		if g.WaitPointID != "" {
+			wpUsed, err := activeWaitPointCapacity(ctx, tx, in.SiteID, g.WaitPointID)
+			if err != nil {
+				return nil, err
+			}
+			if wpUsed+int64(g.CapacityUnit) > int64(g.WaitPointCapacity) {
+				return nil, status.Errorf(codes.FailedPrecondition,
+					"CAPACITY_CONFLICT: 等待点 %s 已满", g.WaitPointID)
+			}
+		}
+		// 写预约（RESERVED 预扣容量，可释放）并推进父行版本（旧令牌失效）。
+		reservationID := newID()
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO rcs_core.resource_reservations
+			 (reservation_id, site_id, domain_id, physical_resource_id, conflict_group_id,
+			  task_id, vehicle_id, capacity_unit, window_start, window_end, wait_point_id,
+			  state, authorization_version)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'RESERVED',$12)`,
+			reservationID, in.SiteID, in.DomainID, g.ResourceID, g.ConflictGroupID,
+			in.TaskID, in.VehicleID, g.CapacityUnit, g.WindowStart, g.WindowEnd,
+			nullableString(g.WaitPointID), newVer); err != nil {
+			return nil, err
+		}
+		res.ReservationIDs = append(res.ReservationIDs, reservationID)
+		res.ResourceVersions[g.ResourceID] = newVer
+		if !created {
+			newState := strongestState(authState, "RESERVED")
+			if _, err := tx.Exec(ctx,
+				`UPDATE rcs_core.resource_authorizations
+				 SET authorization_version=$3, state=$4, reserved_by=$5, updated_at=now()
+				 WHERE site_id=$1 AND physical_resource_id=$2`,
+				in.SiteID, g.ResourceID, newVer, newState, in.TaskID); err != nil {
+				return nil, err
+			}
+		}
+	}
+	res.AlreadyCommitted = allAlready
+
+	// 6. 车辆唯一分配（同一事务原子提交单元：车辆 + 首段资源）。
+	if _, err := tx.Exec(ctx,
+		`UPDATE rcs_core.vehicles SET assigned_task_id=$3, updated_at=now()
+		 WHERE vehicle_id=$1 AND site_id=$2`,
+		in.VehicleID, in.SiteID, in.TaskID); err != nil {
+		return nil, err
+	}
+
+	// 7. 任务已放行：清除其旧等待边（不再作为死锁输入）。
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM rcs_core.wait_edges WHERE site_id=$1 AND waiter_task_id=$2`,
+		in.SiteID, in.TaskID); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// activeResourceCapacity 返回资源活跃容量水位：预约+授权+实占+未知（各计一次）。
+func activeResourceCapacity(ctx context.Context, q store.Querier, siteID, resourceID string) (int64, error) {
+	var used int64
+	if err := q.QueryRow(ctx,
+		`SELECT coalesce(sum(capacity_unit),0) FROM rcs_core.resource_reservations
+		 WHERE site_id=$1 AND physical_resource_id=$2
+		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')
+		   AND (state <> 'RESERVED' OR window_end > now())`,
+		siteID, resourceID).Scan(&used); err != nil {
+		return 0, err
+	}
+	if used == 0 {
+		// 现场未登记占用：按 1 计（冻结容量，03 §2）。
+		var occ string
+		if err := q.QueryRow(ctx,
+			`SELECT occupancy FROM rcs_core.device_occupancy
+			 WHERE site_id=$1 AND physical_resource_id=$2`,
+			siteID, resourceID).Scan(&occ); err == nil && (occ == "occupied" || occ == "unknown") {
+			used = 1
+		}
+	}
+	return used, nil
+}
+
+// activeWaitPointCapacity 返回等待点活跃容量水位（放行需段末合法等待点）。
+func activeWaitPointCapacity(ctx context.Context, q store.Querier, siteID, waitPointID string) (int64, error) {
+	var used int64
+	err := q.QueryRow(ctx,
+		`SELECT coalesce(sum(capacity_unit),0) FROM rcs_core.resource_reservations
+		 WHERE site_id=$1 AND wait_point_id=$2
+		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')
+		   AND (state <> 'RESERVED' OR window_end > now())`,
+		siteID, waitPointID).Scan(&used)
+	return used, err
+}
+
+// versionConflict 版本竞争错误（调用方丢弃旧候选重算）。
+func versionConflict(detail string) error {
+	return status.Errorf(codes.FailedPrecondition, "VERSION_CONFLICT: %s", detail)
+}
+
+// isVersionConflict 判断是否版本竞争（快照过期）。
+func isVersionConflict(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "VERSION_CONFLICT")
+}
+
+// isCapacityConflict 判断是否容量竞争（提交时容量已满）。
+func isCapacityConflict(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "CAPACITY_CONFLICT")
+}

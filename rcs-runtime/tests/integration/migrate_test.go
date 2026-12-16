@@ -119,15 +119,15 @@ func TestMigrateEmptyInit(t *testing.T) {
 
 	applyRealMigrations(t, conn)
 
-	// 版本记录应覆盖 core 六版与 map 三版（0003 起任务状态机与回传数据模型，
-	// core 0006 激活与任务版本绑定；map 0002 布局接收、0003 发布制品）。
+	// 版本记录应覆盖 core 九版与 map 三版（0003 起任务状态机与回传数据模型，
+	// core 0006 激活与任务版本绑定、0009 调度/交通/跨域；map 0002 布局接收、0003 发布制品）。
 	var count int
 	if err := conn.QueryRow(ctx,
 		`SELECT count(*) FROM rcs_meta.schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("查询版本记录失败: %v", err)
 	}
-	if count != 9 {
-		t.Errorf("schema_migrations 记录数 %d，期望 9", count)
+	if count != 12 {
+		t.Errorf("schema_migrations 记录数 %d，期望 12", count)
 	}
 
 	// 关键表与约束就位。
