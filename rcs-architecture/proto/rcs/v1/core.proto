@@ -40,6 +40,74 @@ service ReleaseActivation {
   rpc GetActivationStatus(GetActivationStatusRequest) returns (ReleaseView);
 }
 
+// D17 运维与审计接口（rcs-core 实现）：向运维界面提供只读业务健康、
+// 回传积压、诊断投影与操作审计查询；管理路由经 RecordAudit 登记越权审计。
+service OpsStatus {
+  rpc GetBusinessHealth(RequestContext) returns (BusinessHealthReply);
+  rpc GetOutboxBacklog(RequestContext) returns (OutboxBacklogReply);
+  rpc QueryAuditLog(QueryAuditLogRequest) returns (AuditLogReply);
+  rpc RecordAudit(RecordAuditRequest) returns (RecordAuditReply);
+}
+
+// AuditRecord 是一条操作审计记录。detail 为有限补充信息，禁止携带令牌或凭据。
+message AuditRecord {
+  string requestId = 1;
+  string principalId = 2;
+  string action = 3;    // 机器可读动作代码：task.submit/task.control/release.activate/...
+  string objectKey = 4; // 操作对象键：taskId/releaseId/activationId/draftId/原命令 ID
+  string result = 5;    // ok / denied / error:<业务码>
+  string siteId = 6;
+  google.protobuf.Timestamp occurredAt = 7;
+  string detail = 8;
+}
+
+message QueryAuditLogRequest {
+  RequestContext context = 1;
+  string requestId = 2;   // 按请求 ID 精确审计（越权可按 ID 追查）
+  string principalId = 3;
+  string action = 4;
+  string result = 5;
+  uint32 pageSize = 6;
+  string pageToken = 7;   // 游标：上一页最后一条的 auditId（十进制字符串）
+}
+
+message AuditLogReply {
+  repeated AuditRecord records = 1;
+  string nextPageToken = 2;
+}
+
+message RecordAuditRequest {
+  RequestContext context = 1;
+  AuditRecord record = 2;
+}
+
+message RecordAuditReply {}
+
+message DestinationBacklog {
+  string destinationId = 1;
+  uint32 pending = 2;    // 未确认事件数（含已领取未确认）
+  uint32 review = 3;     // 超过重试上限待修复数
+  int64 oldestAgeMs = 4; // 最老未确认事件积压龄期（毫秒）
+}
+
+message OutboxBacklogReply {
+  uint32 totalPending = 1;        // 全站未确认事件数
+  uint32 totalReview = 2;         // 全站待修复事件数
+  int64 oldestAgeMs = 3;          // 最老未确认事件积压龄期（毫秒）
+  repeated DestinationBacklog destinations = 4;
+}
+
+message BusinessHealthReply {
+  uint32 activeTasks = 1;      // 非终态任务数（业务影响口径）
+  uint32 waitingTasks = 2;     // 等待依赖或调度任务数
+  uint32 runningTasks = 3;     // 执行中任务数
+  uint32 failedTasks = 4;      // 失败任务数
+  uint32 frozenResources = 5;  // 冻结/保护资源数
+  string activationId = 6;     // 当前生效激活版本
+  string activationState = 7;
+  uint32 outboxPending = 8;    // 未确认回传事件数（与 GetOutboxBacklog 一致）
+}
+
 message TaskEndpoint {
   oneof target {
     string stationPointId = 1;

@@ -1,12 +1,13 @@
-// rcs-api 服务入口：加载站点配置、连接 rcs-core，组装 V2.13 入口路由并监听。
+// rcs-api 服务入口：加载站点配置、连接 rcs-core（及可选 rcs-map/rcs-periph），
+// 组装 V2.13 入口路由、地图管理路由与运维只读路由并监听。
 //
 // D04 实现 WMS V2.13 五条路由的报文映射与入口契约验证。核心调用使用 gRPC；
 // 生产启动需 rcs-core 可达，入口契约测试由替身核心承担（tests/contract）。
+// D17：客户端 mTLS（RCS_TLS_*），日志统一脱敏，运维路由经 OpsStatus 查询。
 package main
 
 import (
 	"context"
-	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -15,14 +16,14 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 
 	"rcs.local/runtime/internal/api"
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/platform"
 )
 
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil)).With("service", "rcs-api")
+	logger := platform.NewLogger("rcs-api")
 	cfg, err := api.LoadConfig(os.Getenv)
 	if err != nil {
 		logger.Error("configuration", "error", err)
@@ -30,32 +31,53 @@ func main() {
 	}
 	logger = logger.With("siteId", cfg.SiteID)
 
+	// 客户端 mTLS：RCS_TLS_* 配置错误启动报错；未配置明文兼容。
+	clientTLS, err := platform.ClientTLSOption(os.Getenv)
+	if err != nil {
+		logger.Error("tls configuration", "error", err)
+		os.Exit(1)
+	}
+
 	// 连接 rcs-core（私网 gRPC）。D04 阶段核心未部署时启动失败并报告地址。
-	coreConn, err := grpc.NewClient(cfg.CoreAddr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	coreConn, err := grpc.NewClient(cfg.CoreAddr, clientTLS)
 	if err != nil {
 		logger.Error("connect core", "error", err)
 		os.Exit(1)
 	}
 	defer coreConn.Close()
 	core := rcsv1.NewTaskControlClient(coreConn)
+	ops := rcsv1.NewOpsStatusClient(coreConn)
 
-	// D16 地图管理路由：配置 rcs-map 地址时连接并挂载授权管理路由与地图编辑器界面。
+	// D16/D17 管理路由：配置 rcs-map 地址时连接并挂载授权管理路由与地图编辑器界面；
+	// 配置 rcs-periph 地址时挂载运维诊断路由。
 	root := http.NewServeMux()
 	root.Handle("/", api.NewHandler(cfg, core, logger))
+	var mapClient rcsv1.MapReleaseClient
 	if cfg.MapAddr != "" {
-		mapConn, err := grpc.NewClient(cfg.MapAddr,
-			grpc.WithTransportCredentials(insecure.NewCredentials()))
+		mapConn, err := grpc.NewClient(cfg.MapAddr, clientTLS)
 		if err != nil {
 			logger.Error("connect map", "error", err)
 			os.Exit(1)
 		}
 		defer mapConn.Close()
-		root.Handle("/api/", api.NewAdminHandler(cfg, rcsv1.NewMapReleaseClient(mapConn), logger))
-		root.Handle("/ui/", api.NewAdminHandler(cfg, rcsv1.NewMapReleaseClient(mapConn), logger))
+		mapClient = rcsv1.NewMapReleaseClient(mapConn)
 		logger.Info("map admin routes enabled", "mapAddr", cfg.MapAddr,
 			"tokens", len(cfg.AdminTokens))
 	}
+	var periphClient rcsv1.PeripheralAdapterClient
+	if cfg.PeriphAddr != "" {
+		periphConn, err := grpc.NewClient(cfg.PeriphAddr, clientTLS)
+		if err != nil {
+			logger.Error("connect periph", "error", err)
+			os.Exit(1)
+		}
+		defer periphConn.Close()
+		periphClient = rcsv1.NewPeripheralAdapterClient(periphConn)
+		logger.Info("ops diagnostics routes enabled", "periphAddr", cfg.PeriphAddr)
+	}
+	admin := api.NewAdminHandler(cfg, mapClient, ops, periphClient, logger)
+	root.Handle("/api/", admin)
+	root.Handle("/ui/", admin)
 
 	// 回传工作者：状态回调地址与 RCS 身份配置齐备时启动（独立于入站 handler）。
 	workerCtx, workerCancel := context.WithCancel(context.Background())

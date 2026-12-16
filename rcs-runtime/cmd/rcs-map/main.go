@@ -1,10 +1,10 @@
-// rcs-map 服务入口（D08/D09）：连接制品域 PostgreSQL，提供布局接收 HTTP 路由与
-// MapRelease gRPC 服务（草稿、发布、制品读取；发布提交核心激活）。迁移由发布步骤 cmd/migrate 执行。
+// rcs-map 服务入口（D08/D09，D17 mTLS 与脱敏日志）：连接制品域 PostgreSQL，
+// 提供布局接收 HTTP 路由与 MapRelease gRPC 服务（草稿、发布、制品读取；
+// 发布提交核心激活）。迁移由发布步骤 cmd/migrate 执行。
 package main
 
 import (
 	"context"
-	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -13,16 +13,16 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 	"rcs.local/runtime/internal/maps"
+	"rcs.local/runtime/internal/platform"
 	"rcs.local/runtime/internal/store"
 	storepostgres "rcs.local/runtime/internal/store/postgres"
 )
 
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil)).With("service", "rcs-map")
+	logger := platform.NewLogger("rcs-map")
 	cfg, err := maps.LoadConfig(os.Getenv)
 	if err != nil {
 		logger.Error("configuration", "error", err)
@@ -66,10 +66,27 @@ func main() {
 	}()
 	logger.Info("rcs-map http listening", "address", httpListener.Addr().String())
 
+	// 服务端 mTLS 与客户端 mTLS：配置错误启动报错；未配置明文兼容。
+	serverTLS, err := platform.ServerTLSOption(os.Getenv)
+	if err != nil {
+		logger.Error("tls configuration", "error", err)
+		os.Exit(1)
+	}
+	clientTLS, err := platform.ClientTLSOption(os.Getenv)
+	if err != nil {
+		logger.Error("tls configuration", "error", err)
+		os.Exit(1)
+	}
+	var serverOpts []grpc.ServerOption
+	if serverTLS != nil {
+		serverOpts = append(serverOpts, serverTLS)
+		logger.Info("mTLS enabled")
+	}
+
 	// gRPC：MapRelease（草稿、发布与制品读取；发布提交核心激活）。
 	var core rcsv1.ReleaseActivationClient
 	if cfg.CoreAddr != "" {
-		coreConn, err := grpc.NewClient(cfg.CoreAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		coreConn, err := grpc.NewClient(cfg.CoreAddr, clientTLS)
 		if err != nil {
 			logger.Error("connect core", "error", err)
 			os.Exit(1)
@@ -78,7 +95,7 @@ func main() {
 		core = rcsv1.NewReleaseActivationClient(coreConn)
 		logger.Info("rcs-map core client ready", "coreAddr", cfg.CoreAddr)
 	}
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(serverOpts...)
 	rcsv1.RegisterMapReleaseServer(grpcServer, maps.NewService(st, cfg.SiteID, core))
 	grpcListener, err := net.Listen("tcp", cfg.GRPCAddr)
 	if err != nil {

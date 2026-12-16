@@ -7,6 +7,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -537,6 +538,15 @@ func (s *Store) RegisterHandover(ctx context.Context, in *HandoverInput) (*rcsv1
 	if err != nil {
 		return nil, err
 	}
+	// 交接审计：按稳定交接 ID 记录（核心按现场证据登记，操作者为服务身份）。
+	// 审计写失败不影响交接登记（交接表本身是恢复对账的权威记录）。
+	if err := s.RecordAudit(ctx, in.SiteID, &rcsv1.AuditRecord{
+		PrincipalId: "core:" + in.SiteID, Action: "task.handover", ObjectKey: handoverID,
+		Result: auditResultOK,
+	}); err != nil {
+		// 审计尽力而为：失败仅记录日志，不阻断交接登记与恢复流程。
+		slog.WarnContext(ctx, "handover audit write failed", "handoverId", handoverID, "error", err)
+	}
 	return &rcsv1.HandoverResult{
 		HandoverId: handoverID, StepId: in.StepID, LoadId: in.LoadID,
 		FromPointId: in.FromPointID, ToPointId: in.ToPointID,
@@ -568,6 +578,14 @@ func (s *Store) RegisterCompensation(ctx context.Context, siteID, taskID,
 		nullableString(reason))
 	if err != nil {
 		return "", err
+	}
+	// 补偿审计：按原命令记录操作者与原因（人员追责 A06）；写失败不影响补偿登记。
+	detail, _ := jsonMarshal(map[string]any{"reason": reason})
+	if err := s.RecordAudit(ctx, siteID, &rcsv1.AuditRecord{
+		PrincipalId: actorID, Action: "task.compensation", ObjectKey: originalCommandID,
+		Result: auditResultOK, Detail: detail,
+	}); err != nil {
+		slog.WarnContext(ctx, "compensation audit write failed", "commandId", originalCommandID, "error", err)
 	}
 	return compensationID, nil
 }

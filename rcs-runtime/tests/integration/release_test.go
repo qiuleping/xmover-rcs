@@ -45,6 +45,7 @@ func startCoreRelease(t *testing.T, siteID string) (rcsv1.TaskControlClient, rcs
 	rcsv1.RegisterTaskControlServer(gs, svc)
 	rcsv1.RegisterCallbackOutboxServer(gs, svc)
 	rcsv1.RegisterReleaseActivationServer(gs, svc)
+	rcsv1.RegisterOpsStatusServer(gs, svc)
 	go func() { _ = gs.Serve(lis) }()
 	t.Cleanup(gs.Stop)
 	conn, err := grpc.NewClient("passthrough:///bufconn",

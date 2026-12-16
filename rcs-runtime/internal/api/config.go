@@ -21,6 +21,7 @@ type Config struct {
 	EnableResourceCtrl  bool              // 可选资源控制回传开关
 	MapAddr             string            // rcs-map gRPC 地址（配置后启用地图管理路由）
 	AdminTokens         map[string]string // 管理令牌 → 站点（Bearer 鉴权，08契约 §5）
+	PeriphAddr          string            // rcs-periph gRPC 地址（配置后启用运维诊断路由，D17）
 }
 
 // LoadConfig 从环境变量加载 rcs-api 配置，缺失必填项时报告字段名。
@@ -34,6 +35,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		ResourceCallbackURL: getenv("RCS_WMS_CALLBACK_RESOURCE_URL"),
 		CallbackClientID:    getenv("RCS_WMS_CALLBACK_CLIENT_ID"),
 		MapAddr:             getenv("RCS_MAP_ADDR"),
+		PeriphAddr:          getenv("RCS_PERIPH_ADDR"),
 	}
 	if cfg.HTTPAddr == "" {
 		cfg.HTTPAddr = "127.0.0.1:8080"

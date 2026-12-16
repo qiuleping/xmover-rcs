@@ -7,7 +7,9 @@ package api
 // gRPC，错误按 08契约 §8 映射为 HTTP 状态（保存冲突 409、校验 400、发布受理 202）。
 
 import (
+	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -28,16 +30,23 @@ import (
 // maxAdminBody 限制管理路由请求体大小（地图文档含完整路网与库位）。
 const maxAdminBody = 64 << 20
 
-// AdminHandler 承载地图管理路由：鉴权、MapRelease 代理与错误映射。
+// AdminHandler 承载地图管理路由与运维只读路由（D16 管理界面，D17 运维接口）：
+// 鉴权、MapRelease 代理、OpsStatus/诊断代理与错误映射。
 type AdminHandler struct {
-	cfg       Config
-	mapClient rcsv1.MapReleaseClient
-	logger    *slog.Logger
+	cfg          Config
+	mapClient    rcsv1.MapReleaseClient
+	opsClient    rcsv1.OpsStatusClient
+	periphClient rcsv1.PeripheralAdapterClient
+	logger       *slog.Logger
 }
 
-// NewAdminHandler 组装地图管理路由（rcs-map 未配置时返回依赖不可用）。
-func NewAdminHandler(cfg Config, mapClient rcsv1.MapReleaseClient, logger *slog.Logger) http.Handler {
-	h := &AdminHandler{cfg: cfg, mapClient: mapClient, logger: logger}
+// NewAdminHandler 组装管理路由（rcs-map 未配置时返回依赖不可用；opsClient 用于
+// 越权审计登记与运维查询，periphClient 配置后启用诊断路由）。
+func NewAdminHandler(cfg Config, mapClient rcsv1.MapReleaseClient,
+	opsClient rcsv1.OpsStatusClient, periphClient rcsv1.PeripheralAdapterClient,
+	logger *slog.Logger) http.Handler {
+	h := &AdminHandler{cfg: cfg, mapClient: mapClient, opsClient: opsClient,
+		periphClient: periphClient, logger: logger}
 	mux := http.NewServeMux()
 	// 草稿与发布（08契约 §5 路由表）。
 	mux.HandleFunc("POST /api/v1/sites/{siteId}/map-drafts", h.createDraft)
@@ -48,44 +57,85 @@ func NewAdminHandler(cfg Config, mapClient rcsv1.MapReleaseClient, logger *slog.
 	mux.HandleFunc("POST /api/v1/sites/{siteId}/map-drafts/{draftId}/validate", h.validateDraft)
 	mux.HandleFunc("POST /api/v1/sites/{siteId}/releases", h.requestRelease)
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/releases/{activationId}", h.getRelease)
+	// 运维只读路由（D17：监控链路/回传积压/诊断缺样/业务影响/按 ID 审计）。
+	mux.HandleFunc("GET /api/v1/sites/{siteId}/ops/status", h.opsStatus)
+	mux.HandleFunc("GET /api/v1/sites/{siteId}/ops/outbox-backlog", h.opsOutboxBacklog)
+	mux.HandleFunc("GET /api/v1/sites/{siteId}/ops/diagnostics", h.opsDiagnostics)
+	mux.HandleFunc("GET /api/v1/sites/{siteId}/ops/audit", h.opsAudit)
 	// 地图编辑器静态界面（D16 前端）。
 	mux.HandleFunc("GET /ui/", h.mapEditorUI)
 	return mux
 }
 
 // authorize 校验 Bearer 令牌与路径站点：未登记令牌 401，令牌站点或路径站点与
-// 本服务站点不符 403（08契约 §1 站点授权）。
+// 本服务站点不符 403（08契约 §1 站点授权）。越权失败记录 denied 审计（D17：
+// 越权调用失败并可按请求 ID 审计），登记经核心 OpsStatus.RecordAudit 落库。
 func (h *AdminHandler) authorize(r *http.Request, siteID string) (string, error) {
 	if h.mapClient == nil {
+		h.recordDeniedAudit(r, siteID, "", "error:DEPENDENCY_UNAVAILABLE")
 		return "", status.Error(codes.Unavailable, "DEPENDENCY_UNAVAILABLE: 未配置 rcs-map 地址")
 	}
 	if siteID != h.cfg.SiteID {
+		h.recordDeniedAudit(r, siteID, "", "denied:SITE_ACCESS_DENIED")
 		return "", status.Error(codes.PermissionDenied, "SITE_ACCESS_DENIED: 路径站点与网关站点不符")
 	}
 	auth := r.Header.Get("Authorization")
 	if !strings.HasPrefix(auth, "Bearer ") {
+		h.recordDeniedAudit(r, siteID, "", "denied:UNAUTHORIZED")
 		return "", status.Error(codes.Unauthenticated, "UNAUTHORIZED: 缺少管理令牌")
 	}
 	token := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 	registered, ok := h.cfg.AdminTokens[token]
 	if !ok {
+		h.recordDeniedAudit(r, siteID, operatorID(token), "denied:UNAUTHORIZED")
 		return "", status.Error(codes.Unauthenticated, "UNAUTHORIZED: 管理令牌未登记")
 	}
 	if registered != siteID {
+		h.recordDeniedAudit(r, siteID, operatorID(token), "denied:FORBIDDEN")
 		return "", status.Error(codes.PermissionDenied, "FORBIDDEN: 令牌站点与路径站点不符")
 	}
 	return token, nil
 }
 
-// reqContext 构造内部请求上下文与操作身份（D16 简化：principalId 为 admin:token，
-// D17 升级 mTLS 与完整操作审计）。
+// recordDeniedAudit 尽力而为地登记越权审计（核心 OpsStatus 落库，失败仅记录日志）。
+func (h *AdminHandler) recordDeniedAudit(r *http.Request, siteID, principal, result string) {
+	if h.opsClient == nil {
+		return
+	}
+	reqID := r.Header.Get("X-Request-Id")
+	if reqID == "" {
+		reqID = adminRequestID()
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if _, err := h.opsClient.RecordAudit(ctx, &rcsv1.RecordAuditRequest{
+		Context: &rcsv1.RequestContext{SiteId: siteID, RequestId: reqID},
+		Record: &rcsv1.AuditRecord{
+			RequestId: reqID, PrincipalId: principal, Action: "admin.access",
+			ObjectKey: r.URL.Path, Result: result,
+		},
+	}); err != nil {
+		h.logger.Warn("admin denied audit failed", "path", r.URL.Path, "error", err)
+	}
+}
+
+// operatorID 从管理令牌派生稳定的非机密操作者标识（哈希前缀，不落原始令牌）。
+func operatorID(token string) string {
+	if token == "" {
+		return "admin:unknown"
+	}
+	sum := sha256.Sum256([]byte(token))
+	return "admin:" + hex.EncodeToString(sum[:8])
+}
+
+// reqContext 构造内部请求上下文与操作身份（principalId 用令牌派生标识，D17 防凭据泄漏）。
 func (h *AdminHandler) reqContext(siteID, token string, r *http.Request) (*rcsv1.RequestContext, *rcsv1.BusinessActor) {
 	requestID := r.Header.Get("X-Request-Id")
 	if requestID == "" {
 		requestID = adminRequestID()
 	}
 	return &rcsv1.RequestContext{SiteId: siteID, RequestId: requestID},
-		&rcsv1.BusinessActor{PrincipalId: "admin:" + token}
+		&rcsv1.BusinessActor{PrincipalId: operatorID(token)}
 }
 
 // adminRequestID 生成管理请求流水号（审计与幂等关联）。

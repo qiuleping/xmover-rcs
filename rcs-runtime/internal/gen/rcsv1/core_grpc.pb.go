@@ -885,3 +885,225 @@ var ReleaseActivation_ServiceDesc = grpc.ServiceDesc{
 	Streams:  []grpc.StreamDesc{},
 	Metadata: "rcs/v1/core.proto",
 }
+
+const (
+	OpsStatus_GetBusinessHealth_FullMethodName = "/rcs.v1.OpsStatus/GetBusinessHealth"
+	OpsStatus_GetOutboxBacklog_FullMethodName  = "/rcs.v1.OpsStatus/GetOutboxBacklog"
+	OpsStatus_QueryAuditLog_FullMethodName     = "/rcs.v1.OpsStatus/QueryAuditLog"
+	OpsStatus_RecordAudit_FullMethodName       = "/rcs.v1.OpsStatus/RecordAudit"
+)
+
+// OpsStatusClient is the client API for OpsStatus service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// D17 运维与审计接口（rcs-core 实现）：向运维界面提供只读业务健康、
+// 回传积压、诊断投影与操作审计查询；管理路由经 RecordAudit 登记越权审计。
+type OpsStatusClient interface {
+	GetBusinessHealth(ctx context.Context, in *RequestContext, opts ...grpc.CallOption) (*BusinessHealthReply, error)
+	GetOutboxBacklog(ctx context.Context, in *RequestContext, opts ...grpc.CallOption) (*OutboxBacklogReply, error)
+	QueryAuditLog(ctx context.Context, in *QueryAuditLogRequest, opts ...grpc.CallOption) (*AuditLogReply, error)
+	RecordAudit(ctx context.Context, in *RecordAuditRequest, opts ...grpc.CallOption) (*RecordAuditReply, error)
+}
+
+type opsStatusClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewOpsStatusClient(cc grpc.ClientConnInterface) OpsStatusClient {
+	return &opsStatusClient{cc}
+}
+
+func (c *opsStatusClient) GetBusinessHealth(ctx context.Context, in *RequestContext, opts ...grpc.CallOption) (*BusinessHealthReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(BusinessHealthReply)
+	err := c.cc.Invoke(ctx, OpsStatus_GetBusinessHealth_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *opsStatusClient) GetOutboxBacklog(ctx context.Context, in *RequestContext, opts ...grpc.CallOption) (*OutboxBacklogReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(OutboxBacklogReply)
+	err := c.cc.Invoke(ctx, OpsStatus_GetOutboxBacklog_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *opsStatusClient) QueryAuditLog(ctx context.Context, in *QueryAuditLogRequest, opts ...grpc.CallOption) (*AuditLogReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AuditLogReply)
+	err := c.cc.Invoke(ctx, OpsStatus_QueryAuditLog_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *opsStatusClient) RecordAudit(ctx context.Context, in *RecordAuditRequest, opts ...grpc.CallOption) (*RecordAuditReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RecordAuditReply)
+	err := c.cc.Invoke(ctx, OpsStatus_RecordAudit_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// OpsStatusServer is the server API for OpsStatus service.
+// All implementations must embed UnimplementedOpsStatusServer
+// for forward compatibility.
+//
+// D17 运维与审计接口（rcs-core 实现）：向运维界面提供只读业务健康、
+// 回传积压、诊断投影与操作审计查询；管理路由经 RecordAudit 登记越权审计。
+type OpsStatusServer interface {
+	GetBusinessHealth(context.Context, *RequestContext) (*BusinessHealthReply, error)
+	GetOutboxBacklog(context.Context, *RequestContext) (*OutboxBacklogReply, error)
+	QueryAuditLog(context.Context, *QueryAuditLogRequest) (*AuditLogReply, error)
+	RecordAudit(context.Context, *RecordAuditRequest) (*RecordAuditReply, error)
+	mustEmbedUnimplementedOpsStatusServer()
+}
+
+// UnimplementedOpsStatusServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedOpsStatusServer struct{}
+
+func (UnimplementedOpsStatusServer) GetBusinessHealth(context.Context, *RequestContext) (*BusinessHealthReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetBusinessHealth not implemented")
+}
+func (UnimplementedOpsStatusServer) GetOutboxBacklog(context.Context, *RequestContext) (*OutboxBacklogReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetOutboxBacklog not implemented")
+}
+func (UnimplementedOpsStatusServer) QueryAuditLog(context.Context, *QueryAuditLogRequest) (*AuditLogReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method QueryAuditLog not implemented")
+}
+func (UnimplementedOpsStatusServer) RecordAudit(context.Context, *RecordAuditRequest) (*RecordAuditReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method RecordAudit not implemented")
+}
+func (UnimplementedOpsStatusServer) mustEmbedUnimplementedOpsStatusServer() {}
+func (UnimplementedOpsStatusServer) testEmbeddedByValue()                   {}
+
+// UnsafeOpsStatusServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to OpsStatusServer will
+// result in compilation errors.
+type UnsafeOpsStatusServer interface {
+	mustEmbedUnimplementedOpsStatusServer()
+}
+
+func RegisterOpsStatusServer(s grpc.ServiceRegistrar, srv OpsStatusServer) {
+	// If the following call panics, it indicates UnimplementedOpsStatusServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&OpsStatus_ServiceDesc, srv)
+}
+
+func _OpsStatus_GetBusinessHealth_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RequestContext)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(OpsStatusServer).GetBusinessHealth(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: OpsStatus_GetBusinessHealth_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(OpsStatusServer).GetBusinessHealth(ctx, req.(*RequestContext))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _OpsStatus_GetOutboxBacklog_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RequestContext)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(OpsStatusServer).GetOutboxBacklog(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: OpsStatus_GetOutboxBacklog_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(OpsStatusServer).GetOutboxBacklog(ctx, req.(*RequestContext))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _OpsStatus_QueryAuditLog_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(QueryAuditLogRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(OpsStatusServer).QueryAuditLog(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: OpsStatus_QueryAuditLog_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(OpsStatusServer).QueryAuditLog(ctx, req.(*QueryAuditLogRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _OpsStatus_RecordAudit_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RecordAuditRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(OpsStatusServer).RecordAudit(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: OpsStatus_RecordAudit_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(OpsStatusServer).RecordAudit(ctx, req.(*RecordAuditRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// OpsStatus_ServiceDesc is the grpc.ServiceDesc for OpsStatus service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var OpsStatus_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "rcs.v1.OpsStatus",
+	HandlerType: (*OpsStatusServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "GetBusinessHealth",
+			Handler:    _OpsStatus_GetBusinessHealth_Handler,
+		},
+		{
+			MethodName: "GetOutboxBacklog",
+			Handler:    _OpsStatus_GetOutboxBacklog_Handler,
+		},
+		{
+			MethodName: "QueryAuditLog",
+			Handler:    _OpsStatus_QueryAuditLog_Handler,
+		},
+		{
+			MethodName: "RecordAudit",
+			Handler:    _OpsStatus_RecordAudit_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
+	Metadata: "rcs/v1/core.proto",
+}

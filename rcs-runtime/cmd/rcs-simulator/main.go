@@ -9,17 +9,17 @@ package main
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
+	"rcs.local/runtime/internal/platform"
 	"rcs.local/runtime/internal/simulator"
 )
 
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil)).With("service", "rcs-simulator")
+	logger := platform.NewLogger("rcs-simulator")
 	cfg, err := simulator.LoadConfig(os.Getenv)
 	if err != nil {
 		logger.Error("configuration", "error", err)

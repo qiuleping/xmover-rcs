@@ -245,15 +245,19 @@ func activationView(state, activationID, releaseID, activeID string) *rcsv1.Rele
 
 // ActivateRelease 是 ReleaseActivation 服务方法：登记并完成比较切换（站点隔离）。
 func (s *Service) ActivateRelease(ctx context.Context, req *rcsv1.ActivateReleaseRequest) (*rcsv1.ReleaseView, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext(), req.GetRequestedBy()); err != nil {
 		return nil, err
 	}
-	return s.store.ActivateRelease(ctx, s.siteID, req)
+	view, err := s.store.ActivateRelease(ctx, s.siteID, req)
+	// 发布激活审计：按激活 ID 记录发布人（已核验操作身份）与结果（08契约 §1 核心记录审计）。
+	s.recordAudit(ctx, req.GetContext().GetRequestId(), s.sourceID(req.GetRequestedBy()),
+		"release.activate", req.GetActivationId(), auditOutcome(err), nil)
+	return view, err
 }
 
 // GetActivationStatus 是 ReleaseActivation 服务方法：按激活 ID 查询状态。
 func (s *Service) GetActivationStatus(ctx context.Context, req *rcsv1.GetActivationStatusRequest) (*rcsv1.ReleaseView, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext(), nil); err != nil {
 		return nil, err
 	}
 	return s.store.GetActivationStatus(ctx, s.siteID, req.GetActivationId())

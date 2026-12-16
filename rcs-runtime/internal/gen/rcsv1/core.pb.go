@@ -269,7 +269,7 @@ func (x TaskAction_Type) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use TaskAction_Type.Descriptor instead.
 func (TaskAction_Type) EnumDescriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{2, 0}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{10, 0}
 }
 
 type WmsTaskStatus_State int32
@@ -336,7 +336,7 @@ func (x WmsTaskStatus_State) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use WmsTaskStatus_State.Descriptor instead.
 func (WmsTaskStatus_State) EnumDescriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{5, 0}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{13, 0}
 }
 
 type ControlTaskRequest_Action int32
@@ -394,7 +394,7 @@ func (x ControlTaskRequest_Action) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ControlTaskRequest_Action.Descriptor instead.
 func (ControlTaskRequest_Action) EnumDescriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{14, 0}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{22, 0}
 }
 
 type ControlTaskRequest_Condition int32
@@ -440,7 +440,7 @@ func (x ControlTaskRequest_Condition) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ControlTaskRequest_Condition.Descriptor instead.
 func (ControlTaskRequest_Condition) EnumDescriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{14, 1}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{22, 1}
 }
 
 type OperationView_State int32
@@ -495,7 +495,7 @@ func (x OperationView_State) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use OperationView_State.Descriptor instead.
 func (OperationView_State) EnumDescriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{15, 0}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{23, 0}
 }
 
 type HandoverResult_Outcome int32
@@ -547,7 +547,7 @@ func (x HandoverResult_Outcome) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use HandoverResult_Outcome.Descriptor instead.
 func (HandoverResult_Outcome) EnumDescriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{17, 0}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{25, 0}
 }
 
 type WmsResourceCommand_ResourceType int32
@@ -596,7 +596,7 @@ func (x WmsResourceCommand_ResourceType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use WmsResourceCommand_ResourceType.Descriptor instead.
 func (WmsResourceCommand_ResourceType) EnumDescriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{20, 0}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{28, 0}
 }
 
 type WmsResourceCommand_Action int32
@@ -651,7 +651,7 @@ func (x WmsResourceCommand_Action) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use WmsResourceCommand_Action.Descriptor instead.
 func (WmsResourceCommand_Action) EnumDescriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{20, 1}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{28, 1}
 }
 
 type RecordDeliveryRequest_Outcome int32
@@ -703,7 +703,7 @@ func (x RecordDeliveryRequest_Outcome) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RecordDeliveryRequest_Outcome.Descriptor instead.
 func (RecordDeliveryRequest_Outcome) EnumDescriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{25, 0}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{33, 0}
 }
 
 type RecordDeliveryReply_State int32
@@ -755,7 +755,599 @@ func (x RecordDeliveryReply_State) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RecordDeliveryReply_State.Descriptor instead.
 func (RecordDeliveryReply_State) EnumDescriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{26, 0}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{34, 0}
+}
+
+// AuditRecord 是一条操作审计记录。detail 为有限补充信息，禁止携带令牌或凭据。
+type AuditRecord struct {
+	state         protoimpl.MessageState
+	sizeCache     protoimpl.SizeCache
+	unknownFields protoimpl.UnknownFields
+
+	RequestId   string                 `protobuf:"bytes,1,opt,name=requestId,proto3" json:"requestId,omitempty"`
+	PrincipalId string                 `protobuf:"bytes,2,opt,name=principalId,proto3" json:"principalId,omitempty"`
+	Action      string                 `protobuf:"bytes,3,opt,name=action,proto3" json:"action,omitempty"`       // 机器可读动作代码：task.submit/task.control/release.activate/...
+	ObjectKey   string                 `protobuf:"bytes,4,opt,name=objectKey,proto3" json:"objectKey,omitempty"` // 操作对象键：taskId/releaseId/activationId/draftId/原命令 ID
+	Result      string                 `protobuf:"bytes,5,opt,name=result,proto3" json:"result,omitempty"`       // ok / denied / error:<业务码>
+	SiteId      string                 `protobuf:"bytes,6,opt,name=siteId,proto3" json:"siteId,omitempty"`
+	OccurredAt  *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=occurredAt,proto3" json:"occurredAt,omitempty"`
+	Detail      string                 `protobuf:"bytes,8,opt,name=detail,proto3" json:"detail,omitempty"`
+}
+
+func (x *AuditRecord) Reset() {
+	*x = AuditRecord{}
+	if protoimpl.UnsafeEnabled {
+		mi := &file_rcs_v1_core_proto_msgTypes[0]
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		ms.StoreMessageInfo(mi)
+	}
+}
+
+func (x *AuditRecord) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AuditRecord) ProtoMessage() {}
+
+func (x *AuditRecord) ProtoReflect() protoreflect.Message {
+	mi := &file_rcs_v1_core_proto_msgTypes[0]
+	if protoimpl.UnsafeEnabled && x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AuditRecord.ProtoReflect.Descriptor instead.
+func (*AuditRecord) Descriptor() ([]byte, []int) {
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *AuditRecord) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *AuditRecord) GetPrincipalId() string {
+	if x != nil {
+		return x.PrincipalId
+	}
+	return ""
+}
+
+func (x *AuditRecord) GetAction() string {
+	if x != nil {
+		return x.Action
+	}
+	return ""
+}
+
+func (x *AuditRecord) GetObjectKey() string {
+	if x != nil {
+		return x.ObjectKey
+	}
+	return ""
+}
+
+func (x *AuditRecord) GetResult() string {
+	if x != nil {
+		return x.Result
+	}
+	return ""
+}
+
+func (x *AuditRecord) GetSiteId() string {
+	if x != nil {
+		return x.SiteId
+	}
+	return ""
+}
+
+func (x *AuditRecord) GetOccurredAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.OccurredAt
+	}
+	return nil
+}
+
+func (x *AuditRecord) GetDetail() string {
+	if x != nil {
+		return x.Detail
+	}
+	return ""
+}
+
+type QueryAuditLogRequest struct {
+	state         protoimpl.MessageState
+	sizeCache     protoimpl.SizeCache
+	unknownFields protoimpl.UnknownFields
+
+	Context     *RequestContext `protobuf:"bytes,1,opt,name=context,proto3" json:"context,omitempty"`
+	RequestId   string          `protobuf:"bytes,2,opt,name=requestId,proto3" json:"requestId,omitempty"` // 按请求 ID 精确审计（越权可按 ID 追查）
+	PrincipalId string          `protobuf:"bytes,3,opt,name=principalId,proto3" json:"principalId,omitempty"`
+	Action      string          `protobuf:"bytes,4,opt,name=action,proto3" json:"action,omitempty"`
+	Result      string          `protobuf:"bytes,5,opt,name=result,proto3" json:"result,omitempty"`
+	PageSize    uint32          `protobuf:"varint,6,opt,name=pageSize,proto3" json:"pageSize,omitempty"`
+	PageToken   string          `protobuf:"bytes,7,opt,name=pageToken,proto3" json:"pageToken,omitempty"` // 游标：上一页最后一条的 auditId（十进制字符串）
+}
+
+func (x *QueryAuditLogRequest) Reset() {
+	*x = QueryAuditLogRequest{}
+	if protoimpl.UnsafeEnabled {
+		mi := &file_rcs_v1_core_proto_msgTypes[1]
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		ms.StoreMessageInfo(mi)
+	}
+}
+
+func (x *QueryAuditLogRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QueryAuditLogRequest) ProtoMessage() {}
+
+func (x *QueryAuditLogRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rcs_v1_core_proto_msgTypes[1]
+	if protoimpl.UnsafeEnabled && x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QueryAuditLogRequest.ProtoReflect.Descriptor instead.
+func (*QueryAuditLogRequest) Descriptor() ([]byte, []int) {
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *QueryAuditLogRequest) GetContext() *RequestContext {
+	if x != nil {
+		return x.Context
+	}
+	return nil
+}
+
+func (x *QueryAuditLogRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *QueryAuditLogRequest) GetPrincipalId() string {
+	if x != nil {
+		return x.PrincipalId
+	}
+	return ""
+}
+
+func (x *QueryAuditLogRequest) GetAction() string {
+	if x != nil {
+		return x.Action
+	}
+	return ""
+}
+
+func (x *QueryAuditLogRequest) GetResult() string {
+	if x != nil {
+		return x.Result
+	}
+	return ""
+}
+
+func (x *QueryAuditLogRequest) GetPageSize() uint32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *QueryAuditLogRequest) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
+}
+
+type AuditLogReply struct {
+	state         protoimpl.MessageState
+	sizeCache     protoimpl.SizeCache
+	unknownFields protoimpl.UnknownFields
+
+	Records       []*AuditRecord `protobuf:"bytes,1,rep,name=records,proto3" json:"records,omitempty"`
+	NextPageToken string         `protobuf:"bytes,2,opt,name=nextPageToken,proto3" json:"nextPageToken,omitempty"`
+}
+
+func (x *AuditLogReply) Reset() {
+	*x = AuditLogReply{}
+	if protoimpl.UnsafeEnabled {
+		mi := &file_rcs_v1_core_proto_msgTypes[2]
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		ms.StoreMessageInfo(mi)
+	}
+}
+
+func (x *AuditLogReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AuditLogReply) ProtoMessage() {}
+
+func (x *AuditLogReply) ProtoReflect() protoreflect.Message {
+	mi := &file_rcs_v1_core_proto_msgTypes[2]
+	if protoimpl.UnsafeEnabled && x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AuditLogReply.ProtoReflect.Descriptor instead.
+func (*AuditLogReply) Descriptor() ([]byte, []int) {
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *AuditLogReply) GetRecords() []*AuditRecord {
+	if x != nil {
+		return x.Records
+	}
+	return nil
+}
+
+func (x *AuditLogReply) GetNextPageToken() string {
+	if x != nil {
+		return x.NextPageToken
+	}
+	return ""
+}
+
+type RecordAuditRequest struct {
+	state         protoimpl.MessageState
+	sizeCache     protoimpl.SizeCache
+	unknownFields protoimpl.UnknownFields
+
+	Context *RequestContext `protobuf:"bytes,1,opt,name=context,proto3" json:"context,omitempty"`
+	Record  *AuditRecord    `protobuf:"bytes,2,opt,name=record,proto3" json:"record,omitempty"`
+}
+
+func (x *RecordAuditRequest) Reset() {
+	*x = RecordAuditRequest{}
+	if protoimpl.UnsafeEnabled {
+		mi := &file_rcs_v1_core_proto_msgTypes[3]
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		ms.StoreMessageInfo(mi)
+	}
+}
+
+func (x *RecordAuditRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RecordAuditRequest) ProtoMessage() {}
+
+func (x *RecordAuditRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rcs_v1_core_proto_msgTypes[3]
+	if protoimpl.UnsafeEnabled && x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RecordAuditRequest.ProtoReflect.Descriptor instead.
+func (*RecordAuditRequest) Descriptor() ([]byte, []int) {
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *RecordAuditRequest) GetContext() *RequestContext {
+	if x != nil {
+		return x.Context
+	}
+	return nil
+}
+
+func (x *RecordAuditRequest) GetRecord() *AuditRecord {
+	if x != nil {
+		return x.Record
+	}
+	return nil
+}
+
+type RecordAuditReply struct {
+	state         protoimpl.MessageState
+	sizeCache     protoimpl.SizeCache
+	unknownFields protoimpl.UnknownFields
+}
+
+func (x *RecordAuditReply) Reset() {
+	*x = RecordAuditReply{}
+	if protoimpl.UnsafeEnabled {
+		mi := &file_rcs_v1_core_proto_msgTypes[4]
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		ms.StoreMessageInfo(mi)
+	}
+}
+
+func (x *RecordAuditReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RecordAuditReply) ProtoMessage() {}
+
+func (x *RecordAuditReply) ProtoReflect() protoreflect.Message {
+	mi := &file_rcs_v1_core_proto_msgTypes[4]
+	if protoimpl.UnsafeEnabled && x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RecordAuditReply.ProtoReflect.Descriptor instead.
+func (*RecordAuditReply) Descriptor() ([]byte, []int) {
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{4}
+}
+
+type DestinationBacklog struct {
+	state         protoimpl.MessageState
+	sizeCache     protoimpl.SizeCache
+	unknownFields protoimpl.UnknownFields
+
+	DestinationId string `protobuf:"bytes,1,opt,name=destinationId,proto3" json:"destinationId,omitempty"`
+	Pending       uint32 `protobuf:"varint,2,opt,name=pending,proto3" json:"pending,omitempty"`         // 未确认事件数（含已领取未确认）
+	Review        uint32 `protobuf:"varint,3,opt,name=review,proto3" json:"review,omitempty"`           // 超过重试上限待修复数
+	OldestAgeMs   int64  `protobuf:"varint,4,opt,name=oldestAgeMs,proto3" json:"oldestAgeMs,omitempty"` // 最老未确认事件积压龄期（毫秒）
+}
+
+func (x *DestinationBacklog) Reset() {
+	*x = DestinationBacklog{}
+	if protoimpl.UnsafeEnabled {
+		mi := &file_rcs_v1_core_proto_msgTypes[5]
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		ms.StoreMessageInfo(mi)
+	}
+}
+
+func (x *DestinationBacklog) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DestinationBacklog) ProtoMessage() {}
+
+func (x *DestinationBacklog) ProtoReflect() protoreflect.Message {
+	mi := &file_rcs_v1_core_proto_msgTypes[5]
+	if protoimpl.UnsafeEnabled && x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DestinationBacklog.ProtoReflect.Descriptor instead.
+func (*DestinationBacklog) Descriptor() ([]byte, []int) {
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *DestinationBacklog) GetDestinationId() string {
+	if x != nil {
+		return x.DestinationId
+	}
+	return ""
+}
+
+func (x *DestinationBacklog) GetPending() uint32 {
+	if x != nil {
+		return x.Pending
+	}
+	return 0
+}
+
+func (x *DestinationBacklog) GetReview() uint32 {
+	if x != nil {
+		return x.Review
+	}
+	return 0
+}
+
+func (x *DestinationBacklog) GetOldestAgeMs() int64 {
+	if x != nil {
+		return x.OldestAgeMs
+	}
+	return 0
+}
+
+type OutboxBacklogReply struct {
+	state         protoimpl.MessageState
+	sizeCache     protoimpl.SizeCache
+	unknownFields protoimpl.UnknownFields
+
+	TotalPending uint32                `protobuf:"varint,1,opt,name=totalPending,proto3" json:"totalPending,omitempty"` // 全站未确认事件数
+	TotalReview  uint32                `protobuf:"varint,2,opt,name=totalReview,proto3" json:"totalReview,omitempty"`   // 全站待修复事件数
+	OldestAgeMs  int64                 `protobuf:"varint,3,opt,name=oldestAgeMs,proto3" json:"oldestAgeMs,omitempty"`   // 最老未确认事件积压龄期（毫秒）
+	Destinations []*DestinationBacklog `protobuf:"bytes,4,rep,name=destinations,proto3" json:"destinations,omitempty"`
+}
+
+func (x *OutboxBacklogReply) Reset() {
+	*x = OutboxBacklogReply{}
+	if protoimpl.UnsafeEnabled {
+		mi := &file_rcs_v1_core_proto_msgTypes[6]
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		ms.StoreMessageInfo(mi)
+	}
+}
+
+func (x *OutboxBacklogReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OutboxBacklogReply) ProtoMessage() {}
+
+func (x *OutboxBacklogReply) ProtoReflect() protoreflect.Message {
+	mi := &file_rcs_v1_core_proto_msgTypes[6]
+	if protoimpl.UnsafeEnabled && x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OutboxBacklogReply.ProtoReflect.Descriptor instead.
+func (*OutboxBacklogReply) Descriptor() ([]byte, []int) {
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *OutboxBacklogReply) GetTotalPending() uint32 {
+	if x != nil {
+		return x.TotalPending
+	}
+	return 0
+}
+
+func (x *OutboxBacklogReply) GetTotalReview() uint32 {
+	if x != nil {
+		return x.TotalReview
+	}
+	return 0
+}
+
+func (x *OutboxBacklogReply) GetOldestAgeMs() int64 {
+	if x != nil {
+		return x.OldestAgeMs
+	}
+	return 0
+}
+
+func (x *OutboxBacklogReply) GetDestinations() []*DestinationBacklog {
+	if x != nil {
+		return x.Destinations
+	}
+	return nil
+}
+
+type BusinessHealthReply struct {
+	state         protoimpl.MessageState
+	sizeCache     protoimpl.SizeCache
+	unknownFields protoimpl.UnknownFields
+
+	ActiveTasks     uint32 `protobuf:"varint,1,opt,name=activeTasks,proto3" json:"activeTasks,omitempty"`         // 非终态任务数（业务影响口径）
+	WaitingTasks    uint32 `protobuf:"varint,2,opt,name=waitingTasks,proto3" json:"waitingTasks,omitempty"`       // 等待依赖或调度任务数
+	RunningTasks    uint32 `protobuf:"varint,3,opt,name=runningTasks,proto3" json:"runningTasks,omitempty"`       // 执行中任务数
+	FailedTasks     uint32 `protobuf:"varint,4,opt,name=failedTasks,proto3" json:"failedTasks,omitempty"`         // 失败任务数
+	FrozenResources uint32 `protobuf:"varint,5,opt,name=frozenResources,proto3" json:"frozenResources,omitempty"` // 冻结/保护资源数
+	ActivationId    string `protobuf:"bytes,6,opt,name=activationId,proto3" json:"activationId,omitempty"`        // 当前生效激活版本
+	ActivationState string `protobuf:"bytes,7,opt,name=activationState,proto3" json:"activationState,omitempty"`
+	OutboxPending   uint32 `protobuf:"varint,8,opt,name=outboxPending,proto3" json:"outboxPending,omitempty"` // 未确认回传事件数（与 GetOutboxBacklog 一致）
+}
+
+func (x *BusinessHealthReply) Reset() {
+	*x = BusinessHealthReply{}
+	if protoimpl.UnsafeEnabled {
+		mi := &file_rcs_v1_core_proto_msgTypes[7]
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		ms.StoreMessageInfo(mi)
+	}
+}
+
+func (x *BusinessHealthReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BusinessHealthReply) ProtoMessage() {}
+
+func (x *BusinessHealthReply) ProtoReflect() protoreflect.Message {
+	mi := &file_rcs_v1_core_proto_msgTypes[7]
+	if protoimpl.UnsafeEnabled && x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BusinessHealthReply.ProtoReflect.Descriptor instead.
+func (*BusinessHealthReply) Descriptor() ([]byte, []int) {
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *BusinessHealthReply) GetActiveTasks() uint32 {
+	if x != nil {
+		return x.ActiveTasks
+	}
+	return 0
+}
+
+func (x *BusinessHealthReply) GetWaitingTasks() uint32 {
+	if x != nil {
+		return x.WaitingTasks
+	}
+	return 0
+}
+
+func (x *BusinessHealthReply) GetRunningTasks() uint32 {
+	if x != nil {
+		return x.RunningTasks
+	}
+	return 0
+}
+
+func (x *BusinessHealthReply) GetFailedTasks() uint32 {
+	if x != nil {
+		return x.FailedTasks
+	}
+	return 0
+}
+
+func (x *BusinessHealthReply) GetFrozenResources() uint32 {
+	if x != nil {
+		return x.FrozenResources
+	}
+	return 0
+}
+
+func (x *BusinessHealthReply) GetActivationId() string {
+	if x != nil {
+		return x.ActivationId
+	}
+	return ""
+}
+
+func (x *BusinessHealthReply) GetActivationState() string {
+	if x != nil {
+		return x.ActivationState
+	}
+	return ""
+}
+
+func (x *BusinessHealthReply) GetOutboxPending() uint32 {
+	if x != nil {
+		return x.OutboxPending
+	}
+	return 0
 }
 
 type TaskEndpoint struct {
@@ -773,7 +1365,7 @@ type TaskEndpoint struct {
 func (x *TaskEndpoint) Reset() {
 	*x = TaskEndpoint{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[0]
+		mi := &file_rcs_v1_core_proto_msgTypes[8]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -786,7 +1378,7 @@ func (x *TaskEndpoint) String() string {
 func (*TaskEndpoint) ProtoMessage() {}
 
 func (x *TaskEndpoint) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[0]
+	mi := &file_rcs_v1_core_proto_msgTypes[8]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -799,7 +1391,7 @@ func (x *TaskEndpoint) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskEndpoint.ProtoReflect.Descriptor instead.
 func (*TaskEndpoint) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{0}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{8}
 }
 
 func (m *TaskEndpoint) GetTarget() isTaskEndpoint_Target {
@@ -854,7 +1446,7 @@ type TaskDependency struct {
 func (x *TaskDependency) Reset() {
 	*x = TaskDependency{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[1]
+		mi := &file_rcs_v1_core_proto_msgTypes[9]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -867,7 +1459,7 @@ func (x *TaskDependency) String() string {
 func (*TaskDependency) ProtoMessage() {}
 
 func (x *TaskDependency) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[1]
+	mi := &file_rcs_v1_core_proto_msgTypes[9]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -880,7 +1472,7 @@ func (x *TaskDependency) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskDependency.ProtoReflect.Descriptor instead.
 func (*TaskDependency) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{1}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{9}
 }
 
 func (m *TaskDependency) GetPredecessor() isTaskDependency_Predecessor {
@@ -936,7 +1528,7 @@ type TaskAction struct {
 func (x *TaskAction) Reset() {
 	*x = TaskAction{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[2]
+		mi := &file_rcs_v1_core_proto_msgTypes[10]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -949,7 +1541,7 @@ func (x *TaskAction) String() string {
 func (*TaskAction) ProtoMessage() {}
 
 func (x *TaskAction) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[2]
+	mi := &file_rcs_v1_core_proto_msgTypes[10]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -962,7 +1554,7 @@ func (x *TaskAction) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskAction.ProtoReflect.Descriptor instead.
 func (*TaskAction) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{2}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *TaskAction) GetType() TaskAction_Type {
@@ -1022,7 +1614,7 @@ type TaskProgram struct {
 func (x *TaskProgram) Reset() {
 	*x = TaskProgram{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[3]
+		mi := &file_rcs_v1_core_proto_msgTypes[11]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -1035,7 +1627,7 @@ func (x *TaskProgram) String() string {
 func (*TaskProgram) ProtoMessage() {}
 
 func (x *TaskProgram) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[3]
+	mi := &file_rcs_v1_core_proto_msgTypes[11]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1048,7 +1640,7 @@ func (x *TaskProgram) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskProgram.ProtoReflect.Descriptor instead.
 func (*TaskProgram) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{3}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *TaskProgram) GetActions() []*TaskAction {
@@ -1107,7 +1699,7 @@ type TaskSpec struct {
 func (x *TaskSpec) Reset() {
 	*x = TaskSpec{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[4]
+		mi := &file_rcs_v1_core_proto_msgTypes[12]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -1120,7 +1712,7 @@ func (x *TaskSpec) String() string {
 func (*TaskSpec) ProtoMessage() {}
 
 func (x *TaskSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[4]
+	mi := &file_rcs_v1_core_proto_msgTypes[12]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1133,7 +1725,7 @@ func (x *TaskSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskSpec.ProtoReflect.Descriptor instead.
 func (*TaskSpec) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{4}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *TaskSpec) GetExternalTaskId() string {
@@ -1228,7 +1820,7 @@ type WmsTaskStatus struct {
 func (x *WmsTaskStatus) Reset() {
 	*x = WmsTaskStatus{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[5]
+		mi := &file_rcs_v1_core_proto_msgTypes[13]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -1241,7 +1833,7 @@ func (x *WmsTaskStatus) String() string {
 func (*WmsTaskStatus) ProtoMessage() {}
 
 func (x *WmsTaskStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[5]
+	mi := &file_rcs_v1_core_proto_msgTypes[13]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1254,7 +1846,7 @@ func (x *WmsTaskStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WmsTaskStatus.ProtoReflect.Descriptor instead.
 func (*WmsTaskStatus) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{5}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *WmsTaskStatus) GetState() WmsTaskStatus_State {
@@ -1313,7 +1905,7 @@ type TaskView struct {
 func (x *TaskView) Reset() {
 	*x = TaskView{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[6]
+		mi := &file_rcs_v1_core_proto_msgTypes[14]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -1326,7 +1918,7 @@ func (x *TaskView) String() string {
 func (*TaskView) ProtoMessage() {}
 
 func (x *TaskView) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[6]
+	mi := &file_rcs_v1_core_proto_msgTypes[14]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1339,7 +1931,7 @@ func (x *TaskView) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskView.ProtoReflect.Descriptor instead.
 func (*TaskView) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{6}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *TaskView) GetTaskId() string {
@@ -1432,7 +2024,7 @@ type BatchView struct {
 func (x *BatchView) Reset() {
 	*x = BatchView{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[7]
+		mi := &file_rcs_v1_core_proto_msgTypes[15]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -1445,7 +2037,7 @@ func (x *BatchView) String() string {
 func (*BatchView) ProtoMessage() {}
 
 func (x *BatchView) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[7]
+	mi := &file_rcs_v1_core_proto_msgTypes[15]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1458,7 +2050,7 @@ func (x *BatchView) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BatchView.ProtoReflect.Descriptor instead.
 func (*BatchView) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{7}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *BatchView) GetBatchId() string {
@@ -1495,7 +2087,7 @@ type SubmitTaskRequest struct {
 func (x *SubmitTaskRequest) Reset() {
 	*x = SubmitTaskRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[8]
+		mi := &file_rcs_v1_core_proto_msgTypes[16]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -1508,7 +2100,7 @@ func (x *SubmitTaskRequest) String() string {
 func (*SubmitTaskRequest) ProtoMessage() {}
 
 func (x *SubmitTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[8]
+	mi := &file_rcs_v1_core_proto_msgTypes[16]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1521,7 +2113,7 @@ func (x *SubmitTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubmitTaskRequest.ProtoReflect.Descriptor instead.
 func (*SubmitTaskRequest) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{8}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *SubmitTaskRequest) GetContext() *RequestContext {
@@ -1557,7 +2149,7 @@ type SubmitTaskReply struct {
 func (x *SubmitTaskReply) Reset() {
 	*x = SubmitTaskReply{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[9]
+		mi := &file_rcs_v1_core_proto_msgTypes[17]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -1570,7 +2162,7 @@ func (x *SubmitTaskReply) String() string {
 func (*SubmitTaskReply) ProtoMessage() {}
 
 func (x *SubmitTaskReply) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[9]
+	mi := &file_rcs_v1_core_proto_msgTypes[17]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1583,7 +2175,7 @@ func (x *SubmitTaskReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubmitTaskReply.ProtoReflect.Descriptor instead.
 func (*SubmitTaskReply) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{9}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *SubmitTaskReply) GetDisposition() SubmissionDisposition {
@@ -1614,7 +2206,7 @@ type SubmitBatchRequest struct {
 func (x *SubmitBatchRequest) Reset() {
 	*x = SubmitBatchRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[10]
+		mi := &file_rcs_v1_core_proto_msgTypes[18]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -1627,7 +2219,7 @@ func (x *SubmitBatchRequest) String() string {
 func (*SubmitBatchRequest) ProtoMessage() {}
 
 func (x *SubmitBatchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[10]
+	mi := &file_rcs_v1_core_proto_msgTypes[18]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1640,7 +2232,7 @@ func (x *SubmitBatchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubmitBatchRequest.ProtoReflect.Descriptor instead.
 func (*SubmitBatchRequest) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{10}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *SubmitBatchRequest) GetContext() *RequestContext {
@@ -1683,7 +2275,7 @@ type SubmitBatchReply struct {
 func (x *SubmitBatchReply) Reset() {
 	*x = SubmitBatchReply{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[11]
+		mi := &file_rcs_v1_core_proto_msgTypes[19]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -1696,7 +2288,7 @@ func (x *SubmitBatchReply) String() string {
 func (*SubmitBatchReply) ProtoMessage() {}
 
 func (x *SubmitBatchReply) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[11]
+	mi := &file_rcs_v1_core_proto_msgTypes[19]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1709,7 +2301,7 @@ func (x *SubmitBatchReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubmitBatchReply.ProtoReflect.Descriptor instead.
 func (*SubmitBatchReply) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{11}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *SubmitBatchReply) GetDisposition() SubmissionDisposition {
@@ -1743,7 +2335,7 @@ type GetTaskRequest struct {
 func (x *GetTaskRequest) Reset() {
 	*x = GetTaskRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[12]
+		mi := &file_rcs_v1_core_proto_msgTypes[20]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -1756,7 +2348,7 @@ func (x *GetTaskRequest) String() string {
 func (*GetTaskRequest) ProtoMessage() {}
 
 func (x *GetTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[12]
+	mi := &file_rcs_v1_core_proto_msgTypes[20]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1769,7 +2361,7 @@ func (x *GetTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetTaskRequest.ProtoReflect.Descriptor instead.
 func (*GetTaskRequest) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{12}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *GetTaskRequest) GetContext() *RequestContext {
@@ -1840,7 +2432,7 @@ type GetBatchRequest struct {
 func (x *GetBatchRequest) Reset() {
 	*x = GetBatchRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[13]
+		mi := &file_rcs_v1_core_proto_msgTypes[21]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -1853,7 +2445,7 @@ func (x *GetBatchRequest) String() string {
 func (*GetBatchRequest) ProtoMessage() {}
 
 func (x *GetBatchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[13]
+	mi := &file_rcs_v1_core_proto_msgTypes[21]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1866,7 +2458,7 @@ func (x *GetBatchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetBatchRequest.ProtoReflect.Descriptor instead.
 func (*GetBatchRequest) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{13}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *GetBatchRequest) GetContext() *RequestContext {
@@ -1939,7 +2531,7 @@ type ControlTaskRequest struct {
 func (x *ControlTaskRequest) Reset() {
 	*x = ControlTaskRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[14]
+		mi := &file_rcs_v1_core_proto_msgTypes[22]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -1952,7 +2544,7 @@ func (x *ControlTaskRequest) String() string {
 func (*ControlTaskRequest) ProtoMessage() {}
 
 func (x *ControlTaskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[14]
+	mi := &file_rcs_v1_core_proto_msgTypes[22]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1965,7 +2557,7 @@ func (x *ControlTaskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControlTaskRequest.ProtoReflect.Descriptor instead.
 func (*ControlTaskRequest) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{14}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *ControlTaskRequest) GetContext() *RequestContext {
@@ -2046,7 +2638,7 @@ type OperationView struct {
 func (x *OperationView) Reset() {
 	*x = OperationView{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[15]
+		mi := &file_rcs_v1_core_proto_msgTypes[23]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -2059,7 +2651,7 @@ func (x *OperationView) String() string {
 func (*OperationView) ProtoMessage() {}
 
 func (x *OperationView) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[15]
+	mi := &file_rcs_v1_core_proto_msgTypes[23]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2072,7 +2664,7 @@ func (x *OperationView) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationView.ProtoReflect.Descriptor instead.
 func (*OperationView) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{15}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *OperationView) GetOperationId() string {
@@ -2124,7 +2716,7 @@ type GetOperationRequest struct {
 func (x *GetOperationRequest) Reset() {
 	*x = GetOperationRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[16]
+		mi := &file_rcs_v1_core_proto_msgTypes[24]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -2137,7 +2729,7 @@ func (x *GetOperationRequest) String() string {
 func (*GetOperationRequest) ProtoMessage() {}
 
 func (x *GetOperationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[16]
+	mi := &file_rcs_v1_core_proto_msgTypes[24]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2150,7 +2742,7 @@ func (x *GetOperationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetOperationRequest.ProtoReflect.Descriptor instead.
 func (*GetOperationRequest) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{16}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *GetOperationRequest) GetContext() *RequestContext {
@@ -2200,7 +2792,7 @@ type HandoverResult struct {
 func (x *HandoverResult) Reset() {
 	*x = HandoverResult{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[17]
+		mi := &file_rcs_v1_core_proto_msgTypes[25]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -2213,7 +2805,7 @@ func (x *HandoverResult) String() string {
 func (*HandoverResult) ProtoMessage() {}
 
 func (x *HandoverResult) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[17]
+	mi := &file_rcs_v1_core_proto_msgTypes[25]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2226,7 +2818,7 @@ func (x *HandoverResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HandoverResult.ProtoReflect.Descriptor instead.
 func (*HandoverResult) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{17}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *HandoverResult) GetHandoverId() string {
@@ -2307,7 +2899,7 @@ type ListTaskHandoversRequest struct {
 func (x *ListTaskHandoversRequest) Reset() {
 	*x = ListTaskHandoversRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[18]
+		mi := &file_rcs_v1_core_proto_msgTypes[26]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -2320,7 +2912,7 @@ func (x *ListTaskHandoversRequest) String() string {
 func (*ListTaskHandoversRequest) ProtoMessage() {}
 
 func (x *ListTaskHandoversRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[18]
+	mi := &file_rcs_v1_core_proto_msgTypes[26]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2333,7 +2925,7 @@ func (x *ListTaskHandoversRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTaskHandoversRequest.ProtoReflect.Descriptor instead.
 func (*ListTaskHandoversRequest) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{18}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *ListTaskHandoversRequest) GetContext() *RequestContext {
@@ -2383,7 +2975,7 @@ type ListTaskHandoversReply struct {
 func (x *ListTaskHandoversReply) Reset() {
 	*x = ListTaskHandoversReply{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[19]
+		mi := &file_rcs_v1_core_proto_msgTypes[27]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -2396,7 +2988,7 @@ func (x *ListTaskHandoversReply) String() string {
 func (*ListTaskHandoversReply) ProtoMessage() {}
 
 func (x *ListTaskHandoversReply) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[19]
+	mi := &file_rcs_v1_core_proto_msgTypes[27]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2409,7 +3001,7 @@ func (x *ListTaskHandoversReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTaskHandoversReply.ProtoReflect.Descriptor instead.
 func (*ListTaskHandoversReply) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{19}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *ListTaskHandoversReply) GetHandovers() []*HandoverResult {
@@ -2441,7 +3033,7 @@ type WmsResourceCommand struct {
 func (x *WmsResourceCommand) Reset() {
 	*x = WmsResourceCommand{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[20]
+		mi := &file_rcs_v1_core_proto_msgTypes[28]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -2454,7 +3046,7 @@ func (x *WmsResourceCommand) String() string {
 func (*WmsResourceCommand) ProtoMessage() {}
 
 func (x *WmsResourceCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[20]
+	mi := &file_rcs_v1_core_proto_msgTypes[28]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2467,7 +3059,7 @@ func (x *WmsResourceCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WmsResourceCommand.ProtoReflect.Descriptor instead.
 func (*WmsResourceCommand) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{20}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *WmsResourceCommand) GetOperator() string {
@@ -2527,7 +3119,7 @@ type CallbackEvent struct {
 func (x *CallbackEvent) Reset() {
 	*x = CallbackEvent{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[21]
+		mi := &file_rcs_v1_core_proto_msgTypes[29]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -2540,7 +3132,7 @@ func (x *CallbackEvent) String() string {
 func (*CallbackEvent) ProtoMessage() {}
 
 func (x *CallbackEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[21]
+	mi := &file_rcs_v1_core_proto_msgTypes[29]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2553,7 +3145,7 @@ func (x *CallbackEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CallbackEvent.ProtoReflect.Descriptor instead.
 func (*CallbackEvent) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{21}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *CallbackEvent) GetEventId() string {
@@ -2663,7 +3255,7 @@ type ClaimEventsRequest struct {
 func (x *ClaimEventsRequest) Reset() {
 	*x = ClaimEventsRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[22]
+		mi := &file_rcs_v1_core_proto_msgTypes[30]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -2676,7 +3268,7 @@ func (x *ClaimEventsRequest) String() string {
 func (*ClaimEventsRequest) ProtoMessage() {}
 
 func (x *ClaimEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[22]
+	mi := &file_rcs_v1_core_proto_msgTypes[30]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2689,7 +3281,7 @@ func (x *ClaimEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClaimEventsRequest.ProtoReflect.Descriptor instead.
 func (*ClaimEventsRequest) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{22}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *ClaimEventsRequest) GetContext() *RequestContext {
@@ -2742,7 +3334,7 @@ type ClaimedEvent struct {
 func (x *ClaimedEvent) Reset() {
 	*x = ClaimedEvent{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[23]
+		mi := &file_rcs_v1_core_proto_msgTypes[31]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -2755,7 +3347,7 @@ func (x *ClaimedEvent) String() string {
 func (*ClaimedEvent) ProtoMessage() {}
 
 func (x *ClaimedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[23]
+	mi := &file_rcs_v1_core_proto_msgTypes[31]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2768,7 +3360,7 @@ func (x *ClaimedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClaimedEvent.ProtoReflect.Descriptor instead.
 func (*ClaimedEvent) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{23}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *ClaimedEvent) GetEvent() *CallbackEvent {
@@ -2817,7 +3409,7 @@ type ClaimEventsReply struct {
 func (x *ClaimEventsReply) Reset() {
 	*x = ClaimEventsReply{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[24]
+		mi := &file_rcs_v1_core_proto_msgTypes[32]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -2830,7 +3422,7 @@ func (x *ClaimEventsReply) String() string {
 func (*ClaimEventsReply) ProtoMessage() {}
 
 func (x *ClaimEventsReply) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[24]
+	mi := &file_rcs_v1_core_proto_msgTypes[32]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2843,7 +3435,7 @@ func (x *ClaimEventsReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClaimEventsReply.ProtoReflect.Descriptor instead.
 func (*ClaimEventsReply) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{24}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *ClaimEventsReply) GetEvents() []*ClaimedEvent {
@@ -2871,7 +3463,7 @@ type RecordDeliveryRequest struct {
 func (x *RecordDeliveryRequest) Reset() {
 	*x = RecordDeliveryRequest{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[25]
+		mi := &file_rcs_v1_core_proto_msgTypes[33]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -2884,7 +3476,7 @@ func (x *RecordDeliveryRequest) String() string {
 func (*RecordDeliveryRequest) ProtoMessage() {}
 
 func (x *RecordDeliveryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[25]
+	mi := &file_rcs_v1_core_proto_msgTypes[33]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2897,7 +3489,7 @@ func (x *RecordDeliveryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecordDeliveryRequest.ProtoReflect.Descriptor instead.
 func (*RecordDeliveryRequest) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{25}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *RecordDeliveryRequest) GetContext() *RequestContext {
@@ -2968,7 +3560,7 @@ type RecordDeliveryReply struct {
 func (x *RecordDeliveryReply) Reset() {
 	*x = RecordDeliveryReply{}
 	if protoimpl.UnsafeEnabled {
-		mi := &file_rcs_v1_core_proto_msgTypes[26]
+		mi := &file_rcs_v1_core_proto_msgTypes[34]
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		ms.StoreMessageInfo(mi)
 	}
@@ -2981,7 +3573,7 @@ func (x *RecordDeliveryReply) String() string {
 func (*RecordDeliveryReply) ProtoMessage() {}
 
 func (x *RecordDeliveryReply) ProtoReflect() protoreflect.Message {
-	mi := &file_rcs_v1_core_proto_msgTypes[26]
+	mi := &file_rcs_v1_core_proto_msgTypes[34]
 	if protoimpl.UnsafeEnabled && x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2994,7 +3586,7 @@ func (x *RecordDeliveryReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecordDeliveryReply.ProtoReflect.Descriptor instead.
 func (*RecordDeliveryReply) Descriptor() ([]byte, []int) {
-	return file_rcs_v1_core_proto_rawDescGZIP(), []int{26}
+	return file_rcs_v1_core_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *RecordDeliveryReply) GetState() RecordDeliveryReply_State {
@@ -3023,7 +3615,95 @@ var file_rcs_v1_core_proto_rawDesc = []byte{
 	0x76, 0x31, 0x2f, 0x63, 0x6f, 0x6d, 0x6d, 0x6f, 0x6e, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x1a,
 	0x13, 0x72, 0x63, 0x73, 0x2f, 0x76, 0x31, 0x2f, 0x64, 0x65, 0x76, 0x69, 0x63, 0x65, 0x2e, 0x70,
 	0x72, 0x6f, 0x74, 0x6f, 0x1a, 0x14, 0x72, 0x63, 0x73, 0x2f, 0x76, 0x31, 0x2f, 0x72, 0x65, 0x6c,
-	0x65, 0x61, 0x73, 0x65, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x22, 0x6a, 0x0a, 0x0c, 0x54, 0x61,
+	0x65, 0x61, 0x73, 0x65, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x22, 0x87, 0x02, 0x0a, 0x0b, 0x41,
+	0x75, 0x64, 0x69, 0x74, 0x52, 0x65, 0x63, 0x6f, 0x72, 0x64, 0x12, 0x1c, 0x0a, 0x09, 0x72, 0x65,
+	0x71, 0x75, 0x65, 0x73, 0x74, 0x49, 0x64, 0x18, 0x01, 0x20, 0x01, 0x28, 0x09, 0x52, 0x09, 0x72,
+	0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x49, 0x64, 0x12, 0x20, 0x0a, 0x0b, 0x70, 0x72, 0x69, 0x6e,
+	0x63, 0x69, 0x70, 0x61, 0x6c, 0x49, 0x64, 0x18, 0x02, 0x20, 0x01, 0x28, 0x09, 0x52, 0x0b, 0x70,
+	0x72, 0x69, 0x6e, 0x63, 0x69, 0x70, 0x61, 0x6c, 0x49, 0x64, 0x12, 0x16, 0x0a, 0x06, 0x61, 0x63,
+	0x74, 0x69, 0x6f, 0x6e, 0x18, 0x03, 0x20, 0x01, 0x28, 0x09, 0x52, 0x06, 0x61, 0x63, 0x74, 0x69,
+	0x6f, 0x6e, 0x12, 0x1c, 0x0a, 0x09, 0x6f, 0x62, 0x6a, 0x65, 0x63, 0x74, 0x4b, 0x65, 0x79, 0x18,
+	0x04, 0x20, 0x01, 0x28, 0x09, 0x52, 0x09, 0x6f, 0x62, 0x6a, 0x65, 0x63, 0x74, 0x4b, 0x65, 0x79,
+	0x12, 0x16, 0x0a, 0x06, 0x72, 0x65, 0x73, 0x75, 0x6c, 0x74, 0x18, 0x05, 0x20, 0x01, 0x28, 0x09,
+	0x52, 0x06, 0x72, 0x65, 0x73, 0x75, 0x6c, 0x74, 0x12, 0x16, 0x0a, 0x06, 0x73, 0x69, 0x74, 0x65,
+	0x49, 0x64, 0x18, 0x06, 0x20, 0x01, 0x28, 0x09, 0x52, 0x06, 0x73, 0x69, 0x74, 0x65, 0x49, 0x64,
+	0x12, 0x3a, 0x0a, 0x0a, 0x6f, 0x63, 0x63, 0x75, 0x72, 0x72, 0x65, 0x64, 0x41, 0x74, 0x18, 0x07,
+	0x20, 0x01, 0x28, 0x0b, 0x32, 0x1a, 0x2e, 0x67, 0x6f, 0x6f, 0x67, 0x6c, 0x65, 0x2e, 0x70, 0x72,
+	0x6f, 0x74, 0x6f, 0x62, 0x75, 0x66, 0x2e, 0x54, 0x69, 0x6d, 0x65, 0x73, 0x74, 0x61, 0x6d, 0x70,
+	0x52, 0x0a, 0x6f, 0x63, 0x63, 0x75, 0x72, 0x72, 0x65, 0x64, 0x41, 0x74, 0x12, 0x16, 0x0a, 0x06,
+	0x64, 0x65, 0x74, 0x61, 0x69, 0x6c, 0x18, 0x08, 0x20, 0x01, 0x28, 0x09, 0x52, 0x06, 0x64, 0x65,
+	0x74, 0x61, 0x69, 0x6c, 0x22, 0xf2, 0x01, 0x0a, 0x14, 0x51, 0x75, 0x65, 0x72, 0x79, 0x41, 0x75,
+	0x64, 0x69, 0x74, 0x4c, 0x6f, 0x67, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x12, 0x30, 0x0a,
+	0x07, 0x63, 0x6f, 0x6e, 0x74, 0x65, 0x78, 0x74, 0x18, 0x01, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x16,
+	0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x43,
+	0x6f, 0x6e, 0x74, 0x65, 0x78, 0x74, 0x52, 0x07, 0x63, 0x6f, 0x6e, 0x74, 0x65, 0x78, 0x74, 0x12,
+	0x1c, 0x0a, 0x09, 0x72, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x49, 0x64, 0x18, 0x02, 0x20, 0x01,
+	0x28, 0x09, 0x52, 0x09, 0x72, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x49, 0x64, 0x12, 0x20, 0x0a,
+	0x0b, 0x70, 0x72, 0x69, 0x6e, 0x63, 0x69, 0x70, 0x61, 0x6c, 0x49, 0x64, 0x18, 0x03, 0x20, 0x01,
+	0x28, 0x09, 0x52, 0x0b, 0x70, 0x72, 0x69, 0x6e, 0x63, 0x69, 0x70, 0x61, 0x6c, 0x49, 0x64, 0x12,
+	0x16, 0x0a, 0x06, 0x61, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x18, 0x04, 0x20, 0x01, 0x28, 0x09, 0x52,
+	0x06, 0x61, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x12, 0x16, 0x0a, 0x06, 0x72, 0x65, 0x73, 0x75, 0x6c,
+	0x74, 0x18, 0x05, 0x20, 0x01, 0x28, 0x09, 0x52, 0x06, 0x72, 0x65, 0x73, 0x75, 0x6c, 0x74, 0x12,
+	0x1a, 0x0a, 0x08, 0x70, 0x61, 0x67, 0x65, 0x53, 0x69, 0x7a, 0x65, 0x18, 0x06, 0x20, 0x01, 0x28,
+	0x0d, 0x52, 0x08, 0x70, 0x61, 0x67, 0x65, 0x53, 0x69, 0x7a, 0x65, 0x12, 0x1c, 0x0a, 0x09, 0x70,
+	0x61, 0x67, 0x65, 0x54, 0x6f, 0x6b, 0x65, 0x6e, 0x18, 0x07, 0x20, 0x01, 0x28, 0x09, 0x52, 0x09,
+	0x70, 0x61, 0x67, 0x65, 0x54, 0x6f, 0x6b, 0x65, 0x6e, 0x22, 0x64, 0x0a, 0x0d, 0x41, 0x75, 0x64,
+	0x69, 0x74, 0x4c, 0x6f, 0x67, 0x52, 0x65, 0x70, 0x6c, 0x79, 0x12, 0x2d, 0x0a, 0x07, 0x72, 0x65,
+	0x63, 0x6f, 0x72, 0x64, 0x73, 0x18, 0x01, 0x20, 0x03, 0x28, 0x0b, 0x32, 0x13, 0x2e, 0x72, 0x63,
+	0x73, 0x2e, 0x76, 0x31, 0x2e, 0x41, 0x75, 0x64, 0x69, 0x74, 0x52, 0x65, 0x63, 0x6f, 0x72, 0x64,
+	0x52, 0x07, 0x72, 0x65, 0x63, 0x6f, 0x72, 0x64, 0x73, 0x12, 0x24, 0x0a, 0x0d, 0x6e, 0x65, 0x78,
+	0x74, 0x50, 0x61, 0x67, 0x65, 0x54, 0x6f, 0x6b, 0x65, 0x6e, 0x18, 0x02, 0x20, 0x01, 0x28, 0x09,
+	0x52, 0x0d, 0x6e, 0x65, 0x78, 0x74, 0x50, 0x61, 0x67, 0x65, 0x54, 0x6f, 0x6b, 0x65, 0x6e, 0x22,
+	0x73, 0x0a, 0x12, 0x52, 0x65, 0x63, 0x6f, 0x72, 0x64, 0x41, 0x75, 0x64, 0x69, 0x74, 0x52, 0x65,
+	0x71, 0x75, 0x65, 0x73, 0x74, 0x12, 0x30, 0x0a, 0x07, 0x63, 0x6f, 0x6e, 0x74, 0x65, 0x78, 0x74,
+	0x18, 0x01, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x16, 0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e,
+	0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x43, 0x6f, 0x6e, 0x74, 0x65, 0x78, 0x74, 0x52, 0x07,
+	0x63, 0x6f, 0x6e, 0x74, 0x65, 0x78, 0x74, 0x12, 0x2b, 0x0a, 0x06, 0x72, 0x65, 0x63, 0x6f, 0x72,
+	0x64, 0x18, 0x02, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x13, 0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31,
+	0x2e, 0x41, 0x75, 0x64, 0x69, 0x74, 0x52, 0x65, 0x63, 0x6f, 0x72, 0x64, 0x52, 0x06, 0x72, 0x65,
+	0x63, 0x6f, 0x72, 0x64, 0x22, 0x12, 0x0a, 0x10, 0x52, 0x65, 0x63, 0x6f, 0x72, 0x64, 0x41, 0x75,
+	0x64, 0x69, 0x74, 0x52, 0x65, 0x70, 0x6c, 0x79, 0x22, 0x8e, 0x01, 0x0a, 0x12, 0x44, 0x65, 0x73,
+	0x74, 0x69, 0x6e, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x42, 0x61, 0x63, 0x6b, 0x6c, 0x6f, 0x67, 0x12,
+	0x24, 0x0a, 0x0d, 0x64, 0x65, 0x73, 0x74, 0x69, 0x6e, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x49, 0x64,
+	0x18, 0x01, 0x20, 0x01, 0x28, 0x09, 0x52, 0x0d, 0x64, 0x65, 0x73, 0x74, 0x69, 0x6e, 0x61, 0x74,
+	0x69, 0x6f, 0x6e, 0x49, 0x64, 0x12, 0x18, 0x0a, 0x07, 0x70, 0x65, 0x6e, 0x64, 0x69, 0x6e, 0x67,
+	0x18, 0x02, 0x20, 0x01, 0x28, 0x0d, 0x52, 0x07, 0x70, 0x65, 0x6e, 0x64, 0x69, 0x6e, 0x67, 0x12,
+	0x16, 0x0a, 0x06, 0x72, 0x65, 0x76, 0x69, 0x65, 0x77, 0x18, 0x03, 0x20, 0x01, 0x28, 0x0d, 0x52,
+	0x06, 0x72, 0x65, 0x76, 0x69, 0x65, 0x77, 0x12, 0x20, 0x0a, 0x0b, 0x6f, 0x6c, 0x64, 0x65, 0x73,
+	0x74, 0x41, 0x67, 0x65, 0x4d, 0x73, 0x18, 0x04, 0x20, 0x01, 0x28, 0x03, 0x52, 0x0b, 0x6f, 0x6c,
+	0x64, 0x65, 0x73, 0x74, 0x41, 0x67, 0x65, 0x4d, 0x73, 0x22, 0xbc, 0x01, 0x0a, 0x12, 0x4f, 0x75,
+	0x74, 0x62, 0x6f, 0x78, 0x42, 0x61, 0x63, 0x6b, 0x6c, 0x6f, 0x67, 0x52, 0x65, 0x70, 0x6c, 0x79,
+	0x12, 0x22, 0x0a, 0x0c, 0x74, 0x6f, 0x74, 0x61, 0x6c, 0x50, 0x65, 0x6e, 0x64, 0x69, 0x6e, 0x67,
+	0x18, 0x01, 0x20, 0x01, 0x28, 0x0d, 0x52, 0x0c, 0x74, 0x6f, 0x74, 0x61, 0x6c, 0x50, 0x65, 0x6e,
+	0x64, 0x69, 0x6e, 0x67, 0x12, 0x20, 0x0a, 0x0b, 0x74, 0x6f, 0x74, 0x61, 0x6c, 0x52, 0x65, 0x76,
+	0x69, 0x65, 0x77, 0x18, 0x02, 0x20, 0x01, 0x28, 0x0d, 0x52, 0x0b, 0x74, 0x6f, 0x74, 0x61, 0x6c,
+	0x52, 0x65, 0x76, 0x69, 0x65, 0x77, 0x12, 0x20, 0x0a, 0x0b, 0x6f, 0x6c, 0x64, 0x65, 0x73, 0x74,
+	0x41, 0x67, 0x65, 0x4d, 0x73, 0x18, 0x03, 0x20, 0x01, 0x28, 0x03, 0x52, 0x0b, 0x6f, 0x6c, 0x64,
+	0x65, 0x73, 0x74, 0x41, 0x67, 0x65, 0x4d, 0x73, 0x12, 0x3e, 0x0a, 0x0c, 0x64, 0x65, 0x73, 0x74,
+	0x69, 0x6e, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x73, 0x18, 0x04, 0x20, 0x03, 0x28, 0x0b, 0x32, 0x1a,
+	0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x44, 0x65, 0x73, 0x74, 0x69, 0x6e, 0x61, 0x74,
+	0x69, 0x6f, 0x6e, 0x42, 0x61, 0x63, 0x6b, 0x6c, 0x6f, 0x67, 0x52, 0x0c, 0x64, 0x65, 0x73, 0x74,
+	0x69, 0x6e, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x73, 0x22, 0xbf, 0x02, 0x0a, 0x13, 0x42, 0x75, 0x73,
+	0x69, 0x6e, 0x65, 0x73, 0x73, 0x48, 0x65, 0x61, 0x6c, 0x74, 0x68, 0x52, 0x65, 0x70, 0x6c, 0x79,
+	0x12, 0x20, 0x0a, 0x0b, 0x61, 0x63, 0x74, 0x69, 0x76, 0x65, 0x54, 0x61, 0x73, 0x6b, 0x73, 0x18,
+	0x01, 0x20, 0x01, 0x28, 0x0d, 0x52, 0x0b, 0x61, 0x63, 0x74, 0x69, 0x76, 0x65, 0x54, 0x61, 0x73,
+	0x6b, 0x73, 0x12, 0x22, 0x0a, 0x0c, 0x77, 0x61, 0x69, 0x74, 0x69, 0x6e, 0x67, 0x54, 0x61, 0x73,
+	0x6b, 0x73, 0x18, 0x02, 0x20, 0x01, 0x28, 0x0d, 0x52, 0x0c, 0x77, 0x61, 0x69, 0x74, 0x69, 0x6e,
+	0x67, 0x54, 0x61, 0x73, 0x6b, 0x73, 0x12, 0x22, 0x0a, 0x0c, 0x72, 0x75, 0x6e, 0x6e, 0x69, 0x6e,
+	0x67, 0x54, 0x61, 0x73, 0x6b, 0x73, 0x18, 0x03, 0x20, 0x01, 0x28, 0x0d, 0x52, 0x0c, 0x72, 0x75,
+	0x6e, 0x6e, 0x69, 0x6e, 0x67, 0x54, 0x61, 0x73, 0x6b, 0x73, 0x12, 0x20, 0x0a, 0x0b, 0x66, 0x61,
+	0x69, 0x6c, 0x65, 0x64, 0x54, 0x61, 0x73, 0x6b, 0x73, 0x18, 0x04, 0x20, 0x01, 0x28, 0x0d, 0x52,
+	0x0b, 0x66, 0x61, 0x69, 0x6c, 0x65, 0x64, 0x54, 0x61, 0x73, 0x6b, 0x73, 0x12, 0x28, 0x0a, 0x0f,
+	0x66, 0x72, 0x6f, 0x7a, 0x65, 0x6e, 0x52, 0x65, 0x73, 0x6f, 0x75, 0x72, 0x63, 0x65, 0x73, 0x18,
+	0x05, 0x20, 0x01, 0x28, 0x0d, 0x52, 0x0f, 0x66, 0x72, 0x6f, 0x7a, 0x65, 0x6e, 0x52, 0x65, 0x73,
+	0x6f, 0x75, 0x72, 0x63, 0x65, 0x73, 0x12, 0x22, 0x0a, 0x0c, 0x61, 0x63, 0x74, 0x69, 0x76, 0x61,
+	0x74, 0x69, 0x6f, 0x6e, 0x49, 0x64, 0x18, 0x06, 0x20, 0x01, 0x28, 0x09, 0x52, 0x0c, 0x61, 0x63,
+	0x74, 0x69, 0x76, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x49, 0x64, 0x12, 0x28, 0x0a, 0x0f, 0x61, 0x63,
+	0x74, 0x69, 0x76, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x53, 0x74, 0x61, 0x74, 0x65, 0x18, 0x07, 0x20,
+	0x01, 0x28, 0x09, 0x52, 0x0f, 0x61, 0x63, 0x74, 0x69, 0x76, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x53,
+	0x74, 0x61, 0x74, 0x65, 0x12, 0x24, 0x0a, 0x0d, 0x6f, 0x75, 0x74, 0x62, 0x6f, 0x78, 0x50, 0x65,
+	0x6e, 0x64, 0x69, 0x6e, 0x67, 0x18, 0x08, 0x20, 0x01, 0x28, 0x0d, 0x52, 0x0d, 0x6f, 0x75, 0x74,
+	0x62, 0x6f, 0x78, 0x50, 0x65, 0x6e, 0x64, 0x69, 0x6e, 0x67, 0x22, 0x6a, 0x0a, 0x0c, 0x54, 0x61,
 	0x73, 0x6b, 0x45, 0x6e, 0x64, 0x70, 0x6f, 0x69, 0x6e, 0x74, 0x12, 0x28, 0x0a, 0x0e, 0x73, 0x74,
 	0x61, 0x74, 0x69, 0x6f, 0x6e, 0x50, 0x6f, 0x69, 0x6e, 0x74, 0x49, 0x64, 0x18, 0x01, 0x20, 0x01,
 	0x28, 0x09, 0x48, 0x00, 0x52, 0x0e, 0x73, 0x74, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x50, 0x6f, 0x69,
@@ -3598,10 +4278,29 @@ var file_rcs_v1_core_proto_rawDesc = []byte{
 	0x73, 0x12, 0x22, 0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x47, 0x65, 0x74, 0x41, 0x63,
 	0x74, 0x69, 0x76, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x53, 0x74, 0x61, 0x74, 0x75, 0x73, 0x52, 0x65,
 	0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x13, 0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x52,
-	0x65, 0x6c, 0x65, 0x61, 0x73, 0x65, 0x56, 0x69, 0x65, 0x77, 0x42, 0x26, 0x5a, 0x24, 0x72, 0x63,
-	0x73, 0x2e, 0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x2f, 0x72, 0x75, 0x6e, 0x74, 0x69, 0x6d, 0x65, 0x2f,
-	0x69, 0x6e, 0x74, 0x65, 0x72, 0x6e, 0x61, 0x6c, 0x2f, 0x67, 0x65, 0x6e, 0x2f, 0x72, 0x63, 0x73,
-	0x76, 0x31, 0x62, 0x06, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x33,
+	0x65, 0x6c, 0x65, 0x61, 0x73, 0x65, 0x56, 0x69, 0x65, 0x77, 0x32, 0xa8, 0x02, 0x0a, 0x09, 0x4f,
+	0x70, 0x73, 0x53, 0x74, 0x61, 0x74, 0x75, 0x73, 0x12, 0x48, 0x0a, 0x11, 0x47, 0x65, 0x74, 0x42,
+	0x75, 0x73, 0x69, 0x6e, 0x65, 0x73, 0x73, 0x48, 0x65, 0x61, 0x6c, 0x74, 0x68, 0x12, 0x16, 0x2e,
+	0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x43, 0x6f,
+	0x6e, 0x74, 0x65, 0x78, 0x74, 0x1a, 0x1b, 0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x42,
+	0x75, 0x73, 0x69, 0x6e, 0x65, 0x73, 0x73, 0x48, 0x65, 0x61, 0x6c, 0x74, 0x68, 0x52, 0x65, 0x70,
+	0x6c, 0x79, 0x12, 0x46, 0x0a, 0x10, 0x47, 0x65, 0x74, 0x4f, 0x75, 0x74, 0x62, 0x6f, 0x78, 0x42,
+	0x61, 0x63, 0x6b, 0x6c, 0x6f, 0x67, 0x12, 0x16, 0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e,
+	0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x43, 0x6f, 0x6e, 0x74, 0x65, 0x78, 0x74, 0x1a, 0x1a,
+	0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x4f, 0x75, 0x74, 0x62, 0x6f, 0x78, 0x42, 0x61,
+	0x63, 0x6b, 0x6c, 0x6f, 0x67, 0x52, 0x65, 0x70, 0x6c, 0x79, 0x12, 0x44, 0x0a, 0x0d, 0x51, 0x75,
+	0x65, 0x72, 0x79, 0x41, 0x75, 0x64, 0x69, 0x74, 0x4c, 0x6f, 0x67, 0x12, 0x1c, 0x2e, 0x72, 0x63,
+	0x73, 0x2e, 0x76, 0x31, 0x2e, 0x51, 0x75, 0x65, 0x72, 0x79, 0x41, 0x75, 0x64, 0x69, 0x74, 0x4c,
+	0x6f, 0x67, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x15, 0x2e, 0x72, 0x63, 0x73, 0x2e,
+	0x76, 0x31, 0x2e, 0x41, 0x75, 0x64, 0x69, 0x74, 0x4c, 0x6f, 0x67, 0x52, 0x65, 0x70, 0x6c, 0x79,
+	0x12, 0x43, 0x0a, 0x0b, 0x52, 0x65, 0x63, 0x6f, 0x72, 0x64, 0x41, 0x75, 0x64, 0x69, 0x74, 0x12,
+	0x1a, 0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x52, 0x65, 0x63, 0x6f, 0x72, 0x64, 0x41,
+	0x75, 0x64, 0x69, 0x74, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x18, 0x2e, 0x72, 0x63,
+	0x73, 0x2e, 0x76, 0x31, 0x2e, 0x52, 0x65, 0x63, 0x6f, 0x72, 0x64, 0x41, 0x75, 0x64, 0x69, 0x74,
+	0x52, 0x65, 0x70, 0x6c, 0x79, 0x42, 0x26, 0x5a, 0x24, 0x72, 0x63, 0x73, 0x2e, 0x6c, 0x6f, 0x63,
+	0x61, 0x6c, 0x2f, 0x72, 0x75, 0x6e, 0x74, 0x69, 0x6d, 0x65, 0x2f, 0x69, 0x6e, 0x74, 0x65, 0x72,
+	0x6e, 0x61, 0x6c, 0x2f, 0x67, 0x65, 0x6e, 0x2f, 0x72, 0x63, 0x73, 0x76, 0x31, 0x62, 0x06, 0x70,
+	0x72, 0x6f, 0x74, 0x6f, 0x33,
 }
 
 var (
@@ -3617,7 +4316,7 @@ func file_rcs_v1_core_proto_rawDescGZIP() []byte {
 }
 
 var file_rcs_v1_core_proto_enumTypes = make([]protoimpl.EnumInfo, 13)
-var file_rcs_v1_core_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
+var file_rcs_v1_core_proto_msgTypes = make([]protoimpl.MessageInfo, 35)
 var file_rcs_v1_core_proto_goTypes = []any{
 	(TaskPriorityClass)(0),               // 0: rcs.v1.TaskPriorityClass
 	(TaskState)(0),                       // 1: rcs.v1.TaskState
@@ -3632,155 +4331,177 @@ var file_rcs_v1_core_proto_goTypes = []any{
 	(WmsResourceCommand_Action)(0),       // 10: rcs.v1.WmsResourceCommand.Action
 	(RecordDeliveryRequest_Outcome)(0),   // 11: rcs.v1.RecordDeliveryRequest.Outcome
 	(RecordDeliveryReply_State)(0),       // 12: rcs.v1.RecordDeliveryReply.State
-	(*TaskEndpoint)(nil),                 // 13: rcs.v1.TaskEndpoint
-	(*TaskDependency)(nil),               // 14: rcs.v1.TaskDependency
-	(*TaskAction)(nil),                   // 15: rcs.v1.TaskAction
-	(*TaskProgram)(nil),                  // 16: rcs.v1.TaskProgram
-	(*TaskSpec)(nil),                     // 17: rcs.v1.TaskSpec
-	(*WmsTaskStatus)(nil),                // 18: rcs.v1.WmsTaskStatus
-	(*TaskView)(nil),                     // 19: rcs.v1.TaskView
-	(*BatchView)(nil),                    // 20: rcs.v1.BatchView
-	(*SubmitTaskRequest)(nil),            // 21: rcs.v1.SubmitTaskRequest
-	(*SubmitTaskReply)(nil),              // 22: rcs.v1.SubmitTaskReply
-	(*SubmitBatchRequest)(nil),           // 23: rcs.v1.SubmitBatchRequest
-	(*SubmitBatchReply)(nil),             // 24: rcs.v1.SubmitBatchReply
-	(*GetTaskRequest)(nil),               // 25: rcs.v1.GetTaskRequest
-	(*GetBatchRequest)(nil),              // 26: rcs.v1.GetBatchRequest
-	(*ControlTaskRequest)(nil),           // 27: rcs.v1.ControlTaskRequest
-	(*OperationView)(nil),                // 28: rcs.v1.OperationView
-	(*GetOperationRequest)(nil),          // 29: rcs.v1.GetOperationRequest
-	(*HandoverResult)(nil),               // 30: rcs.v1.HandoverResult
-	(*ListTaskHandoversRequest)(nil),     // 31: rcs.v1.ListTaskHandoversRequest
-	(*ListTaskHandoversReply)(nil),       // 32: rcs.v1.ListTaskHandoversReply
-	(*WmsResourceCommand)(nil),           // 33: rcs.v1.WmsResourceCommand
-	(*CallbackEvent)(nil),                // 34: rcs.v1.CallbackEvent
-	(*ClaimEventsRequest)(nil),           // 35: rcs.v1.ClaimEventsRequest
-	(*ClaimedEvent)(nil),                 // 36: rcs.v1.ClaimedEvent
-	(*ClaimEventsReply)(nil),             // 37: rcs.v1.ClaimEventsReply
-	(*RecordDeliveryRequest)(nil),        // 38: rcs.v1.RecordDeliveryRequest
-	(*RecordDeliveryReply)(nil),          // 39: rcs.v1.RecordDeliveryReply
-	(*structpb.Struct)(nil),              // 40: google.protobuf.Struct
-	(*LoadReference)(nil),                // 41: rcs.v1.LoadReference
-	(*timestamppb.Timestamp)(nil),        // 42: google.protobuf.Timestamp
-	(*VersionSet)(nil),                   // 43: rcs.v1.VersionSet
-	(*Issue)(nil),                        // 44: rcs.v1.Issue
-	(*RequestContext)(nil),               // 45: rcs.v1.RequestContext
-	(*BusinessActor)(nil),                // 46: rcs.v1.BusinessActor
-	(*DeviceRequest)(nil),                // 47: rcs.v1.DeviceRequest
-	(*StartDeviceSessionRequest)(nil),    // 48: rcs.v1.StartDeviceSessionRequest
-	(*CheckCommandPermitRequest)(nil),    // 49: rcs.v1.CheckCommandPermitRequest
-	(*ReportControlEventRequest)(nil),    // 50: rcs.v1.ReportControlEventRequest
-	(*ReportDeviceStateRequest)(nil),     // 51: rcs.v1.ReportDeviceStateRequest
-	(*ActivateReleaseRequest)(nil),       // 52: rcs.v1.ActivateReleaseRequest
-	(*GetActivationStatusRequest)(nil),   // 53: rcs.v1.GetActivationStatusRequest
-	(*DeviceSession)(nil),                // 54: rcs.v1.DeviceSession
-	(*StartDeviceSessionReply)(nil),      // 55: rcs.v1.StartDeviceSessionReply
-	(*CheckCommandPermitReply)(nil),      // 56: rcs.v1.CheckCommandPermitReply
-	(*ReportControlEventReply)(nil),      // 57: rcs.v1.ReportControlEventReply
-	(*ReportDeviceStateReply)(nil),       // 58: rcs.v1.ReportDeviceStateReply
-	(*ReleaseView)(nil),                  // 59: rcs.v1.ReleaseView
+	(*AuditRecord)(nil),                  // 13: rcs.v1.AuditRecord
+	(*QueryAuditLogRequest)(nil),         // 14: rcs.v1.QueryAuditLogRequest
+	(*AuditLogReply)(nil),                // 15: rcs.v1.AuditLogReply
+	(*RecordAuditRequest)(nil),           // 16: rcs.v1.RecordAuditRequest
+	(*RecordAuditReply)(nil),             // 17: rcs.v1.RecordAuditReply
+	(*DestinationBacklog)(nil),           // 18: rcs.v1.DestinationBacklog
+	(*OutboxBacklogReply)(nil),           // 19: rcs.v1.OutboxBacklogReply
+	(*BusinessHealthReply)(nil),          // 20: rcs.v1.BusinessHealthReply
+	(*TaskEndpoint)(nil),                 // 21: rcs.v1.TaskEndpoint
+	(*TaskDependency)(nil),               // 22: rcs.v1.TaskDependency
+	(*TaskAction)(nil),                   // 23: rcs.v1.TaskAction
+	(*TaskProgram)(nil),                  // 24: rcs.v1.TaskProgram
+	(*TaskSpec)(nil),                     // 25: rcs.v1.TaskSpec
+	(*WmsTaskStatus)(nil),                // 26: rcs.v1.WmsTaskStatus
+	(*TaskView)(nil),                     // 27: rcs.v1.TaskView
+	(*BatchView)(nil),                    // 28: rcs.v1.BatchView
+	(*SubmitTaskRequest)(nil),            // 29: rcs.v1.SubmitTaskRequest
+	(*SubmitTaskReply)(nil),              // 30: rcs.v1.SubmitTaskReply
+	(*SubmitBatchRequest)(nil),           // 31: rcs.v1.SubmitBatchRequest
+	(*SubmitBatchReply)(nil),             // 32: rcs.v1.SubmitBatchReply
+	(*GetTaskRequest)(nil),               // 33: rcs.v1.GetTaskRequest
+	(*GetBatchRequest)(nil),              // 34: rcs.v1.GetBatchRequest
+	(*ControlTaskRequest)(nil),           // 35: rcs.v1.ControlTaskRequest
+	(*OperationView)(nil),                // 36: rcs.v1.OperationView
+	(*GetOperationRequest)(nil),          // 37: rcs.v1.GetOperationRequest
+	(*HandoverResult)(nil),               // 38: rcs.v1.HandoverResult
+	(*ListTaskHandoversRequest)(nil),     // 39: rcs.v1.ListTaskHandoversRequest
+	(*ListTaskHandoversReply)(nil),       // 40: rcs.v1.ListTaskHandoversReply
+	(*WmsResourceCommand)(nil),           // 41: rcs.v1.WmsResourceCommand
+	(*CallbackEvent)(nil),                // 42: rcs.v1.CallbackEvent
+	(*ClaimEventsRequest)(nil),           // 43: rcs.v1.ClaimEventsRequest
+	(*ClaimedEvent)(nil),                 // 44: rcs.v1.ClaimedEvent
+	(*ClaimEventsReply)(nil),             // 45: rcs.v1.ClaimEventsReply
+	(*RecordDeliveryRequest)(nil),        // 46: rcs.v1.RecordDeliveryRequest
+	(*RecordDeliveryReply)(nil),          // 47: rcs.v1.RecordDeliveryReply
+	(*timestamppb.Timestamp)(nil),        // 48: google.protobuf.Timestamp
+	(*RequestContext)(nil),               // 49: rcs.v1.RequestContext
+	(*structpb.Struct)(nil),              // 50: google.protobuf.Struct
+	(*LoadReference)(nil),                // 51: rcs.v1.LoadReference
+	(*VersionSet)(nil),                   // 52: rcs.v1.VersionSet
+	(*Issue)(nil),                        // 53: rcs.v1.Issue
+	(*BusinessActor)(nil),                // 54: rcs.v1.BusinessActor
+	(*DeviceRequest)(nil),                // 55: rcs.v1.DeviceRequest
+	(*StartDeviceSessionRequest)(nil),    // 56: rcs.v1.StartDeviceSessionRequest
+	(*CheckCommandPermitRequest)(nil),    // 57: rcs.v1.CheckCommandPermitRequest
+	(*ReportControlEventRequest)(nil),    // 58: rcs.v1.ReportControlEventRequest
+	(*ReportDeviceStateRequest)(nil),     // 59: rcs.v1.ReportDeviceStateRequest
+	(*ActivateReleaseRequest)(nil),       // 60: rcs.v1.ActivateReleaseRequest
+	(*GetActivationStatusRequest)(nil),   // 61: rcs.v1.GetActivationStatusRequest
+	(*DeviceSession)(nil),                // 62: rcs.v1.DeviceSession
+	(*StartDeviceSessionReply)(nil),      // 63: rcs.v1.StartDeviceSessionReply
+	(*CheckCommandPermitReply)(nil),      // 64: rcs.v1.CheckCommandPermitReply
+	(*ReportControlEventReply)(nil),      // 65: rcs.v1.ReportControlEventReply
+	(*ReportDeviceStateReply)(nil),       // 66: rcs.v1.ReportDeviceStateReply
+	(*ReleaseView)(nil),                  // 67: rcs.v1.ReleaseView
 }
 var file_rcs_v1_core_proto_depIdxs = []int32{
-	3,  // 0: rcs.v1.TaskAction.type:type_name -> rcs.v1.TaskAction.Type
-	40, // 1: rcs.v1.TaskAction.validatedOptions:type_name -> google.protobuf.Struct
-	15, // 2: rcs.v1.TaskProgram.actions:type_name -> rcs.v1.TaskAction
-	13, // 3: rcs.v1.TaskSpec.origin:type_name -> rcs.v1.TaskEndpoint
-	13, // 4: rcs.v1.TaskSpec.destination:type_name -> rcs.v1.TaskEndpoint
-	41, // 5: rcs.v1.TaskSpec.load:type_name -> rcs.v1.LoadReference
-	42, // 6: rcs.v1.TaskSpec.dueAt:type_name -> google.protobuf.Timestamp
-	14, // 7: rcs.v1.TaskSpec.dependencies:type_name -> rcs.v1.TaskDependency
-	16, // 8: rcs.v1.TaskSpec.program:type_name -> rcs.v1.TaskProgram
-	0,  // 9: rcs.v1.TaskSpec.priorityClass:type_name -> rcs.v1.TaskPriorityClass
-	4,  // 10: rcs.v1.WmsTaskStatus.state:type_name -> rcs.v1.WmsTaskStatus.State
-	42, // 11: rcs.v1.WmsTaskStatus.operationAt:type_name -> google.protobuf.Timestamp
-	1,  // 12: rcs.v1.TaskView.state:type_name -> rcs.v1.TaskState
-	43, // 13: rcs.v1.TaskView.versions:type_name -> rcs.v1.VersionSet
-	44, // 14: rcs.v1.TaskView.reason:type_name -> rcs.v1.Issue
-	42, // 15: rcs.v1.TaskView.updatedAt:type_name -> google.protobuf.Timestamp
-	18, // 16: rcs.v1.TaskView.wmsStatus:type_name -> rcs.v1.WmsTaskStatus
-	19, // 17: rcs.v1.BatchView.tasks:type_name -> rcs.v1.TaskView
-	45, // 18: rcs.v1.SubmitTaskRequest.context:type_name -> rcs.v1.RequestContext
-	46, // 19: rcs.v1.SubmitTaskRequest.actor:type_name -> rcs.v1.BusinessActor
-	17, // 20: rcs.v1.SubmitTaskRequest.task:type_name -> rcs.v1.TaskSpec
-	2,  // 21: rcs.v1.SubmitTaskReply.disposition:type_name -> rcs.v1.SubmissionDisposition
-	19, // 22: rcs.v1.SubmitTaskReply.task:type_name -> rcs.v1.TaskView
-	45, // 23: rcs.v1.SubmitBatchRequest.context:type_name -> rcs.v1.RequestContext
-	46, // 24: rcs.v1.SubmitBatchRequest.actor:type_name -> rcs.v1.BusinessActor
-	17, // 25: rcs.v1.SubmitBatchRequest.tasks:type_name -> rcs.v1.TaskSpec
-	2,  // 26: rcs.v1.SubmitBatchReply.disposition:type_name -> rcs.v1.SubmissionDisposition
-	20, // 27: rcs.v1.SubmitBatchReply.batch:type_name -> rcs.v1.BatchView
-	45, // 28: rcs.v1.GetTaskRequest.context:type_name -> rcs.v1.RequestContext
-	46, // 29: rcs.v1.GetTaskRequest.actor:type_name -> rcs.v1.BusinessActor
-	45, // 30: rcs.v1.GetBatchRequest.context:type_name -> rcs.v1.RequestContext
-	46, // 31: rcs.v1.GetBatchRequest.actor:type_name -> rcs.v1.BusinessActor
-	45, // 32: rcs.v1.ControlTaskRequest.context:type_name -> rcs.v1.RequestContext
-	46, // 33: rcs.v1.ControlTaskRequest.actor:type_name -> rcs.v1.BusinessActor
-	5,  // 34: rcs.v1.ControlTaskRequest.action:type_name -> rcs.v1.ControlTaskRequest.Action
-	6,  // 35: rcs.v1.ControlTaskRequest.condition:type_name -> rcs.v1.ControlTaskRequest.Condition
-	0,  // 36: rcs.v1.ControlTaskRequest.newPriorityClass:type_name -> rcs.v1.TaskPriorityClass
-	7,  // 37: rcs.v1.OperationView.state:type_name -> rcs.v1.OperationView.State
-	19, // 38: rcs.v1.OperationView.task:type_name -> rcs.v1.TaskView
-	44, // 39: rcs.v1.OperationView.reason:type_name -> rcs.v1.Issue
-	45, // 40: rcs.v1.GetOperationRequest.context:type_name -> rcs.v1.RequestContext
-	46, // 41: rcs.v1.GetOperationRequest.actor:type_name -> rcs.v1.BusinessActor
-	8,  // 42: rcs.v1.HandoverResult.outcome:type_name -> rcs.v1.HandoverResult.Outcome
-	42, // 43: rcs.v1.HandoverResult.occurredAt:type_name -> google.protobuf.Timestamp
-	44, // 44: rcs.v1.HandoverResult.reason:type_name -> rcs.v1.Issue
-	45, // 45: rcs.v1.ListTaskHandoversRequest.context:type_name -> rcs.v1.RequestContext
-	46, // 46: rcs.v1.ListTaskHandoversRequest.actor:type_name -> rcs.v1.BusinessActor
-	30, // 47: rcs.v1.ListTaskHandoversReply.handovers:type_name -> rcs.v1.HandoverResult
-	9,  // 48: rcs.v1.WmsResourceCommand.resourceType:type_name -> rcs.v1.WmsResourceCommand.ResourceType
-	10, // 49: rcs.v1.WmsResourceCommand.action:type_name -> rcs.v1.WmsResourceCommand.Action
-	42, // 50: rcs.v1.CallbackEvent.occurredAt:type_name -> google.protobuf.Timestamp
-	19, // 51: rcs.v1.CallbackEvent.statusChanged:type_name -> rcs.v1.TaskView
-	30, // 52: rcs.v1.CallbackEvent.handover:type_name -> rcs.v1.HandoverResult
-	33, // 53: rcs.v1.CallbackEvent.resourceControl:type_name -> rcs.v1.WmsResourceCommand
-	45, // 54: rcs.v1.ClaimEventsRequest.context:type_name -> rcs.v1.RequestContext
-	34, // 55: rcs.v1.ClaimedEvent.event:type_name -> rcs.v1.CallbackEvent
-	42, // 56: rcs.v1.ClaimedEvent.leaseExpiresAt:type_name -> google.protobuf.Timestamp
-	36, // 57: rcs.v1.ClaimEventsReply.events:type_name -> rcs.v1.ClaimedEvent
-	45, // 58: rcs.v1.RecordDeliveryRequest.context:type_name -> rcs.v1.RequestContext
-	11, // 59: rcs.v1.RecordDeliveryRequest.outcome:type_name -> rcs.v1.RecordDeliveryRequest.Outcome
-	44, // 60: rcs.v1.RecordDeliveryRequest.reason:type_name -> rcs.v1.Issue
-	12, // 61: rcs.v1.RecordDeliveryReply.state:type_name -> rcs.v1.RecordDeliveryReply.State
-	42, // 62: rcs.v1.RecordDeliveryReply.nextAttemptAt:type_name -> google.protobuf.Timestamp
-	21, // 63: rcs.v1.TaskControl.SubmitTask:input_type -> rcs.v1.SubmitTaskRequest
-	23, // 64: rcs.v1.TaskControl.SubmitBatch:input_type -> rcs.v1.SubmitBatchRequest
-	25, // 65: rcs.v1.TaskControl.GetTask:input_type -> rcs.v1.GetTaskRequest
-	26, // 66: rcs.v1.TaskControl.GetBatch:input_type -> rcs.v1.GetBatchRequest
-	27, // 67: rcs.v1.TaskControl.ControlTask:input_type -> rcs.v1.ControlTaskRequest
-	29, // 68: rcs.v1.TaskControl.GetOperation:input_type -> rcs.v1.GetOperationRequest
-	31, // 69: rcs.v1.TaskControl.ListTaskHandovers:input_type -> rcs.v1.ListTaskHandoversRequest
-	47, // 70: rcs.v1.DeviceEvents.GetDeviceSession:input_type -> rcs.v1.DeviceRequest
-	48, // 71: rcs.v1.DeviceEvents.StartDeviceSession:input_type -> rcs.v1.StartDeviceSessionRequest
-	49, // 72: rcs.v1.DeviceEvents.CheckCommandPermit:input_type -> rcs.v1.CheckCommandPermitRequest
-	50, // 73: rcs.v1.DeviceEvents.ReportControlEvent:input_type -> rcs.v1.ReportControlEventRequest
-	51, // 74: rcs.v1.DeviceEvents.ReportDeviceState:input_type -> rcs.v1.ReportDeviceStateRequest
-	35, // 75: rcs.v1.CallbackOutbox.ClaimEvents:input_type -> rcs.v1.ClaimEventsRequest
-	38, // 76: rcs.v1.CallbackOutbox.RecordDelivery:input_type -> rcs.v1.RecordDeliveryRequest
-	52, // 77: rcs.v1.ReleaseActivation.ActivateRelease:input_type -> rcs.v1.ActivateReleaseRequest
-	53, // 78: rcs.v1.ReleaseActivation.GetActivationStatus:input_type -> rcs.v1.GetActivationStatusRequest
-	22, // 79: rcs.v1.TaskControl.SubmitTask:output_type -> rcs.v1.SubmitTaskReply
-	24, // 80: rcs.v1.TaskControl.SubmitBatch:output_type -> rcs.v1.SubmitBatchReply
-	19, // 81: rcs.v1.TaskControl.GetTask:output_type -> rcs.v1.TaskView
-	20, // 82: rcs.v1.TaskControl.GetBatch:output_type -> rcs.v1.BatchView
-	28, // 83: rcs.v1.TaskControl.ControlTask:output_type -> rcs.v1.OperationView
-	28, // 84: rcs.v1.TaskControl.GetOperation:output_type -> rcs.v1.OperationView
-	32, // 85: rcs.v1.TaskControl.ListTaskHandovers:output_type -> rcs.v1.ListTaskHandoversReply
-	54, // 86: rcs.v1.DeviceEvents.GetDeviceSession:output_type -> rcs.v1.DeviceSession
-	55, // 87: rcs.v1.DeviceEvents.StartDeviceSession:output_type -> rcs.v1.StartDeviceSessionReply
-	56, // 88: rcs.v1.DeviceEvents.CheckCommandPermit:output_type -> rcs.v1.CheckCommandPermitReply
-	57, // 89: rcs.v1.DeviceEvents.ReportControlEvent:output_type -> rcs.v1.ReportControlEventReply
-	58, // 90: rcs.v1.DeviceEvents.ReportDeviceState:output_type -> rcs.v1.ReportDeviceStateReply
-	37, // 91: rcs.v1.CallbackOutbox.ClaimEvents:output_type -> rcs.v1.ClaimEventsReply
-	39, // 92: rcs.v1.CallbackOutbox.RecordDelivery:output_type -> rcs.v1.RecordDeliveryReply
-	59, // 93: rcs.v1.ReleaseActivation.ActivateRelease:output_type -> rcs.v1.ReleaseView
-	59, // 94: rcs.v1.ReleaseActivation.GetActivationStatus:output_type -> rcs.v1.ReleaseView
-	79, // [79:95] is the sub-list for method output_type
-	63, // [63:79] is the sub-list for method input_type
-	63, // [63:63] is the sub-list for extension type_name
-	63, // [63:63] is the sub-list for extension extendee
-	0,  // [0:63] is the sub-list for field type_name
+	48, // 0: rcs.v1.AuditRecord.occurredAt:type_name -> google.protobuf.Timestamp
+	49, // 1: rcs.v1.QueryAuditLogRequest.context:type_name -> rcs.v1.RequestContext
+	13, // 2: rcs.v1.AuditLogReply.records:type_name -> rcs.v1.AuditRecord
+	49, // 3: rcs.v1.RecordAuditRequest.context:type_name -> rcs.v1.RequestContext
+	13, // 4: rcs.v1.RecordAuditRequest.record:type_name -> rcs.v1.AuditRecord
+	18, // 5: rcs.v1.OutboxBacklogReply.destinations:type_name -> rcs.v1.DestinationBacklog
+	3,  // 6: rcs.v1.TaskAction.type:type_name -> rcs.v1.TaskAction.Type
+	50, // 7: rcs.v1.TaskAction.validatedOptions:type_name -> google.protobuf.Struct
+	23, // 8: rcs.v1.TaskProgram.actions:type_name -> rcs.v1.TaskAction
+	21, // 9: rcs.v1.TaskSpec.origin:type_name -> rcs.v1.TaskEndpoint
+	21, // 10: rcs.v1.TaskSpec.destination:type_name -> rcs.v1.TaskEndpoint
+	51, // 11: rcs.v1.TaskSpec.load:type_name -> rcs.v1.LoadReference
+	48, // 12: rcs.v1.TaskSpec.dueAt:type_name -> google.protobuf.Timestamp
+	22, // 13: rcs.v1.TaskSpec.dependencies:type_name -> rcs.v1.TaskDependency
+	24, // 14: rcs.v1.TaskSpec.program:type_name -> rcs.v1.TaskProgram
+	0,  // 15: rcs.v1.TaskSpec.priorityClass:type_name -> rcs.v1.TaskPriorityClass
+	4,  // 16: rcs.v1.WmsTaskStatus.state:type_name -> rcs.v1.WmsTaskStatus.State
+	48, // 17: rcs.v1.WmsTaskStatus.operationAt:type_name -> google.protobuf.Timestamp
+	1,  // 18: rcs.v1.TaskView.state:type_name -> rcs.v1.TaskState
+	52, // 19: rcs.v1.TaskView.versions:type_name -> rcs.v1.VersionSet
+	53, // 20: rcs.v1.TaskView.reason:type_name -> rcs.v1.Issue
+	48, // 21: rcs.v1.TaskView.updatedAt:type_name -> google.protobuf.Timestamp
+	26, // 22: rcs.v1.TaskView.wmsStatus:type_name -> rcs.v1.WmsTaskStatus
+	27, // 23: rcs.v1.BatchView.tasks:type_name -> rcs.v1.TaskView
+	49, // 24: rcs.v1.SubmitTaskRequest.context:type_name -> rcs.v1.RequestContext
+	54, // 25: rcs.v1.SubmitTaskRequest.actor:type_name -> rcs.v1.BusinessActor
+	25, // 26: rcs.v1.SubmitTaskRequest.task:type_name -> rcs.v1.TaskSpec
+	2,  // 27: rcs.v1.SubmitTaskReply.disposition:type_name -> rcs.v1.SubmissionDisposition
+	27, // 28: rcs.v1.SubmitTaskReply.task:type_name -> rcs.v1.TaskView
+	49, // 29: rcs.v1.SubmitBatchRequest.context:type_name -> rcs.v1.RequestContext
+	54, // 30: rcs.v1.SubmitBatchRequest.actor:type_name -> rcs.v1.BusinessActor
+	25, // 31: rcs.v1.SubmitBatchRequest.tasks:type_name -> rcs.v1.TaskSpec
+	2,  // 32: rcs.v1.SubmitBatchReply.disposition:type_name -> rcs.v1.SubmissionDisposition
+	28, // 33: rcs.v1.SubmitBatchReply.batch:type_name -> rcs.v1.BatchView
+	49, // 34: rcs.v1.GetTaskRequest.context:type_name -> rcs.v1.RequestContext
+	54, // 35: rcs.v1.GetTaskRequest.actor:type_name -> rcs.v1.BusinessActor
+	49, // 36: rcs.v1.GetBatchRequest.context:type_name -> rcs.v1.RequestContext
+	54, // 37: rcs.v1.GetBatchRequest.actor:type_name -> rcs.v1.BusinessActor
+	49, // 38: rcs.v1.ControlTaskRequest.context:type_name -> rcs.v1.RequestContext
+	54, // 39: rcs.v1.ControlTaskRequest.actor:type_name -> rcs.v1.BusinessActor
+	5,  // 40: rcs.v1.ControlTaskRequest.action:type_name -> rcs.v1.ControlTaskRequest.Action
+	6,  // 41: rcs.v1.ControlTaskRequest.condition:type_name -> rcs.v1.ControlTaskRequest.Condition
+	0,  // 42: rcs.v1.ControlTaskRequest.newPriorityClass:type_name -> rcs.v1.TaskPriorityClass
+	7,  // 43: rcs.v1.OperationView.state:type_name -> rcs.v1.OperationView.State
+	27, // 44: rcs.v1.OperationView.task:type_name -> rcs.v1.TaskView
+	53, // 45: rcs.v1.OperationView.reason:type_name -> rcs.v1.Issue
+	49, // 46: rcs.v1.GetOperationRequest.context:type_name -> rcs.v1.RequestContext
+	54, // 47: rcs.v1.GetOperationRequest.actor:type_name -> rcs.v1.BusinessActor
+	8,  // 48: rcs.v1.HandoverResult.outcome:type_name -> rcs.v1.HandoverResult.Outcome
+	48, // 49: rcs.v1.HandoverResult.occurredAt:type_name -> google.protobuf.Timestamp
+	53, // 50: rcs.v1.HandoverResult.reason:type_name -> rcs.v1.Issue
+	49, // 51: rcs.v1.ListTaskHandoversRequest.context:type_name -> rcs.v1.RequestContext
+	54, // 52: rcs.v1.ListTaskHandoversRequest.actor:type_name -> rcs.v1.BusinessActor
+	38, // 53: rcs.v1.ListTaskHandoversReply.handovers:type_name -> rcs.v1.HandoverResult
+	9,  // 54: rcs.v1.WmsResourceCommand.resourceType:type_name -> rcs.v1.WmsResourceCommand.ResourceType
+	10, // 55: rcs.v1.WmsResourceCommand.action:type_name -> rcs.v1.WmsResourceCommand.Action
+	48, // 56: rcs.v1.CallbackEvent.occurredAt:type_name -> google.protobuf.Timestamp
+	27, // 57: rcs.v1.CallbackEvent.statusChanged:type_name -> rcs.v1.TaskView
+	38, // 58: rcs.v1.CallbackEvent.handover:type_name -> rcs.v1.HandoverResult
+	41, // 59: rcs.v1.CallbackEvent.resourceControl:type_name -> rcs.v1.WmsResourceCommand
+	49, // 60: rcs.v1.ClaimEventsRequest.context:type_name -> rcs.v1.RequestContext
+	42, // 61: rcs.v1.ClaimedEvent.event:type_name -> rcs.v1.CallbackEvent
+	48, // 62: rcs.v1.ClaimedEvent.leaseExpiresAt:type_name -> google.protobuf.Timestamp
+	44, // 63: rcs.v1.ClaimEventsReply.events:type_name -> rcs.v1.ClaimedEvent
+	49, // 64: rcs.v1.RecordDeliveryRequest.context:type_name -> rcs.v1.RequestContext
+	11, // 65: rcs.v1.RecordDeliveryRequest.outcome:type_name -> rcs.v1.RecordDeliveryRequest.Outcome
+	53, // 66: rcs.v1.RecordDeliveryRequest.reason:type_name -> rcs.v1.Issue
+	12, // 67: rcs.v1.RecordDeliveryReply.state:type_name -> rcs.v1.RecordDeliveryReply.State
+	48, // 68: rcs.v1.RecordDeliveryReply.nextAttemptAt:type_name -> google.protobuf.Timestamp
+	29, // 69: rcs.v1.TaskControl.SubmitTask:input_type -> rcs.v1.SubmitTaskRequest
+	31, // 70: rcs.v1.TaskControl.SubmitBatch:input_type -> rcs.v1.SubmitBatchRequest
+	33, // 71: rcs.v1.TaskControl.GetTask:input_type -> rcs.v1.GetTaskRequest
+	34, // 72: rcs.v1.TaskControl.GetBatch:input_type -> rcs.v1.GetBatchRequest
+	35, // 73: rcs.v1.TaskControl.ControlTask:input_type -> rcs.v1.ControlTaskRequest
+	37, // 74: rcs.v1.TaskControl.GetOperation:input_type -> rcs.v1.GetOperationRequest
+	39, // 75: rcs.v1.TaskControl.ListTaskHandovers:input_type -> rcs.v1.ListTaskHandoversRequest
+	55, // 76: rcs.v1.DeviceEvents.GetDeviceSession:input_type -> rcs.v1.DeviceRequest
+	56, // 77: rcs.v1.DeviceEvents.StartDeviceSession:input_type -> rcs.v1.StartDeviceSessionRequest
+	57, // 78: rcs.v1.DeviceEvents.CheckCommandPermit:input_type -> rcs.v1.CheckCommandPermitRequest
+	58, // 79: rcs.v1.DeviceEvents.ReportControlEvent:input_type -> rcs.v1.ReportControlEventRequest
+	59, // 80: rcs.v1.DeviceEvents.ReportDeviceState:input_type -> rcs.v1.ReportDeviceStateRequest
+	43, // 81: rcs.v1.CallbackOutbox.ClaimEvents:input_type -> rcs.v1.ClaimEventsRequest
+	46, // 82: rcs.v1.CallbackOutbox.RecordDelivery:input_type -> rcs.v1.RecordDeliveryRequest
+	60, // 83: rcs.v1.ReleaseActivation.ActivateRelease:input_type -> rcs.v1.ActivateReleaseRequest
+	61, // 84: rcs.v1.ReleaseActivation.GetActivationStatus:input_type -> rcs.v1.GetActivationStatusRequest
+	49, // 85: rcs.v1.OpsStatus.GetBusinessHealth:input_type -> rcs.v1.RequestContext
+	49, // 86: rcs.v1.OpsStatus.GetOutboxBacklog:input_type -> rcs.v1.RequestContext
+	14, // 87: rcs.v1.OpsStatus.QueryAuditLog:input_type -> rcs.v1.QueryAuditLogRequest
+	16, // 88: rcs.v1.OpsStatus.RecordAudit:input_type -> rcs.v1.RecordAuditRequest
+	30, // 89: rcs.v1.TaskControl.SubmitTask:output_type -> rcs.v1.SubmitTaskReply
+	32, // 90: rcs.v1.TaskControl.SubmitBatch:output_type -> rcs.v1.SubmitBatchReply
+	27, // 91: rcs.v1.TaskControl.GetTask:output_type -> rcs.v1.TaskView
+	28, // 92: rcs.v1.TaskControl.GetBatch:output_type -> rcs.v1.BatchView
+	36, // 93: rcs.v1.TaskControl.ControlTask:output_type -> rcs.v1.OperationView
+	36, // 94: rcs.v1.TaskControl.GetOperation:output_type -> rcs.v1.OperationView
+	40, // 95: rcs.v1.TaskControl.ListTaskHandovers:output_type -> rcs.v1.ListTaskHandoversReply
+	62, // 96: rcs.v1.DeviceEvents.GetDeviceSession:output_type -> rcs.v1.DeviceSession
+	63, // 97: rcs.v1.DeviceEvents.StartDeviceSession:output_type -> rcs.v1.StartDeviceSessionReply
+	64, // 98: rcs.v1.DeviceEvents.CheckCommandPermit:output_type -> rcs.v1.CheckCommandPermitReply
+	65, // 99: rcs.v1.DeviceEvents.ReportControlEvent:output_type -> rcs.v1.ReportControlEventReply
+	66, // 100: rcs.v1.DeviceEvents.ReportDeviceState:output_type -> rcs.v1.ReportDeviceStateReply
+	45, // 101: rcs.v1.CallbackOutbox.ClaimEvents:output_type -> rcs.v1.ClaimEventsReply
+	47, // 102: rcs.v1.CallbackOutbox.RecordDelivery:output_type -> rcs.v1.RecordDeliveryReply
+	67, // 103: rcs.v1.ReleaseActivation.ActivateRelease:output_type -> rcs.v1.ReleaseView
+	67, // 104: rcs.v1.ReleaseActivation.GetActivationStatus:output_type -> rcs.v1.ReleaseView
+	20, // 105: rcs.v1.OpsStatus.GetBusinessHealth:output_type -> rcs.v1.BusinessHealthReply
+	19, // 106: rcs.v1.OpsStatus.GetOutboxBacklog:output_type -> rcs.v1.OutboxBacklogReply
+	15, // 107: rcs.v1.OpsStatus.QueryAuditLog:output_type -> rcs.v1.AuditLogReply
+	17, // 108: rcs.v1.OpsStatus.RecordAudit:output_type -> rcs.v1.RecordAuditReply
+	89, // [89:109] is the sub-list for method output_type
+	69, // [69:89] is the sub-list for method input_type
+	69, // [69:69] is the sub-list for extension type_name
+	69, // [69:69] is the sub-list for extension extendee
+	0,  // [0:69] is the sub-list for field type_name
 }
 
 func init() { file_rcs_v1_core_proto_init() }
@@ -3793,7 +4514,7 @@ func file_rcs_v1_core_proto_init() {
 	file_rcs_v1_release_proto_init()
 	if !protoimpl.UnsafeEnabled {
 		file_rcs_v1_core_proto_msgTypes[0].Exporter = func(v any, i int) any {
-			switch v := v.(*TaskEndpoint); i {
+			switch v := v.(*AuditRecord); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -3805,7 +4526,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[1].Exporter = func(v any, i int) any {
-			switch v := v.(*TaskDependency); i {
+			switch v := v.(*QueryAuditLogRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -3817,7 +4538,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[2].Exporter = func(v any, i int) any {
-			switch v := v.(*TaskAction); i {
+			switch v := v.(*AuditLogReply); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -3829,7 +4550,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[3].Exporter = func(v any, i int) any {
-			switch v := v.(*TaskProgram); i {
+			switch v := v.(*RecordAuditRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -3841,7 +4562,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[4].Exporter = func(v any, i int) any {
-			switch v := v.(*TaskSpec); i {
+			switch v := v.(*RecordAuditReply); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -3853,7 +4574,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[5].Exporter = func(v any, i int) any {
-			switch v := v.(*WmsTaskStatus); i {
+			switch v := v.(*DestinationBacklog); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -3865,7 +4586,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[6].Exporter = func(v any, i int) any {
-			switch v := v.(*TaskView); i {
+			switch v := v.(*OutboxBacklogReply); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -3877,7 +4598,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[7].Exporter = func(v any, i int) any {
-			switch v := v.(*BatchView); i {
+			switch v := v.(*BusinessHealthReply); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -3889,7 +4610,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[8].Exporter = func(v any, i int) any {
-			switch v := v.(*SubmitTaskRequest); i {
+			switch v := v.(*TaskEndpoint); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -3901,7 +4622,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[9].Exporter = func(v any, i int) any {
-			switch v := v.(*SubmitTaskReply); i {
+			switch v := v.(*TaskDependency); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -3913,7 +4634,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[10].Exporter = func(v any, i int) any {
-			switch v := v.(*SubmitBatchRequest); i {
+			switch v := v.(*TaskAction); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -3925,7 +4646,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[11].Exporter = func(v any, i int) any {
-			switch v := v.(*SubmitBatchReply); i {
+			switch v := v.(*TaskProgram); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -3937,7 +4658,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[12].Exporter = func(v any, i int) any {
-			switch v := v.(*GetTaskRequest); i {
+			switch v := v.(*TaskSpec); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -3949,7 +4670,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[13].Exporter = func(v any, i int) any {
-			switch v := v.(*GetBatchRequest); i {
+			switch v := v.(*WmsTaskStatus); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -3961,7 +4682,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[14].Exporter = func(v any, i int) any {
-			switch v := v.(*ControlTaskRequest); i {
+			switch v := v.(*TaskView); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -3973,7 +4694,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[15].Exporter = func(v any, i int) any {
-			switch v := v.(*OperationView); i {
+			switch v := v.(*BatchView); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -3985,7 +4706,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[16].Exporter = func(v any, i int) any {
-			switch v := v.(*GetOperationRequest); i {
+			switch v := v.(*SubmitTaskRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -3997,7 +4718,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[17].Exporter = func(v any, i int) any {
-			switch v := v.(*HandoverResult); i {
+			switch v := v.(*SubmitTaskReply); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -4009,7 +4730,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[18].Exporter = func(v any, i int) any {
-			switch v := v.(*ListTaskHandoversRequest); i {
+			switch v := v.(*SubmitBatchRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -4021,7 +4742,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[19].Exporter = func(v any, i int) any {
-			switch v := v.(*ListTaskHandoversReply); i {
+			switch v := v.(*SubmitBatchReply); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -4033,7 +4754,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[20].Exporter = func(v any, i int) any {
-			switch v := v.(*WmsResourceCommand); i {
+			switch v := v.(*GetTaskRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -4045,7 +4766,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[21].Exporter = func(v any, i int) any {
-			switch v := v.(*CallbackEvent); i {
+			switch v := v.(*GetBatchRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -4057,7 +4778,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[22].Exporter = func(v any, i int) any {
-			switch v := v.(*ClaimEventsRequest); i {
+			switch v := v.(*ControlTaskRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -4069,7 +4790,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[23].Exporter = func(v any, i int) any {
-			switch v := v.(*ClaimedEvent); i {
+			switch v := v.(*OperationView); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -4081,7 +4802,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[24].Exporter = func(v any, i int) any {
-			switch v := v.(*ClaimEventsReply); i {
+			switch v := v.(*GetOperationRequest); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -4093,7 +4814,7 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[25].Exporter = func(v any, i int) any {
-			switch v := v.(*RecordDeliveryRequest); i {
+			switch v := v.(*HandoverResult); i {
 			case 0:
 				return &v.state
 			case 1:
@@ -4105,6 +4826,102 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 		file_rcs_v1_core_proto_msgTypes[26].Exporter = func(v any, i int) any {
+			switch v := v.(*ListTaskHandoversRequest); i {
+			case 0:
+				return &v.state
+			case 1:
+				return &v.sizeCache
+			case 2:
+				return &v.unknownFields
+			default:
+				return nil
+			}
+		}
+		file_rcs_v1_core_proto_msgTypes[27].Exporter = func(v any, i int) any {
+			switch v := v.(*ListTaskHandoversReply); i {
+			case 0:
+				return &v.state
+			case 1:
+				return &v.sizeCache
+			case 2:
+				return &v.unknownFields
+			default:
+				return nil
+			}
+		}
+		file_rcs_v1_core_proto_msgTypes[28].Exporter = func(v any, i int) any {
+			switch v := v.(*WmsResourceCommand); i {
+			case 0:
+				return &v.state
+			case 1:
+				return &v.sizeCache
+			case 2:
+				return &v.unknownFields
+			default:
+				return nil
+			}
+		}
+		file_rcs_v1_core_proto_msgTypes[29].Exporter = func(v any, i int) any {
+			switch v := v.(*CallbackEvent); i {
+			case 0:
+				return &v.state
+			case 1:
+				return &v.sizeCache
+			case 2:
+				return &v.unknownFields
+			default:
+				return nil
+			}
+		}
+		file_rcs_v1_core_proto_msgTypes[30].Exporter = func(v any, i int) any {
+			switch v := v.(*ClaimEventsRequest); i {
+			case 0:
+				return &v.state
+			case 1:
+				return &v.sizeCache
+			case 2:
+				return &v.unknownFields
+			default:
+				return nil
+			}
+		}
+		file_rcs_v1_core_proto_msgTypes[31].Exporter = func(v any, i int) any {
+			switch v := v.(*ClaimedEvent); i {
+			case 0:
+				return &v.state
+			case 1:
+				return &v.sizeCache
+			case 2:
+				return &v.unknownFields
+			default:
+				return nil
+			}
+		}
+		file_rcs_v1_core_proto_msgTypes[32].Exporter = func(v any, i int) any {
+			switch v := v.(*ClaimEventsReply); i {
+			case 0:
+				return &v.state
+			case 1:
+				return &v.sizeCache
+			case 2:
+				return &v.unknownFields
+			default:
+				return nil
+			}
+		}
+		file_rcs_v1_core_proto_msgTypes[33].Exporter = func(v any, i int) any {
+			switch v := v.(*RecordDeliveryRequest); i {
+			case 0:
+				return &v.state
+			case 1:
+				return &v.sizeCache
+			case 2:
+				return &v.unknownFields
+			default:
+				return nil
+			}
+		}
+		file_rcs_v1_core_proto_msgTypes[34].Exporter = func(v any, i int) any {
 			switch v := v.(*RecordDeliveryReply); i {
 			case 0:
 				return &v.state
@@ -4117,40 +4934,40 @@ func file_rcs_v1_core_proto_init() {
 			}
 		}
 	}
-	file_rcs_v1_core_proto_msgTypes[0].OneofWrappers = []any{
+	file_rcs_v1_core_proto_msgTypes[8].OneofWrappers = []any{
 		(*TaskEndpoint_StationPointId)(nil),
 		(*TaskEndpoint_AllowedAreaId)(nil),
 	}
-	file_rcs_v1_core_proto_msgTypes[1].OneofWrappers = []any{
+	file_rcs_v1_core_proto_msgTypes[9].OneofWrappers = []any{
 		(*TaskDependency_TaskId)(nil),
 		(*TaskDependency_BatchExternalTaskId)(nil),
 	}
-	file_rcs_v1_core_proto_msgTypes[4].OneofWrappers = []any{}
-	file_rcs_v1_core_proto_msgTypes[5].OneofWrappers = []any{}
-	file_rcs_v1_core_proto_msgTypes[12].OneofWrappers = []any{
+	file_rcs_v1_core_proto_msgTypes[12].OneofWrappers = []any{}
+	file_rcs_v1_core_proto_msgTypes[13].OneofWrappers = []any{}
+	file_rcs_v1_core_proto_msgTypes[20].OneofWrappers = []any{
 		(*GetTaskRequest_TaskId)(nil),
 		(*GetTaskRequest_ExternalTaskId)(nil),
 	}
-	file_rcs_v1_core_proto_msgTypes[13].OneofWrappers = []any{
+	file_rcs_v1_core_proto_msgTypes[21].OneofWrappers = []any{
 		(*GetBatchRequest_BatchId)(nil),
 		(*GetBatchRequest_ExternalBatchId)(nil),
 	}
-	file_rcs_v1_core_proto_msgTypes[14].OneofWrappers = []any{}
-	file_rcs_v1_core_proto_msgTypes[21].OneofWrappers = []any{
+	file_rcs_v1_core_proto_msgTypes[22].OneofWrappers = []any{}
+	file_rcs_v1_core_proto_msgTypes[29].OneofWrappers = []any{
 		(*CallbackEvent_StatusChanged)(nil),
 		(*CallbackEvent_Handover)(nil),
 		(*CallbackEvent_ResourceControl)(nil),
 	}
-	file_rcs_v1_core_proto_msgTypes[25].OneofWrappers = []any{}
+	file_rcs_v1_core_proto_msgTypes[33].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: file_rcs_v1_core_proto_rawDesc,
 			NumEnums:      13,
-			NumMessages:   27,
+			NumMessages:   35,
 			NumExtensions: 0,
-			NumServices:   4,
+			NumServices:   5,
 		},
 		GoTypes:           file_rcs_v1_core_proto_goTypes,
 		DependencyIndexes: file_rcs_v1_core_proto_depIdxs,

@@ -18,8 +18,9 @@ import (
 const shutdownTimeout = 10 * time.Second
 
 // Main runs the process entry point and reports startup or shutdown failures.
+// 日志经 NewLogger 统一脱敏（D17：令牌与凭据不落日志）。
 func Main(service, displayName string) {
-	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil)).With("service", service, "displayName", displayName)
+	logger := NewLogger(service).With("displayName", displayName)
 	if err := run(service, logger); err != nil {
 		logger.Error("service failed", "error", err)
 		os.Exit(1)
