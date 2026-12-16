@@ -1,6 +1,6 @@
 # RCS 应用工程
 
-本工程对应 [D00 工程初始化](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境) 和 [D01 契约生成与固定样例](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)。六个生产服务和独立仿真器均可独立构建。当前入口提供配置校验、JSON 日志、进程健康检查和信号关闭；内部 gRPC 代码已由 [D01 契约生成](../rcs-architecture/proto/README.md) 生成到 `internal/gen/rcsv1`。
+本工程对应 [D00 工程初始化](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)、[D01 契约生成与固定样例](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境) 与 [D04 WMS 入口与报文映射](../rcs-architecture/11开发计划.md#1-工程任务和仿真环境)。六个生产服务和独立仿真器均可独立构建。内部 gRPC 代码已由 [D01 契约生成](../rcs-architecture/proto/README.md) 生成到 `internal/gen/rcsv1`；`rcs-api` 已承载 V2.13 五条任务路由与入口契约验证。
 
 ## 工程目录
 
@@ -70,6 +70,12 @@ Linux CI 定义见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：契约
 ## D01 验证记录
 
 2026-12-15 使用 protoc 25.1 + protoc-gen-go v1.34.2 + protoc-gen-go-grpc 1.6.1 从五个原始 Proto 生成 Go/gRPC 代码到 `internal/gen/rcsv1`（工具链说明见 [生成脚本](scripts/generate-proto.sh)）。系统自带 protoc 3.13 与 3.0 均无法转发插件参数或解析 proto3 optional，故工具基线固定为 25.1。五个契约文件按 proto README 注册 `go_package`。`scripts/check-generated.sh` 在空临时目录重建同一份代码并逐字节比对通过。`tests/contract` 覆盖 JSON lowerCamelCase 映射、关键字段编号与 `rcs.v1` 服务方法名。V2.13 契约样例见 [api/testdata/v213](api/testdata/v213/README.md)。`go vet ./...`、`go test ./...`、`go build ./cmd/...` 全部通过。
+
+## D04 验证记录
+
+2026-12-16 完成 D04 WMS 入口与报文映射。[internal/api](internal/api) 实现 V2.13 五条任务路由（`/ep/rcs/v2.0/task` 发布、`/cancel`、`/status`、`/priority`、`/clear`）：PascalCase 报文严格键校验、`ReqId`/`ClientId`/`ReqTime` 入口校验、站点登记鉴权（`RCS_WMS_CLIENT_ID`）、能力开关（`RCS_V213_ENABLE_PRIORITY`/`ENABLE_CLEAR`）、`Data.Tasks` 原序映射为一次 `SubmitTask`、错误映射为 V2.13 信封（业务失败 HTTP 200 + `IsSuccess:false`，鉴权与格式错误按 HTTP 状态）。`cmd/rcs-api` 组装站点配置与核心 gRPC 客户端。
+
+入口契约测试（替身核心经 bufconn，测试结果标记为入口契约验证）12 项全部通过：动作原序、幂等受理与同键异参冲突、无效输入（未知类型/优先级/缺动作/小写信封/非法时间）、`WAIT_ONLY` 取消、优先级与清除功能开关、状态查询投影、未登记客户端拒绝（403）、空格分隔时间、D01 样例文件驱动发布。`go vet ./...`、`go test ./...`、`go build ./cmd/...` 全部通过。核心持久实现由 D05 落地，D04 结果均来自替身核心。
 
 ## D03 验证记录
 
