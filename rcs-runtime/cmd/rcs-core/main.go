@@ -66,6 +66,7 @@ func main() {
 	rcsv1.RegisterTaskControlServer(grpcServer, svc)
 	rcsv1.RegisterCallbackOutboxServer(grpcServer, svc)
 	rcsv1.RegisterReleaseActivationServer(grpcServer, svc)
+	rcsv1.RegisterDeviceEventsServer(grpcServer, svc)
 	logger.Info("rcs-core listening", "address", listener.Addr().String())
 
 	stop := make(chan os.Signal, 1)

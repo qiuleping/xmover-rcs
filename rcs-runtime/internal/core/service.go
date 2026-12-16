@@ -9,12 +9,14 @@ import (
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 )
 
-// Service 是 rcs-core 的 TaskControl、CallbackOutbox 与 ReleaseActivation gRPC 实现
-// （D05/D06/D09）。站点隔离：请求 context.siteId 必须等于本服务站点，否则拒绝。
+// Service 是 rcs-core 的 TaskControl、CallbackOutbox、ReleaseActivation 与
+// DeviceEvents gRPC 实现（D05/D06/D09/D13）。站点隔离：请求 context.siteId
+// 必须等于本服务站点，否则拒绝。
 type Service struct {
 	rcsv1.UnimplementedTaskControlServer
 	rcsv1.UnimplementedCallbackOutboxServer
 	rcsv1.UnimplementedReleaseActivationServer
+	rcsv1.UnimplementedDeviceEventsServer
 	store  *Store
 	siteID string
 }
@@ -124,4 +126,50 @@ func (s *Service) RecordDelivery(ctx context.Context, req *rcsv1.RecordDeliveryR
 	return s.store.RecordDelivery(ctx, s.siteID, req.GetWorkerId(), req.GetEventId(),
 		req.GetLeaseToken(), req.GetOutcome(), req.GetHttpStatus(), req.GetReason().GetMessage(),
 		req.GetRetryAfterMs())
+}
+
+// ---------- DeviceEvents（D13 发令与现场证据） ----------
+
+// GetDeviceSession 返回设备当前会话代次（未登记返回 0）。
+func (s *Service) GetDeviceSession(ctx context.Context, req *rcsv1.DeviceRequest) (*rcsv1.DeviceSession, error) {
+	if err := s.checkSite(req.GetContext()); err != nil {
+		return nil, err
+	}
+	if req.GetDeviceId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少 deviceId")
+	}
+	return s.store.GetDeviceSession(ctx, s.siteID, req.GetDeviceId())
+}
+
+// StartDeviceSession 登记设备会话（重放幂等、新连接比较版本取得新代次）。
+func (s *Service) StartDeviceSession(ctx context.Context, req *rcsv1.StartDeviceSessionRequest) (*rcsv1.StartDeviceSessionReply, error) {
+	if err := s.checkSite(req.GetContext()); err != nil {
+		return nil, err
+	}
+	return s.store.StartDeviceSession(ctx, s.siteID, req.GetDeviceId(), req.GetConnectionId(),
+		req.GetDeviceProfileRevision(), req.GetExpectedSessionGeneration())
+}
+
+// CheckCommandPermit 复核命令外发许可（持久化意图、会话、发送尝试与到期时间）。
+func (s *Service) CheckCommandPermit(ctx context.Context, req *rcsv1.CheckCommandPermitRequest) (*rcsv1.CheckCommandPermitReply, error) {
+	if err := s.checkSite(req.GetContext()); err != nil {
+		return nil, err
+	}
+	return s.store.CheckCommandPermit(ctx, s.siteID, req)
+}
+
+// ReportControlEvent 持久化可靠控制事件（eventId 幂等、controlSeq 单调、旧代次拒绝）。
+func (s *Service) ReportControlEvent(ctx context.Context, req *rcsv1.ReportControlEventRequest) (*rcsv1.ReportControlEventReply, error) {
+	if err := s.checkSite(req.GetContext()); err != nil {
+		return nil, err
+	}
+	return s.store.ReportControlEvent(ctx, s.siteID, req)
+}
+
+// ReportDeviceState 上报设备状态快照（fullSnapshot 基线、普通快照按序合并）。
+func (s *Service) ReportDeviceState(ctx context.Context, req *rcsv1.ReportDeviceStateRequest) (*rcsv1.ReportDeviceStateReply, error) {
+	if err := s.checkSite(req.GetContext()); err != nil {
+		return nil, err
+	}
+	return s.store.ReportDeviceState(ctx, s.siteID, req)
 }
