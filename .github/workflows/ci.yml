@@ -45,7 +45,7 @@ jobs:
         run: docker compose -f deploy/compose.dev.yaml config -q
 
       - name: 依赖健康与集成门禁
-        # 硬门禁：真实 PostgreSQL 上运行集成套件（含 Q05 回传确认回归）、依赖不健康或必需用例跳过时失败。
+        # 硬门禁：真实 reSQL 上运行集成套件（含 Q05 回传确认回归）、依赖不健康或必需用例跳过时失败。
         run: |
           docker compose -f deploy/compose.dev.yaml up -d --wait
           bash ./scripts/test-integration.sh
