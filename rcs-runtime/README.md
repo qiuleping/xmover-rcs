@@ -210,3 +210,15 @@ Linux CI 定义见 [.github/workflows/ci.yml](../.github/workflows/ci.yml)（Q09
 2026-12-17 按代码质量评估队列修复 Q06（激活制品查验与首次发布竞争、制品授权签名）与 Q07（首次并发受理裸错误）。Q07：[internal/core/store.go](internal/core/store.go) `SubmitTask`/`SubmitBatch` 唯一约束竞争（`ErrClassUnique`）时回滚并以新事务重读，进入同参重放或异参冲突分支（不再向上抛裸数据库错误）；受理事务区分无激活/策略版本与查询失败（查询失败整体拒绝）。Q06：[internal/core/activation.go](internal/core/activation.go) `ActivateRelease` 事务内先取站点级 advisory 锁（`pg_advisory_xact_lock(hashtext('rcs-activate:'||siteId))`），空站点首次并行激活也串行化切换，无覆盖丢失；[internal/maps/release.go](internal/maps/release.go) `VerifyReleaseArtifacts` 激活前制品内容查验（读取清单制品核对长度与 SHA-256，缺失/内容不符拒绝）；制品读取授权改为 HMAC 签名绑定（`MakeReadGrant` 用 `RCS_MAP_GRANT_SECRET` 签发 `siteId|deviceId|releaseId|artifactId|sha256|expiry|hmac`，`validateReadGrant` 校验签名与字段绑定含设备主体 + 过期拒绝，未配置密钥兼容旧未签名格式），`FetchReleaseArtifact` 同时校验调用方证书身份与授权设备绑定（Q04 peer）；[internal/maps/config.go](internal/maps/config.go) 增 `RCS_MAP_GRANT_SECRET`，[cmd/rcs-map/main.go](cmd/rcs-map/main.go) 传入服务；MapRelease 角色范围扩展为 wms/robot/periph（车端适配器读取制品）。
 
 验证结果：新增 [tests/integration/q06q07_test.go](tests/integration/q06q07_test.go) 6 项真 PG 用例——`TestQ07ConcurrentFirstSubmitSameParams`（并发同键同参：CREATED+REPLAYED，任务/初始 Outbox 事件/受理审计各一份）、`TestQ07ConcurrentFirstSubmitConflictParams`（并发同键异参：CREATED+IDEMPOTENCY_CONFLICT 且仅一份任务）、`TestQ07ConcurrentFirstBatch`（并发同批次键：一份批次、组内任务各一份）、`TestQ06VerifyArtifactsRejectsMissingAndMismatch`（缺失制品 ARTIFACT_NOT_FOUND、长度不变内容不符 ARTIFACT_DIGEST_MISMATCH）、`TestQ06FirstActivationConcurrent`（空站点首次并行激活串行化、生效指针唯一、无 pending 残留）、`TestQ06SignedGrantDeviceAndExpiry`（错误主体 READ_GRANT_MISMATCH、过期 READ_GRANT_EXPIRED、伪签名 READ_GRANT_INVALID、合法授权读取成功）；既有发布/受理/迁移测试全量回归通过；全量 `go test ./...`（真 PG，167 个顶层 PASS）通过；`gofmt`、`go vet ./...`、`go build ./cmd/...` 通过。
+
+## Q11 修复验证记录
+
+2026-12-17 按代码质量评估队列修复 Q11（仿真断言可能掩盖 WMS 重复入账或错误合并）。[internal/simulator/wmsserver.go](internal/simulator/wmsserver.go) 回调接收端把业务接收唯一键与状态统计分开：去重改为以回调流水（ClientId+ReqId）为键（V2.13 契约去重约定，同流水重投保持一次入账），新增 `StatusCounts` 按任务+状态独立计数（同状态不同流水分别入账），`flow` 记录真实回调流水；[internal/simulator/scenario.go](internal/simulator/scenario.go) `callback_dedup` 场景同步修正为同流水重投一次入账 + 同状态不同流水分别入账。
+
+验证结果：新增 `TestQ11CallbackDedupByFlow`（同流水重投 bookings=1/deduped=1、同状态不同流水分别入账、状态统计 T-1 两次 T-2 一次、同任务不同状态分别计数）；既有 `TestSimCallbackFailThenOK`/`TestSimCallbackDedup` 按新语义回归（回调失败 3/2/1、去重 2/1/3）与 `TestSimWMSCallbackClosedLoop` 真核心闭环全部通过；全量 `go test ./...`（真 PG）通过；`gofmt`、`go vet ./...`、`go build ./cmd/...` 通过。
+
+## Q12 修复验证记录
+
+2026-12-17 按代码质量评估队列修复 Q12（地图草稿浏览器往返可能改变交通数据）。[internal/api/ui_html.go](internal/api/ui_html.go) 地图编辑器前端：新增 `numOr` 保留显式 0 容量（节点 `waitingCapacity` 与冲突组 `capacity` 在收集/读取两侧不再被 `|| 1` 覆盖成 1，仅 undefined/null/空串取缺省 1），新增 `txt` 统一 HTML 文本转义（路网点/冲突组下拉选项用安全文本，防节点/组 ID 拼接 innerHTML 注入）。
+
+验证结果：新增 `TestQ12EditorZeroCapacityAndSafeText`（断言收集/读取两侧 numOr 保留 0、页面无 `waitingCapacity || 1`/`capacity || 1` 旧逻辑、下拉选项 txt 转义）；既有 D16 管理路由与编辑器界面测试全部通过；全量 `go test ./...`（真 PG）通过；`gofmt`、`go vet ./...`、`go build ./cmd/...` 通过。

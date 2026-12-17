@@ -21,7 +21,7 @@ var scenarios = map[string]string{
 	"elevator_stuck": "电梯卡住：故障注入后动作被拒，解除后恢复",
 	"charger_fault":  "桩故障：故障注入后充电被拒，解除后恢复",
 	"callback_fail":  "业务回调失败：前 N 次拒绝后成功（配合 rcs-api 重试）",
-	"callback_dedup": "业务回调去重：同一任务同一状态只入账一次",
+	"callback_dedup": "业务回调去重（Q11）：同流水（ClientId+ReqId）重投一次入账，同状态不同流水分别入账",
 	"wms_loop":       "WMS 正常闭环：驱动发布任务，回调接收端收到状态回传",
 }
 
@@ -286,20 +286,26 @@ func scenarioCallbackFail(_ context.Context, s *Simulator) error {
 	return nil
 }
 
-// scenarioCallbackDedup 业务回调去重场景：同一任务同一状态只入账一次。
+// scenarioCallbackDedup 业务回调去重场景（Q11 修正）：去重以回调流水
+// （ClientId+ReqId）为键——同流水重投只入账一次；同状态不同流水分别入账。
 func scenarioCallbackDedup(_ context.Context, s *Simulator) error {
+	// 同流水（CB-D-1）重投：只入账一次。
 	if err := postCallback(s, "CB-D-1", "T-CB-D", "wait"); err != nil {
 		return err
 	}
+	if err := postCallback(s, "CB-D-1", "T-CB-D", "wait"); err != nil {
+		return err
+	}
+	// 同状态不同流水（CB-D-2）：分别入账。
 	if err := postCallback(s, "CB-D-2", "T-CB-D", "wait"); err != nil {
 		return err
 	}
-	if !poll(func() bool { return s.receiver.Stats()["received"] >= 2 }, 5*time.Second) {
-		return fmt.Errorf("回调去重场景未收到 2 次报文")
+	if !poll(func() bool { return s.receiver.Stats()["received"] >= 3 }, 5*time.Second) {
+		return fmt.Errorf("回调去重场景未收到 3 次报文")
 	}
 	stats := s.receiver.Stats()
-	if stats["bookings"] != 1 || stats["deduped"] != 1 {
-		return fmt.Errorf("回调去重入账 %d 去重 %d，期望 1/1", stats["bookings"], stats["deduped"])
+	if stats["bookings"] != 2 || stats["deduped"] != 1 {
+		return fmt.Errorf("回调去重入账 %d 去重 %d，期望 2/1", stats["bookings"], stats["deduped"])
 	}
 	return nil
 }

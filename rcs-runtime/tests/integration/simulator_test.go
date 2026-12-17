@@ -415,14 +415,15 @@ func TestSimCallbackFailThenOK(t *testing.T) {
 	}
 }
 
-// TestSimCallbackDedup 验证回调去重：同一任务同一状态只入账一次。
+// TestSimCallbackDedup 验证回调去重（Q11）：同流水（ClientId+ReqId）重投一次
+// 入账，同状态不同流水分别入账。
 func TestSimCallbackDedup(t *testing.T) {
 	sim, _ := newSim(t, nil, 0, true)
 	if _, err := sim.RunScenario(context.Background(), "callback_dedup"); err != nil {
 		t.Fatalf("回调去重场景失败: %v", err)
 	}
 	stats := sim.Stats()["receiver"].(map[string]int64)
-	if stats["bookings"] != 1 || stats["deduped"] != 1 || stats["received"] != 2 {
+	if stats["bookings"] != 2 || stats["deduped"] != 1 || stats["received"] != 3 {
 		t.Errorf("回调去重统计异常: %+v", stats)
 	}
 }
