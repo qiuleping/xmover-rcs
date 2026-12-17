@@ -117,6 +117,16 @@ func parseStateTime(s string) time.Time {
 	return t
 }
 
+// firstNonEmpty 返回第一个非空字符串，全部为空时返回空串（位置图节点回退用）。
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 // applyState 应用状态报文：版本、可信时间与序号校验通过后更新设备状态（旧状态不推进）。
 // 返回是否接受；非预期版本、旧 headerId、旧可信时间与旧订单更新号被拒绝。
 func applyState(d *deviceState, s *stateMessage, at time.Time) bool {
@@ -178,9 +188,11 @@ func applyState(d *deviceState, s *stateMessage, at time.Time) bool {
 		d.mode = rcsv1.DeviceSnapshot_FAULTED
 	}
 	// 位姿只在定位有效时更新；心跳或无定位报文不刷新位姿时间（旧位姿按期失效）。
+	// FrameId 优先用车辆最后已知图节点（lastNodeId，调度位置基线），缺省回退地图标识
+	// （Q01 生产闭环：仿真/真实 VDA 车按图节点上报位置，调度图可达性判定才有意义）。
 	if positionValid(s.AgvPosition) {
 		d.pose = &rcsv1.Pose{
-			MapId: s.AgvPosition.MapId, FrameId: s.AgvPosition.MapId,
+			MapId: s.AgvPosition.MapId, FrameId: firstNonEmpty(s.LastNodeId, s.AgvPosition.MapId),
 			XM: s.AgvPosition.X, YM: s.AgvPosition.Y,
 			HeadingRad: protoFloat(s.AgvPosition.Theta),
 		}

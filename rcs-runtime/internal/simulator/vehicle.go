@@ -81,6 +81,7 @@ type stateMsg struct {
 	Driving        bool               `json:"driving"`
 	ActionStates   []actionStateMsg   `json:"actionStates"`
 	AgvPosition    posMessage         `json:"agvPosition"`
+	LastNodeId     string             `json:"lastNodeId,omitempty"` // 车辆最后已知图节点（调度位置基线）
 	Velocity       map[string]float64 `json:"velocity"`
 	Load           map[string]any     `json:"load"`
 	OperatingMode  string             `json:"operatingMode"`
@@ -131,14 +132,16 @@ type VehicleSim struct {
 	headerID    int
 	fault       string
 	lastPos     posMessage
+	lastNodeID  string          // 车辆最后已知图节点（初始为仿真图起点，行驶时更新）
 	seenActions map[string]bool // 已处理即时动作 ID（重复下发不重复执行）
 }
 
-// NewVehicle 构造仿真车辆。
+// NewVehicle 构造仿真车辆；初始位置与图节点与仿真器内置默认图一致（N1 起点）。
 func NewVehicle(id, version, ns, broker string, rec *Recorder, logger *slog.Logger) *VehicleSim {
 	return &VehicleSim{
 		id: id, version: version, ns: ns, broker: broker, rec: rec, logger: logger,
 		lastPos:     posMessage{X: 1, Y: 1, Theta: 0, MapId: "map-sim"},
+		lastNodeID:  "N1",
 		seenActions: make(map[string]bool),
 	}
 }
@@ -212,13 +215,14 @@ func (v *VehicleSim) onConnect(cl mqtt.Client) {
 	v.connected = true
 	v.mu.Unlock()
 	v.publishConnection("ONLINE")
-	// 上线后发布初始状态样本：核心调度需要车辆最新可信位姿与自动模式，
+	// 上线后发布初始状态样本：核心调度需要车辆最新可信位姿、图节点与自动模式，
 	// 否则车辆上线后仍无法被分配任务（Q01 生产闭环）。
 	v.mu.Lock()
 	pos := v.lastPos
+	node := v.lastNodeID
 	v.mu.Unlock()
 	v.publishState(stateMsg{
-		Driving: false, AgvPosition: pos, OperatingMode: "AUTOMATIC",
+		Driving: false, AgvPosition: pos, LastNodeId: node, OperatingMode: "AUTOMATIC",
 		ActionStates: []actionStateMsg{}, Load: map[string]any{"loads": []any{}, "loadState": "EMPTY"},
 	})
 	v.logger.Info("vehicle online", "vehicle", v.id, "version", v.version)
@@ -353,7 +357,7 @@ func (v *VehicleSim) handleInstantAction(payload []byte) {
 func (v *VehicleSim) executeInstantAction(im instantActionMessage, pos posMessage, fault string) {
 	v.delayStep()
 	v.publishState(stateMsg{
-		Driving: false, OrderId: "", OrderUpdateId: 0, AgvPosition: pos,
+		Driving: false, OrderId: "", OrderUpdateId: 0, AgvPosition: pos, LastNodeId: v.currentNode(),
 		ActionStates: []actionStateMsg{
 			{ActionId: im.ActionId, ActionType: im.ActionType, ActionStatus: "RUNNING"},
 		},
@@ -366,11 +370,18 @@ func (v *VehicleSim) executeInstantAction(im instantActionMessage, pos posMessag
 		finalStatus = "RUNNING"
 	}
 	v.publishState(stateMsg{
-		Driving: false, OrderId: "", OrderUpdateId: 0, AgvPosition: pos,
+		Driving: false, OrderId: "", OrderUpdateId: 0, AgvPosition: pos, LastNodeId: v.currentNode(),
 		ActionStates: []actionStateMsg{
 			{ActionId: im.ActionId, ActionType: im.ActionType, ActionStatus: finalStatus},
 		},
 	})
+}
+
+// currentNode 返回车辆当前图节点（线程安全读取）。
+func (v *VehicleSim) currentNode() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.lastNodeID
 }
 
 // execute 执行订单：逐节点行驶、逐动作完成并计数，最后回执终态。
@@ -384,10 +395,11 @@ func (v *VehicleSim) execute(om orderMessage, fault string) {
 		pos = n.Position
 		v.mu.Lock()
 		v.lastPos = pos
+		v.lastNodeID = n.NodeId
 		v.mu.Unlock()
 		v.publishState(stateMsg{
 			OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId, Driving: true,
-			AgvPosition: pos, ActionStates: runningStates(om.Actions),
+			AgvPosition: pos, LastNodeId: n.NodeId, ActionStates: runningStates(om.Actions),
 			Velocity: map[string]float64{"vx": 1, "vy": 0, "omega": 0},
 			Load:     map[string]any{"loads": []any{}, "loadState": "EMPTY"},
 		})
@@ -397,21 +409,23 @@ func (v *VehicleSim) execute(om orderMessage, fault string) {
 		v.delayStep()
 		v.publishState(stateMsg{
 			OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId, Driving: false,
-			AgvPosition: pos, ActionStates: []actionStateMsg{{ActionId: a.ActionId, ActionType: a.ActionType, ActionStatus: "RUNNING"}},
+			AgvPosition: pos, LastNodeId: v.currentNode(),
+			ActionStates: []actionStateMsg{{ActionId: a.ActionId, ActionType: a.ActionType, ActionStatus: "RUNNING"}},
 		})
 		v.delayStep()
 		v.rec.Bump("action", v.id)
 		v.rec.Record("action", v.id, a.ActionType)
 		v.publishState(stateMsg{
 			OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId, Driving: false,
-			AgvPosition: pos, ActionStates: []actionStateMsg{{ActionId: a.ActionId, ActionType: a.ActionType, ActionStatus: "FINISHED"}},
+			AgvPosition: pos, LastNodeId: v.currentNode(),
+			ActionStates: []actionStateMsg{{ActionId: a.ActionId, ActionType: a.ActionType, ActionStatus: "FINISHED"}},
 		})
 	}
 	// 终态：全部动作完成、停止行驶；drop_receipt 故障不回执终态。
 	if fault != faultDropReceipt {
 		v.publishState(stateMsg{
 			OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId, Driving: false,
-			AgvPosition: pos, ActionStates: finishedStates(om.Actions),
+			AgvPosition: pos, LastNodeId: v.currentNode(), ActionStates: finishedStates(om.Actions),
 		})
 	}
 	switch fault {
@@ -419,7 +433,7 @@ func (v *VehicleSim) execute(om orderMessage, fault string) {
 		// 乱序：终态后补发一条旧更新号的迟到状态。
 		v.publishState(stateMsg{
 			OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId - 1, Driving: false,
-			AgvPosition: pos, ActionStates: finishedStates(om.Actions),
+			AgvPosition: pos, LastNodeId: v.currentNode(), ActionStates: finishedStates(om.Actions),
 		})
 		v.rec.Bump("out_of_order", v.id)
 	case faultDisconnect:

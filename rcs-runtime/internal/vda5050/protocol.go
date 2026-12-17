@@ -109,6 +109,7 @@ type stateMessage struct {
 	Driving        bool               `json:"driving"`
 	ActionStates   []actionState      `json:"actionStates"`
 	AgvPosition    pos                `json:"agvPosition"`
+	LastNodeId     string             `json:"lastNodeId,omitempty"` // 车辆最后已知图节点（调度位置基线）
 	Velocity       map[string]float64 `json:"velocity"`
 	Load           loadInfo           `json:"load"`
 	OperatingMode  string             `json:"operatingMode"`
