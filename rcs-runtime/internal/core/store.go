@@ -24,8 +24,11 @@ import (
 // 任务状态更新与对应 Outbox 事件在同一事务提交（02任务模型 §4）；
 // 数据库访问经适配层接口（D03-1），不依赖具体驱动类型。
 // policyReg 是 D15 策略注册表（配置校验用，调度器启动装配后注入）。
+// repo 是执行域领域仓储（Q10 方言入引擎）：受理/回传/资源/制品的代表性
+// 查询由适配器承载，业务层不持有 SQL。
 type Store struct {
 	db        store.DB
+	repo      store.Repository
 	policyReg *policy.Registry
 }
 
@@ -39,8 +42,13 @@ func NewStore(ctx context.Context, url string) (*Store, error) {
 }
 
 // NewStoreWithDB 用适配层数据库连接构造存储（驱动由调用方按配置选择）。
+// 适配器必须同时实现领域仓储接口（Q10：SQL 方言在适配器内承载）。
 func NewStoreWithDB(db store.DB) *Store {
-	return &Store{db: db}
+	repo, ok := db.(store.Repository)
+	if !ok {
+		panic("数据库适配器未实现 store.Repository（Q10 领域仓储契约）")
+	}
+	return &Store{db: db, repo: repo}
 }
 
 // Close 关闭数据库连接。
@@ -85,14 +93,14 @@ func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID, requestID stri
 			return nil, err
 		}
 
-		// 幂等受理：同键行加锁后比对摘要。
-		existing, found, err := lockTaskByExternal(ctx, tx, siteID, sourceID, task.GetExternalTaskId())
+		// 幂等受理：同键行加锁后比对摘要（仓储承载 SQL，Q10）。
+		existing, found, err := s.repo.LockTaskByExternal(ctx, tx, siteID, sourceID, task.GetExternalTaskId())
 		if err != nil {
 			_ = tx.Rollback(ctx)
 			return nil, err
 		}
 		if found {
-			if existing.digest != digest {
+			if existing.Digest != digest {
 				_ = tx.Rollback(ctx)
 				return nil, status.Error(codes.AlreadyExists, "IDEMPOTENCY_CONFLICT: 同键异参")
 			}
@@ -101,7 +109,7 @@ func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID, requestID stri
 			}
 			return &rcsv1.SubmitTaskReply{
 				Disposition: rcsv1.SubmissionDisposition_SUBMISSION_REPLAYED,
-				Task:        taskView(existing),
+				Task:        taskView(mapTaskRow(existing)),
 			}, nil
 		}
 
@@ -109,7 +117,7 @@ func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID, requestID stri
 		taskID := newID()
 		// 新任务锁定当前激活版本（03统一资源交通与地图.md §5，受理事务内读取）；
 		// Q07 区分无版本与查询失败：无版本返回空，查询失败整体拒绝。
-		activationID, err := s.currentActivation(ctx, tx, siteID)
+		activationID, err := s.repo.CurrentActivation(ctx, tx, siteID)
 		if err != nil {
 			_ = tx.Rollback(ctx)
 			return nil, err
@@ -282,7 +290,7 @@ func (s *Store) SubmitBatch(ctx context.Context, siteID, sourceID, externalBatch
 		}
 		// 批量受理：组内任务同事务锁定当前激活版本（03 §5）；
 		// Q07 区分无版本与查询失败：无版本返回空，查询失败整组拒绝。
-		activationID, err := s.currentActivation(ctx, tx, siteID)
+		activationID, err := s.repo.CurrentActivation(ctx, tx, siteID)
 		if err != nil {
 			_ = tx.Rollback(ctx)
 			return nil, err
@@ -528,22 +536,14 @@ func wmsStateEnum(s string) int32 {
 	return int32(rcsv1.WmsTaskStatus_STATE_UNSPECIFIED)
 }
 
-// lockTaskByExternal 按外部任务键加锁读取任务（幂等受理用）。
-func lockTaskByExternal(ctx context.Context, tx store.Tx, siteID, sourceID, externalID string) (taskRow, bool, error) {
-	row := tx.QueryRow(ctx,
-		`SELECT task_id, external_task_id, task_version, state, priority_class, request_digest,
-		        wms_state, wms_station, wms_layer, wms_vehicle_id, wms_op_time, updated_at
-		 FROM rcs_core.tasks
-		 WHERE site_id=$1 AND source_id=$2 AND external_task_id=$3 FOR UPDATE`,
-		siteID, sourceID, externalID)
-	r, err := scanTaskRow(row)
-	if err == store.ErrNoRows {
-		return taskRow{}, false, nil
+// mapTaskRow 把仓储任务行投影映射为业务任务行（Q10 适配层类型解耦）。
+func mapTaskRow(r store.TaskAdmissionRow) taskRow {
+	return taskRow{
+		taskID: r.TaskID, externalID: r.ExternalID, taskVersion: r.TaskVersion,
+		state: r.State, priorityClass: r.PriorityClass, digest: r.Digest,
+		wmsState: r.WmsState, wmsStation: r.WmsStation, wmsLayer: r.WmsLayer,
+		wmsVehicle: r.WmsVehicle, wmsOpTime: r.WmsOpTime, updatedAt: r.UpdatedAt,
 	}
-	if err != nil {
-		return taskRow{}, false, err
-	}
-	return r, true, nil
 }
 
 // GetTask 按内部或外部任务键查询（同站点隔离）。

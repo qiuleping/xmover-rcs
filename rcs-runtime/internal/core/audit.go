@@ -162,47 +162,30 @@ func (s *Store) QueryAuditLog(ctx context.Context, siteID string,
 }
 
 // GetOutboxBacklog 统计回传积压：按目的端未确认（pending/claimed 过期未确认）
-// 与待修复（review）数量及最老未确认事件积压龄期（06监控 §3 回传积压口径）。
+// 与待修复（review）数量及最老未确认事件积压龄期（06监控 §3 回传积压口径；
+// Q10 统计查询由仓储承载）。
 func (s *Store) GetOutboxBacklog(ctx context.Context, siteID string) (*rcsv1.OutboxBacklogReply, error) {
 	reply := &rcsv1.OutboxBacklogReply{}
-	rows, err := s.db.Query(ctx,
-		`SELECT destination_id,
-		        count(*) FILTER (WHERE status IN ('pending','claimed')) AS pending,
-		        count(*) FILTER (WHERE status='review') AS review,
-		        max(CASE WHEN status IN ('pending','claimed') THEN created_at END) AS oldest
-		 FROM rcs_core.outbox
-		 WHERE site_id=$1
-		 GROUP BY destination_id
-		 ORDER BY destination_id`, siteID)
+	rows, err := s.repo.OutboxBacklog(ctx, s.db, siteID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var (
-			destination string
-			pending     int
-			review      int
-			oldest      *time.Time
-		)
-		if err := rows.Scan(&destination, &pending, &review, &oldest); err != nil {
-			return nil, err
-		}
-		reply.TotalPending += uint32(pending)
-		reply.TotalReview += uint32(review)
+	for _, b := range rows {
+		reply.TotalPending += uint32(b.Pending)
+		reply.TotalReview += uint32(b.Review)
 		var ageMs int64
-		if oldest != nil {
-			ageMs = time.Since(*oldest).Milliseconds()
+		if b.Oldest != nil {
+			ageMs = time.Since(*b.Oldest).Milliseconds()
 			if ageMs > reply.OldestAgeMs {
 				reply.OldestAgeMs = ageMs
 			}
 		}
 		reply.Destinations = append(reply.Destinations, &rcsv1.DestinationBacklog{
-			DestinationId: destination, Pending: uint32(pending), Review: uint32(review),
+			DestinationId: b.Destination, Pending: uint32(b.Pending), Review: uint32(b.Review),
 			OldestAgeMs: ageMs,
 		})
 	}
-	return reply, rows.Err()
+	return reply, nil
 }
 
 // GetBusinessHealth 汇总业务影响口径：非终态/等待/执行中/失败任务数、冻结资源数
@@ -227,7 +210,7 @@ func (s *Store) GetBusinessHealth(ctx context.Context, siteID string) (*rcsv1.Bu
 		return nil, err
 	}
 	// 当前生效激活版本（无激活时为空串）。
-	activeID, _ := s.currentActivation(ctx, nil, siteID)
+	activeID, _ := s.repo.CurrentActivation(ctx, s.db, siteID)
 	reply.ActivationId = activeID
 	if activeID != "" {
 		reply.ActivationState = "active"

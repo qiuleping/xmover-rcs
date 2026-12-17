@@ -149,7 +149,7 @@ func (s *Store) PrepareHandoff(ctx context.Context, in *HandoffInput) (*HandoffV
 			return nil, status.Errorf(codes.FailedPrecondition,
 				"RESOURCE_PROTECTED: 交接资源 %s 处于 %s 保护", rid, authState)
 		}
-		used, err := activeResourceCapacity(ctx, tx, in.SiteID, rid)
+		used, err := s.repo.ActiveResourceCapacity(ctx, tx, in.SiteID, rid)
 		if err != nil {
 			return nil, err
 		}

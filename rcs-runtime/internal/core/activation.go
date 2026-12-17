@@ -75,7 +75,7 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 		}
 		if storedState == actStateActive || storedState == actStateRejected || storedState == actStateSuperseded {
 			// 终态原参幂等：返回已有结果（含当前生效指针）。
-			activeID, _ := s.currentActivation(ctx, tx, siteID)
+			activeID, _ := s.repo.CurrentActivation(ctx, tx, siteID)
 			if err := tx.Commit(ctx); err != nil {
 				return nil, err
 			}
@@ -199,25 +199,8 @@ func (s *Store) GetActivationStatus(ctx context.Context, siteID, activationID st
 	if err != nil {
 		return nil, err
 	}
-	activeID, _ := s.currentActivation(ctx, nil, siteID)
+	activeID, _ := s.repo.CurrentActivation(ctx, s.db, siteID)
 	return activationView(state, activationID, releaseID, activeID), nil
-}
-
-// currentActivation 返回当前生效激活版本；tx 为空时用连接池查询（读操作无锁）。
-func (s *Store) currentActivation(ctx context.Context, tx store.Tx, siteID string) (string, error) {
-	var id string
-	var err error
-	if tx != nil {
-		err = tx.QueryRow(ctx,
-			`SELECT activation_id FROM rcs_core.active_activation WHERE site_id=$1`, siteID).Scan(&id)
-	} else {
-		err = s.db.QueryRow(ctx,
-			`SELECT activation_id FROM rcs_core.active_activation WHERE site_id=$1`, siteID).Scan(&id)
-	}
-	if err == store.ErrNoRows {
-		return "", nil
-	}
-	return id, err
 }
 
 // lockActiveRow 锁定生效指针行（并发发布串行化），无行返回空串。

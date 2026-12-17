@@ -320,7 +320,7 @@ func (s *Store) CommitFirstSegment(ctx context.Context, in *CommitIntent) (*Comm
 				"RESOURCE_PROTECTED: 资源 %s 处于 %s 保护", g.ResourceID, authState)
 		}
 		// 容量复核（Q08：首次资源与既有资源统一核算；现场未登记占用与预约共存也计数）。
-		used, err := activeResourceCapacity(ctx, tx, in.SiteID, g.ResourceID)
+		used, err := s.repo.ActiveResourceCapacity(ctx, tx, in.SiteID, g.ResourceID)
 		if err != nil {
 			return nil, err
 		}
@@ -335,7 +335,7 @@ func (s *Store) CommitFirstSegment(ctx context.Context, in *CommitIntent) (*Comm
 		}
 		// 等待点容量复核（放行需段末合法等待点）。
 		if g.WaitPointID != "" {
-			wpUsed, err := activeWaitPointCapacity(ctx, tx, in.SiteID, g.WaitPointID)
+			wpUsed, err := s.repo.ActiveWaitPointCapacity(ctx, tx, in.SiteID, g.WaitPointID)
 			if err != nil {
 				return nil, err
 			}
@@ -521,7 +521,7 @@ func (s *Store) CommitChargingReservation(ctx context.Context, in *ChargingInten
 				"RESOURCE_PROTECTED: 桩位资源 %s 处于 %s 保护", g.ResourceID, authState)
 		}
 		// 容量复核（首次与既有资源统一核算）。
-		used, err := activeResourceCapacity(ctx, tx, in.SiteID, g.ResourceID)
+		used, err := s.repo.ActiveResourceCapacity(ctx, tx, in.SiteID, g.ResourceID)
 		if err != nil {
 			return nil, err
 		}
@@ -560,47 +560,6 @@ func (s *Store) CommitChargingReservation(ctx context.Context, in *ChargingInten
 		return nil, err
 	}
 	return res, nil
-}
-
-// activeResourceCapacity 返回资源活跃容量水位：预约+授权+实占+未知（各计一次）。
-func activeResourceCapacity(ctx context.Context, q store.Querier, siteID, resourceID string) (int64, error) {
-	var used int64
-	if err := q.QueryRow(ctx,
-		`SELECT coalesce(sum(capacity_unit),0) FROM rcs_core.resource_reservations
-		 WHERE site_id=$1 AND physical_resource_id=$2
-		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')
-		   AND (state <> 'RESERVED' OR window_end > now())`,
-		siteID, resourceID).Scan(&used); err != nil {
-		return 0, err
-	}
-	// Q08：现场未登记占用与预约共存时也计 1（不再只在预约合计为零时加算）；
-	// 若同资源已有 OCCUPIED/UNKNOWN 预约（同一物理占用的预约侧记录），避免重复计数。
-	var occ string
-	if err := q.QueryRow(ctx,
-		`SELECT occupancy FROM rcs_core.device_occupancy
-		 WHERE site_id=$1 AND physical_resource_id=$2`,
-		siteID, resourceID).Scan(&occ); err == nil && (occ == "occupied" || occ == "unknown") {
-		var occReserved int64
-		if err := q.QueryRow(ctx,
-			`SELECT count(*) FROM rcs_core.resource_reservations
-			 WHERE site_id=$1 AND physical_resource_id=$2 AND state IN ('OCCUPIED','UNKNOWN')`,
-			siteID, resourceID).Scan(&occReserved); err == nil && occReserved == 0 {
-			used++
-		}
-	}
-	return used, nil
-}
-
-// activeWaitPointCapacity 返回等待点活跃容量水位（放行需段末合法等待点）。
-func activeWaitPointCapacity(ctx context.Context, q store.Querier, siteID, waitPointID string) (int64, error) {
-	var used int64
-	err := q.QueryRow(ctx,
-		`SELECT coalesce(sum(capacity_unit),0) FROM rcs_core.resource_reservations
-		 WHERE site_id=$1 AND wait_point_id=$2
-		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')
-		   AND (state <> 'RESERVED' OR window_end > now())`,
-		siteID, waitPointID).Scan(&used)
-	return used, err
 }
 
 // versionConflict 版本竞争错误（调用方丢弃旧候选重算）。
