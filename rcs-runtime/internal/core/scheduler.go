@@ -19,6 +19,7 @@ import (
 	"rcs.local/runtime/internal/core/policy"
 	"rcs.local/runtime/internal/core/policy/contract"
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/store"
 )
 
 // 车辆状态新鲜度：最新可信样本超过该时长视为不可用（暂停新业务分配）。
@@ -73,72 +74,126 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 		Chargers:       make(map[string]*contract.ChargerView),
 	}
 
-	// 调度域与派发代次。
-	rows, err := s.db.Query(ctx,
+	// 分段加载：域/任务/车辆/图/资源/预约（§4.1 可维护性：按查询边界拆分，
+	// 事务与组装所有权保留在本函数，锁序与原子性不受影响）。
+	if err := loadScheduleDomains(ctx, s.db, siteID, snap); err != nil {
+		return nil, err
+	}
+	if err := loadSnapshotTasks(ctx, s.db, siteID, taskIDs, snap); err != nil {
+		return nil, err
+	}
+	assignedByTask, err := loadSnapshotVehicles(ctx, s.db, siteID, snap)
+	if err != nil {
+		return nil, err
+	}
+
+	// 车辆绑定任务归属（loadSnapshotVehicles 返回的车辆→任务映射）。
+	for _, t := range snap.Tasks {
+		if vid := assignedByTask[t.TaskID]; vid != "" {
+			t.AssignedVehicle = vid
+		}
+	}
+
+	// 调度图（路径基线输入）。
+	if err := loadGraphEdgesAndDefaults(ctx, s.db, siteID, snap); err != nil {
+		return nil, err
+	}
+	// 资源父行（容量、版本、状态与冲突组）。
+	if err := loadResourceAuths(ctx, s.db, siteID, snap); err != nil {
+		return nil, err
+	}
+
+	// 活跃预约/现场实占/充电桩视图（状态归约）。
+	if err := applyReservationOccupancy(ctx, s.db, siteID, snap); err != nil {
+		return nil, err
+	}
+
+	// 冲突组索引（组内资源跨版本统一互斥，03 §1）。
+	for rid, rv := range snap.Resources {
+		if rv.ConflictGroupID != "" {
+			snap.ConflictGroups[rv.ConflictGroupID] = append(snap.ConflictGroups[rv.ConflictGroupID], rid)
+		}
+	}
+	for _, group := range snap.ConflictGroups {
+		sort.Strings(group)
+	}
+
+	snap.SnapshotID = snapshotID(snap)
+	return snap, nil
+}
+
+// ---------- BuildSnapshot 分段加载（§4.1 可维护性：按查询边界拆分） ----------
+
+// loadScheduleDomains 加载调度域与派发代次（冻结域与全局最大派发代次）。
+func loadScheduleDomains(ctx context.Context, db store.Querier, siteID string, snap *Snapshot) error {
+	rows, err := db.Query(ctx,
 		`SELECT domain_id, state, dispatch_epoch FROM rcs_core.scheduling_domains WHERE site_id=$1`,
 		siteID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id, state string
 		var epoch int64
 		if err := rows.Scan(&id, &state, &epoch); err != nil {
-			return nil, err
+			return err
 		}
 		snap.Domains[id] = &DomainState{DomainID: id, Frozen: state == "frozen", DispatchEpoch: uint64(epoch)}
 		if uint64(epoch) > snap.DispatchEpoch {
 			snap.DispatchEpoch = uint64(epoch)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
+	return rows.Err()
+}
 
-	// 受影响任务（状态、版本、需求、终点节点与策略版本）。
-	if len(taskIDs) > 0 {
-		trows, err := s.db.Query(ctx,
-			`SELECT task_id, task_version, state, priority_class, program, policy_revision
-			 FROM rcs_core.tasks WHERE site_id=$1 AND task_id = ANY($2)`,
-			siteID, taskIDs)
-		if err != nil {
-			return nil, err
-		}
-		defer trows.Close()
-		for trows.Next() {
-			var id string
-			var ver, state int64
-			var priority int32
-			var policyRev int64
-			var program []byte
-			if err := trows.Scan(&id, &ver, &state, &priority, &program, &policyRev); err != nil {
-				return nil, err
-			}
-			t := &TaskState{
-				TaskID:         id,
-				Version:        uint64(ver),
-				State:          rcsv1.TaskState(state),
-				Priority:       rcsv1.TaskPriorityClass(priority),
-				PolicyRevision: uint64(policyRev),
-			}
-			parseTaskProgram(program, t)
-			snap.Tasks[id] = t
-		}
-		if err := trows.Err(); err != nil {
-			return nil, err
-		}
+// loadSnapshotTasks 加载受影响任务（状态、版本、需求、终点节点与策略版本）。
+func loadSnapshotTasks(ctx context.Context, db store.Querier, siteID string, taskIDs []string, snap *Snapshot) error {
+	if len(taskIDs) == 0 {
+		return nil
 	}
+	trows, err := db.Query(ctx,
+		`SELECT task_id, task_version, state, priority_class, program, policy_revision
+		 FROM rcs_core.tasks WHERE site_id=$1 AND task_id = ANY($2)`,
+		siteID, taskIDs)
+	if err != nil {
+		return err
+	}
+	defer trows.Close()
+	for trows.Next() {
+		var id string
+		var ver, state int64
+		var priority int32
+		var policyRev int64
+		var program []byte
+		if err := trows.Scan(&id, &ver, &state, &priority, &program, &policyRev); err != nil {
+			return err
+		}
+		t := &TaskState{
+			TaskID:         id,
+			Version:        uint64(ver),
+			State:          rcsv1.TaskState(state),
+			Priority:       rcsv1.TaskPriorityClass(priority),
+			PolicyRevision: uint64(policyRev),
+		}
+		parseTaskProgram(program, t)
+		snap.Tasks[id] = t
+	}
+	return trows.Err()
+}
 
-	// 车辆归属与最新可信状态（设备状态快照解析）。
-	vrows, err := s.db.Query(ctx,
+// loadSnapshotVehicles 加载车辆归属、在途交接与最新可信设备状态，返回车辆→任务
+// 绑定映射（BuildSnapshot 据此回填任务 AssignedVehicle）。
+func loadSnapshotVehicles(ctx context.Context, db store.Querier, siteID string,
+	snap *Snapshot) (map[string]string, error) {
+	assignedByTask := make(map[string]string)
+	vrows, err := db.Query(ctx,
 		`SELECT vehicle_id, current_domain_id, machine_type, ownership_version,
 		         device_control_version, assigned_task_id
 		 FROM rcs_core.vehicles WHERE site_id=$1`, siteID)
 	if err != nil {
 		return nil, err
 	}
-	assignedByTask := make(map[string]string)
 	for vrows.Next() {
 		var id, domain string
 		var machineType *string
@@ -169,7 +224,7 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 	}
 
 	// 在途交接（车辆换域冻结依据）。
-	hrows, err := s.db.Query(ctx,
+	hrows, err := db.Query(ctx,
 		`SELECT vehicle_id, state FROM rcs_core.cross_domain_handoffs
 		 WHERE site_id=$1 AND state IN ('PREPARED','TRANSFERRING','RECONCILING','ABORTED')`,
 		siteID)
@@ -191,7 +246,7 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 	}
 
 	// 设备状态样本（模式/位置/电量/观测时间）。
-	srows, err := s.db.Query(ctx,
+	srows, err := db.Query(ctx,
 		`SELECT device_id, snapshot, updated_at FROM rcs_core.device_states WHERE site_id=$1`,
 		siteID)
 	if err != nil {
@@ -230,19 +285,18 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 	if err := srows.Err(); err != nil {
 		return nil, err
 	}
-	for _, t := range snap.Tasks {
-		if vid := assignedByTask[t.TaskID]; vid != "" {
-			t.AssignedVehicle = vid
-		}
-	}
+	return assignedByTask, nil
+}
 
-	// 调度图（路径基线输入）。
-	grows, err := s.db.Query(ctx,
+// loadGraphEdgesAndDefaults 加载调度图边，并为图引用但未登记的资源建容量 1
+// 缺省视图（首次提交时登记权威父行）。
+func loadGraphEdgesAndDefaults(ctx context.Context, db store.Querier, siteID string, snap *Snapshot) error {
+	grows, err := db.Query(ctx,
 		`SELECT edge_id, start_node, end_node, cost_seconds, resource_id,
 		         conflict_group_id, wait_point_id, wait_capacity, machine_type
 		 FROM rcs_core.scheduling_graph WHERE site_id=$1`, siteID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer grows.Close()
 	for grows.Next() {
@@ -251,7 +305,7 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 		var cost float64
 		var wpCap int32
 		if err := grows.Scan(&edgeID, &start, &end, &cost, &resID, &cgID, &wpID, &wpCap, &machineType); err != nil {
-			return nil, err
+			return err
 		}
 		e := &GraphEdge{
 			EdgeID: edgeID, StartNode: start, EndNode: end,
@@ -265,7 +319,7 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 		snap.GraphEdges[edgeID] = e
 	}
 	if err := grows.Err(); err != nil {
-		return nil, err
+		return err
 	}
 	// 调度图引用的资源未登记时按容量 1 建缺省视图（首次提交时登记权威父行）。
 	for _, e := range snap.GraphEdges {
@@ -278,14 +332,17 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 			}
 		}
 	}
+	return nil
+}
 
-	// 资源父行（容量、版本、状态与冲突组）。
-	rrows, err := s.db.Query(ctx,
+// loadResourceAuths 加载资源父行（容量、版本、状态与冲突组）。
+func loadResourceAuths(ctx context.Context, db store.Querier, siteID string, snap *Snapshot) error {
+	rrows, err := db.Query(ctx,
 		`SELECT physical_resource_id, authorization_version, state, capacity_unit,
 		         owner_domain_id, conflict_group_id
 		 FROM rcs_core.resource_authorizations WHERE site_id=$1`, siteID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rrows.Close()
 	for rrows.Next() {
@@ -294,7 +351,7 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 		var cg *string
 		var ver, capacity int64
 		if err := rrows.Scan(&rid, &ver, &state, &capacity, &owner, &cg); err != nil {
-			return nil, err
+			return err
 		}
 		rv := &ResourceView{
 			ResourceID:           rid,
@@ -310,17 +367,18 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 		}
 		snap.Resources[rid] = rv
 	}
-	if err := rrows.Err(); err != nil {
-		return nil, err
-	}
+	return rrows.Err()
+}
 
-	// 活跃预约：按资源聚合容量水位、最高保护状态与持有者；按等待点聚合容量。
-	ares, err := s.db.Query(ctx,
+// applyReservationOccupancy 归约活跃预约/现场实占/充电桩视图：按资源聚合容量
+// 水位、最高保护状态与持有者；按等待点聚合容量；实占冻结未登记资源容量。
+func applyReservationOccupancy(ctx context.Context, db store.Querier, siteID string, snap *Snapshot) error {
+	ares, err := db.Query(ctx,
 		`SELECT reservation_id, physical_resource_id, task_id, vehicle_id, capacity_unit,
 		         window_start, window_end, wait_point_id, state
 		 FROM rcs_core.resource_reservations WHERE site_id=$1`, siteID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer ares.Close()
 	for ares.Next() {
@@ -330,7 +388,8 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 		var capUnit int64
 		var wStart, wEnd time.Time
 		if err := ares.Scan(&rid, &resourceID, &taskID, &vehicleID, &capUnit, &wStart, &wEnd, &wpID, &state); err != nil {
-			return nil, err
+			ares.Close()
+			return err
 		}
 		active := reservationActive(state, wEnd, time.Now().UTC())
 		rv := snap.Resources[resourceID]
@@ -357,20 +416,22 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 		}
 	}
 	if err := ares.Err(); err != nil {
-		return nil, err
+		return err
 	}
+
 	// 现场实占（未登记占用的资源冻结容量，03 §2）。
-	orows, err := s.db.Query(ctx,
+	orows, err := db.Query(ctx,
 		`SELECT physical_resource_id, occupancy FROM rcs_core.device_occupancy WHERE site_id=$1`,
 		siteID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer orows.Close()
 	for orows.Next() {
 		var rid, occ string
 		if err := orows.Scan(&rid, &occ); err != nil {
-			return nil, err
+			orows.Close()
+			return err
 		}
 		if occ != "occupied" && occ != "unknown" {
 			continue
@@ -386,15 +447,15 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 		}
 	}
 	if err := orows.Err(); err != nil {
-		return nil, err
+		return err
 	}
 
 	// 充电桩视图（桩位资源容量 + 兼容车型 + 共享供电配额，05 §1）。
-	crows, err := s.db.Query(ctx,
+	crows, err := db.Query(ctx,
 		`SELECT charger_id, resource_id, machine_types, power_quota_id
 		 FROM rcs_core.chargers WHERE site_id=$1`, siteID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer crows.Close()
 	for crows.Next() {
@@ -402,7 +463,7 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 		var machineTypes []string
 		var quota *string
 		if err := crows.Scan(&cid, &rid, &machineTypes, &quota); err != nil {
-			return nil, err
+			return err
 		}
 		cv := &contract.ChargerView{ChargerID: cid, ResourceID: rid, MachineTypes: machineTypes}
 		if quota != nil {
@@ -418,22 +479,7 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 		}
 		snap.Chargers[cid] = cv
 	}
-	if err := crows.Err(); err != nil {
-		return nil, err
-	}
-
-	// 冲突组索引（组内资源跨版本统一互斥，03 §1）。
-	for rid, rv := range snap.Resources {
-		if rv.ConflictGroupID != "" {
-			snap.ConflictGroups[rv.ConflictGroupID] = append(snap.ConflictGroups[rv.ConflictGroupID], rid)
-		}
-	}
-	for _, group := range snap.ConflictGroups {
-		sort.Strings(group)
-	}
-
-	snap.SnapshotID = snapshotID(snap)
-	return snap, nil
+	return crows.Err()
 }
 
 // reservationActive 判断预约是否计入容量水位：RESERVED 仅窗口内计数，

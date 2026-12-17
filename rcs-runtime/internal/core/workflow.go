@@ -51,22 +51,10 @@ type WorkflowStepResult struct {
 //   - 新步骤：检查点版本 +1，步骤、等待记录与命令意图同事务写入。
 func (s *Store) CommitWorkflowStep(ctx context.Context, siteID string,
 	in *WorkflowStepCommit) (*WorkflowStepResult, error) {
-	step := in.Reply.GetStep()
-	if in.TaskID == "" || in.Reply == nil || step == nil ||
-		step.GetKey() == "" || in.Workflow == nil || in.Workflow.GetWorkflowId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少任务、工作流或步骤")
-	}
-	intentJSON, err := encodeIntent(in.Reply)
+	// 提交前校验与编码（纯函数，可独立验证）。
+	intentJSON, checkpointJSON, eventsJSON, err := workflowCommitPayload(in)
 	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 意图编码失败: %v", err)
-	}
-	checkpointJSON, err := protojson.Marshal(in.Reply.GetNextCheckpoint())
-	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 检查点编码失败: %v", err)
-	}
-	eventsJSON, err := encodeEvents(in.ConfirmedEvents)
-	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 事件编码失败: %v", err)
+		return nil, err
 	}
 
 	tx, err := s.db.Begin(ctx)
@@ -116,7 +104,7 @@ func (s *Store) CommitWorkflowStep(ctx context.Context, siteID string,
 	err = tx.QueryRow(ctx,
 		`SELECT intent FROM rcs_core.workflow_steps
 		 WHERE task_id=$1 AND step_key=$2 AND iteration=$3`,
-		in.TaskID, step.GetKey(), step.GetIteration()).Scan(&existingIntent)
+		in.TaskID, stepOf(in).GetKey(), stepOf(in).GetIteration()).Scan(&existingIntent)
 	switch {
 	case err == nil:
 		if !bytesEqualNormalized(existingIntent, intentJSON) {
@@ -139,7 +127,66 @@ func (s *Store) CommitWorkflowStep(ctx context.Context, siteID string,
 		return nil, err
 	}
 	nextVersion := cpVersion + 1
-	if cpVersion == 0 {
+	if err := upsertWorkflowCheckpoint(ctx, tx, in, siteID, nextVersion,
+		checkpointJSON, eventsJSON, waitFields); err != nil {
+		return nil, err
+	}
+
+	// 6. 写入已提交步骤。
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO rcs_core.workflow_steps (task_id, step_key, iteration, intent)
+		 VALUES ($1,$2,$3,$4)`,
+		in.TaskID, stepOf(in).GetKey(), stepOf(in).GetIteration(), intentJSON); err != nil {
+		return nil, err
+	}
+
+	// 7. 命令意图：动作步骤（含补偿）产生待执行命令，与检查点同事务提交。
+	if action := in.Reply.GetAction(); action != nil {
+		if err := insertWorkflowCommandIntent(ctx, tx, in, siteID, action); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &WorkflowStepResult{CheckpointVersion: uint64(nextVersion), AlreadyCommitted: false}, nil
+}
+
+// stepOf 返回求值响应的步骤键（调用前已校验非空）。
+func stepOf(in *WorkflowStepCommit) *rcsv1.StepKey {
+	return in.Reply.GetStep()
+}
+
+// workflowCommitPayload 校验提交输入并编码意图/检查点/事件（幂等比较用的
+// 规范化 JSON；纯函数，不触库，可独立单测）。
+func workflowCommitPayload(in *WorkflowStepCommit) (intentJSON, checkpointJSON, eventsJSON []byte, err error) {
+	step := in.Reply.GetStep()
+	if in.TaskID == "" || in.Reply == nil || step == nil ||
+		step.GetKey() == "" || in.Workflow == nil || in.Workflow.GetWorkflowId() == "" {
+		return nil, nil, nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少任务、工作流或步骤")
+	}
+	intentJSON, err = encodeIntent(in.Reply)
+	if err != nil {
+		return nil, nil, nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 意图编码失败: %v", err)
+	}
+	checkpointJSON, err = protojson.Marshal(in.Reply.GetNextCheckpoint())
+	if err != nil {
+		return nil, nil, nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 检查点编码失败: %v", err)
+	}
+	eventsJSON, err = encodeEvents(in.ConfirmedEvents)
+	if err != nil {
+		return nil, nil, nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 事件编码失败: %v", err)
+	}
+	return intentJSON, checkpointJSON, eventsJSON, nil
+}
+
+// upsertWorkflowCheckpoint 写入下一版本检查点（首次插入、后续更新；与步骤/意图
+// 同事务，由调用方持有事务所有权）。
+func upsertWorkflowCheckpoint(ctx context.Context, tx store.Tx, in *WorkflowStepCommit,
+	siteID string, nextVersion int64, checkpointJSON, eventsJSON []byte,
+	waitFields waitFieldsResult) error {
+	if nextVersion == 1 {
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO rcs_core.workflow_checkpoints
 			 (task_id, site_id, workflow_id, workflow_revision, runtime_abi,
@@ -150,53 +197,44 @@ func (s *Store) CommitWorkflowStep(ctx context.Context, siteID string,
 			in.Workflow.GetRuntimeAbi(), nextVersion, in.EvaluationID, in.InputsDigest,
 			checkpointJSON, eventsJSON, waitFields.eventType, waitFields.subjectID,
 			waitFields.waitUntil); err != nil {
-			return nil, err
+			return err
 		}
-	} else {
-		if _, err := tx.Exec(ctx,
-			`UPDATE rcs_core.workflow_checkpoints
-			 SET checkpoint_version=$3, evaluation_id=$4, inputs_digest=$5, checkpoint=$6,
-			     confirmed_events=$7, wait_event_type=$8, wait_subject_id=$9, wait_until=$10,
-			     updated_at=now()
-			 WHERE task_id=$1 AND site_id=$2`,
-			in.TaskID, siteID, nextVersion, in.EvaluationID, in.InputsDigest,
-			checkpointJSON, eventsJSON, waitFields.eventType, waitFields.subjectID,
-			waitFields.waitUntil); err != nil {
-			return nil, err
-		}
+		return nil
 	}
-
-	// 6. 写入已提交步骤。
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO rcs_core.workflow_steps (task_id, step_key, iteration, intent)
-		 VALUES ($1,$2,$3,$4)`,
-		in.TaskID, step.GetKey(), step.GetIteration(), intentJSON); err != nil {
-		return nil, err
+		`UPDATE rcs_core.workflow_checkpoints
+		 SET checkpoint_version=$3, evaluation_id=$4, inputs_digest=$5, checkpoint=$6,
+		     confirmed_events=$7, wait_event_type=$8, wait_subject_id=$9, wait_until=$10,
+		     updated_at=now()
+		 WHERE task_id=$1 AND site_id=$2`,
+		in.TaskID, siteID, nextVersion, in.EvaluationID, in.InputsDigest,
+		checkpointJSON, eventsJSON, waitFields.eventType, waitFields.subjectID,
+		waitFields.waitUntil); err != nil {
+		return err
 	}
+	return nil
+}
 
-	// 7. 命令意图：动作步骤（含补偿）产生待执行命令，与检查点同事务提交。
-	if action := in.Reply.GetAction(); action != nil {
-		compensates := ""
-		if action.GetCompensatesStepId() != "" {
-			compensates = action.GetCompensatesStepId()
-		}
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO rcs_core.command_intents
-			 (intent_id, site_id, task_id, step_key, iteration, action_type,
-			  target_resource_id, parameter_schema_id, parameters, compensates_step_id, state)
-			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'committed')`,
-			newID(), siteID, in.TaskID, step.GetKey(), step.GetIteration(),
-			action.GetActionType(), action.GetTargetResourceId(),
-			nullableString(action.GetParameterSchemaId()),
-			mustJSON(action.GetParameters()), compensates); err != nil {
-			return nil, err
-		}
+// insertWorkflowCommandIntent 写入动作步骤的命令意图（含补偿引用，state=committed；
+// 与检查点同事务，由调用方持有事务所有权）。
+func insertWorkflowCommandIntent(ctx context.Context, tx store.Tx, in *WorkflowStepCommit,
+	siteID string, action *rcsv1.WorkflowActionIntent) error {
+	compensates := ""
+	if action.GetCompensatesStepId() != "" {
+		compensates = action.GetCompensatesStepId()
 	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO rcs_core.command_intents
+		 (intent_id, site_id, task_id, step_key, iteration, action_type,
+		  target_resource_id, parameter_schema_id, parameters, compensates_step_id, state)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'committed')`,
+		newID(), siteID, in.TaskID, stepOf(in).GetKey(), stepOf(in).GetIteration(),
+		action.GetActionType(), action.GetTargetResourceId(),
+		nullableString(action.GetParameterSchemaId()),
+		mustJSON(action.GetParameters()), compensates); err != nil {
+		return err
 	}
-	return &WorkflowStepResult{CheckpointVersion: uint64(nextVersion), AlreadyCommitted: false}, nil
+	return nil
 }
 
 // ---------- 恢复查询 ----------
