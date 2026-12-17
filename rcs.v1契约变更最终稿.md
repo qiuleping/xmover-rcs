@@ -4,7 +4,8 @@
 - 冻结依据：[契约冻结决策清单.md](契约冻结决策清单.md)（Q1–Q16 于 2026-12-17 全部按推荐答案通过）
 - 上游设计：[契约变更方案-地图编辑器与VDA5050网关.md](契约变更方案-地图编辑器与VDA5050网关.md)
 - 变更文件：`rcs-architecture/proto/rcs/v1/release.proto`、`device.proto`、`common.proto`
-- 状态：**契约已冻结，待实现**。本文不改实际 proto、不生成代码、不改业务代码、不提交 Git
+- 状态：**契约已冻结（v2，2026-12-17 评审修订）**。已处理评审报告 M1–M9 与 S1–S11，逐条记录见 §13；本文不改实际 proto、不生成代码、不改业务代码、不提交 Git
+- 评审基线：`/trae/shared/agv2_54f7e628fa413e952e380e3ee8bfe86839dd8d36/contract/rcs.v1契约变更最终稿-评审报告.md`（结论：有条件通过）
 - 照改规则：只追加字段/消息/方法；不删除、不改号、不复用编号；所有新字段名为 lowerCamelCase；`optional` 仅用于“未声明 ≠ 零值”的字段
 
 ---
@@ -123,7 +124,7 @@ message MapNode {
   NodePurpose purpose = 6;
   repeated double allowedHeadingRad = 7; // 空=不限；弧度
   TurnConstraint turnConstraint = 8;
-  // 9 号预留给后续 optional double minTurnRadiusM，本期不声明
+  reserved 9; // 预留给 optional double minTurnRadiusM；启用前须先移除此行（S11）
 }
 
 message MapEdge {
@@ -256,17 +257,20 @@ message MapDocument {
   repeated ExternalStationBinding externalStations = 10;
   repeated MapRegion regions = 11;
   repeated MapScene scenes = 12;
+  string schemaVersion = 13; // 空=v1；新编辑器写 v2；写入侧据此拒绝降级回写（M2）
 }
 ```
 
 ### 3.3 草稿写入与路线预览
 
 ```proto
+message RemoveDraftDocument {} // 空消息：出现在 oneof 中即表示删除（S2）
+
 message DraftDocumentChange {
   string documentId = 1; // 权威值；putDocument.documentId 必须为空或相同
   oneof change {
     DraftDocument putDocument = 2;
-    bool remove = 3; // true=删除（追加墓碑）
+    RemoveDraftDocument remove = 3; // 存在=删除（追加墓碑）
   }
 }
 
@@ -276,11 +280,12 @@ message ApplyDraftChangesRequest {
   string operationId = 3;          // 站点内幂等键
   string draftId = 4;
   uint64 expectedDraftRevision = 5;
-  repeated DraftDocumentChange changes = 6; // 空=422；documentId 重复=422
+  repeated DraftDocumentChange changes = 6; // 空=INVALID_ARGUMENT；documentId 重复=INVALID_ARGUMENT
+  string writerSchemaVersion = 7; // 写入方文档 schema；空=v1；高于服务端支持集即拒绝（M2）
 }
 
 enum RoutePreviewMode {
-  ROUTE_PREVIEW_MODE_UNSPECIFIED = 0; // 显式非法：422 INVALID_REQUEST
+  ROUTE_PREVIEW_MODE_UNSPECIFIED = 0; // 显式非法：INVALID_ARGUMENT
   ROUTE_PREVIEW_MODE_TOPOLOGY = 1;
   ROUTE_PREVIEW_MODE_TRAVERSABLE = 2;
 }
@@ -332,6 +337,8 @@ message PreviewRouteReply {
   double distanceM = 6;
   uint64 estimatedTravelMs = 7;
   repeated Issue issues = 8;
+  string vehicleTypeId = 9;        // 回显实际试算车型
+  optional double headingRad = 10; // 回显实际采用的车头方向；两者保证结果可复现
 }
 ```
 
@@ -404,6 +411,7 @@ message ImportPreview {
   repeated Issue issues = 9;
   repeated ImportPendingItem pendingItems = 10;
   google.protobuf.Timestamp expiresAt = 11; // 过期后须重新预览
+  string sourceRef = 12;                   // 回显 ImportUploadHeader.sourceRef，供 ApplyImport 核对
 }
 
 message ImportDocumentDecision {
@@ -421,6 +429,7 @@ message ApplyImportRequest {
   uint64 expectedDraftRevision = 6;
   repeated ImportIdMapping confirmedMappings = 7;
   repeated ImportDocumentDecision decisions = 8; // 空=按预览建议
+  string writerSchemaVersion = 9;                // 写入方文档 schema；空=v1（M2）
 }
 ```
 
@@ -523,11 +532,14 @@ message ReleaseSummary {
   string requestedBy = 5;
   string baseReleaseId = 6;
   repeated Issue issues = 7;
+  string draftId = 8;        // 回溯发布来源草稿（S7）
+  uint64 draftRevision = 9;  // 回溯发布来源修订
 }
 
 message ListReleasesReply {
   repeated ReleaseSummary releases = 1;
   string nextPageToken = 2;
+  uint64 totalCount = 3; // 当前过滤条件下总数；0=未统计
 }
 ```
 
@@ -544,11 +556,61 @@ message ValidationReport {
 }
 
 message ReleaseManifest {
-  VersionSet versions = 1;
+  VersionSet versions = 1;   // formatVersion=v2 时必填且各项非空（M1/S9）
   repeated ArtifactRef artifacts = 2;
-  string formatVersion = 3; // 空=v1（legacy protojson）；新编译器写 v2
+  string formatVersion = 3;  // 空=v1（legacy protojson）；新编译器写 v2
 }
 ```
+
+### 3.7 文档 schema 版本与激活请求（M1/M2）
+
+```proto
+// release.proto：DraftDocument 追加 6 号；DraftView 追加 5 号
+message DraftDocument {
+  enum Compatibility {
+    COMPATIBILITY_UNSPECIFIED = 0;
+    COMPATIBILITY_CURRENT = 1;
+    COMPATIBILITY_READ_ONLY = 2; // 含未知字段，仅可查看；禁止回写
+  }
+  string documentId = 1;
+  oneof content {
+    MapDocument mapDocument = 2;
+    DeviceProfileDocument deviceProfile = 3;
+    WorkflowDocument workflow = 4;
+    StrategyDocument strategy = 5;
+  }
+  Compatibility compatibility = 6; // 读取侧容错标记；写入侧必须拒绝 READ_ONLY 文档
+}
+
+message DraftView {
+  string draftId = 1;
+  uint64 draftRevision = 2;
+  string baseReleaseId = 3;
+  repeated string documentIds = 4;
+  string supportedSchemaVersion = 5; // 服务端支持的最高文档 schema；空=v1（M2）
+}
+
+// release.proto：ActivateReleaseRequest 追加 7 号（M1）
+message ActivateReleaseRequest {
+  RequestContext context = 1;
+  string activationId = 2;
+  string releaseId = 3;
+  ArtifactRef manifest = 4;
+  optional string expectedActiveActivationId = 5;
+  BusinessActor requestedBy = 6;
+  string formatVersion = 7; // 本次清单格式；空=由核心读取清单判定；与清单不一致拒绝
+}
+```
+
+**A1 校验优先级。** 核心在 `validateArtifactRef` 之后：请求 `formatVersion` 非空时先按支持集 `{"", "v1", "v2"}` 校验；为空时走 A2 读取清单；两处都设置且不等→`MANIFEST_FORMAT_MISMATCH`。
+
+**A2 清单读取。** 请求缺 `formatVersion` 时，核心必须按 08 §5 第 2 步调用 `FetchReleaseArtifact` 流式读取清单，校验长度/摘要后解析 `ReleaseManifest.formatVersion`（空=v1）。旧核心没有此步，因此**旧核心无法拒绝 v2**，只能靠部署门禁（§8.6）。
+
+**A3 拒绝终态。** 支持集外格式→激活 `REJECTED`，问题码 `UNSUPPORTED_MANIFEST_FORMAT`，不进入 `WAITING_DRAIN`、不写激活指针、不准备车端地图。`v2` 清单 `versions` 为空→`MANIFEST_VERSIONS_MISSING`，同样 `REJECTED`。
+
+**A4 读取失败。** 网络/授权失败在重试预算（默认 3 次指数退避）内保持 `ACTIVATING`；超预算→`REJECTED` + `MANIFEST_FETCH_FAILED`；摘要/长度不符→`REJECTED` + `ARTIFACT_DIGEST_MISMATCH`（不重试同一损坏制品）。调用方以原 `activationId` 重试，幂等返回已有终态。
+
+**A5 版本口径。** `ValidationReport.compilerVersion` 是编译器版本，`ReleaseManifest.formatVersion` 是制品格式版本，二者不可互换；试算缓存按 `(siteId, draftId, draftRevision, compilerVersion)` 隔离，激活按 `formatVersion` 判定。
 
 ---
 
@@ -632,32 +694,43 @@ message DeviceCapabilities {
   string protocolVersion = 3;
   repeated SupportedAction actions = 4;
   repeated string mapRevisions = 5;
-  bool supportsTypedOrder = 6; // false=只接受基础订单
+  bool supportsTypedOrder = 6; // false=只接受基础订单；能力查询失败按 false + 告警（S4）
+  repeated string typedOrderFeatures = 7; // 例：edge_actions、reverse_travel、order_actions
 }
 ```
 
-### 4.3 发令许可
+### 4.3 发令许可（M5/M8/S3）
 
 ```proto
-// 文件：core.proto（已存在，方法名与签名不变；消息定义共用 device.proto 的声明）
+// core.proto：仅服务声明，方法已存在，不改
 service DeviceEvents {
   // ... 现有其他方法
   rpc CheckCommandPermit(CheckCommandPermitRequest) returns (CheckCommandPermitReply);
 }
+```
 
+```proto
+// device.proto：消息定义；Request 追加 6 号，Reply 追加 2 号
 message CheckCommandPermitRequest {
   RequestContext context = 1;
   DeviceSession target = 2;
   string commandId = 3;
   uint32 attemptNo = 4;
   uint64 deviceControlVersion = 5;
-  ProtocolCommandRef protocolRef = 6; // 计划外发的协议引用；nil=跳过比对
+  ProtocolCommandRef protocolRef = 6; // 计划外发的协议引用；nil=仅校验命令身份
 }
 
 message CheckCommandPermitReply {
   google.protobuf.Timestamp permittedUntil = 1; // 语义不变
+  optional uint32 lastConfirmedSequence = 2;    // 该订单上一单已确认尾序号；基础单/无订单语义时为空
 }
 ```
+
+**比对字段集（S3）。** 核心比较 `protocolVersion`、`orderId`、`orderUpdateId`、`actionId`、`peripheralRequestId`；`lastSequenceId` **不参与** permit 比对，只用于序号审计与接管。不一致→核心拒绝，适配器以 `PROTOCOL_REF_CONFLICT` 终止发送，零发布。
+
+**序号接管（M5）。** 适配器本地无尾序号（重启/换实例）时，以 `lastConfirmedSequence` 为权威一次性接管：续单 `startSequence` 必须等于它，相等待即接受并记录审计事件 `ADOPTED_FROM_CORE`；本地与核心不一致→拒绝并报 `SEQUENCE_STATE_CONFLICT`，进入对账。适配器本地落盘仅作优化，核心值始终优先。
+
+**依赖方向（R15）。** 适配器→核心是新依赖，需新增地址、服务身份与 mTLS 放行；核心不可达时不得发布（fail-closed）。
 
 ### 4.4 `SendCommand` 携带方式
 
@@ -691,16 +764,31 @@ message SendCommandRequest {
 
 | gRPC 全名 | 流式 | HTTP（`/api/v1/sites/{siteId}`） | 结果语义 |
 | --- | --- | --- | --- |
-| `/rcs.v1.MapRelease/ApplyDraftChanges` | 无 | `PATCH /map-drafts/{draftId}/documents` | 全成或全败，返回新 `DraftView` |
-| `/rcs.v1.MapRelease/PreviewRoute` | 无 | `POST /map-drafts/{draftId}/route-preview` | 不可达=OK+`reachable=false`；非法引用 422 |
+| `/rcs.v1.MapRelease/ApplyDraftChanges` | 无 | `PATCH /map-drafts/{draftId}/documents` | 全成或全败，返回新 `DraftView`；未知字段/版本过新→409 |
+| `/rcs.v1.MapRelease/PreviewRoute` | 无 | `POST /map-drafts/{draftId}/route-preview` | 不可达=OK+`reachable=false`；非法引用 400 |
 | `/rcs.v1.MapRelease/PreviewImport` | 客户端流 | `POST /map-drafts/{draftId}/imports/preview`（multipart 转发） | 返回候选与 `importId` |
-| `/rcs.v1.MapRelease/ApplyImport` | 无 | `POST /map-drafts/{draftId}/imports/{importId}/apply` | 复用批量事务；过期 422 |
+| `/rcs.v1.MapRelease/ApplyImport` | 无 | `POST /map-drafts/{draftId}/imports/{importId}/apply` | 复用批量事务；候选过期 409 `IMPORT_EXPIRED` |
 | `/rcs.v1.MapRelease/ExportDraft` | 服务端流 | `GET /map-drafts/{draftId}/export?draftRevision=` | 首帧 manifest，后续数据块 |
 | `/rcs.v1.MapRelease/GetDraftDiff` | 无 | `GET /map-drafts/{draftId}/diff?draftRevision=&baseReleaseId=` | 对象级差异+引用影响 |
 | `/rcs.v1.MapRelease/ListReleases` | 无 | `GET /releases?pageSize=&pageToken=&state=` | `createdAt` 倒序游标 |
 | `/rcs.v1.DeviceEvents/CheckCommandPermit` | 无 | 内部 gRPC | 已存在，仅补 `protocolRef` |
 
-错误映射：无效引用/参数→`INVALID_ARGUMENT`（HTTP 422）；预览预算耗尽→`RESOURCE_EXHAUSTED`（含 `WITH_RETRY`）；幂等键同参复用、异参→`ALREADY_EXISTS`+`IDEMPOTENCY_CONFLICT`；导入候选过期→`IMPORT_EXPIRED`（422）；旧服务不识别新方法→`UNIMPLEMENTED`（HTTP 501/503）。
+错误映射（M7，与现有 `writeErr` 对齐；`422` 仍**只**用于“校验报告未通过”）：
+
+| 场景 | gRPC 状态 | 业务码 | HTTP |
+| --- | --- | --- | --- |
+| 非法引用/参数/空 changes | `INVALID_ARGUMENT` | `INVALID_REQUEST`、`RELEASE_BOUNDARY_*` | 400 |
+| 版本冲突、未知字段、schema 过新、候选过期 | `FAILED_PRECONDITION` | `VERSION_CONFLICT`、`DOCUMENT_UNKNOWN_FIELDS`、`DOCUMENT_SCHEMA_TOO_NEW`、`IMPORT_EXPIRED` | 409 |
+| 幂等键同参复用/异参 | `ALREADY_EXISTS` | `IDEMPOTENCY_CONFLICT` | 409 |
+| 校验报告未通过 | `OK`（`ValidateDraft` 正常返回） | — | 422（既有语义） |
+| 试算预算/并发耗尽 | `RESOURCE_EXHAUSTED` | `BACKPRESSURE` | 429 + `Retry-After` |
+| 旧服务未实现新方法 | `UNIMPLEMENTED` | `UNIMPLEMENTED` | 501 |
+| 依赖不可用 | `UNAVAILABLE` | `DEPENDENCY_UNAVAILABLE` | 503 |
+| 结构性文档损坏 | `DATA_LOSS` | `DOCUMENT_CORRUPTED` | 500 |
+
+`writeErr` 需新增 `Unimplemented→501`、`ResourceExhausted→429` 两个分支；旧路由从不产生这两个状态，现有 422/409 断言不受影响。若坚持“业务输入错误一律 422”，需改全局映射并同步现有 8 条路由的集成断言，本期不采纳。
+
+激活被拒（`UNSUPPORTED_MANIFEST_FORMAT` 等）走 `ActivateRelease` 的 **OK + activation.state=REJECTED**，不是 gRPC 错误。
 
 ---
 
@@ -717,6 +805,7 @@ message SendCommandRequest {
 | `MapNode.purpose` | 6 | `MapNode.NodePurpose` | 0=未声明，按旧字段语义 |
 | `MapNode.allowedHeadingRad` | 7 | `repeated double` | 空=不限 |
 | `MapNode.turnConstraint` | 8 | `MapNode.TurnConstraint` | 0=未声明，按车型/几何推导 |
+| `MapNode` 保留位 | 9 | `reserved 9` | 不得被任何字段占用；启用前先删除 `reserved`（S11） |
 | `MapEdge.segmentId` | 10 | `string` | 空=无共享路段 |
 | `MapEdge.geometryPoints` | 11 | `repeated MapPoint` | 空=直线；非空必须 4 点 |
 | `MapEdge.leftWidthM` | 12 | `optional double` | 未设置=未知，不按 0 |
@@ -731,20 +820,29 @@ message SendCommandRequest {
 | `MapConnection.capacity` | 15 | `optional uint32` | 未设置=1；0=禁止通行 |
 | `MapDocument.regions` | 11 | `repeated MapRegion` | 空=无区域 |
 | `MapDocument.scenes` | 12 | `repeated MapScene` | 空=场景由发布包声明 |
+| `MapDocument.schemaVersion` | 13 | `string` | 空=v1；新编辑器=v2（M2） |
 | `ValidationReport.compilerVersion` | 5 | `string` | 空=未声明 |
 | `ValidationReport.validatedAt` | 6 | `Timestamp` | nil=未声明 |
-| `ReleaseManifest.formatVersion` | 3 | `string` | 空=v1；新编译器=v2 |
+| `ReleaseManifest.formatVersion` | 3 | `string` | 空=v1；新编译器=v2；v2 时 `versions` 必填 |
+| `ActivateReleaseRequest.formatVersion` | 7 | `string` | 空=读清单判定；优先于清单本体（M1） |
 | `RouteNode.actions` | 3 | `repeated DeviceAction` | 空=无点动作 |
 | `RouteEdge.actions` | 4 | `repeated DeviceAction` | 空=无边动作 |
 | `RouteEdge.travelDirection` | 5 | `RouteEdge.TravelDirection` | 0=未声明，按正向 |
 | `RobotOrder.startSequence` | 5 | `optional uint32` | 未设置=适配器旧推导 |
-| `RobotOrder.releasedThroughSequence` | 6 | `optional uint32` | 未设置=旧行为 |
+| `RobotOrder.releasedThroughSequence` | 6 | `optional uint32` | 未设置=旧行为；设置时必须是节点序号（R2） |
 | `RobotOrder.businessPhase` | 7 | `BusinessPhase` | 0=未声明，适配器推导 |
 | `DeviceAction.actionId` | 5 | `string` | 点边动作必填；即时动作空=commandId |
 | `DeviceAction.blockingType` | 6 | `DeviceAction.BlockingType` | 0=按版本/模板 |
 | `ProtocolCommandRef.lastSequenceId` | 6 | `optional uint32` | 未设置=旧尝试，无持久序号 |
-| `DeviceCapabilities.supportsTypedOrder` | 6 | `bool` | false=只接受基础订单 |
-| `CheckCommandPermitRequest.protocolRef` | 6 | `ProtocolCommandRef` | nil=跳过比对 |
+| `DeviceCapabilities.supportsTypedOrder` | 6 | `bool` | false=只接受基础订单；查询失败按 false + 告警 |
+| `DeviceCapabilities.typedOrderFeatures` | 7 | `repeated string` | 空=仅基础类型化；取值 `edge_actions`/`reverse_travel`/`order_actions` |
+| `CheckCommandPermitRequest.protocolRef` | 6 | `ProtocolCommandRef` | nil=仅校验命令身份 |
+| `CheckCommandPermitReply.lastConfirmedSequence` | 2 | `optional uint32` | 空=无订单语义；用于重启接管（M5） |
+| `DraftDocument.compatibility` | 6 | `DraftDocument.Compatibility` | 0=未声明；READ_ONLY 禁止回写（M2） |
+| `DraftView.supportedSchemaVersion` | 5 | `string` | 空=v1；写入方据此预检（M2） |
+| `UpdateDraftDocumentRequest.writerSchemaVersion` | 8 | `string` | 空=v1（M2） |
+| `ApplyDraftChangesRequest.writerSchemaVersion` | 7 | `string` | 空=v1（M2） |
+| `ApplyImportRequest.writerSchemaVersion` | 9 | `string` | 空=v1（M2） |
 
 ### 6.2 新增消息字段区间
 
@@ -756,20 +854,21 @@ message SendCommandRequest {
 | `MapRegion` | 1–6 | regionId..displayLabel |
 | `MapNodeRef` | 1–2 | mapId/nodeId |
 | `MapScene` | 1–5 | sceneId..allowedVehicleTypes |
-| `DraftDocumentChange` | 1–3 | documentId + oneof |
-| `ApplyDraftChangesRequest` | 1–6 | context..changes |
+| `DraftDocumentChange` | 1–3 | documentId + oneof（`remove` 为空消息） |
+| `RemoveDraftDocument` | 无字段 | 空消息，存在即删除 |
+| `ApplyDraftChangesRequest` | 1–7 | context..writerSchemaVersion |
 | `RouteLoad` | 1–4 | mass/length/width/height |
 | `RouteSegment` | 1–9 | kind..physicalResourceIds |
 | `PreviewRouteRequest` | 1–11 | context..load |
-| `PreviewRouteReply` | 1–8 | draftId..issues |
+| `PreviewRouteReply` | 1–10 | draftId..headingRad |
 | `ImportUploadHeader` | 1–9 | context..sha256 |
 | `ImportUploadChunk` | 1–2 | header/data |
 | `ImportIdMapping` | 1–4 | sourceId..kind |
 | `ImportDocument` | 1–10 | documentId..unmappedFields |
 | `ImportPendingItem` | 1–4 | code/objectId/fieldPath/message |
-| `ImportPreview` | 1–11 | importId..expiresAt |
+| `ImportPreview` | 1–12 | importId..sourceRef |
 | `ImportDocumentDecision` | 1–3 | documentId/targetMapId/createNewMap |
-| `ApplyImportRequest` | 1–8 | context..decisions |
+| `ApplyImportRequest` | 1–9 | context..writerSchemaVersion |
 | `ExportDraftRequest` | 1–5 | context..formatVersion |
 | `DraftExportManifest` | 1–7 | draftId..generatedAt |
 | `DraftExportChunk` | 1–2 | manifest/data |
@@ -778,8 +877,11 @@ message SendCommandRequest {
 | `GetDraftDiffRequest` | 1–7 | context..pageToken |
 | `DraftDiffReply` | 1–9 | draftId..nextPageToken |
 | `ListReleasesRequest` | 1–5 | context..state |
-| `ReleaseSummary` | 1–7 | activationId..issues |
-| `ListReleasesReply` | 1–2 | releases/nextPageToken |
+| `ReleaseSummary` | 1–9 | activationId..draftRevision |
+| `ListReleasesReply` | 1–3 | releases/nextPageToken/totalCount |
+| `DraftDocument`（既有，追加） | 1–6 | 新增 compatibility=6 |
+| `DraftView`（既有，追加） | 1–5 | 新增 supportedSchemaVersion=5 |
+| `ActivateReleaseRequest`（既有，追加） | 1–7 | 新增 formatVersion=7 |
 
 ### 6.3 新增枚举取值
 
@@ -801,6 +903,7 @@ message SendCommandRequest {
 | `BusinessPhase` | 0 UNSPECIFIED、1 TRAVEL、2 PICK、3 DROP、4 CHARGE、5 PARK、6 RAIL_ENTRY |
 | `RouteEdge.TravelDirection` | 0 UNSPECIFIED、1 FORWARD、2 REVERSE |
 | `DeviceAction.BlockingType` | 0 UNSPECIFIED、1 NONE、2 SOFT、3 HARD |
+| `DraftDocument.Compatibility` | 0 UNSPECIFIED、1 CURRENT、2 READ_ONLY |
 
 枚举值前缀均为包内唯一；`MapEdge.TravelDirection` 与 `RouteEdge.TravelDirection` 为嵌套枚举，允许同名值。
 
@@ -808,21 +911,44 @@ message SendCommandRequest {
 
 ## 7. 冻结语义规则
 
-### R1 序号分配（Q2）
+### R1 序号分配与尾序号持久化（Q2/M5/M6）
 
+- 订单身份 `(siteId, deviceId, robotOrderKey)`。核心新增 `rcs_core.order_sequence_state`（D08 迁移）保存 `last_planned_seq`、`last_confirmed_seq`、`confirmed_update_index`；`send_attempts.protocol_ref` 只记录本次尝试的**计划值**（`jsonb` 本身无需改结构）。
 - 基础单 `updateIndex=0`：`startSequence=0`。
-- 续单 `updateIndex>0`：`startSequence = 上一单已发出的 lastSequenceId`。
-- 适配器计算：`nodes[i].sequenceId = startSequence + 2i`，`edges[i].sequenceId = startSequence + 2i + 1`。
-- 核心在 `RegisterSendAttempt` 同事务写 `protocol_ref.lastSequenceId`（`send_attempts.protocol_ref` 为 `jsonb`，`migrations/core/0008_command_execution.sql:26`，无需迁移）。
-- 适配器发现与自身跟踪尾序号不一致→`INVALID_ARGUMENT`，零发布。
+- 续单 `updateIndex>0`：`startSequence = last_confirmed_seq`。`last_confirmed_seq` 只在收到适配器 `ATTEMPTED` 回执后推进，且与 attempt disposition 同事务更新。
+- `REJECTED_BEFORE_SEND`：不推进 confirmed，重试沿用同一 `startSequence`（许可被拒不消耗序号）。
+- `RESULT_UNKNOWN`：不推进 confirmed，并禁止生成下一续单（`SEQUENCE_PENDING_RECONCILIATION`）；`QueryExecution` 确认已执行后补推进，确认未执行则回退 planned。
+- 核心计算 `planned = startSequence + 2×(len(nodes)-1)` 写入 attempt ref；适配器编码 `nodes[i]=start+2i`、`edges[i]=start+2i+1`。
+- 适配器校验三值一致：订单 `startSequence`、`CheckCommandPermitReply.lastConfirmedSequence`（续单）、本地跟踪尾序号；任一不一致→`INVALID_ARGUMENT`/`SEQUENCE_STATE_CONFLICT`，零发布。
+- 缺省：无 `startSequence` 时沿用旧推导（基础单 0，续单依适配器内存）；该分支无跨重启保证，仅用于旧核心灰度。
 
-### R2 释放边界（Q3）
+### R2 释放边界（Q3/M3/M4）
 
-- 基础单：`released = sequenceId <= releasedThroughSequence`。
-- 续单：`nodes[0]`（锚点）恒 `released=false`；其余 `released = sequenceId <= releasedThroughSequence`。
-- 合法范围 `[startSequence, startSequence + 2×(len(nodes)-1)]`；小于 `startSequence` 拒绝。
-- `releasedThroughSequence == startSequence` 合法：只带锚点，不释放新元素（horizon 预下发）。
-- 缺省：基础单全释放；续单锚点不释放、其余释放。
+`releasedThroughSequence` 是**节点序号**，不是任意序号；记 `n=len(nodes)`、`maxSeq=startSequence+2(n-1)`、`k=(R-startSequence)/2`。
+
+| 条件 | 处置 | 业务码 |
+| --- | --- | --- |
+| `R < startSequence` | 拒绝 | `RELEASE_BOUNDARY_BELOW_START` |
+| `(R-startSequence) % 2 != 0`（落在边序号） | 拒绝，**不向下取整**，避免同一输入两种解释 | `RELEASE_BOUNDARY_NOT_NODE` |
+| `R > maxSeq` | 拒绝，**不截断** | `RELEASE_BOUNDARY_ABOVE_MAX` |
+| `startSequence <= R <= maxSeq` 且为偶数 | 按下表释放 | — |
+
+| 订单类型 | `R` | 节点释放 | 边释放 |
+| --- | --- | --- | --- |
+| 基础单 `updateIndex=0`（start=0） | `R=0` | 仅 `nodes[0]` | 无 |
+| 基础单 | `0<R<maxSeq` | `nodes[0..k]` | `edges[0..k-1]` |
+| 基础单 | `R=maxSeq` | 全部节点 | 全部边 |
+| 续单 `updateIndex>0` | `R=startSequence`（k=0） | 锚点 `nodes[0]` 恒 `false`，**无新节点** | 无 |
+| 续单 | `startSequence<R<maxSeq` | 锚点 `false`，`nodes[1..k]` 释放 | `edges[0..k-1]`（`edge[0]` 连接已占用的锚点，可释放） |
+| 续单 | `R=maxSeq` | 锚点 `false`，其余全部释放 | 全部边 |
+
+统一规则：`edges[i].released = (i+1 <= k)`，即**已释放边的终点必须是已释放节点或已占用的锚点**，保证 horizon 连续；`nodes[i].released` 基础单为 `i<=k`，续单为 `1<=i<=k`。
+
+前置硬约束：续单 `nodes[0].nodeId` 必须等于上一单最后一个节点，且 `startSequence == last_confirmed_seq`，否则 `CONTINUATION_ANCHOR_MISMATCH`，零发布。
+
+缺省语义：字段未设置=完全旧行为（基础单全释放；续单锚点 `false`、其余全释放；边按现有实现恒释放），不得把“未设置”解释为 `R=0`。字段设置时必须按上表，并同步改造现有“边恒 `Released: true`”的实现。
+
+实现注意（M3）：现有适配器把边恒设 `Released=true`，字段设置后必须按 `i+1<=k` 计算；该改动列入 D11 验收。
 
 ### R3 业务阶段（Q4）
 
@@ -834,7 +960,7 @@ message SendCommandRequest {
 
 ### R5 导入候选（Q12）
 
-候选持久化在 `rcs_map`（D08 迁移），`importId` 绑定站点/草稿/修订/格式/源摘要/映射建议；TTL 30 分钟（站点可配）。`ApplyImport` 校验 `importId + expectedDraftRevision + sourceSha256 + 已确认映射`；过期 422 `IMPORT_EXPIRED`。布局结果按 `requestId` 预览需补原报文留存。
+候选持久化在 `rcs_map`（D08 迁移），`importId` 绑定站点/草稿/修订/格式/源摘要/映射建议；TTL 30 分钟（站点可配）。`ApplyImport` 校验 `importId + expectedDraftRevision + sourceSha256 + sourceRef + 已确认映射`；过期返回 409 `IMPORT_EXPIRED`。布局结果按 `requestId` 预览需补原报文留存。
 
 ### R6 几何（Q6）
 
@@ -858,23 +984,42 @@ message SendCommandRequest {
 
 ### R11 导入传输（Q13）
 
-`PreviewImport` client-streaming，首帧 `header` 且仅一次；`rcs-api` 以 multipart 流式转发。限额：单包 ≤ 64 MiB、站点并发 ≤ 2、单流 ≤ 5 分钟（站点配置，不进 proto）。
+`PreviewImport` client-streaming，首帧 `header` 且仅一次；`rcs-api` 以 multipart 流式转发。chunk 建议 1 MiB（gRPC 默认单消息 4 MiB，`rcs-api` 需相应设置 `MaxRecvMsgSize`/`MaxSendMsgSize`）；单包 ≤ 64 MiB、站点并发 ≤ 2、单流 ≤ 5 分钟（站点配置，不进 proto）。
 
 ### R12 导出（Q14）
 
 只导出草稿文档；`artifactId=documentId`；首帧 `manifest`，后续 `ArtifactChunk`；车端原生地图与发布制品不走本接口。
 
-### R13 清单格式（Q15）
+### R13 清单格式与激活校验（Q15/M1）
 
-`ReleaseManifest.formatVersion` 空=`v1`（legacy protojson），新编译器写 `v2`；核心激活前校验，不支持则 `REJECTED`。
+- `ReleaseManifest.formatVersion` 空=`v1`（legacy protojson）；新编译器写 `v2`，并同时填写非空 `versions`（当前 `FreezeRelease` 只写 `artifacts`，必须补）。
+- 核心支持集 `{"", "v1", "v2"}`。校验入口按 A1：优先 `ActivateReleaseRequest.formatVersion=7`，缺省时按 A2 读取清单本体。
+- 请求缺该字段且核心未实现 A2 读取（旧核心）：**无法拒绝 v2**，只能由部署门禁保证“核心先升级、`rcs-map` 后写 v2”（§8.6）；契约不假设旧核心具备校验能力。
+- 拒绝终态见 A3/A4：`UNSUPPORTED_MANIFEST_FORMAT`、`MANIFEST_VERSIONS_MISSING`、`MANIFEST_FETCH_FAILED`、`ARTIFACT_DIGEST_MISMATCH`；均为 `ActivateRelease` OK + `state=REJECTED`，不写激活指针、不备车端地图。
 
-### R14 混部（Q16）
+### R14 文档 schema 与混部（Q16/M2）
 
-`rcs-map` 单版本切换；读取侧 `DiscardUnknown=true` 仅容错；旧版本禁止回写含未知字段的文档；写入前校验服务版本一致。
+- 版本常量：`v1`=现有文档；`v2`=含 `regions/scenes/geometryPoints/宽度/设施` 等新字段。`MapDocument.schemaVersion=13` 声明文档版本，空=`v1`；新编辑器写 `v2`。
+- 写入请求携带写入方版本：`UpdateDraftDocumentRequest.writerSchemaVersion=8`、`ApplyDraftChangesRequest.writerSchemaVersion=7`、`ApplyImportRequest.writerSchemaVersion=9`；服务端支持集 `{"", "v1", "v2"}`。
+- 写前预检（`rcs-api`）：读取 `DraftView.supportedSchemaVersion`（空=`v1`），小于待写文档版本→409 `DOCUMENT_SCHEMA_TOO_NEW`，不调用 `rcs-map`。
+- 写入侧纵深防御（`rcs-map`），**必须拒绝而非丢弃**：
+  1. 递归检查 request、change、`DraftDocument`、`MapDocument` 及各嵌套对象的 unknown fields（`ProtoReflect().GetUnknown()`），非空→409 `DOCUMENT_UNKNOWN_FIELDS`，附对象/字段路径；
+  2. `writerSchemaVersion` 或文档内 `schemaVersion` 高于支持集→409 `DOCUMENT_SCHEMA_TOO_NEW`；
+  3. 读取侧仅在版本过新时用 `DiscardUnknown=true`，返回 `DraftDocument.compatibility=READ_ONLY`；对 READ_ONLY 文档的写入→409 `DOCUMENT_READ_ONLY`；
+  4. 结构性解析失败→`DOCUMENT_CORRUPTED`（不与“版本不兼容”混用），不再统一伪装成 `DOCUMENT_PARSE_FAILED`。
 
-### R15 发令许可（Q1）
+| 组合 | 行为 |
+| --- | --- |
+| 新 `rcs-map` + 新 `rcs-api` | 正常；写前按 `supportedSchemaVersion` 预检，map 侧再校验 |
+| 旧 `rcs-map` + 新 `rcs-api` | 新 api 读到空 `supportedSchemaVersion`（v1）→ 拒绝写入 v2 文档（409），不会静默丢字段 |
+| 新 `rcs-map` + 旧 `rcs-api` | 旧 api 严格解析新字段 → 400/500 fail-closed，不产生丢字段写入；按单版本切换处理 |
+| 旧 map + 旧 api | 无新字段，行为不变 |
 
-`DeviceEvents.CheckCommandPermit` 唯一归属；适配器在 MQTT 发布前以计划 `protocolRef` 调用，许可有效性与 `expiresAt` 取交集；失败终止发送，已发未确认仍返回 `RESULT_UNKNOWN` 并对账。
+结论：单版本切换仍是部署基线；`supportedSchemaVersion` 预检 + 写入侧 unknown-field 拒绝，保证回滚窗口内不会“200 成功但字段丢失”。
+
+### R15 发令许可（Q1/M5/S3）
+
+`DeviceEvents.CheckCommandPermit` 唯一归属，不新增镜像 RPC。适配器在 MQTT 发布前携带计划 `protocolRef` 调用：核心比对 `protocolVersion/orderId/orderUpdateId/actionId/peripheralRequestId`，`lastSequenceId` 不参与比对；不一致→`PROTOCOL_REF_CONFLICT`，零发布。许可有效期与 `expiresAt` 取交集，过期即停；失败终止发送并返回 `REJECTED_BEFORE_SEND`；已发未确认仍返回 `RESULT_UNKNOWN` 并对账。`CheckCommandPermitReply.lastConfirmedSequence` 用于重启接管（R1）。核心不可达=不发布（fail-closed）。
 
 ---
 
@@ -884,32 +1029,37 @@ message SendCommandRequest {
 
 | 调用方 | 影响 | 处置 |
 | --- | --- | --- |
-| `rcs-api` 现有 7 条地图路由 | 无：新方法追加，旧路由/结构不变 | 新增 handler；部署顺序 `rcs-map` 先行 |
-| 新 `rcs-api` + 旧 `rcs-map` | 新方法 `UNIMPLEMENTED` | HTTP 映射 501/503，发布窗口内先升 `rcs-map` |
-| `rcs-core` | 不调用 `MapRelease`；当前只发 `robotAction`，新订单字段暂无生产者 | 新增订单生成时按 R1/R2/R3 填字段 |
-| 旧 `rcs-vda5050` + 新核心类型化订单 | 旧适配器忽略新字段，会丢点边动作并误释放 horizon | 核心读 `supportsTypedOrder`，false 时不下发类型化字段 |
-| 旧核心 + 新适配器 | 字段缺省，走旧推导，行为不变 | 保留 `internal/vda5050` 既有回归 |
+| `rcs-api` 现有 8 条地图/发布路由（S1） | 旧路由与结构不变；新增 7 条路由 | 影响面按 8 条口径评估 |
+| 新 `rcs-api` + 旧 `rcs-map` | 新方法 `UNIMPLEMENTED` → 501（需补 `writeErr` 分支） | 按 §8.6：先升 `rcs-core` 支持 v2，再升 `rcs-map`；新方法在本次发布窗口内启用 |
+| 新 `rcs-api` + 旧 `rcs-map`（写 v2 文档） | 旧 map 返回空 `supportedSchemaVersion`（=v1），新 api 预检拒绝 409，不会静默丢字段 | R14 |
+| 旧 `rcs-api` + 新 `rcs-map` | 旧 api 严格解析新字段→400/500，fail-closed，不产生丢字段写入 | 单版本切换 |
+| `rcs-core` | 激活路径需补 `FetchReleaseArtifact` + `formatVersion` 校验（M1）；新增 `order_sequence_state`（M6）；核心当前只发 `robotAction`，订单生产端是新代码 | R1/A1–A5；D08/D11 |
+| 旧 `rcs-vda5050` + 新核心类型化订单 | 忽略 5/6/7 与点边动作，误释放 horizon | `supportsTypedOrder=false` 降级；查询失败按 false + 告警 |
+| 新适配器 + 旧核心 | 无 `lastConfirmedSequence`，续单只能靠本地状态 | 保留旧推导；HA 前先升核心 |
+| 新适配器依赖 permit | 适配器→核心是新依赖方向，需地址、mTLS、授权 | 核心不可达=不发布（R15） |
 | `rcs-periph` | `DeviceAction` 新字段忽略 | 无需改动 |
-| `internal/simulator` | 未实现 `RobotAdapter` | 不受影响；D19 再接 |
-| Web 工作台 | 新字段可选 | D16 渲染新增字段 |
+| `internal/simulator` | 未实现 `RobotAdapter` | D19 再接 |
+| Web 工作台 | 新字段可选；`READ_ONLY` 文档只读 | D16 渲染与禁用保存 |
 
 ### 8.2 存量数据
 
 | 数据 | 影响 | 处置 |
 | --- | --- | --- |
-| `draft_documents.content`（protojson） | 旧行缺新字段=缺省语义；新行被旧 `rcs-map` 读取报未知字段（`internal/api/admin.go:251`、`internal/maps/service.go:232,236`） | 单版本切换（R14） |
+| `draft_documents.content`（protojson） | 旧行缺新字段=缺省；旧 `rcs-map` 严格解析新字段→500（`internal/maps/service.go:88`、`:72-75`）；旧 `rcs-api` 写入口严格解析→400（`internal/api/admin.go:251`）；旧 map 写路径把新字段存入 unknown fields，`protojson.Marshal` 丢弃→200 静默丢字段（M2） | R14：单版本切换 + `supportedSchemaVersion` 预检 + unknown-field 拒绝 |
 | 草稿修订历史 | 当前覆盖写（`internal/maps/store.go:248`），非追加修订 | D08 迁移支持全成或全败与历史可读 |
-| `send_attempts.protocol_ref` | 新增 `lastSequenceId` 可选，旧 JSON 缺省；无迁移 | R1 |
-| 发布制品（原始 protojson） | 新字段改变字节与摘要；核心当前只存清单 | 新消费者按 `formatVersion` 校验（R13） |
+| `send_attempts.protocol_ref` | 新增 `lastSequenceId` 为计划值，`jsonb` 无需改结构 | 无迁移 |
+| 新增 `order_sequence_state` | 订单级 `last_confirmed_seq` 是续单权威来源 | D08 新增表迁移（M6） |
+| 发布制品（原始 protojson） | 新字段改变字节与摘要；`formatVersion=v2` 需 `versions` 非空 | 新消费者按 `formatVersion` 校验；旧核心不读清单会放行 v2，靠部署门禁（R13） |
+| 旧 map 读新文档 | 严格解析失败→500，不会静默改数据 | 回滚窗口禁止写 v2；只读容错仅新版本提供 |
 | `layout_receipts` | 无原报文列 | D08 补留存，否则布局结果只能重传 |
 
 ### 8.3 生成代码
 
 | 文件 | 变化 |
 | --- | --- |
-| `internal/gen/rcsv1/release.pb.go` | 新增消息/枚举；既有编号不变 |
+| `internal/gen/rcsv1/release.pb.go` | 新增消息/枚举；`DraftDocument`/`DraftView`/`ActivateReleaseRequest` 追加字段；既有编号不变 |
 | `internal/gen/rcsv1/release_grpc.pb.go` | 新增 7 个方法（2 个流式）与全方法名常量 |
-| `internal/gen/rcsv1/device.pb.go` | 新增字段/枚举；服务方法不变 |
+| `internal/gen/rcsv1/device.pb.go` | 新增字段/枚举；`CheckCommandPermitReply` 追加 2；服务方法不变 |
 | `internal/gen/rcsv1/common.pb.go` | `Issue.Severity` 与 4–7 字段 |
 | `scripts/rcs-v1.pb` | 描述符集重新生成（运行时未加载，仅基线） |
 | 编译 | 新类型与现有包无重名；旧代码可直接编译 |
@@ -918,11 +1068,13 @@ message SendCommandRequest {
 
 | 测试 | 影响 | 需补 |
 | --- | --- | --- |
-| `TestFieldNumbers`（现有 15 条） | 保持通过 | 补 §6.1 新编号断言（至少 `RobotOrder` 5/6/7、`MapEdge` 11–15、`MapDocument` 12、`Issue` 4） |
+| `TestFieldNumbers`（现有 15 条） | 保持通过 | 补 §6.1 新编号断言（至少 `RobotOrder` 5/6/7、`MapEdge` 11–15、`MapDocument` 12/13、`Issue` 4、`ActivateReleaseRequest` 7、`CheckCommandPermitReply` 2） |
 | `TestServiceMethodNames`（现有 9 条） | 保持通过 | 补 7 个 `/rcs.v1.MapRelease/*` |
-| `TestJSONMappingLowerCamelCase` | 保持通过 | 补 `allowedHeadingRad`、`fromDockNodeId`、`releasedThroughSequence` |
-| `tests/integration/admin_test.go` | 保持通过 | 批量保存、导入、导出回读、差异分页 |
-| `tests/integration/device_test.go` | 保持通过 | permit 失败零发布、协议引用不一致、续单边界 |
+| `TestJSONMappingLowerCamelCase` | 保持通过 | 补 `allowedHeadingRad`、`fromDockNodeId`、`releasedThroughSequence`、`writerSchemaVersion`、`lastConfirmedSequence` |
+| `tests/integration/admin_test.go` | 保持通过 | 批量保存、导入、导出回读、差异分页；新增 `supportedSchemaVersion` 预检与 409 断言 |
+| `tests/integration/device_test.go` | 保持通过 | permit 失败零发布、协议引用不一致、续单边界；`R ∈ {start-1,start,start+1,start+2,max,max+2}` 六点 × 基础/续单 |
+| M1 回归 | 新增 | `formatVersion=v99` 清单→激活 `REJECTED`；清单读取超时→`MANIFEST_FETCH_FAILED` |
+| M2 回归 | 新增 | 新文档→旧代码读取→明确 409/500 不兼容错误，不静默落库；未知字段写入→409 |
 
 ### 8.5 `check-generated.sh` 与 CI
 
@@ -933,11 +1085,13 @@ message SendCommandRequest {
 
 ### 8.6 部署顺序
 
-1. `rcs-map`（新方法 + 单版本切换 + D08 迁移）
-2. `rcs-api` / UI（新路由）
-3. `rcs-core`（订单生成、`lastSequenceId`、`supportsTypedOrder` 门禁）
-4. `rcs-vda5050`（类型化订单 + permit 调用）
+1. `rcs-core`（支持 `formatVersion=v2` 与清单读取，新增 `order_sequence_state`）
+2. `rcs-map`（新方法 + v2 写入 + 单版本切换 + D08 迁移）
+3. `rcs-api` / UI（新路由 + `supportedSchemaVersion` 预检）
+4. `rcs-vda5050`（类型化订单 + permit 客户端 + 序号接管）
 5. `rcs-periph` 可不动；模拟车按 D19 接新字段
+
+顺序理由：`rcs-map` 写 v2 前必须已有能校验 v2 的核心（M1）；适配器依赖核心 permit 与订单字段，放最后。
 
 ---
 
@@ -945,7 +1099,7 @@ message SendCommandRequest {
 
 ```bash
 # 1. 先改 proto（按本文 §2–§4）
-# 2. 同步 08 §4/§5/§8、18 §3/§5、19 §3
+# 2. 同步 08 §4/§5/§8、18 §3/§5、19 §3（与 proto 同一提交）
 # 3. 生成并校验
 cd rcs-runtime
 bash scripts/generate-proto.sh
@@ -959,20 +1113,23 @@ go build ./cmd/...
 
 顺序不可颠倒：**proto → 生成物 → 业务代码**；本稿不执行上述命令。
 
+提交门槛（M9）：08/18/19 三份文档字段名同步与 proto 同一提交；M1–M4 的回归用例（§8.4 最后两行）必须存在，否则不得合入。
+
 ---
 
 ## 10. 评审要点
 
-- [ ] 所有新增字段编号与既有编号无冲突（§6.1、§6.2）
+- [ ] 所有新增字段编号与既有编号无冲突，`MapNode` 9 已 `reserved`（§6.1、§6.2）
 - [ ] `optional` 只出现在“未声明 ≠ 0”字段；每个都有缺省语义（§6.1、§7）
-- [ ] R1/R2 的序号与释放规则能覆盖基础单、续单、horizon、空释放四种边界
-- [ ] `businessPhase` 保持订单级，`RouteNode` 未被追加阶段字段
-- [ ] `FacilityBinding.direction` 的相对对象与成对校验写入 18 §3
-- [ ] `MapDocument.scenes` 未引用 `WorkflowRef`，`dispatchEpoch` 未被修改
-- [ ] `ReleaseManifest.formatVersion` 的 `v1/v2` 判定与激活拒绝路径明确
-- [ ] 导入 `importId/expiresAt` 与 D08 候选表、回执幂等一致
-- [ ] 7 个新方法的 HTTP 映射与错误码符合 08 §5/§8
-- [ ] 生成物、描述符、契约测试同一提交，`check-generated.sh` 可通过
+- [ ] R2 的六点边界 `{start-1, start, start+1, start+2, max, max+2}` × {基础单, 续单} 均有明确结果，奇数拒绝、越界拒绝（M3/M4）
+- [ ] 续单锚点 `nodeId` 与 `startSequence == last_confirmed_seq` 是硬前置（R2）
+- [ ] R1 区分 planned/confirmed，`order_sequence_state` 迁移与 D08 对齐（M6）
+- [ ] A1–A5：请求 `formatVersion`、清单读取、拒绝终态、`versions` 必填、版本口径（M1）
+- [ ] R14：`supportedSchemaVersion` 预检 + unknown-field 拒绝 + `READ_ONLY` + 解析错误区分（M2）
+- [ ] §5 错误映射与现有 `writeErr` 一致，422 仍只用于校验报告（M7）
+- [ ] `CheckCommandPermit` 服务在 `core.proto`、消息在 `device.proto`，无重复声明（M8）
+- [ ] 18 §3 已删除“场景引用流程”，与 R10 一致（M9）
+- [ ] 生成物、描述符、契约测试与文档同步同一提交，`check-generated.sh` 可通过
 
 ## 11. 明确不动项
 
@@ -983,17 +1140,64 @@ go build ./cmd/...
 | `RobotAdapter` / `PeripheralAdapter` 方法 | 不加 permit 镜像 RPC，方法不变 |
 | `SendCommandRequest` oneof 11–14 | 编号与类型不变 |
 | 既有字段编号（`MapNode` 1–5、`MapEdge` 1–9、`MapConnection` 1–9、`MapDocument` 1–10、`ValidationReport` 1–4、`Issue` 1–3） | 不改号、不删除、不复用 |
-| `core.proto` | 不改；`DeviceEvents.CheckCommandPermit` 已存在 |
+| `core.proto` 文件 | 不改；`DeviceEvents.CheckCommandPermit` 已存在 |
+| `release.proto` 的 `ActivateReleaseRequest` | **唯一例外**：追加 7 号 `formatVersion`（M1）；§11 原文“core.proto 不改”不覆盖此消息 |
 
 ## 12. 变更文件清单
 
 | 文件 | 变更 |
 | --- | --- |
 | `rcs-architecture/proto/rcs/v1/common.proto` | `Issue` 追加 4–7 |
-| `rcs-architecture/proto/rcs/v1/release.proto` | 7 个 RPC；6 个既有消息追加字段；30 个新消息；12 个新枚举 |
-| `rcs-architecture/proto/rcs/v1/device.proto` | 7 个既有消息追加字段；3 个新枚举 |
-| `rcs-architecture/08服务间接口契约.md` | §4/§5/§8 同步 |
-| `rcs-architecture/18地图编辑器设计.md` | §3/§5 指向最终字段 |
-| `rcs-architecture/19VDA5050网关适配方案.md` | §3 字段与 permit 时序 |
+| `rcs-architecture/proto/rcs/v1/release.proto` | 7 个 RPC；9 个既有消息追加字段（含 `DraftDocument`/`DraftView`/`ActivateReleaseRequest`）；31 个新消息；13 个新枚举（含 `DraftDocument.Compatibility`） |
+| `rcs-architecture/proto/rcs/v1/device.proto` | 8 个既有消息追加字段（含 `CheckCommandPermitReply`）；3 个新枚举 |
+| `rcs-architecture/08服务间接口契约.md` | §4 比对集、§5 字段/激活校验、§8 错误映射 |
+| `rcs-architecture/18地图编辑器设计.md` | §3 字段名与“不引用流程”、§5 字段/只读文档 |
+| `rcs-architecture/19VDA5050网关适配方案.md` | §3 序号/释放/permit 字段与边界表 |
 | `rcs-runtime/internal/gen/rcsv1/*.pb.go`、`scripts/rcs-v1.pb` | 生成物（后续生成，禁止手改） |
 | `rcs-runtime/tests/contract`、`tests/integration` | 新增断言与用例（后续实现） |
+
+---
+
+## 13. 评审意见处理记录
+
+### 13.1 必改项
+
+| 编号 | 结论 | 落点 |
+| --- | --- | --- |
+| M1 清单校验落点 | **采纳** | `ActivateReleaseRequest.formatVersion=7`；A1–A5；`ReleaseManifest.versions` v2 必填；部署顺序 core 先行 |
+| M2 写路径静默丢字段 | **采纳** | `MapDocument.schemaVersion=13`；三个 `writerSchemaVersion`；`DraftView.supportedSchemaVersion`；`DraftDocument.compatibility`；409 错误码 |
+| M3 horizon 非连续 | **采纳** | R2 限定节点序号；`edges[i].released=(i+1<=k)`；奇数拒绝；边释放改造列入 D11 |
+| M4 第四边界缺失 | **采纳** | R2 四边界表（基础/续单）；`R>max` 拒绝不截断；锚点硬前置；删除“只带锚点”歧义表述 |
+| M5 尾序号不可恢复 | **采纳** | R1 接管规则 + `CheckCommandPermitReply.lastConfirmedSequence=2`；核心值为权威、本地落盘仅优化 |
+| M6 planned/confirmed 矛盾 | **采纳** | R1 区分 planned/confirmed；`REJECTED_BEFORE_SEND` 不推进；`RESULT_UNKNOWN` 阻塞续单；新增 `rcs_core.order_sequence_state`（D08） |
+| M7 错误码映射不符 | **采纳** | §5 重写：400/409/429/501；422 仅校验报告；`writeErr` 补 `Unimplemented`/`ResourceExhausted` |
+| M8 文件归属写错 | **采纳** | §4.3 拆为 `core.proto` 服务 + `device.proto` 消息；§8.2 更正 `admin.go:251` 为 api 写入口；§12 计数改为 8 |
+| M9 三份文档未同步 | **采纳** | 本轮同步 08 §4/§5/§8、18 §3/§5、19 §3；18 §3 删除“引用流程”；§9 升为提交门槛 |
+
+### 13.2 建议项
+
+| 编号 | 结论 | 说明 |
+| --- | --- | --- |
+| S1 路由条数 | **采纳** | §8.1 改为 8 条 |
+| S2 `remove` 布尔 | **采纳** | 改为空消息 `RemoveDraftDocument` |
+| S3 permit 比对集 | **采纳** | §4.3 明确五字段；`lastSequenceId` 不参与 |
+| S4 能力位 | **部分采纳** | 保留 `supportsTypedOrder` 作 fail-closed 总开关，新增 `typedOrderFeatures` 表达倒车/边动作；不改为纯位图，避免“未查询=0”歧义 |
+| S5 chunk 上限 | **采纳** | R11 增 1 MiB 建议与 `MaxRecvMsgSize` |
+| S6 `totalSizeBytes=0` | **采纳** | 字段注释明确 0=未知（§3.4） |
+| S7 发布列表字段 | **采纳** | `ReleaseSummary.draftId/draftRevision`、`ListReleasesReply.totalCount` |
+| S8 3.0.1 边字段 | **采纳** | 19 §3 标注“按版本条件编码”为待改代码点 |
+| S9 `versions` 空 | **采纳** | `ReleaseManifest.versions` v2 必填；`FreezeRelease` 同批补写 |
+| S10 核心不调 MapRelease | **采纳** | §8.1 改为激活路径调用 `FetchReleaseArtifact` |
+| S11 `reserved 9` | **采纳** | `MapNode` 增 `reserved 9;` |
+
+## 14. 仍未达成一致 / 遗留
+
+| 编号 | 事项 | 当前处理 |
+| --- | --- | --- |
+| U1 | 旧核心在实现 A2 前无法拒绝 v2 清单 | 仅靠部署门禁（core 先行）；是否增加“核心支持格式”能力探测待定 |
+| U2 | 适配器→核心 permit 的 mTLS/服务身份放行条目 | 契约只规定 fail-closed，部署细节待 D13 |
+| U3 | `order_sequence_state` 的保留与清理周期 | 契约不规定，由 D08 按订单完成/归档策略定 |
+| U4 | 业务输入错误使用 400 还是 422 的产品口径 | 本期按现有实现：422 仅校验报告；若统一 422 需改全局映射与既有断言 |
+| U5 | 布局结果原报文留存的表结构 | 由 D08 设计，本稿只要求可回溯 `requestId` |
+| U6 | `typedOrderFeatures` 的完整取值集 | 当前仅示例，需 D11/D20 按车型签署后冻结 |
+| U7 | `schemaVersion=v2` 的精确字段清单 | 本稿定义为“含 regions/scenes/geometry/宽度/设施等新字段”，随实现固化 |
