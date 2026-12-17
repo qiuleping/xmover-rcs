@@ -159,6 +159,14 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 		}
 	}
 
+	// D09-1 地图落域：切换生效指针前把发布制品物化到执行域（调度域、调度图、
+	// 资源授权与车辆归属）。投影与切换同事务：失败整体回滚，原执行图和生效指针
+	// 不变，修复制品后可按原 activationId 重试。
+	projection, err := s.projectRelease(ctx, tx, siteID, activationID, releaseID, manifest)
+	if err != nil {
+		return nil, err
+	}
+
 	// 原子切换生效指针并标记激活。
 	if _, err := tx.Exec(ctx,
 		`UPDATE rcs_core.activations SET state='active', updated_at=now()
@@ -173,11 +181,18 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 		siteID, activationID, releaseID); err != nil {
 		return nil, err
 	}
-	// 激活生效是业务变更：审计与事务同写（Q04 关键审计可靠）。
+	// 激活生效是业务变更：审计与事务同写（Q04 关键审计可靠）；补充投影规模，
+	// 便于按 activationId 核对落域结果（D09-1）。
+	detailJSON, _ := json.Marshal(map[string]any{
+		"releaseId": releaseID, "graphVersion": releaseID,
+		"domains": projection.Domains, "edges": projection.Edges,
+		"resources": projection.Resources, "vehicles": projection.Vehicles,
+	})
 	if err := recordAuditTx(ctx, tx, siteID, &rcsv1.AuditRecord{
 		RequestId:   req.GetContext().GetRequestId(),
 		PrincipalId: req.GetRequestedBy().GetPrincipalId(),
 		Action:      "release.activate", ObjectKey: activationID, Result: auditResultOK,
+		Detail: string(detailJSON),
 	}); err != nil {
 		return nil, err
 	}

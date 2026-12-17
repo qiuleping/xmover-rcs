@@ -272,13 +272,18 @@ func TestQ06FirstActivationConcurrent(t *testing.T) {
 	ctx := context.Background()
 	_, _, coreRel, testURL := startCoreRelease(t, "site-a")
 
+	// 制品先播种：D09-1 起激活会核验制品并物化执行域。
+	conn := pgxMustConn(t, testURL)
+	manifests := map[string]*rcsv1.ArtifactRef{
+		"rel-A": seedReleaseArtifacts(t, conn, "rel-A"),
+		"rel-B": seedReleaseArtifacts(t, conn, "rel-B"),
+	}
 	mk := func(id, rel string) func() (*rcsv1.ReleaseView, error) {
 		return func() (*rcsv1.ReleaseView, error) {
 			return coreRel.ActivateRelease(ctx, &rcsv1.ActivateReleaseRequest{
 				Context:      &rcsv1.RequestContext{SiteId: "site-a"},
 				ActivationId: id, ReleaseId: rel,
-				Manifest: &rcsv1.ArtifactRef{ArtifactId: "manifest",
-					Sha256: make([]byte, 32), SizeBytes: 10},
+				Manifest:    manifests[rel],
 				RequestedBy: &rcsv1.BusinessActor{PrincipalId: "op-1"},
 			})
 		}
