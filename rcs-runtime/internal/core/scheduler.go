@@ -602,6 +602,7 @@ func (sc *Scheduler) SetPolicyBudget(budget time.Duration) {
 // TaskDecision 是单个任务在本轮的结果。
 type TaskDecision struct {
 	TaskID         string
+	VehicleID      string // granted 时实际提交分配的车辆（生产工作者推进任务状态用）
 	Status         string // granted / wait / skip / retry
 	Reason         string
 	ReservationIDs []string
@@ -1194,6 +1195,7 @@ func (sc *Scheduler) commitGrant(ctx context.Context, snap *Snapshot, domainID, 
 	switch {
 	case err == nil:
 		dec.Status = decisionGranted
+		dec.VehicleID = vehicleID
 		dec.ReservationIDs = res.ReservationIDs
 		if res.AlreadyCommitted {
 			dec.Reason = "意图已提交（幂等重放）"

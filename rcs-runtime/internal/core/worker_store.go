@@ -1,0 +1,347 @@
+package core
+
+// 工作者持久化操作（Q01）：任务分配/执行/终态迁移、资源预约与授权释放、
+// 后置依赖推进与本地步骤结果写入；与 WMS 回传 Outbox 事件同事务提交。
+
+import (
+	"context"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/store"
+)
+
+// workerTaskRow 是工作者事务内锁定的任务行。
+type workerTaskRow struct {
+	taskID     string
+	externalID string
+	version    int64
+	state      int32
+	wmsState   string
+	station    *string
+	layer      *int32
+	vehicle    *string
+	opTime     *time.Time
+}
+
+// AssignTaskFromGrant 在调度提交首段许可后推进任务为 ASSIGNED：复核车辆唯一分配
+// 属于本任务，写入车辆与首动作站点/层投影并写 WMS dispatch 事件。幂等：同车已
+// 分配的重复调用直接返回。
+func (s *Store) AssignTaskFromGrant(ctx context.Context, siteID, taskID, vehicleID string) error {
+	if taskID == "" || vehicleID == "" {
+		return status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少任务或车辆")
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	r, err := lockWorkerTask(ctx, tx, siteID, taskID)
+	if err != nil {
+		return err
+	}
+	if terminalState(rcsv1.TaskState(r.state)) {
+		return nil
+	}
+	if rstate := rcsv1.TaskState(r.state); !schedulableState(rstate) &&
+		rstate != rcsv1.TaskState_TASK_ASSIGNED {
+		return nil
+	}
+	if rcsv1.TaskState(r.state) == rcsv1.TaskState_TASK_ASSIGNED {
+		if r.vehicle != nil && *r.vehicle == vehicleID {
+			return nil
+		}
+		return status.Errorf(codes.FailedPrecondition,
+			"VERSION_CONFLICT: 任务 %s 已分配其他车辆", taskID)
+	}
+	// 复核车辆唯一分配由本次调度提交建立（防止工作流错误推进未放行任务）。
+	var assigned *string
+	err = tx.QueryRow(ctx,
+		`SELECT assigned_task_id FROM rcs_core.vehicles
+		 WHERE vehicle_id=$1 AND site_id=$2 FOR UPDATE`, vehicleID, siteID).Scan(&assigned)
+	if err == store.ErrNoRows {
+		return status.Errorf(codes.FailedPrecondition, "VEHICLE_NOT_FOUND: 车辆 %s 未登记", vehicleID)
+	}
+	if err != nil {
+		return err
+	}
+	if assigned == nil || *assigned != taskID {
+		return status.Errorf(codes.FailedPrecondition,
+			"VEHICLE_NOT_ASSIGNED: 车辆 %s 未绑定任务 %s", vehicleID, taskID)
+	}
+	// 首个动作的站点/层作为 WMS 投影（任务无动作视为非法任务）。
+	var station string
+	var layer int32
+	err = tx.QueryRow(ctx,
+		`SELECT external_station_code, layer FROM rcs_core.task_actions
+		 WHERE task_id=$1 ORDER BY seq LIMIT 1`, taskID).Scan(&station, &layer)
+	if err == store.ErrNoRows {
+		return status.Errorf(codes.FailedPrecondition, "INVALID_TASK: 任务 %s 缺少有序动作", taskID)
+	}
+	if err != nil {
+		return err
+	}
+	newVersion := r.version + 1
+	opTime := time.Now().UTC()
+	if _, err := tx.Exec(ctx,
+		`UPDATE rcs_core.tasks
+		 SET state=$1, task_version=$2, wms_state='dispatch',
+		     wms_station=$3, wms_layer=$4, wms_vehicle_id=$5, wms_op_time=$6, updated_at=now()
+		 WHERE task_id=$7 AND site_id=$8`,
+		int32(rcsv1.TaskState_TASK_ASSIGNED), newVersion, station, layer, vehicleID, opTime,
+		taskID, siteID); err != nil {
+		return err
+	}
+	ws := wmsStatusFor("dispatch", &station, &layer, &vehicleID, &opTime)
+	if err := writeTaskEvent(ctx, tx, siteID, siteID, "", taskID, r.externalID,
+		uint64(newVersion), ws); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// MarkTaskRunning 推进任务进入 RUNNING 并投影当前 WMS 动作（load/unload）；
+// 状态与投影都未变化时幂等返回；投影变化时写 WMS 回传事件。
+func (s *Store) MarkTaskRunning(ctx context.Context, siteID, taskID, wmsState string) error {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	r, err := lockWorkerTask(ctx, tx, siteID, taskID)
+	if err != nil {
+		return err
+	}
+	cur := rcsv1.TaskState(r.state)
+	if terminalState(cur) || cur == rcsv1.TaskState_TASK_PAUSED ||
+		cur == rcsv1.TaskState_TASK_CANCELED || cur == rcsv1.TaskState_TASK_CANCELING {
+		return nil
+	}
+	if cur != rcsv1.TaskState_TASK_ASSIGNED && cur != rcsv1.TaskState_TASK_RUNNING {
+		return nil
+	}
+	nextWms := wmsState
+	if nextWms == "" {
+		nextWms = r.wmsState
+	}
+	if cur == rcsv1.TaskState_TASK_RUNNING && nextWms == r.wmsState {
+		return nil
+	}
+	newVersion := r.version + 1
+	opTime := time.Now().UTC()
+	if _, err := tx.Exec(ctx,
+		`UPDATE rcs_core.tasks
+		 SET state=$1, task_version=$2, wms_state=$3, wms_op_time=$4, updated_at=now()
+		 WHERE task_id=$5 AND site_id=$6`,
+		int32(rcsv1.TaskState_TASK_RUNNING), newVersion, nextWms, opTime, taskID, siteID); err != nil {
+		return err
+	}
+	// 仅当 WMS 投影状态变化时写回传事件（内部状态切换不重复回传同一状态）。
+	if nextWms != r.wmsState {
+		ws := wmsStatusFor(nextWms, r.station, r.layer, r.vehicle, &opTime)
+		if err := writeTaskEvent(ctx, tx, siteID, siteID, "", taskID, r.externalID,
+			uint64(newVersion), ws); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// CompleteTaskExecution 将任务收敛到终态（成功/失败），同事务写 WMS 回调事件、
+// 释放本任务预约与资源授权保护、解除车辆分配并推进已满足依赖的后置任务。
+func (s *Store) CompleteTaskExecution(ctx context.Context, siteID, taskID string,
+	succeeded bool, reason string) error {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	r, err := lockWorkerTask(ctx, tx, siteID, taskID)
+	if err != nil {
+		return err
+	}
+	if terminalState(rcsv1.TaskState(r.state)) {
+		return nil
+	}
+	finalState := rcsv1.TaskState_TASK_FAILED
+	finalWms := "failed"
+	if succeeded {
+		finalState = rcsv1.TaskState_TASK_SUCCEEDED
+		finalWms = "finished"
+	}
+	newVersion := r.version + 1
+	opTime := time.Now().UTC()
+	if _, err := tx.Exec(ctx,
+		`UPDATE rcs_core.tasks
+		 SET state=$1, task_version=$2, wms_state=$3, wms_op_time=$4, updated_at=now()
+		 WHERE task_id=$5 AND site_id=$6`,
+		int32(finalState), newVersion, finalWms, opTime, taskID, siteID); err != nil {
+		return err
+	}
+	ws := wmsStatusFor(finalWms, r.station, r.layer, r.vehicle, &opTime)
+	if err := writeTaskEvent(ctx, tx, siteID, siteID, "", taskID, r.externalID,
+		uint64(newVersion), ws); err != nil {
+		return err
+	}
+
+	// 释放本任务预约并复核资源授权状态（无其他有效预约且无实占保护时置 RELEASED）。
+	rows, err := tx.Query(ctx,
+		`SELECT DISTINCT physical_resource_id FROM rcs_core.resource_reservations
+		 WHERE site_id=$1 AND task_id=$2
+		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')`, siteID, taskID)
+	if err != nil {
+		return err
+	}
+	resources := make(map[string]bool)
+	for rows.Next() {
+		var rid string
+		if err := rows.Scan(&rid); err != nil {
+			rows.Close()
+			return err
+		}
+		resources[rid] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(resources) > 0 {
+		if _, err := tx.Exec(ctx,
+			`UPDATE rcs_core.resource_reservations
+			 SET state='RELEASED', released_at=now(), updated_at=now()
+			 WHERE site_id=$1 AND task_id=$2
+			   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')`,
+			siteID, taskID); err != nil {
+			return err
+		}
+		if err := s.cleanupAuthAfterRelease(ctx, tx, siteID, resources); err != nil {
+			return err
+		}
+	}
+	// 解除车辆唯一分配并清理等待边。
+	if _, err := tx.Exec(ctx,
+		`UPDATE rcs_core.vehicles SET assigned_task_id=NULL, updated_at=now()
+		 WHERE site_id=$1 AND assigned_task_id=$2`, siteID, taskID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM rcs_core.wait_edges WHERE site_id=$1 AND waiter_task_id=$2`,
+		siteID, taskID); err != nil {
+		return err
+	}
+	// 任务失败收敛时把未决命令意图置拒绝（证据保持只读记录）。
+	if !succeeded {
+		if _, err := tx.Exec(ctx,
+			`UPDATE rcs_core.command_intents SET result_state='rejected'
+			 WHERE site_id=$1 AND task_id=$2 AND result_state IS NULL`,
+			siteID, taskID); err != nil {
+			return err
+		}
+	}
+	if err := promoteDependents(ctx, tx, siteID, taskID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// promoteDependents 把前驱全部成功完成的后置任务从 WAITING_DEPENDENCY 置为 READY。
+func promoteDependents(ctx context.Context, tx store.Tx, siteID, completedTaskID string) error {
+	rows, err := tx.Query(ctx,
+		`SELECT t.task_id FROM rcs_core.tasks t
+		 WHERE t.site_id=$1 AND t.state=2
+		   AND EXISTS (SELECT 1 FROM rcs_core.task_dependencies d
+		               WHERE d.task_id=t.task_id AND d.predecessor_type='task'
+		                 AND d.predecessor_task_id=$2)
+		 FOR UPDATE OF t`, siteID, completedTaskID)
+	if err != nil {
+		return err
+	}
+	var dependents []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		dependents = append(dependents, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, depID := range dependents {
+		var remaining int
+		if err := tx.QueryRow(ctx,
+			`SELECT count(*) FROM rcs_core.task_dependencies d
+			 LEFT JOIN rcs_core.tasks p ON p.task_id=d.predecessor_task_id AND p.site_id=$1
+			 WHERE d.task_id=$2 AND d.predecessor_type='task'
+			   AND (p.task_id IS NULL OR p.state <> $3)`,
+			siteID, depID, int32(rcsv1.TaskState_TASK_SUCCEEDED)).Scan(&remaining); err != nil {
+			return err
+		}
+		if remaining > 0 {
+			continue
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE rcs_core.tasks
+			 SET state=$1, task_version=task_version+1, updated_at=now()
+			 WHERE task_id=$2 AND site_id=$3`,
+			int32(rcsv1.TaskState_TASK_READY), depID, siteID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// setIntentResultLocal 写入本地步骤（等待/不支持动作）的终态结果。
+func (s *Store) setIntentResultLocal(ctx context.Context, siteID, taskID, intentID, result string) error {
+	_, err := s.db.Exec(ctx,
+		`UPDATE rcs_core.command_intents
+		 SET result_state=$4, state=$4
+		 WHERE intent_id=$1 AND site_id=$2 AND task_id=$3 AND result_state IS NULL`,
+		intentID, siteID, taskID, result)
+	return err
+}
+
+// lockWorkerTask 事务内锁定任务行并读取工作者所需投影字段。
+func lockWorkerTask(ctx context.Context, tx store.Tx, siteID, taskID string) (workerTaskRow, error) {
+	var r workerTaskRow
+	err := tx.QueryRow(ctx,
+		`SELECT task_id, external_task_id, task_version, state, wms_state,
+		        wms_station, wms_layer, wms_vehicle_id, wms_op_time
+		 FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2 FOR UPDATE`,
+		taskID, siteID).Scan(&r.taskID, &r.externalID, &r.version, &r.state,
+		&r.wmsState, &r.station, &r.layer, &r.vehicle, &r.opTime)
+	if err == store.ErrNoRows {
+		return workerTaskRow{}, status.Error(codes.NotFound, "TASK_NOT_FOUND")
+	}
+	return r, err
+}
+
+// wmsStatusFor 由任务投影字段构造完整 WMS 状态事件快照。
+func wmsStatusFor(state string, station *string, layer *int32, vehicle *string,
+	opTime *time.Time) *rcsv1.WmsTaskStatus {
+	ws := &rcsv1.WmsTaskStatus{State: rcsv1.WmsTaskStatus_State(wmsStateEnum(state))}
+	if station != nil {
+		ws.ExternalStationCode = station
+	}
+	if layer != nil {
+		l := uint32(*layer)
+		ws.Layer = &l
+	}
+	if vehicle != nil {
+		ws.VehicleId = vehicle
+	}
+	if opTime != nil {
+		ws.OperationAt = timestamppb.New(*opTime)
+	}
+	return ws
+}

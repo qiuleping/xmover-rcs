@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -61,6 +62,7 @@ type deviceState struct {
 // commandRef 是已发送命令的协议关联（稳定命令 ID → 协议引用）。
 type commandRef struct {
 	commandID string
+	deviceID  string // 命令归属设备（执行证据上报按设备分流）
 	attemptNo uint32
 	kind      string // order / action / map
 	protocol  *rcsv1.ProtocolCommandRef
@@ -288,9 +290,12 @@ func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest
 	if v, ok := s.commands.Load(req.GetCommandId()); ok {
 		ref = v.(*commandRef)
 	} else {
-		ref = &commandRef{commandID: req.GetCommandId(), kind: commandKind(req)}
+		ref = &commandRef{commandID: req.GetCommandId(), deviceID: d.cfg.ID, kind: commandKind(req)}
 		ref.protocol = s.buildProtocolRef(d, ref.kind, req)
 		s.commands.Store(req.GetCommandId(), ref)
+	}
+	if ref.deviceID == "" {
+		ref.deviceID = d.cfg.ID
 	}
 	ref.attemptNo = req.GetAttemptNo()
 	ref.sentAt = time.Now()
@@ -572,6 +577,67 @@ func (s *Service) inferMapState(d *deviceState, mapID string) rcsv1.ExecutionSta
 		return rcsv1.ExecutionState_EXECUTION_SUCCEEDED
 	}
 	return rcsv1.ExecutionState_EXECUTION_UNKNOWN
+}
+
+// DeviceIDs 返回配置的设备 ID（稳定排序），供核心上报循环遍历。
+func (s *Service) DeviceIDs() []string {
+	ids := make([]string, 0, len(s.devices))
+	for id := range s.devices {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// TerminalExecutions 返回已完成终态的命令执行证据（按设备分组）：供适配器
+// 进程经 DeviceEvents 上报核心，推进命令意图结果（Q01 设备闭环）。
+func (s *Service) TerminalExecutions() map[string][]*rcsv1.ExecutionEvidence {
+	out := make(map[string][]*rcsv1.ExecutionEvidence)
+	now := timestamppb.Now()
+	s.commands.Range(func(_, value any) bool {
+		cr, ok := value.(*commandRef)
+		if !ok || cr.protocol == nil || cr.deviceID == "" {
+			return true
+		}
+		d := s.devices[cr.deviceID]
+		if d == nil {
+			return true
+		}
+		state := rcsv1.ExecutionState_EXECUTION_UNKNOWN
+		switch cr.kind {
+		case "order":
+			state = inferOrderState(d, cr.protocol)
+		case "action":
+			state = inferActionState(d, cr.protocol.GetActionId())
+		case "map":
+			state = s.inferMapState(d, cr.protocol.GetActionId())
+		}
+		if !terminalExecutionState(state) {
+			return true
+		}
+		out[cr.deviceID] = append(out[cr.deviceID], &rcsv1.ExecutionEvidence{
+			CommandId:      cr.commandID,
+			ProtocolRef:    cr.protocol,
+			State:          state,
+			ObservedAt:     now,
+			EvidenceSource: "vda5050:" + d.cfg.Protocol,
+		})
+		return true
+	})
+	return out
+}
+
+// terminalExecutionState 判断执行状态是否为终态（需要上报核心推进命令结果）。
+func terminalExecutionState(state rcsv1.ExecutionState) bool {
+	switch state {
+	case rcsv1.ExecutionState_EXECUTION_SUCCEEDED,
+		rcsv1.ExecutionState_EXECUTION_FAILED,
+		rcsv1.ExecutionState_EXECUTION_CANCELED,
+		rcsv1.ExecutionState_EXECUTION_REJECTED,
+		rcsv1.ExecutionState_EXECUTION_CONFIRMED_NOT_EXECUTED:
+		return true
+	}
+	return false
 }
 
 // nowString 生成 VDA 5050 时间戳（UTC，毫秒精度）。

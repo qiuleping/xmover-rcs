@@ -1,0 +1,932 @@
+package core
+
+// 站点调度与命令工作者（Q01 生产闭环）：从 rcs-core 正式入口启动，轮询可调度
+// 任务调用调度器分配车辆与首段资源，驱动 Lua 工作流求值/提交，按命令意图经
+// DeviceEvents 许可复核后下发机器人或外设适配器，并在收到设备执行证据后推进
+// 下一步骤直至任务终态（释放资源占用并写入 WMS 回传 Outbox）。
+//
+// 幂等与恢复：任务状态推进、工作流检查点、命令意图、发送尝试均持久化；
+// 工作者重启后从任务当前状态、检查点与命令结果继续，同一命令 ID 重发不重复
+// 产生物理动作（适配器与现场按协议去重）。
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/structpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/store"
+)
+
+// 工作流 ABI 与默认流程标识（内置 load → wait → unload 逐步动作映射）。
+const (
+	workerWorkflowABI        = "rcs.lua.v1"
+	defaultWorkerWorkflowID  = "builtin.load-wait-unload"
+	defaultWorkerWorkflowRev = "r1"
+)
+
+// defaultWorkerWorkflowSource 是生产默认站点流程脚本：按 WMS 有序动作逐步
+// 生成意图；LOAD/UNLOAD 映射为车辆即时动作，WAIT 为本地等待步骤（无设备动作）。
+var defaultWorkerWorkflowSource = []byte(`
+-- 默认站点任务流程：按 WMS 有序动作逐步生成设备命令意图。
+local actions = rcs.inputs.actions or {}
+local idx = (rcs.checkpoint.index or 0) + 1
+if idx > #actions then
+  rcs.complete(true)
+  return
+end
+local a = actions[idx]
+rcs.checkpoint.index = idx
+if a.type == "WAIT" then
+  rcs.step("wait-" .. tostring(idx), "task.wait", {
+    station = a.station or "", layer = a.layer or 0
+  })
+elseif a.type == "LOAD" or a.type == "UNLOAD" then
+  rcs.step(string.lower(a.type) .. "-" .. tostring(idx), "robot." .. string.lower(a.type), {
+    station = a.station or "", layer = a.layer or 0, vehicle = rcs.inputs.vehicleId or ""
+  })
+else
+  rcs.step("unsupported-" .. tostring(idx), "task.unsupported", {
+    station = a.station or "", actionType = a.type or ""
+  })
+end
+`)
+
+// WorkerConfig 是站点工作者配置：核心存储与调度引擎、外部 Lua/机器人/外设
+// 客户端、轮询间隔与默认工作流脚本（可由部署配置覆盖脚本内容）。
+type WorkerConfig struct {
+	SiteID           string
+	Interval         time.Duration
+	CommandTTL       time.Duration
+	ResendAfter      time.Duration
+	WorkflowID       string
+	WorkflowRevision string
+	WorkflowSource   []byte
+	Lua              rcsv1.LuaRuntimeClient
+	Robot            rcsv1.RobotAdapterClient
+	Periph           rcsv1.PeripheralAdapterClient
+	Logger           *slog.Logger
+}
+
+// Worker 是站点调度与命令工作者：串行推进单站点调度、任务流程与命令下发。
+type Worker struct {
+	cfg   WorkerConfig
+	st    *Store
+	sched *Scheduler
+
+	workflow       *rcsv1.WorkflowRef
+	workflowDigest []byte
+	workflowLoaded bool
+}
+
+// NewWorker 构造站点工作者并校验必填依赖（站点、存储、调度器与 Lua 客户端）。
+func NewWorker(st *Store, sched *Scheduler, cfg WorkerConfig) (*Worker, error) {
+	if cfg.SiteID == "" || st == nil || sched == nil || cfg.Lua == nil {
+		return nil, status.Error(codes.InvalidArgument,
+			"INVALID_REQUEST: 工作者缺少站点、存储、调度器或 Lua 客户端")
+	}
+	if cfg.Interval <= 0 {
+		cfg.Interval = 200 * time.Millisecond
+	}
+	if cfg.CommandTTL <= 0 {
+		cfg.CommandTTL = 30 * time.Second
+	}
+	if cfg.ResendAfter <= 0 {
+		cfg.ResendAfter = 2 * time.Second
+	}
+	if cfg.WorkflowID == "" {
+		cfg.WorkflowID = defaultWorkerWorkflowID
+	}
+	if cfg.WorkflowRevision == "" {
+		cfg.WorkflowRevision = defaultWorkerWorkflowRev
+	}
+	if len(cfg.WorkflowSource) == 0 {
+		cfg.WorkflowSource = defaultWorkerWorkflowSource
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	sum := sha256.Sum256(cfg.WorkflowSource)
+	return &Worker{
+		cfg: cfg, st: st, sched: sched,
+		workflowDigest: sum[:],
+	}, nil
+}
+
+// Run 循环执行调度与任务推进，直到上下文取消（可停止、可恢复）。
+func (w *Worker) Run(ctx context.Context) {
+	w.ensureWorkflow(ctx)
+	ticker := time.NewTicker(w.cfg.Interval)
+	defer ticker.Stop()
+	w.cfg.Logger.Info("core worker started", "siteId", w.cfg.SiteID,
+		"interval", w.cfg.Interval.String())
+	for {
+		select {
+		case <-ctx.Done():
+			w.cfg.Logger.Info("core worker stopped", "siteId", w.cfg.SiteID)
+			return
+		case <-ticker.C:
+			w.tick(ctx)
+		}
+	}
+}
+
+// tick 执行一轮调度与任务推进；单步失败记录日志并等待下一轮重试。
+func (w *Worker) tick(ctx context.Context) {
+	if err := w.schedule(ctx); err != nil {
+		w.cfg.Logger.Warn("worker schedule failed", "siteId", w.cfg.SiteID, "error", err)
+	}
+	if err := w.driveTasks(ctx); err != nil {
+		w.cfg.Logger.Warn("worker drive failed", "siteId", w.cfg.SiteID, "error", err)
+	}
+}
+
+// ensureWorkflow 加载默认工作流脚本到 rcs-lua；失败不退出进程，后续求值自动重试。
+func (w *Worker) ensureWorkflow(ctx context.Context) {
+	if w.workflowLoaded {
+		return
+	}
+	if err := w.loadWorkflow(ctx); err != nil {
+		w.cfg.Logger.Warn("load workflow failed", "siteId", w.cfg.SiteID, "error", err)
+	}
+}
+
+// loadWorkflow 调用 Lua 运行器加载并缓存脚本，返回固定 WorkflowRef。
+func (w *Worker) loadWorkflow(ctx context.Context) error {
+	ref := &rcsv1.WorkflowRef{
+		WorkflowId:       w.cfg.WorkflowID,
+		WorkflowRevision: w.cfg.WorkflowRevision,
+		RuntimeAbi:       workerWorkflowABI,
+		SourceSha256:     w.workflowDigest,
+	}
+	evalCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	reply, err := w.cfg.Lua.LoadWorkflow(evalCtx, &rcsv1.LoadWorkflowRequest{
+		Context:       &rcsv1.RequestContext{SiteId: w.cfg.SiteID, RequestId: "load-workflow"},
+		Workflow:      ref,
+		LuaSourceUtf8: w.cfg.WorkflowSource,
+	})
+	if err != nil {
+		return err
+	}
+	if reply.GetWorkflow() != nil {
+		w.workflow = reply.GetWorkflow()
+	} else {
+		w.workflow = ref
+	}
+	w.workflowLoaded = true
+	return nil
+}
+
+// ---------- 调度：为待调度任务分配车辆并提交首段资源 ----------
+
+// schedule 对站点各活跃调度域执行一轮增量调度，并把已提交放行的任务推进为
+// ASSIGNED（写入车辆与首动作站点投影并产生 WMS 回传事件）。
+func (w *Worker) schedule(ctx context.Context) error {
+	domains, err := w.activeDomains(ctx)
+	if err != nil {
+		return err
+	}
+	for _, domainID := range domains {
+		taskIDs, err := w.schedulableTaskIDs(ctx)
+		if err != nil {
+			return err
+		}
+		if len(taskIDs) == 0 {
+			return nil
+		}
+		snap, err := w.st.BuildSnapshot(ctx, w.cfg.SiteID, taskIDs)
+		if err != nil {
+			return err
+		}
+		dr := w.sched.scheduleDomainOnSnapshot(ctx, snap, domainID, taskIDs)
+		for _, dec := range dr.Tasks {
+			if dec.Status != decisionGranted || dec.VehicleID == "" {
+				continue
+			}
+			if err := w.st.AssignTaskFromGrant(ctx, w.cfg.SiteID, dec.TaskID, dec.VehicleID); err != nil {
+				w.cfg.Logger.Warn("assign task failed", "taskId", dec.TaskID, "vehicleId", dec.VehicleID, "error", err)
+				continue
+			}
+			w.cfg.Logger.Info("task assigned", "taskId", dec.TaskID, "vehicleId", dec.VehicleID,
+				"domainId", domainID, "reservations", len(dec.ReservationIDs))
+		}
+	}
+	return nil
+}
+
+// activeDomains 查询站点活跃调度域（稳定排序）。
+func (w *Worker) activeDomains(ctx context.Context) ([]string, error) {
+	rows, err := w.st.db.Query(ctx,
+		`SELECT domain_id FROM rcs_core.scheduling_domains
+		 WHERE site_id=$1 AND state='active' ORDER BY domain_id`, w.cfg.SiteID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// schedulableTaskIDs 查询可调度任务：已受理/就绪、非无优先级、无车辆与预约占用。
+func (w *Worker) schedulableTaskIDs(ctx context.Context) ([]string, error) {
+	rows, err := w.st.db.Query(ctx,
+		`SELECT t.task_id FROM rcs_core.tasks t
+		 WHERE t.site_id=$1 AND t.archived_at IS NULL
+		   AND t.state IN (1,3)
+		   AND t.priority_class <> 4
+		   AND NOT EXISTS (SELECT 1 FROM rcs_core.vehicles v
+		                   WHERE v.site_id=t.site_id AND v.assigned_task_id=t.task_id)
+		   AND NOT EXISTS (SELECT 1 FROM rcs_core.resource_reservations r
+		                   WHERE r.site_id=t.site_id AND r.task_id=t.task_id
+		                     AND r.state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN'))
+		 ORDER BY t.priority_class, t.created_at`, w.cfg.SiteID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// ---------- 任务推进：Lua 求值、命令下发与终态收敛 ----------
+
+// driveTasks 遍历执行中的任务（ASSIGNED/RUNNING），逐个推进工作流与命令意图。
+func (w *Worker) driveTasks(ctx context.Context) error {
+	rows, err := w.st.db.Query(ctx,
+		`SELECT task_id, external_task_id, state FROM rcs_core.tasks
+		 WHERE site_id=$1 AND archived_at IS NULL AND state IN (4,5)
+		 ORDER BY created_at`, w.cfg.SiteID)
+	if err != nil {
+		return err
+	}
+	type activeTask struct {
+		taskID     string
+		externalID string
+		state      int32
+	}
+	var tasks []activeTask
+	for rows.Next() {
+		var t activeTask
+		if err := rows.Scan(&t.taskID, &t.externalID, &t.state); err != nil {
+			rows.Close()
+			return err
+		}
+		tasks = append(tasks, t)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, t := range tasks {
+		if err := w.driveTask(ctx, t.taskID, t.externalID); err != nil {
+			w.cfg.Logger.Warn("drive task failed", "taskId", t.taskID, "error", err)
+		}
+	}
+	return nil
+}
+
+// driveTask 推进单个任务：先处理未完成命令意图，再按流程状态求值下一步。
+func (w *Worker) driveTask(ctx context.Context, taskID, externalID string) error {
+	vehicleID, err := w.assignedVehicle(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	intents, err := w.taskIntents(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	var active, failed *workerIntent
+	for i := range intents {
+		it := &intents[i]
+		switch it.resultState {
+		case "", cmdAttempted:
+			// 尚未下发或已下发待设备证据：保持当前步骤，不推进后续动作。
+			if active == nil {
+				active = it
+			}
+		case cmdFailed, cmdRejected:
+			failed = it
+		case cmdUnknown:
+			// 结果不明保持保护，等待对账流程处理，不推进后续步骤。
+			return nil
+		}
+	}
+	if failed != nil {
+		reason := "步骤 " + failed.stepKey + " 执行失败"
+		return w.st.CompleteTaskExecution(ctx, w.cfg.SiteID, taskID, false, reason)
+	}
+	if active != nil {
+		return w.driveIntent(ctx, taskID, vehicleID, active)
+	}
+	return w.evaluateWorkflow(ctx, taskID, externalID, vehicleID)
+}
+
+// assignedVehicle 查询任务当前绑定的车辆（车辆唯一分配是我们权威）。
+func (w *Worker) assignedVehicle(ctx context.Context, taskID string) (string, error) {
+	var vehicleID string
+	err := w.st.db.QueryRow(ctx,
+		`SELECT vehicle_id FROM rcs_core.vehicles
+		 WHERE site_id=$1 AND assigned_task_id=$2 LIMIT 1`, w.cfg.SiteID, taskID).Scan(&vehicleID)
+	if err == store.ErrNoRows {
+		return "", status.Errorf(codes.FailedPrecondition, "VEHICLE_NOT_ASSIGNED: 任务 %s 无绑定车辆", taskID)
+	}
+	return vehicleID, err
+}
+
+// workerIntent 是命令意图的工作者视图。
+type workerIntent struct {
+	intentID    string
+	stepKey     string
+	iteration   uint32
+	actionType  string
+	targetRes   string
+	parameters  []byte
+	state       string
+	commandID   string
+	deviceID    string
+	sessionGen  uint64
+	resultState string
+}
+
+// taskIntents 按提交顺序读取任务命令意图（含结果状态）。
+func (w *Worker) taskIntents(ctx context.Context, taskID string) ([]workerIntent, error) {
+	rows, err := w.st.db.Query(ctx,
+		`SELECT intent_id, step_key, iteration, action_type, target_resource_id, parameters,
+		        state, command_id, device_id, session_generation, result_state
+		 FROM rcs_core.command_intents
+		 WHERE site_id=$1 AND task_id=$2
+		 ORDER BY committed_at, intent_id`, w.cfg.SiteID, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []workerIntent
+	for rows.Next() {
+		var it workerIntent
+		var commandID, deviceID, resultState *string
+		var sessionGen *int64
+		if err := rows.Scan(&it.intentID, &it.stepKey, &it.iteration, &it.actionType,
+			&it.targetRes, &it.parameters, &it.state, &commandID, &deviceID,
+			&sessionGen, &resultState); err != nil {
+			return nil, err
+		}
+		if commandID != nil {
+			it.commandID = *commandID
+		}
+		if deviceID != nil {
+			it.deviceID = *deviceID
+		}
+		if sessionGen != nil {
+			it.sessionGen = uint64(*sessionGen)
+		}
+		if resultState != nil {
+			it.resultState = *resultState
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// driveIntent 推进单条命令意图：本地步骤直接完成；设备步骤登记尝试、
+// 复核许可后下发适配器；已有命令则按查询证据判断是否需要重发。
+func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *workerIntent) error {
+	switch it.actionType {
+	case "task.wait":
+		// 等待步骤不产生设备动作，作为流程屏障本地完成。
+		return w.st.setIntentResultLocal(ctx, w.cfg.SiteID, taskID, it.intentID, cmdSucceeded)
+	case "task.unsupported":
+		// 未支持的任务动作明确失败，不空转阻塞任务。
+		return w.st.setIntentResultLocal(ctx, w.cfg.SiteID, taskID, it.intentID, cmdRejected)
+	}
+	isRobot := strings.HasPrefix(it.actionType, "robot.")
+	deviceID := it.targetRes
+	deviceAction := it.actionType
+	if isRobot {
+		deviceID = vehicleID
+		deviceAction = strings.TrimPrefix(it.actionType, "robot.")
+	}
+	if deviceID == "" {
+		return w.st.setIntentResultLocal(ctx, w.cfg.SiteID, taskID, it.intentID, cmdRejected)
+	}
+	// 任务进入执行态并投影当前 WMS 动作（load/unload），仅在状态变化时写事件。
+	wmsState := wmsStateForStep(it.stepKey, it.actionType)
+	if err := w.st.MarkTaskRunning(ctx, w.cfg.SiteID, taskID, wmsState); err != nil {
+		return err
+	}
+	if it.commandID == "" {
+		return w.dispatchNewIntent(ctx, taskID, vehicleID, deviceID, deviceAction, isRobot, it)
+	}
+	return w.reconcilePendingIntent(ctx, taskID, deviceID, deviceAction, isRobot, it)
+}
+
+// dispatchNewIntent 首次下发命令意图：读取会话代次、登记发送尝试、复核许可后外发。
+func (w *Worker) dispatchNewIntent(ctx context.Context, taskID, vehicleID, deviceID,
+	deviceAction string, isRobot bool, it *workerIntent) error {
+	if isRobot && w.cfg.Robot == nil {
+		return status.Error(codes.FailedPrecondition, "ROBOT_ADAPTER_UNAVAILABLE: 未配置机器人适配器")
+	}
+	if !isRobot && w.cfg.Periph == nil {
+		return status.Error(codes.FailedPrecondition, "PERIPH_ADAPTER_UNAVAILABLE: 未配置外设适配器")
+	}
+	session, err := w.st.GetDeviceSession(ctx, w.cfg.SiteID, deviceID)
+	if err != nil {
+		return err
+	}
+	if session.GetSessionGeneration() == 0 {
+		return nil // 设备尚未登记会话，等待适配器上线后重试。
+	}
+	controlVer, err := w.deviceControlVersion(ctx, deviceID)
+	if err != nil {
+		return err
+	}
+	commandID := "cmd-" + it.intentID
+	attemptNo, err := w.nextAttemptNo(ctx, deviceID, commandID)
+	if err != nil {
+		return err
+	}
+	protocolRef := &rcsv1.ProtocolCommandRef{}
+	if isRobot {
+		protocolRef.ActionId = commandID
+	} else {
+		protocolRef.ProtocolVersion = "periph.sim"
+		protocolRef.PeripheralRequestId = commandID
+	}
+	expiresAt := time.Now().UTC().Add(w.cfg.CommandTTL)
+	if _, err := w.st.RegisterSendAttempt(ctx, &SendAttemptInput{
+		SiteID: w.cfg.SiteID, DeviceID: deviceID,
+		SessionGeneration: session.GetSessionGeneration(),
+		CommandID:         commandID, AttemptNo: attemptNo,
+		TaskID: taskID, StepKey: it.stepKey, StepIteration: it.iteration,
+		ProtocolRef: protocolRef, ExpiresAt: &expiresAt,
+	}); err != nil {
+		return err
+	}
+	if _, err := w.st.CheckCommandPermit(ctx, w.cfg.SiteID, &rcsv1.CheckCommandPermitRequest{
+		Context:              &rcsv1.RequestContext{SiteId: w.cfg.SiteID, RequestId: "permit-" + commandID},
+		Target:               &rcsv1.DeviceSession{DeviceId: deviceID, SessionGeneration: session.GetSessionGeneration()},
+		CommandId:            commandID,
+		AttemptNo:            attemptNo,
+		DeviceControlVersion: controlVer,
+	}); err != nil {
+		w.handlePermitRejection(ctx, taskID, it, deviceID, err)
+		return err
+	}
+	return w.sendDeviceCommand(ctx, deviceID, commandID, attemptNo, controlVer,
+		session.GetSessionGeneration(), taskID, it, deviceAction, isRobot, expiresAt)
+}
+
+// reconcilePendingIntent 恢复已有命令的意图：查询适配器证据，仍未知且超过重发
+// 宽限期则复用同一 commandId 递增尝试号重发（现场按协议去重不重复动作）。
+func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID,
+	deviceAction string, isRobot bool, it *workerIntent) error {
+	if isRobot && w.cfg.Robot == nil || !isRobot && w.cfg.Periph == nil {
+		return nil
+	}
+	session, err := w.st.GetDeviceSession(ctx, w.cfg.SiteID, deviceID)
+	if err != nil {
+		return err
+	}
+	if session.GetSessionGeneration() == 0 {
+		return nil
+	}
+	// 查询适配器执行证据：终态由适配器上报核心推进，本处只判是否仍未受理。
+	evidence, err := w.queryExecution(ctx, isRobot, deviceID, session.GetSessionGeneration(), it.commandID)
+	if err != nil {
+		if status.Code(err) != codes.NotFound && status.Code(err) != codes.FailedPrecondition {
+			return err
+		}
+		evidence = nil
+	} else if evidence != nil && evidence.GetState() != rcsv1.ExecutionState_EXECUTION_UNKNOWN &&
+		evidence.GetState() != rcsv1.ExecutionState_EXECUTION_STATE_UNSPECIFIED {
+		// 适配器已受理或已终态：等待可靠控制事件上报推进命令结果。
+		return nil
+	}
+	lastAt, attemptNo, err := w.lastAttempt(ctx, deviceID, it.commandID)
+	if err != nil {
+		return err
+	}
+	if !lastAt.IsZero() && time.Since(lastAt) < w.cfg.ResendAfter {
+		return nil
+	}
+	controlVer, err := w.deviceControlVersion(ctx, deviceID)
+	if err != nil {
+		return err
+	}
+	expiresAt := time.Now().UTC().Add(w.cfg.CommandTTL)
+	protocolRef := &rcsv1.ProtocolCommandRef{}
+	if isRobot {
+		protocolRef.ActionId = it.commandID
+	} else {
+		protocolRef.ProtocolVersion = "periph.sim"
+		protocolRef.PeripheralRequestId = it.commandID
+	}
+	if attemptNo == 0 {
+		attemptNo = 1
+	}
+	if _, err := w.st.RegisterSendAttempt(ctx, &SendAttemptInput{
+		SiteID: w.cfg.SiteID, DeviceID: deviceID,
+		SessionGeneration: session.GetSessionGeneration(),
+		CommandID:         it.commandID, AttemptNo: attemptNo + 1,
+		TaskID: taskID, StepKey: it.stepKey, StepIteration: it.iteration,
+		ProtocolRef: protocolRef, ExpiresAt: &expiresAt,
+	}); err != nil {
+		return err
+	}
+	if _, err := w.st.CheckCommandPermit(ctx, w.cfg.SiteID, &rcsv1.CheckCommandPermitRequest{
+		Context:              &rcsv1.RequestContext{SiteId: w.cfg.SiteID, RequestId: "permit-" + it.commandID},
+		Target:               &rcsv1.DeviceSession{DeviceId: deviceID, SessionGeneration: session.GetSessionGeneration()},
+		CommandId:            it.commandID,
+		AttemptNo:            attemptNo + 1,
+		DeviceControlVersion: controlVer,
+	}); err != nil {
+		w.handlePermitRejection(ctx, taskID, it, deviceID, err)
+		return err
+	}
+	return w.sendDeviceCommand(ctx, deviceID, it.commandID, attemptNo+1, controlVer,
+		session.GetSessionGeneration(), taskID, it, deviceAction, isRobot, expiresAt)
+}
+
+// handlePermitRejection 对永久性许可拒绝记录命令结果拒绝，避免持续空转重试；
+// 会话/命令登记类暂时性错误留待下一轮重新核对。
+func (w *Worker) handlePermitRejection(ctx context.Context, taskID string, it *workerIntent,
+	deviceID string, err error) {
+	if status.Code(err) != codes.FailedPrecondition {
+		return
+	}
+	msg := err.Error()
+	for _, retryable := range []string{"STALE_SESSION", "COMMAND_NOT_FOUND"} {
+		if strings.Contains(msg, retryable) {
+			return
+		}
+	}
+	w.cfg.Logger.Warn("command permit rejected", "taskId", taskID, "deviceId", deviceID,
+		"commandId", it.commandID, "reason", msg)
+	_ = w.st.setIntentResultLocal(ctx, w.cfg.SiteID, taskID, it.intentID, cmdRejected)
+}
+
+// sendDeviceCommand 构造设备载荷并调用适配器 SendCommand。
+func (w *Worker) sendDeviceCommand(ctx context.Context, deviceID, commandID string, attemptNo uint32,
+	controlVer, sessionGen uint64, taskID string, it *workerIntent, deviceAction string,
+	isRobot bool, expiresAt time.Time) error {
+	params, err := decodeParams(it.parameters)
+	if err != nil {
+		return err
+	}
+	payload := &rcsv1.DeviceAction{ActionType: deviceAction, Parameters: params}
+	if isRobot {
+		payload.ParameterSchemaId = "rcs.robot.action.v1"
+	} else {
+		payload.ParameterSchemaId = "rcs." + it.actionType + ".v1"
+	}
+	req := &rcsv1.SendCommandRequest{
+		Context:              &rcsv1.RequestContext{SiteId: w.cfg.SiteID, RequestId: commandID},
+		Target:               &rcsv1.DeviceSession{DeviceId: deviceID, SessionGeneration: sessionGen},
+		CommandId:            commandID,
+		AttemptNo:            attemptNo,
+		TaskId:               taskID,
+		StepId:               it.stepKey,
+		DeviceControlVersion: controlVer,
+		ExpiresAt:            timestamppb.New(expiresAt),
+	}
+	if isRobot {
+		req.Payload = &rcsv1.SendCommandRequest_RobotAction{RobotAction: payload}
+	} else {
+		req.Payload = &rcsv1.SendCommandRequest_PeripheralAction{PeripheralAction: payload}
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var reply *rcsv1.SendCommandReply
+	if isRobot {
+		reply, err = w.cfg.Robot.SendCommand(callCtx, req)
+	} else {
+		reply, err = w.cfg.Periph.SendCommand(callCtx, req)
+	}
+	if err != nil {
+		return err
+	}
+	switch reply.GetDisposition() {
+	case rcsv1.SendCommandReply_ATTEMPTED, rcsv1.SendCommandReply_RESULT_UNKNOWN:
+		return nil
+	default:
+		return status.Errorf(codes.FailedPrecondition,
+			"COMMAND_REJECTED: 设备 %s 拒绝发送尝试 %d（%s）",
+			deviceID, attemptNo, reply.GetReason().GetMessage())
+	}
+}
+
+// queryExecution 查询适配器命令执行证据：机器人载荷走 RobotAdapter，外设载荷走
+// PeripheralAdapter（适配器按命令 ID 返回当前推断状态）。
+func (w *Worker) queryExecution(ctx context.Context, isRobot bool, deviceID string,
+	sessionGen uint64, commandID string) (*rcsv1.ExecutionEvidence, error) {
+	req := &rcsv1.QueryExecutionRequest{
+		Context:   &rcsv1.RequestContext{SiteId: w.cfg.SiteID, RequestId: "query-" + commandID},
+		Target:    &rcsv1.DeviceSession{DeviceId: deviceID, SessionGeneration: sessionGen},
+		CommandId: commandID,
+	}
+	callCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	var reply *rcsv1.QueryExecutionReply
+	var err error
+	if isRobot {
+		if w.cfg.Robot == nil {
+			return nil, status.Error(codes.FailedPrecondition, "ROBOT_ADAPTER_UNAVAILABLE")
+		}
+		reply, err = w.cfg.Robot.QueryExecution(callCtx, req)
+	} else {
+		if w.cfg.Periph == nil {
+			return nil, status.Error(codes.FailedPrecondition, "PERIPH_ADAPTER_UNAVAILABLE")
+		}
+		reply, err = w.cfg.Periph.QueryExecution(callCtx, req)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return reply.GetEvidence(), nil
+}
+
+// ---------- 工作流求值 ----------
+
+// evaluateWorkflow 从持久化检查点求值下一步意图并事务提交，推进任务终态。
+func (w *Worker) evaluateWorkflow(ctx context.Context, taskID, externalID, vehicleID string) error {
+	if !w.workflowLoaded {
+		if err := w.loadWorkflow(ctx); err != nil {
+			return err
+		}
+	}
+	state, err := w.st.GetWorkflowState(ctx, w.cfg.SiteID, taskID)
+	var cpVersion uint64
+	checkpoint := &structpb.Struct{}
+	var confirmed []*rcsv1.WorkflowEvent
+	workflowRef := w.workflow
+	taskVersion, verr := w.currentTaskVersion(ctx, taskID)
+	if verr != nil {
+		return verr
+	}
+	switch {
+	case err == nil:
+		cpVersion = state.CheckpointVersion
+		if state.Checkpoint != nil {
+			checkpoint = state.Checkpoint
+		}
+		confirmed = state.ConfirmedEvents
+		if state.Workflow != nil && state.Workflow.GetWorkflowId() != "" {
+			workflowRef = state.Workflow
+		}
+		taskVersion = state.TaskVersion
+	case status.Code(err) == codes.NotFound:
+		// 首次求值：检查点从空开始。
+	default:
+		return err
+	}
+	// 等待事件：未到期保持等待；到期后以定时事件驱动下一次求值。
+	if state != nil && state.Wait != nil {
+		if state.Wait.GetWaitUntil() != nil && state.Wait.GetWaitUntil().AsTime().After(time.Now()) {
+			return nil
+		}
+		confirmed = append(confirmed, &rcsv1.WorkflowEvent{
+			EventId:   fmt.Sprintf("timer-%s-%d", taskID, cpVersion),
+			EventType: state.Wait.GetEventType(), SubjectId: state.Wait.GetSubjectId(),
+			Payload: &structpb.Struct{},
+		})
+	}
+	inputs, err := w.workflowInputs(ctx, taskID, externalID, vehicleID)
+	if err != nil {
+		return err
+	}
+	evaluationID := fmt.Sprintf("eval-%s-%d", taskID, cpVersion)
+	evalCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	req := &rcsv1.EvaluateNextStepRequest{
+		Context:           &rcsv1.RequestContext{SiteId: w.cfg.SiteID, RequestId: evaluationID},
+		Workflow:          workflowRef,
+		TaskId:            taskID,
+		TaskVersion:       taskVersion,
+		CheckpointVersion: cpVersion,
+		EvaluationId:      evaluationID,
+		Inputs:            inputs,
+		Checkpoint:        checkpoint,
+		ConfirmedEvents:   confirmed,
+		BudgetMs:          500,
+		ReplaySeed:        1,
+	}
+	reply, err := w.cfg.Lua.EvaluateNextStep(evalCtx, req)
+	if status.Code(err) == codes.NotFound && strings.Contains(err.Error(), "WORKFLOW_NOT_LOADED") {
+		if lerr := w.loadWorkflow(ctx); lerr != nil {
+			return lerr
+		}
+		req.Workflow = w.workflow
+		reply, err = w.cfg.Lua.EvaluateNextStep(evalCtx, req)
+	}
+	if err != nil {
+		return err
+	}
+	if reply.GetExpectedTaskVersion() != taskVersion ||
+		reply.GetExpectedCheckpointVersion() != cpVersion {
+		return status.Error(codes.FailedPrecondition,
+			"CHECKPOINT_CONFLICT: Lua 回显版本与提交输入不一致，丢弃旧求值响应")
+	}
+	digest, err := WorkflowInputsDigest(inputs, confirmed, 1, nil)
+	if err != nil {
+		return err
+	}
+	if _, err := w.st.CommitWorkflowStep(ctx, w.cfg.SiteID, &WorkflowStepCommit{
+		TaskID: taskID, ExpectedTaskVersion: taskVersion, Workflow: workflowRef,
+		EvaluationID: evaluationID, InputsDigest: digest,
+		ExpectedCheckpointVersion: cpVersion, ConfirmedEvents: confirmed, Reply: reply,
+	}); err != nil {
+		// 版本/检查点竞争与幂等重放：保留当前状态下一轮重试。
+		if status.Code(err) == codes.FailedPrecondition || status.Code(err) == codes.AlreadyExists {
+			return nil
+		}
+		return err
+	}
+	switch {
+	case reply.GetComplete() != nil:
+		succeeded := reply.GetComplete().GetSucceeded()
+		reason := ""
+		if !succeeded {
+			reason = reply.GetComplete().GetReason().GetMessage()
+			if reason == "" {
+				reason = "工作流判定失败"
+			}
+		}
+		w.cfg.Logger.Info("task workflow completed", "taskId", taskID, "succeeded", succeeded)
+		return w.st.CompleteTaskExecution(ctx, w.cfg.SiteID, taskID, succeeded, reason)
+	case reply.GetAction() != nil:
+		// 动作步骤已提交并产生命令意图，下一轮下发执行。
+		wmsState := wmsStateForStep(reply.GetStep().GetKey(), reply.GetAction().GetActionType())
+		return w.st.MarkTaskRunning(ctx, w.cfg.SiteID, taskID, wmsState)
+	case reply.GetWait() != nil, reply.GetReserve() != nil:
+		return nil
+	}
+	return nil
+}
+
+// workflowInputs 构造 Lua 求值输入：任务动作序列、车辆与外部标识。
+func (w *Worker) workflowInputs(ctx context.Context, taskID, externalID, vehicleID string) (*structpb.Struct, error) {
+	rows, err := w.st.db.Query(ctx,
+		`SELECT action_type, external_station_code, layer FROM rcs_core.task_actions
+		 WHERE task_id=$1 ORDER BY seq`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	actions := make([]any, 0, 3)
+	for rows.Next() {
+		var actionType int32
+		var station string
+		var layer int32
+		if err := rows.Scan(&actionType, &station, &layer); err != nil {
+			return nil, err
+		}
+		actions = append(actions, map[string]any{
+			"type": taskActionName(actionType), "station": station, "layer": layer,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return structpb.NewStruct(map[string]any{
+		"taskId": taskID, "externalTaskId": externalID, "vehicleId": vehicleID,
+		"actions": actions,
+	})
+}
+
+// taskActionName 把 TaskAction.Type 数值映射为流程脚本使用的动作名称。
+func taskActionName(t int32) string {
+	switch rcsv1.TaskAction_Type(t) {
+	case rcsv1.TaskAction_WAIT:
+		return "WAIT"
+	case rcsv1.TaskAction_STANDBY:
+		return "STANDBY"
+	case rcsv1.TaskAction_LOAD:
+		return "LOAD"
+	case rcsv1.TaskAction_UNLOAD:
+		return "UNLOAD"
+	case rcsv1.TaskAction_CHARGE:
+		return "CHARGE"
+	case rcsv1.TaskAction_SCAN:
+		return "SCAN"
+	case rcsv1.TaskAction_WEIGHT:
+		return "WEIGHT"
+	case rcsv1.TaskAction_MODIFY_VEHICLE_TOKEN:
+		return "MODIFY_VEHICLE_TOKEN"
+	case rcsv1.TaskAction_WAIT_COUNT_DOWN:
+		return "WAIT_COUNT_DOWN"
+	}
+	return "UNSPECIFIED"
+}
+
+// wmsStateForStep 根据步骤键/动作类型推导当前 WMS 投影动作（load/unload）。
+func wmsStateForStep(stepKey, actionType string) string {
+	key := strings.ToLower(stepKey)
+	act := strings.ToLower(actionType)
+	switch {
+	case strings.HasPrefix(key, "unload") || strings.Contains(act, "unload"):
+		return "unload"
+	case strings.HasPrefix(key, "load") || strings.Contains(act, "load"):
+		return "load"
+	}
+	return ""
+}
+
+// decodeParams 把命令意图参数 JSON 解析为 Struct。
+func decodeParams(raw []byte) (*structpb.Struct, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return &structpb.Struct{}, nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 命令参数非法: %v", err)
+	}
+	s, err := structpb.NewStruct(m)
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 命令参数编码失败: %v", err)
+	}
+	return s, nil
+}
+
+// deviceControlVersion 读取车辆当前设备控制版本（无车辆行返回 0）。
+func (w *Worker) deviceControlVersion(ctx context.Context, deviceID string) (uint64, error) {
+	var ver int64
+	err := w.st.db.QueryRow(ctx,
+		`SELECT device_control_version FROM rcs_core.vehicles
+		 WHERE vehicle_id=$1 AND site_id=$2`, deviceID, w.cfg.SiteID).Scan(&ver)
+	if err == store.ErrNoRows {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return uint64(ver), nil
+}
+
+// nextAttemptNo 计算命令在设备上的下一个尝试号（首次为 1）。
+func (w *Worker) nextAttemptNo(ctx context.Context, deviceID, commandID string) (uint32, error) {
+	var maxNo int64
+	if err := w.st.db.QueryRow(ctx,
+		`SELECT coalesce(max(attempt_no),0) FROM rcs_core.send_attempts
+		 WHERE site_id=$1 AND device_id=$2 AND command_id=$3`,
+		w.cfg.SiteID, deviceID, commandID).Scan(&maxNo); err != nil {
+		return 0, err
+	}
+	return uint32(maxNo) + 1, nil
+}
+
+// lastAttempt 返回命令最近一次发送尝试的时间与尝试号（无记录返回零值与 0）。
+func (w *Worker) lastAttempt(ctx context.Context, deviceID, commandID string) (time.Time, uint32, error) {
+	var sentAt time.Time
+	var attemptNo int64
+	err := w.st.db.QueryRow(ctx,
+		`SELECT sent_at, attempt_no FROM rcs_core.send_attempts
+		 WHERE site_id=$1 AND device_id=$2 AND command_id=$3
+		 ORDER BY attempt_no DESC LIMIT 1`,
+		w.cfg.SiteID, deviceID, commandID).Scan(&sentAt, &attemptNo)
+	if err == store.ErrNoRows {
+		return time.Time{}, 0, nil
+	}
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	return sentAt, uint32(attemptNo), nil
+}
+
+// currentTaskVersion 读取任务当前版本（工作流提交版本复核用）。
+func (w *Worker) currentTaskVersion(ctx context.Context, taskID string) (uint64, error) {
+	var ver int64
+	err := w.st.db.QueryRow(ctx,
+		`SELECT task_version FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2`,
+		taskID, w.cfg.SiteID).Scan(&ver)
+	if err == store.ErrNoRows {
+		return 0, status.Error(codes.NotFound, "TASK_NOT_FOUND")
+	}
+	if err != nil {
+		return 0, err
+	}
+	return uint64(ver), nil
+}

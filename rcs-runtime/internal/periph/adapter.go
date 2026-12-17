@@ -7,6 +7,7 @@ package periph
 
 import (
 	"context"
+	"sort"
 	"sync"
 	"time"
 
@@ -94,6 +95,67 @@ func (q *quota) acquire(ctx context.Context) error {
 
 func (q *quota) release() { <-q.sem }
 
+// DeviceIDs 返回配置的设备 ID（稳定排序）。
+func (s *Service) DeviceIDs() []string {
+	ids := make([]string, 0, len(s.devices))
+	for id := range s.devices {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// SetSessionGeneration 同步核心权威会话代次：适配器发送与查询校验使用同一代次
+// （生产入口在核心登记会话后调用；测试未接核心时保留默认代次）。
+func (s *Service) SetSessionGeneration(deviceID string, generation uint64) {
+	d := s.device(deviceID)
+	if d == nil || generation == 0 {
+		return
+	}
+	d.mu.Lock()
+	d.generation = generation
+	d.mu.Unlock()
+}
+
+// TerminalExecutions 返回已进入终态的命令执行证据（按设备分组）：供适配器
+// 进程经 DeviceEvents 上报核心，推进命令结果（Q01 设备闭环）。
+func (s *Service) TerminalExecutions() map[string][]*rcsv1.ExecutionEvidence {
+	out := make(map[string][]*rcsv1.ExecutionEvidence)
+	now := timestamppb.Now()
+	for id, d := range s.devices {
+		states := d.driver.CommandStates()
+		for commandID, state := range states {
+			if !terminalPeriphState(state) {
+				continue
+			}
+			out[id] = append(out[id], &rcsv1.ExecutionEvidence{
+				CommandId: commandID,
+				ProtocolRef: &rcsv1.ProtocolCommandRef{
+					ProtocolVersion:     "periph.sim",
+					PeripheralRequestId: commandID,
+				},
+				State:          state,
+				ObservedAt:     now,
+				EvidenceSource: "periph.driver:" + d.cfg.Kind,
+			})
+		}
+	}
+	return out
+}
+
+// terminalPeriphState 判断设施命令状态是否为需要上报核心的终态。
+func terminalPeriphState(state rcsv1.ExecutionState) bool {
+	switch state {
+	case rcsv1.ExecutionState_EXECUTION_SUCCEEDED,
+		rcsv1.ExecutionState_EXECUTION_FAILED,
+		rcsv1.ExecutionState_EXECUTION_CANCELED,
+		rcsv1.ExecutionState_EXECUTION_REJECTED,
+		rcsv1.ExecutionState_EXECUTION_CONFIRMED_NOT_EXECUTED:
+		return true
+	}
+	return false
+}
+
 // checkSite 校验请求站点归属（组隔离：站点内设备仅本站点可见）。
 func (s *Service) checkSite(ctx *rcsv1.RequestContext) error {
 	if ctx == nil || ctx.GetSiteId() != s.siteID {
@@ -112,7 +174,10 @@ func checkSession(d *deviceState, session *rcsv1.DeviceSession) error {
 	if session == nil || session.GetDeviceId() != d.cfg.ID {
 		return status.Error(codes.InvalidArgument, "INVALID_REQUEST: 会话设备不匹配")
 	}
-	if session.GetSessionGeneration() != d.generation {
+	d.mu.Lock()
+	generation := d.generation
+	d.mu.Unlock()
+	if session.GetSessionGeneration() != generation {
 		return status.Error(codes.FailedPrecondition, "STALE_SESSION: 会话代次不匹配")
 	}
 	return nil
@@ -151,9 +216,10 @@ func (s *Service) buildSnapshot(d *deviceState) *rcsv1.DeviceSnapshot {
 	d.mu.Lock()
 	d.snapshotSeq++
 	seq := d.snapshotSeq
+	generation := d.generation
 	d.mu.Unlock()
 	snap := &rcsv1.DeviceSnapshot{
-		Session:     &rcsv1.DeviceSession{DeviceId: d.cfg.ID, SessionGeneration: d.generation},
+		Session:     &rcsv1.DeviceSession{DeviceId: d.cfg.ID, SessionGeneration: generation},
 		SnapshotSeq: seq,
 		Mode:        rcsv1.DeviceSnapshot_AUTOMATIC,
 	}

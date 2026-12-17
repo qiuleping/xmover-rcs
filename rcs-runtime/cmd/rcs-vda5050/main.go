@@ -7,13 +7,17 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
 
 	"google.golang.org/grpc"
 
+	"rcs.local/runtime/internal/devicecore"
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 	"rcs.local/runtime/internal/platform"
 	"rcs.local/runtime/internal/vda5050"
@@ -33,6 +37,11 @@ func main() {
 
 	// 服务端 mTLS：配置错误启动报错；未配置明文兼容。
 	tlsOpt, err := platform.ServerTLSOption(os.Getenv)
+	if err != nil {
+		logger.Error("tls configuration", "error", err)
+		os.Exit(1)
+	}
+	clientTLS, err := platform.ClientTLSOption(os.Getenv)
 	if err != nil {
 		logger.Error("tls configuration", "error", err)
 		os.Exit(1)
@@ -58,6 +67,25 @@ func main() {
 	}
 	defer svc.Stop()
 
+	// 核心设备闭环（Q01）：配置 RCS_CORE_ADDR 时登记设备会话并周期上报状态
+	// 与执行证据，调度器据此获得车辆可信位姿与命令结果。
+	if coreAddr := strings.TrimSpace(os.Getenv("RCS_CORE_ADDR")); coreAddr != "" {
+		coreConn, err := grpc.NewClient(coreAddr, clientTLS)
+		if err != nil {
+			logger.Error("connect core", "error", err)
+			os.Exit(1)
+		}
+		defer coreConn.Close()
+		client := rcsv1.NewDeviceEventsClient(coreConn)
+		base := fmt.Sprintf("rcs-vda5050-%s-%d", cfg.SiteID, os.Getpid())
+		reporters := make(map[string]*devicecore.Reporter, len(cfg.Vehicles))
+		for _, v := range cfg.Vehicles {
+			reporters[v.ID] = devicecore.NewReporter(client, cfg.SiteID, v.ID, base, "vda5050:"+v.Protocol)
+		}
+		go runDeviceReporter(ctx, svc, reporters, cfg.SiteID, logger)
+		logger.Info("core device reporter started", "coreAddr", coreAddr, "devices", len(reporters))
+	}
+
 	go func() {
 		if err := grpcServer.Serve(listener); err != nil {
 			logger.Error("serve", "error", err)
@@ -70,4 +98,48 @@ func main() {
 	logger.Info("rcs-vda5050 stopping")
 	grpcServer.GracefulStop()
 	logger.Info("rcs-vda5050 stopped")
+}
+
+// runDeviceReporter 周期向核心上报设备状态快照与终态执行证据：首次登记会话
+// 失败时下一周期重试，核心恢复后自动补齐状态与设备回执。
+func runDeviceReporter(ctx context.Context, svc *vda5050.Service,
+	reporters map[string]*devicecore.Reporter, siteID string, logger *slog.Logger) {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		for deviceID, reporter := range reporters {
+			if reporter.Generation() == 0 {
+				if _, err := reporter.EnsureSession(ctx); err != nil {
+					logger.Debug("device session register retry", "deviceId", deviceID, "error", err)
+					continue
+				}
+			}
+			snap, err := svc.GetDeviceState(ctx, &rcsv1.DeviceRequest{
+				Context:  &rcsv1.RequestContext{SiteId: siteID, RequestId: "report-state"},
+				DeviceId: deviceID,
+			})
+			if err == nil {
+				if rerr := reporter.ReportSnapshot(ctx, snap); rerr != nil {
+					logger.Debug("report device state retry", "deviceId", deviceID, "error", rerr)
+				}
+			}
+		}
+		for deviceID, evidences := range svc.TerminalExecutions() {
+			reporter := reporters[deviceID]
+			if reporter == nil {
+				continue
+			}
+			for _, ev := range evidences {
+				if err := reporter.ReportExecution(ctx, ev); err != nil {
+					logger.Debug("report execution retry", "deviceId", deviceID,
+						"commandId", ev.GetCommandId(), "error", err)
+				}
+			}
+		}
+	}
 }

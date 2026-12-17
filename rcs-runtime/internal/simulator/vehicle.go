@@ -130,11 +130,17 @@ type VehicleSim struct {
 	lastUpdate  int
 	headerID    int
 	fault       string
+	lastPos     posMessage
+	seenActions map[string]bool // 已处理即时动作 ID（重复下发不重复执行）
 }
 
 // NewVehicle 构造仿真车辆。
 func NewVehicle(id, version, ns, broker string, rec *Recorder, logger *slog.Logger) *VehicleSim {
-	return &VehicleSim{id: id, version: version, ns: ns, broker: broker, rec: rec, logger: logger}
+	return &VehicleSim{
+		id: id, version: version, ns: ns, broker: broker, rec: rec, logger: logger,
+		lastPos:     posMessage{X: 1, Y: 1, Theta: 0, MapId: "map-sim"},
+		seenActions: make(map[string]bool),
+	}
 }
 
 // prefix 返回主题命名空间：3.0.1 增加 /v3。
@@ -206,6 +212,15 @@ func (v *VehicleSim) onConnect(cl mqtt.Client) {
 	v.connected = true
 	v.mu.Unlock()
 	v.publishConnection("ONLINE")
+	// 上线后发布初始状态样本：核心调度需要车辆最新可信位姿与自动模式，
+	// 否则车辆上线后仍无法被分配任务（Q01 生产闭环）。
+	v.mu.Lock()
+	pos := v.lastPos
+	v.mu.Unlock()
+	v.publishState(stateMsg{
+		Driving: false, AgvPosition: pos, OperatingMode: "AUTOMATIC",
+		ActionStates: []actionStateMsg{}, Load: map[string]any{"loads": []any{}, "loadState": "EMPTY"},
+	})
 	v.logger.Info("vehicle online", "vehicle", v.id, "version", v.version)
 }
 
@@ -254,6 +269,7 @@ func (v *VehicleSim) handleMessage(_ mqtt.Client, msg mqtt.Message) {
 	case v.topicInstantActions():
 		v.rec.Bump("msg_recv", "instant:"+v.id)
 		v.rec.Record("instant", v.id, string(msg.Payload()))
+		v.handleInstantAction(msg.Payload())
 	default:
 		v.rec.Bump("msg_recv", msg.Topic())
 	}
@@ -292,6 +308,71 @@ func (v *VehicleSim) handleOrder(payload []byte) {
 	go v.execute(om, fault)
 }
 
+// instantActionMessage 是 VDA 5050 即时动作报文（适配器出站结构与协议字段）。
+type instantActionMessage struct {
+	HeaderId         int64          `json:"headerId"`
+	Timestamp        string         `json:"timestamp"`
+	Version          string         `json:"version"`
+	ActionId         string         `json:"actionId"`
+	ActionType       string         `json:"actionType"`
+	BlockingType     string         `json:"blockingType"`
+	ActionParameters map[string]any `json:"actionParameters"`
+}
+
+// handleInstantAction 执行即时动作：同 actionId 去重（重复下发不重复计数），
+// 动作进入 RUNNING 后完成并回执 FINISHED（物理动作计数一次）。
+func (v *VehicleSim) handleInstantAction(payload []byte) {
+	var im instantActionMessage
+	if err := json.Unmarshal(payload, &im); err != nil {
+		v.rec.Record("instant_bad", v.id, err.Error())
+		return
+	}
+	if im.Version != "" && im.Version != v.version {
+		v.rec.Record("instant_bad", v.id, "protocol version mismatch: "+im.Version)
+		return
+	}
+	if im.ActionId == "" || im.ActionType == "" {
+		v.rec.Record("instant_bad", v.id, "缺少 actionId 或 actionType")
+		return
+	}
+	v.mu.Lock()
+	if v.seenActions[im.ActionId] {
+		v.mu.Unlock()
+		v.rec.Bump("duplicate", v.id)
+		v.rec.Record("duplicate", v.id, "action:"+im.ActionId)
+		return
+	}
+	v.seenActions[im.ActionId] = true
+	pos := v.lastPos
+	fault := v.fault
+	v.mu.Unlock()
+	go v.executeInstantAction(im, pos, fault)
+}
+
+// executeInstantAction 执行即时动作并回执状态；drop_receipt 故障不回执终态。
+func (v *VehicleSim) executeInstantAction(im instantActionMessage, pos posMessage, fault string) {
+	v.delayStep()
+	v.publishState(stateMsg{
+		Driving: false, OrderId: "", OrderUpdateId: 0, AgvPosition: pos,
+		ActionStates: []actionStateMsg{
+			{ActionId: im.ActionId, ActionType: im.ActionType, ActionStatus: "RUNNING"},
+		},
+	})
+	v.delayStep()
+	v.rec.Bump("action", v.id)
+	v.rec.Record("action", v.id, im.ActionType)
+	finalStatus := "FINISHED"
+	if fault == faultDropReceipt {
+		finalStatus = "RUNNING"
+	}
+	v.publishState(stateMsg{
+		Driving: false, OrderId: "", OrderUpdateId: 0, AgvPosition: pos,
+		ActionStates: []actionStateMsg{
+			{ActionId: im.ActionId, ActionType: im.ActionType, ActionStatus: finalStatus},
+		},
+	})
+}
+
 // execute 执行订单：逐节点行驶、逐动作完成并计数，最后回执终态。
 func (v *VehicleSim) execute(om orderMessage, fault string) {
 	pos := posMessage{X: 1, Y: 1, Theta: 0, MapId: "map-sim"}
@@ -301,6 +382,9 @@ func (v *VehicleSim) execute(om orderMessage, fault string) {
 	for _, n := range om.Nodes {
 		v.delayStep()
 		pos = n.Position
+		v.mu.Lock()
+		v.lastPos = pos
+		v.mu.Unlock()
 		v.publishState(stateMsg{
 			OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId, Driving: true,
 			AgvPosition: pos, ActionStates: runningStates(om.Actions),

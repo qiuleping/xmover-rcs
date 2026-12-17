@@ -31,6 +31,8 @@ type Driver interface {
 	Send(commandID string, action *rcsv1.DeviceAction) error
 	// Query 返回命令当前执行状态（按现场证据推断）。
 	Query(commandID string) rcsv1.ExecutionState
+	// CommandStates 返回全部命令的当前执行状态（适配器上报执行证据用）。
+	CommandStates() map[string]rcsv1.ExecutionState
 	// Observe 返回驱动现场观测。
 	Observe() Observation
 	// SetFault 注入故障（stuck 模拟状态失联）；空字符串清除。
@@ -116,6 +118,17 @@ func (d *simDriver) Query(commandID string) rcsv1.ExecutionState {
 		return rcsv1.ExecutionState_EXECUTION_UNKNOWN
 	}
 	return p.state
+}
+
+// CommandStates 返回全部命令状态的副本（避免调用方持有驱动锁）。
+func (d *simDriver) CommandStates() map[string]rcsv1.ExecutionState {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make(map[string]rcsv1.ExecutionState, len(d.pending))
+	for id, p := range d.pending {
+		out[id] = p.state
+	}
+	return out
 }
 
 // Observe 返回现场观测（BUSY 表示有待完成动作）。
