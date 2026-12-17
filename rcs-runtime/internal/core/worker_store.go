@@ -98,7 +98,7 @@ func (s *Store) AssignTaskFromGrant(ctx context.Context, siteID, taskID, vehicle
 		return err
 	}
 	ws := wmsStatusFor("dispatch", &station, &layer, &vehicleID, &opTime)
-	if err := writeTaskEvent(ctx, tx, siteID, siteID, "", taskID, r.externalID,
+	if err := s.writeTaskEvent(ctx, tx, siteID, siteID, "", taskID, r.externalID,
 		uint64(newVersion), ws); err != nil {
 		return err
 	}
@@ -144,7 +144,7 @@ func (s *Store) MarkTaskRunning(ctx context.Context, siteID, taskID, wmsState st
 	// 仅当 WMS 投影状态变化时写回传事件（内部状态切换不重复回传同一状态）。
 	if nextWms != r.wmsState {
 		ws := wmsStatusFor(nextWms, r.station, r.layer, r.vehicle, &opTime)
-		if err := writeTaskEvent(ctx, tx, siteID, siteID, "", taskID, r.externalID,
+		if err := s.writeTaskEvent(ctx, tx, siteID, siteID, "", taskID, r.externalID,
 			uint64(newVersion), ws); err != nil {
 			return err
 		}
@@ -185,7 +185,7 @@ func (s *Store) CompleteTaskExecution(ctx context.Context, siteID, taskID string
 		return err
 	}
 	ws := wmsStatusFor(finalWms, r.station, r.layer, r.vehicle, &opTime)
-	if err := writeTaskEvent(ctx, tx, siteID, siteID, "", taskID, r.externalID,
+	if err := s.writeTaskEvent(ctx, tx, siteID, siteID, "", taskID, r.externalID,
 		uint64(newVersion), ws); err != nil {
 		return err
 	}

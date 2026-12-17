@@ -140,7 +140,7 @@ func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID, requestID stri
 				state = int32(rcsv1.TaskState_TASK_WAITING_DEPENDENCY)
 			}
 		}
-		if err := insertTask(ctx, tx, siteID, sourceID, task, taskID, state, digest, activationID, policyRevision); err != nil {
+		if err := s.insertTask(ctx, tx, siteID, sourceID, task, taskID, state, digest, activationID, policyRevision); err != nil {
 			// 并发首次受理竞争：另一事务已提交同键（唯一约束命中），回滚后重读
 			// 进入同参重放或异参冲突分支。
 			_ = tx.Rollback(ctx)
@@ -149,11 +149,11 @@ func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID, requestID stri
 			}
 			return nil, err
 		}
-		if err := insertDependencies(ctx, tx, taskID, task.GetDependencies()); err != nil {
+		if err := s.insertDependencies(ctx, tx, taskID, task.GetDependencies()); err != nil {
 			_ = tx.Rollback(ctx)
 			return nil, err
 		}
-		if err := writeTaskEvent(ctx, tx, siteID, siteID, sourceID, taskID, task.GetExternalTaskId(),
+		if err := s.writeTaskEvent(ctx, tx, siteID, siteID, sourceID, taskID, task.GetExternalTaskId(),
 			1, admittedWmsStatus(task)); err != nil {
 			_ = tx.Rollback(ctx)
 			return nil, err
@@ -306,7 +306,7 @@ func (s *Store) SubmitBatch(ctx context.Context, siteID, sourceID, externalBatch
 			if len(graph[taskID]) > 0 {
 				state = int32(rcsv1.TaskState_TASK_WAITING_DEPENDENCY)
 			}
-			if err := insertTask(ctx, tx, siteID, sourceID, t, taskID, state, "", activationID, policyRevision); err != nil {
+			if err := s.insertTask(ctx, tx, siteID, sourceID, t, taskID, state, "", activationID, policyRevision); err != nil {
 				_ = tx.Rollback(ctx)
 				return nil, err
 			}
@@ -316,12 +316,12 @@ func (s *Store) SubmitBatch(ctx context.Context, siteID, sourceID, externalBatch
 				_ = tx.Rollback(ctx)
 				return nil, err
 			}
-			if err := insertDependencies(ctx, tx, taskID, t.GetDependencies()); err != nil {
+			if err := s.insertDependencies(ctx, tx, taskID, t.GetDependencies()); err != nil {
 				_ = tx.Rollback(ctx)
 				return nil, err
 			}
 			// 每任务受理事件与状态同事务写入。
-			if err := writeTaskEvent(ctx, tx, siteID, siteID, sourceID, taskID, t.GetExternalTaskId(),
+			if err := s.writeTaskEvent(ctx, tx, siteID, siteID, sourceID, taskID, t.GetExternalTaskId(),
 				1, admittedWmsStatus(t)); err != nil {
 				_ = tx.Rollback(ctx)
 				return nil, err
@@ -361,9 +361,10 @@ func validateTask(t *rcsv1.TaskSpec) error {
 	return nil
 }
 
-// insertTask 插入任务与有序动作（受理事务内）；activationID 为受理时锁定的激活版本，
-// policyRevision 为受理时固定的策略版本组合（D15 热加载：旧任务保持原版本）。
-func insertTask(ctx context.Context, tx store.Tx, siteID, sourceID string,
+// insertTask 插入任务与有序动作（受理事务内，Q10 第二步 SQL 由仓储承载）；
+// activationID 为受理时锁定的激活版本，policyRevision 为受理时固定的策略版本
+// 组合（D15 热加载：旧任务保持原版本）。
+func (s *Store) insertTask(ctx context.Context, tx store.Tx, siteID, sourceID string,
 	t *rcsv1.TaskSpec, taskID string, state int32, digest, activationID string, policyRevision uint64) error {
 	if digest == "" {
 		var err error
@@ -375,31 +376,25 @@ func insertTask(ctx context.Context, tx store.Tx, siteID, sourceID string,
 	if err != nil {
 		return err
 	}
-	priority := int32(t.GetPriorityClass())
-	vehicleID := t.GetProgram().GetRequestedVehicleId()
-	if _, err := tx.Exec(ctx,
-		`INSERT INTO rcs_core.tasks
-		 (task_id, site_id, source_id, external_task_id, state, priority_class,
-		  task_version, request_digest, program, wms_state, wms_vehicle_id, wms_op_time, activation_id, policy_revision)
-		 VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,'wait',$9,$10,$11,$12)`,
-		taskID, siteID, sourceID, t.GetExternalTaskId(), state, priority,
-		digest, programJSON, nullableString(vehicleID), time.Now().UTC(), nullableString(activationID),
-		policyRevision); err != nil {
-		return err
+	in := store.InsertTaskInput{
+		TaskID: taskID, SiteID: siteID, SourceID: sourceID,
+		ExternalTaskID: t.GetExternalTaskId(), State: state,
+		Priority: int32(t.GetPriorityClass()), Digest: digest, ProgramJSON: programJSON,
+		RequestedVehicle: t.GetProgram().GetRequestedVehicleId(),
+		WmsOpTime:        time.Now().UTC(), ActivationID: activationID,
+		PolicyRevision: policyRevision,
 	}
 	for i, a := range t.GetProgram().GetActions() {
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO rcs_core.task_actions (task_id, seq, action_type, external_station_code, layer)
-			 VALUES ($1,$2,$3,$4,$5)`,
-			taskID, i, int32(a.GetType()), a.GetExternalStationCode(), int32(a.GetLayer())); err != nil {
-			return err
-		}
+		in.Actions = append(in.Actions, store.TaskActionInput{
+			Seq: i, Type: int32(a.GetType()), Station: a.GetExternalStationCode(),
+			Layer: int32(a.GetLayer()),
+		})
 	}
-	return nil
+	return s.repo.InsertTask(ctx, tx, in)
 }
 
 // insertDependencies 写入任务依赖关系（受理事务内，与任务同事务）。
-func insertDependencies(ctx context.Context, tx store.Tx, taskID string, deps []*rcsv1.TaskDependency) error {
+func (s *Store) insertDependencies(ctx context.Context, tx store.Tx, taskID string, deps []*rcsv1.TaskDependency) error {
 	for _, dep := range deps {
 		var pt, pb string
 		switch d := dep.GetPredecessor().(type) {
@@ -408,20 +403,20 @@ func insertDependencies(ctx context.Context, tx store.Tx, taskID string, deps []
 		case *rcsv1.TaskDependency_BatchExternalTaskId:
 			pb = d.BatchExternalTaskId
 		}
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO rcs_core.task_dependencies
-			 (task_id, predecessor_type, predecessor_task_id, predecessor_batch_id)
-			 VALUES ($1,$2,$3,$4)`,
-			taskID, "task", pt, pb); err != nil {
+		if err := s.repo.InsertTaskDependency(ctx, tx, store.TaskDependencyInput{
+			TaskID: taskID, PredecessorType: "task",
+			PredecessorTaskID: pt, PredecessorBatchID: pb,
+		}); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// writeTaskEvent 写状态变更 Outbox 事件（与业务状态同事务）。
-// 事件携带完整 WMS 投影快照，回传按快照重投并沿用原 ReqId（09WMS对接架构 §4）。
-func writeTaskEvent(ctx context.Context, tx store.Tx, siteID, destinationID, sourceID, taskID, externalTaskID string,
+// writeTaskEvent 写状态变更 Outbox 事件（与业务状态同事务；Q10 第二步 SQL 由
+// 仓储承载）。事件携带完整 WMS 投影快照，回传按快照重投并沿用原 ReqId
+// （09WMS对接架构 §4）。
+func (s *Store) writeTaskEvent(ctx context.Context, tx store.Tx, siteID, destinationID, sourceID, taskID, externalTaskID string,
 	taskVersion uint64, ws *rcsv1.WmsTaskStatus) error {
 	event := &rcsv1.CallbackEvent{
 		EventId:        newID(),
@@ -444,12 +439,10 @@ func writeTaskEvent(ctx context.Context, tx store.Tx, siteID, destinationID, sou
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx,
-		`INSERT INTO rcs_core.outbox
-		 (site_id, destination_id, event_key, task_id, projection_version, payload)
-		 VALUES ($1,$2,$3,$4,$5,$6)`,
-		siteID, destinationID, event.GetEventId(), taskID, taskVersion, payload)
-	return err
+	return s.repo.WriteTaskOutboxEvent(ctx, tx, store.OutboxEventInput{
+		SiteID: siteID, DestinationID: destinationID, EventKey: event.GetEventId(),
+		TaskID: taskID, ProjectionVersion: taskVersion, Payload: payload,
+	})
 }
 
 // admittedWmsStatus 构造受理后的 WMS 投影：wait + 已登记车辆（若有）。
@@ -720,7 +713,7 @@ func (s *Store) ControlTask(ctx context.Context, req *rcsv1.ControlTaskRequest,
 			if wmsOpTime != nil {
 				ws.OperationAt = timestamppb.New(*wmsOpTime)
 			}
-			if err := writeTaskEvent(ctx, tx, siteID, siteID, "", r.taskID, r.externalID,
+			if err := s.writeTaskEvent(ctx, tx, siteID, siteID, "", r.taskID, r.externalID,
 				uint64(newVersion), ws); err != nil {
 				return nil, err
 			}

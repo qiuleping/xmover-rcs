@@ -36,7 +36,51 @@ type DestinationBacklog struct {
 	Oldest      *time.Time // 最老未确认事件创建时间（nil 表示无未确认）
 }
 
-// Repository 是执行域领域仓储：受理幂等锁查、回传积压、资源容量与制品激活查询。
+// TaskActionInput 是任务有序动作行（Q10 第二步：受理写路径入仓储）。
+type TaskActionInput struct {
+	Seq     int
+	Type    int32
+	Station string
+	Layer   int32
+}
+
+// InsertTaskInput 是任务受理插入输入（tasks 行 + 有序动作；Q10 第二步写路径）。
+type InsertTaskInput struct {
+	TaskID           string
+	SiteID           string
+	SourceID         string
+	ExternalTaskID   string
+	State            int32
+	Priority         int32
+	Digest           string
+	ProgramJSON      []byte
+	RequestedVehicle string
+	WmsOpTime        time.Time
+	ActivationID     string // 空 → NULL（无激活版本）
+	PolicyRevision   uint64
+	Actions          []TaskActionInput
+}
+
+// TaskDependencyInput 是任务依赖行（Q10 第二步写路径）。
+type TaskDependencyInput struct {
+	TaskID             string
+	PredecessorType    string
+	PredecessorTaskID  string
+	PredecessorBatchID string
+}
+
+// OutboxEventInput 是状态变更回传事件插入输入（Q10 第二步写路径，与业务同事务）。
+type OutboxEventInput struct {
+	SiteID            string
+	DestinationID     string
+	EventKey          string
+	TaskID            string
+	ProjectionVersion uint64
+	Payload           []byte
+}
+
+// Repository 是执行域领域仓储：受理幂等锁查、回传积压、资源容量与制品激活查询，
+// 以及受理/回传写路径（Q10 第二步：方言写收口适配器，与业务同事务）。
 type Repository interface {
 	// LockTaskByExternal 按外部任务键加锁读取任务行（幂等受理比对用）。
 	LockTaskByExternal(ctx context.Context, q Querier, siteID, sourceID, externalID string) (TaskAdmissionRow, bool, error)
@@ -48,4 +92,10 @@ type Repository interface {
 	ActiveWaitPointCapacity(ctx context.Context, q Querier, siteID, waitPointID string) (int64, error)
 	// CurrentActivation 返回当前生效激活版本；无激活返回空串（受理事务内读取）。
 	CurrentActivation(ctx context.Context, q Querier, siteID string) (string, error)
+	// InsertTask 插入任务与有序动作（受理事务内，与调用方事务同提交）。
+	InsertTask(ctx context.Context, q Querier, in InsertTaskInput) error
+	// InsertTaskDependency 写入单条任务依赖（受理事务内）。
+	InsertTaskDependency(ctx context.Context, q Querier, in TaskDependencyInput) error
+	// WriteTaskOutboxEvent 写入状态变更回传事件（与业务状态同事务）。
+	WriteTaskOutboxEvent(ctx context.Context, q Querier, in OutboxEventInput) error
 }

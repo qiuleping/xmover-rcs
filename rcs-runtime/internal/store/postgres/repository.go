@@ -118,3 +118,60 @@ func (p *Postgres) CurrentActivation(ctx context.Context, q store.Querier, siteI
 	}
 	return id, nil
 }
+
+// ---------- 受理/回传写路径（Q10 第二步，与调用方事务同提交） ----------
+
+// nullableString 空字符串转为 nil（可空列写入，与业务层同语义）。
+func nullableString(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+// InsertTask 插入任务与有序动作（task_actions 与 tasks 同事务写入）。
+func (p *Postgres) InsertTask(ctx context.Context, q store.Querier, in store.InsertTaskInput) error {
+	if _, err := q.Exec(ctx,
+		`INSERT INTO rcs_core.tasks
+		 (task_id, site_id, source_id, external_task_id, state, priority_class,
+		  task_version, request_digest, program, wms_state, wms_vehicle_id, wms_op_time, activation_id, policy_revision)
+		 VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,'wait',$9,$10,$11,$12)`,
+		in.TaskID, in.SiteID, in.SourceID, in.ExternalTaskID, in.State, in.Priority,
+		in.Digest, in.ProgramJSON, nullableString(in.RequestedVehicle), in.WmsOpTime,
+		nullableString(in.ActivationID), in.PolicyRevision); err != nil {
+		return err
+	}
+	for _, a := range in.Actions {
+		if _, err := q.Exec(ctx,
+			`INSERT INTO rcs_core.task_actions (task_id, seq, action_type, external_station_code, layer)
+			 VALUES ($1,$2,$3,$4,$5)`,
+			in.TaskID, a.Seq, a.Type, a.Station, a.Layer); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// InsertTaskDependency 写入单条任务依赖（受理事务内，与任务同事务）。
+// 前驱列参与主键，空值以空串写入（不能为 NULL）。
+func (p *Postgres) InsertTaskDependency(ctx context.Context, q store.Querier, in store.TaskDependencyInput) error {
+	if _, err := q.Exec(ctx,
+		`INSERT INTO rcs_core.task_dependencies
+		 (task_id, predecessor_type, predecessor_task_id, predecessor_batch_id)
+		 VALUES ($1,$2,$3,$4)`,
+		in.TaskID, in.PredecessorType, in.PredecessorTaskID, in.PredecessorBatchID); err != nil {
+		return err
+	}
+	return nil
+}
+
+// WriteTaskOutboxEvent 写入状态变更回传事件（与业务状态同事务；事件携带完整
+// WMS 投影快照，回传按快照重投并沿用原 ReqId，09WMS对接架构 §4）。
+func (p *Postgres) WriteTaskOutboxEvent(ctx context.Context, q store.Querier, in store.OutboxEventInput) error {
+	_, err := q.Exec(ctx,
+		`INSERT INTO rcs_core.outbox
+		 (site_id, destination_id, event_key, task_id, projection_version, payload)
+		 VALUES ($1,$2,$3,$4,$5,$6)`,
+		in.SiteID, in.DestinationID, in.EventKey, in.TaskID, in.ProjectionVersion, in.Payload)
+	return err
+}
