@@ -8,6 +8,7 @@ name: rcs-runtime-ci
 
 on:
   push:
+    branches: [master]
   pull_request:
 
 jobs:
