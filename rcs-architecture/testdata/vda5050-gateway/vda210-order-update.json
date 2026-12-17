@@ -1,0 +1,46 @@
+{
+  "headerId": 2,
+  "timestamp": "2026-12-17T08:00:00.000Z",
+  "version": "2.1.0",
+  "manufacturer": "LAB",
+  "serialNumber": "LAB-VDA210",
+  "orderId": "LAB-210-O1",
+  "orderUpdateId": 1,
+  "nodes": [
+    {
+      "nodeId": "B",
+      "sequenceId": 2,
+      "released": true,
+      "nodePosition": {
+        "x": 2,
+        "y": 0,
+        "theta": 0,
+        "mapId": "LAB-F1"
+      },
+      "actions": []
+    },
+    {
+      "nodeId": "C",
+      "sequenceId": 4,
+      "released": true,
+      "nodePosition": {
+        "x": 4,
+        "y": 0,
+        "theta": 0,
+        "mapId": "LAB-F1"
+      },
+      "actions": []
+    }
+  ],
+  "edges": [
+    {
+      "edgeId": "BC",
+      "sequenceId": 3,
+      "released": true,
+      "startNodeId": "B",
+      "endNodeId": "C",
+      "maxSpeed": 0.25,
+      "actions": []
+    }
+  ]
+}

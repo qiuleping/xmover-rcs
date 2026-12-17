@@ -1,0 +1,77 @@
+{
+  "headerId": 1,
+  "timestamp": "2026-12-17T08:00:00.000Z",
+  "version": "2.0.0",
+  "manufacturer": "EP",
+  "serialNumber": "LAB-XS1-01",
+  "orderId": "XS1-ORDER-1",
+  "orderUpdateId": 1,
+  "msgType": "order",
+  "orderType": "CHARGE",
+  "taskId": "XS1-TASK-1",
+  "taskNodeId": "102",
+  "robotTypeId": "XS1",
+  "nodes": [
+    {
+      "nodeId": "101",
+      "sequenceId": 0,
+      "released": true,
+      "nodePosition": {
+        "x": 0,
+        "y": 0,
+        "theta": 0,
+        "mapId": "LAB-F1"
+      },
+      "actions": []
+    },
+    {
+      "nodeId": "102",
+      "sequenceId": 2,
+      "released": true,
+      "nodePosition": {
+        "x": 2,
+        "y": 0,
+        "theta": 0,
+        "mapId": "LAB-F1"
+      },
+      "actions": [
+        {
+          "actionType": "startCharging",
+          "actionId": "XS1-CHARGE-1",
+          "blockingType": "HARD",
+          "actionParameters": []
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "edgeId": "10102",
+      "sequenceId": 1,
+      "released": true,
+      "startNodeId": "101",
+      "endNodeId": "102",
+      "maxSpeed": 0.25,
+      "actions": []
+    }
+  ],
+  "endnode": {
+    "nodeId": "102",
+    "sequenceId": 2,
+    "released": true,
+    "nodePosition": {
+      "x": 2,
+      "y": 0,
+      "theta": 0,
+      "mapId": "LAB-F1"
+    },
+    "actions": [
+      {
+        "actionType": "startCharging",
+        "actionId": "XS1-CHARGE-1",
+        "blockingType": "HARD",
+        "actionParameters": []
+      }
+    ]
+  }
+}

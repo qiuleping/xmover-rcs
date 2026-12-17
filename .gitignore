@@ -10,6 +10,7 @@
 tmp/
 .screenshots/
 deb/
+logs/
 
 # 本地产物与派生文档（不纳入远端仓库）
 monitor-ops/

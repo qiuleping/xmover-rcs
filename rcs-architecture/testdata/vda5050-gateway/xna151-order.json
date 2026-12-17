@@ -1,0 +1,157 @@
+{
+  "headerId": 1,
+  "timestamp": "2026-12-17T08:00:00.000Z",
+  "version": "2.0.0",
+  "manufacturer": "EP",
+  "serialNumber": "LAB-XNA151-01",
+  "orderId": "XNA151-ORDER-1",
+  "orderUpdateId": 1,
+  "msgType": "order",
+  "orderType": "DROP",
+  "taskId": "XNA151-TASK-1",
+  "taskNodeId": "102",
+  "robotTypeId": "XNA151",
+  "nodes": [
+    {
+      "nodeId": "101",
+      "sequenceId": 0,
+      "released": true,
+      "nodePosition": {
+        "x": 0,
+        "y": 0,
+        "theta": 0,
+        "mapId": "LAB-F1"
+      },
+      "actions": []
+    },
+    {
+      "nodeId": "102",
+      "sequenceId": 2,
+      "released": true,
+      "nodePosition": {
+        "x": 2,
+        "y": 0,
+        "theta": 0,
+        "mapId": "LAB-F1"
+      },
+      "actions": [
+        {
+          "actionType": "drop",
+          "actionId": "XNA-DROP-1",
+          "blockingType": "HARD",
+          "actionParameters": [
+            {
+              "key": "station",
+              "value": {
+                "serialNumber": "LAB-STATION-1",
+                "type": "RACK",
+                "width": 1.3,
+                "depth": 1.1,
+                "height": 0.25,
+                "pose": {
+                  "x": 2,
+                  "y": 0,
+                  "theta": 0,
+                  "xOffset": 0,
+                  "yOffset": 0
+                },
+                "detectParameter": {
+                  "drop": {
+                    "intoOffset": 0.1
+                  },
+                  "pick": {
+                    "leaveOffset": 0.1
+                  },
+                  "switchHeight": 1.0
+                }
+              }
+            },
+            {
+              "key": "container",
+              "value": {
+                "typeId": "LAB-PALLET",
+                "type": "PALLET",
+                "depth": 1.1,
+                "width": 0.9,
+                "weight": 100,
+                "legWidth": 0,
+                "legHeight": 0,
+                "detectParameter": {}
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "edgeId": "10102",
+      "sequenceId": 1,
+      "released": true,
+      "startNodeId": "101",
+      "endNodeId": "102",
+      "maxSpeed": 0.25,
+      "actions": []
+    }
+  ],
+  "endnode": {
+    "nodeId": "102",
+    "sequenceId": 2,
+    "released": true,
+    "nodePosition": {
+      "x": 2,
+      "y": 0,
+      "theta": 0,
+      "mapId": "LAB-F1"
+    },
+    "actions": [
+      {
+        "actionType": "drop",
+        "actionId": "XNA-DROP-1",
+        "blockingType": "HARD",
+        "actionParameters": [
+          {
+            "key": "station",
+            "value": {
+              "serialNumber": "LAB-STATION-1",
+              "type": "RACK",
+              "width": 1.3,
+              "depth": 1.1,
+              "height": 0.25,
+              "pose": {
+                "x": 2,
+                "y": 0,
+                "theta": 0,
+                "xOffset": 0,
+                "yOffset": 0
+              },
+              "detectParameter": {
+                "drop": {
+                  "intoOffset": 0.1
+                },
+                "pick": {
+                  "leaveOffset": 0.1
+                },
+                "switchHeight": 1.0
+              }
+            }
+          },
+          {
+            "key": "container",
+            "value": {
+              "typeId": "LAB-PALLET",
+              "type": "PALLET",
+              "depth": 1.1,
+              "width": 0.9,
+              "weight": 100,
+              "legWidth": 0,
+              "legHeight": 0,
+              "detectParameter": {}
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

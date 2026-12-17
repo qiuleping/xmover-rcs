@@ -1,0 +1,104 @@
+{
+  "environment": "offline-or-isolated-simulation",
+  "cases": [
+    {
+      "caseId": "VG-01",
+      "file": "xqe201-order.json",
+      "profile": "xmover-ep20-candidate",
+      "topic": "XQE/v2/EP/LAB-XQE201-01/order",
+      "qos": 1,
+      "retain": false,
+      "expect": "ACCEPT_ON_COMPAT_FIXTURE"
+    },
+    {
+      "caseId": "VG-02",
+      "file": "xqe201ce-order.json",
+      "profile": "xmover-ep20-candidate",
+      "topic": "XQE/v2/EP/LAB-XQE201CE-01/order",
+      "qos": 1,
+      "retain": false,
+      "expect": "ACCEPT_ON_COMPAT_FIXTURE"
+    },
+    {
+      "caseId": "VG-03",
+      "file": "xna151-order.json",
+      "profile": "xmover-ep20-candidate",
+      "topic": "XNA/v2/EP/LAB-XNA151-01/order",
+      "qos": 1,
+      "retain": false,
+      "expect": "ACCEPT_ON_COMPAT_FIXTURE"
+    },
+    {
+      "caseId": "VG-04",
+      "file": "xs1-order.json",
+      "profile": "xmover-ep20-candidate",
+      "topic": "XS1/v2/EP/LAB-XS1-01/order",
+      "qos": 1,
+      "retain": false,
+      "expect": "ACCEPT_ON_COMPAT_FIXTURE"
+    },
+    {
+      "caseId": "VG-05",
+      "file": "xmover-xna151-cancel.json",
+      "profile": "xmover-ep20-candidate",
+      "topic": "XNA/v2/EP/LAB-XNA151-01/instantAction",
+      "qos": 1,
+      "retain": false,
+      "expect": "RUN_CANCEL_THEN_VERIFY_STOP_AND_OCCUPANCY"
+    },
+    {
+      "caseId": "VG-06",
+      "file": "xmover-xqe201ce-finish-response.json",
+      "profile": "xmover-ep20-serialnum-candidate",
+      "topic": "XQE/v2/EP/LAB-XQE201CE-01/instantAction",
+      "qos": 1,
+      "retain": false,
+      "expect": "ACCEPT_SHAPE_ONLY_TARGET_SEMANTICS_REQUIRE_CAPTURE"
+    },
+    {
+      "caseId": "VG-07",
+      "file": "vda210-order.json",
+      "profile": "vda-2.1.0",
+      "topic": "uagv/v2/LAB/LAB-VDA210/order",
+      "qos": 0,
+      "retain": false,
+      "expect": "STOP_AT_B_BEFORE_UPDATE"
+    },
+    {
+      "caseId": "VG-08",
+      "file": "vda210-order-update.json",
+      "profile": "vda-2.1.0",
+      "topic": "uagv/v2/LAB/LAB-VDA210/order",
+      "qos": 0,
+      "retain": false,
+      "expect": "STITCH_B_THEN_PROCEED_TO_C"
+    },
+    {
+      "caseId": "VG-09",
+      "file": "vda301-order.json",
+      "profile": "vda-3.0.1",
+      "topic": "uagv/v3/LAB/LAB-VDA301/order",
+      "qos": 0,
+      "retain": false,
+      "expect": "STOP_AT_B_BEFORE_UPDATE"
+    },
+    {
+      "caseId": "VG-10",
+      "file": "vda210-instant-state-request.json",
+      "profile": "vda-2.1.0",
+      "topic": "uagv/v2/LAB/LAB-VDA210/instantActions",
+      "qos": 0,
+      "retain": false,
+      "expect": "FRESH_STATE_FOR_CONFIGURED_TEST_ROBOT"
+    },
+    {
+      "caseId": "VG-11",
+      "file": "vda301-instant-state-request.json",
+      "profile": "vda-3.0.1",
+      "topic": "uagv/v3/LAB/LAB-VDA301/instantActions",
+      "qos": 0,
+      "retain": false,
+      "expect": "FRESH_STATE_FOR_CONFIGURED_TEST_ROBOT"
+    }
+  ]
+}

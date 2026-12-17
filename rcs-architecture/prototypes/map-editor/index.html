@@ -1,0 +1,1028 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>XMOVER 地图编辑器参考原型</title>
+  <meta http-equiv="Content-Security-Policy" content="connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <link rel="stylesheet" href="./source/app.css">
+</head>
+<body>
+  <header class="top">
+    <div>
+      <p class="eyebrow">XMOVER</p>
+      <h1>地图编辑器参考原型</h1>
+    </div>
+  </header>
+
+  <main>
+    <section class="panel">
+      <div class="panel-head">
+        <h2>示例地图</h2>
+        <button type="button" id="prototypeOpen">打开地图编辑器</button>
+      </div>
+      <p class="muted">可在本机修改示例地图、保存到当前浏览器，或导入和导出编辑器 JSON。</p>
+      <p id="prototypeStatus" role="status"></p>
+    </section>
+  </main>
+
+  <!-- 原脚本初始化会绑定控制台中的 DOM，保留节点但隐藏控制台入口。 -->
+  <main hidden inert style="display: none">
+    <section class="panel">
+      <div class="panel-head">
+        <h2>MQTT 服务器</h2>
+        <span id="mqttStatus" class="pill">正在检查</span>
+      </div>
+      <div id="mqttView" class="settings">
+        <label>MQTT 地址 <span id="viewIP" class="value"></span></label>
+        <label>端口 <span id="viewPort" class="value"></span></label>
+        <label>MQTT 用户名 <span id="viewUser" class="value"></span></label>
+        <label>MQTT 密码 <span id="viewPassword" class="value"></span></label>
+        <button type="button" id="mqttEdit" class="ghost">编辑</button>
+        <button type="button" id="mqttConnect">连接 MQTT 服务器</button>
+      </div>
+      <p id="mqttLock" class="muted" hidden>有车辆在线，不能修改 MQTT 服务器。</p>
+      <form id="settings" class="settings" hidden>
+        <label>MQTT 地址
+          <input id="mqttIP" name="mqtt_ip" autocomplete="off" required>
+        </label>
+        <label>端口
+          <input id="mqttPort" name="mqtt_port" inputmode="numeric" required>
+        </label>
+        <label>MQTT 用户名
+          <input id="mqttUser" name="mqtt_username" autocomplete="off" placeholder="没有认证时留空">
+        </label>
+        <label>MQTT 密码
+          <input id="mqttPassword" name="mqtt_password" type="password" autocomplete="off" placeholder="没有认证时留空">
+        </label>
+        <button type="button" id="mqttCancel" class="ghost">取消</button>
+        <button type="submit">保存并重新生成</button>
+      </form>
+    </section>
+
+    <section class="panel">
+      <div class="vehicle-title">
+        <h2>车辆</h2>
+        <p id="summary" class="summary">正在读取车辆</p>
+      </div>
+      <div class="panel-head">
+        <form id="addForm" class="add">
+          <label>车型
+            <select id="addType" required></select>
+          </label>
+          <label>编号
+            <input id="addIndex" type="number" min="1" max="9999" value="1" required>
+          </label>
+          <label>名称
+            <input id="addName" type="text" maxlength="64" placeholder="默认 车型-编号" autocomplete="off">
+          </label>
+          <button type="submit">添加车辆</button>
+        </form>
+        <div class="fleet" id="fleet">
+          <button type="button" data-fleet="start">全部启动</button>
+          <button type="button" data-fleet="stop">全部停止</button>
+          <button type="button" data-fleet="restart">全部重启</button>
+          <button type="button" data-fleet="down">移除容器</button>
+          <button type="button" data-fleet="clean" class="danger">清空车辆</button>
+          <button type="button" id="robotGroupEdit" class="ghost">机器人组</button>
+        </div>
+      </div>
+      <p id="notice" class="notice" hidden></p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>车辆</th>
+              <th>车型</th>
+              <th>编号</th>
+              <th>状态</th>
+              <th class="ops">操作</th>
+            </tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" id="alarmPanel">
+      <div class="task-head">
+        <div class="vehicle-title">
+          <h2>异常</h2>
+          <p id="alarmSummary" class="summary">正在读取异常</p>
+        </div>
+        <div class="task-view" id="alarmView">
+          <button type="button" id="alarmViewCurrent" class="on">当前</button>
+          <button type="button" id="alarmViewHistory">历史</button>
+          <select id="alarmRobot" hidden></select>
+          <input id="alarmCode" placeholder="错误码" autocomplete="off" hidden>
+          <select id="alarmLevel" hidden>
+            <option value="">全部级别</option>
+            <option value="WARNING">警告</option>
+            <option value="FATAL">严重</option>
+          </select>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>车辆</th>
+              <th>级别</th>
+              <th>错误码</th>
+              <th>说明</th>
+              <th>来源</th>
+              <th>订单</th>
+              <th class="when">发生时间</th>
+              <th class="when">恢复时间</th>
+              <th class="ops">操作</th>
+            </tr>
+          </thead>
+          <tbody id="alarmRows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" id="monitorPanel">
+      <div class="monitor-head">
+        <div class="vehicle-title">
+          <h2>监控</h2>
+          <p id="monitorSummary" class="summary">正在读取车辆位置</p>
+        </div>
+        <div class="monitor-filters">
+          <label>场景
+            <select id="monitorScenario"></select>
+          </label>
+          <label>地图
+            <select id="monitorMap"></select>
+          </label>
+          <div class="monitor-actions">
+            <button type="button" id="monitorVehicles" class="ghost">看车辆</button>
+            <button type="button" id="monitorFit" class="ghost">适配</button>
+            <button type="button" id="monitorFullscreen" class="ghost">全屏</button>
+            <button type="button" id="monitorExitFullscreen" class="ghost" disabled>退出全屏</button>
+            <button type="button" id="monitorToggle" class="ghost" aria-pressed="true">隐藏</button>
+          </div>
+        </div>
+      </div>
+      <div class="monitor-stage" id="monitorStage">
+        <div class="monitor-frame">
+          <canvas id="monitorCanvas" width="1100" height="640"></canvas>
+          <div class="map-toggles monitor-layers">
+            <label><input type="checkbox" id="monitorShowCorridor"> 走廊</label>
+            <label><input type="checkbox" id="monitorShowJunction"> 路口</label>
+            <label><input type="checkbox" id="monitorShowDirection"> 方向</label>
+            <label><input type="checkbox" id="monitorShowGrid"> 坐标</label>
+            <label><input type="checkbox" id="monitorShowVehicle"> 车辆数据</label>
+            <label><input type="checkbox" id="monitorShowTools"> 搜索</label>
+          </div>
+          <div class="monitor-tools" id="monitorTools">
+            <details class="map-fold" open>
+              <summary>搜索</summary>
+              <input id="monitorSearch" maxlength="80" placeholder="点、线、元素名、车辆、库位" autocomplete="off">
+              <button type="button" id="monitorSearchGo">搜索</button>
+              <p id="monitorSearchNote" class="map-file-note" hidden></p>
+            </details>
+            <details class="map-fold" open>
+              <summary>最短路径</summary>
+              <p class="map-check-help">按行驶方向计算最短路，图上高亮。</p>
+              <label class="map-field">起点库位
+                <input id="monitorPathFrom" list="monitorSlotNames" maxlength="80" placeholder="库位名称或节点 ID" autocomplete="off">
+              </label>
+              <label class="map-field">终点库位
+                <input id="monitorPathTo" list="monitorSlotNames" maxlength="80" placeholder="库位名称或节点 ID" autocomplete="off">
+              </label>
+              <datalist id="monitorSlotNames"></datalist>
+              <div class="map-grid">
+                <button type="button" id="monitorPathGo">计算最短线路</button>
+                <button type="button" id="monitorPathClear">清除</button>
+              </div>
+              <p id="monitorPathNote" class="map-file-note" hidden></p>
+            </details>
+          </div>
+          <div id="monitorVehicleData" class="monitor-vehicle-data" hidden></div>
+          <div class="monitor-legend">
+            <span><i class="swatch traveled"></i>已走路径</span>
+            <span><i class="swatch remain"></i>剩余路径</span>
+            <span><i class="swatch body"></i>车辆</span>
+          </div>
+          <div id="monitorCoord" class="coord-readout" hidden></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="taskPanel">
+      <div class="panel-head">
+        <div class="vehicle-title">
+          <h2>任务</h2>
+          <p id="taskSummary" class="summary">正在读取任务</p>
+          <p class="sub">先做模板，再创建任务。模板上的循环只影响以后新建的任务；下面每一条任务单独改优先级、循环或取消。数字越大越优先。</p>
+        </div>
+        <div class="panel-actions">
+          <button type="button" id="taskSettings" class="ghost">任务设置</button>
+          <button type="button" id="taskTemplateAdd">新增模板</button>
+        </div>
+      </div>
+      <h3 class="task-subtitle">任务模板</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>模板</th>
+              <th>场景</th>
+              <th>机器人组</th>
+              <th>动作</th>
+              <th>循环</th>
+              <th>优先级</th>
+              <th class="ops">操作</th>
+            </tr>
+          </thead>
+          <tbody id="taskTemplateRows"></tbody>
+        </table>
+      </div>
+      <div class="task-head">
+        <h3 class="task-subtitle">任务</h3>
+        <div class="task-switch">
+          <button type="button" id="taskViewCurrent" class="on">当前</button>
+          <button type="button" id="taskViewHistory">历史</button>
+        </div>
+      </div>
+      <div class="task-filters">
+        <button type="button" id="taskFoldAll" class="ghost" disabled>一键收起</button>
+        <label>状态
+          <select id="taskFilterStatus" aria-label="任务状态"></select>
+        </label>
+        <label>场景
+          <select id="taskFilterScenario" aria-label="场景">
+            <option value="">全部</option>
+          </select>
+        </label>
+        <label>地图
+          <select id="taskFilterMap" aria-label="地图">
+            <option value="">全部</option>
+          </select>
+        </label>
+        <input id="taskHistoryQuery" placeholder="搜索名称、车辆、状态" autocomplete="off" hidden>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>任务</th>
+              <th>场景</th>
+              <th>车辆</th>
+              <th>进度</th>
+              <th>优先级</th>
+              <th>状态</th>
+              <th class="when">创建时间</th>
+              <th class="ops">操作</th>
+            </tr>
+          </thead>
+          <tbody id="taskRows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div class="vehicle-title">
+          <h2>场景</h2>
+          <p id="scenarioSummary" class="summary">正在读取场景</p>
+          <p class="sub">保存在数据库。有地图的场景不能删除。</p>
+        </div>
+        <div class="scenario-actions">
+          <button type="button" id="scenarioAdd">新增场景</button>
+          <button type="button" id="scenarioGenerate">生成场景</button>
+          <button type="button" id="scenarioRefresh" class="ghost">刷新</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>场景</th>
+              <th>场地</th>
+              <th>地图</th>
+              <th>车辆</th>
+              <th>库位</th>
+              <th>搬运单</th>
+              <th class="when">创建时间</th>
+              <th class="when">修改时间</th>
+              <th class="ops">操作</th>
+            </tr>
+          </thead>
+          <tbody id="scenarioRows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" id="kindPanel">
+      <div class="panel-head">
+        <div class="vehicle-title">
+          <h2>库位与载具</h2>
+          <p id="kindSummary" class="summary">正在读取类型</p>
+          <p class="sub">用来描述库位或载具。协议类型不能删除。贯通式货架车端不支持，这里不列出。地图上选用类型，不改这一层已经填的长宽高。</p>
+        </div>
+      </div>
+      <div class="kind-head">
+        <h3 class="task-subtitle">库位类型</h3>
+        <button type="button" id="slotTypeAdd">新增库位类型</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>名称</th>
+              <th>协议类型</th>
+              <th>描述</th>
+              <th class="ops">操作</th>
+            </tr>
+          </thead>
+          <tbody id="slotTypeRows"></tbody>
+        </table>
+      </div>
+      <div class="kind-head">
+        <h3 class="task-subtitle">载具类型</h3>
+        <button type="button" id="carrierTypeAdd">新增载具类型</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>名称</th>
+              <th>协议类型</th>
+              <th>描述</th>
+              <th class="ops">操作</th>
+            </tr>
+          </thead>
+          <tbody id="carrierTypeRows"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="logDialog">
+    <div class="dialog-head">
+      <h3>导出日志</h3>
+      <button type="button" id="logClose" class="ghost">关闭</button>
+    </div>
+    <p id="logRobot" class="muted"></p>
+    <p class="sub">路径相对该车目录，容器里是 /var/xmover。点某一行的导出日志，再选择整目录或指定的文件、文件夹。</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>模块</th>
+            <th>路径</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="logModuleRows"></tbody>
+      </table>
+    </div>
+    <p id="logDialogNote" class="muted" hidden></p>
+    <div class="dialog-actions">
+      <button type="button" id="logAdd" class="ghost">添加</button>
+      <button type="button" id="logSave" class="ghost">保存</button>
+    </div>
+  </dialog>
+
+  <dialog id="logPickDialog">
+    <div class="dialog-head">
+      <h3 id="logPickTitle">导出日志</h3>
+      <button type="button" id="logPickClose" class="ghost">关闭</button>
+    </div>
+    <p id="logPickPath" class="sub"></p>
+    <div class="log-pick-mode">
+      <label><input type="radio" name="logPickMode" value="all" checked>整目录压缩导出</label>
+      <p class="sub">该路径下的文件和文件夹一起打成压缩包。心跳原文在 log/state_machine/state，文件很多。</p>
+      <label><input type="radio" name="logPickMode" value="pick">选择文件或文件夹</label>
+    </div>
+    <div id="logPickBrowser" hidden>
+      <div class="log-pick-bar">
+        <button type="button" id="logPickUp" class="ghost">上一级</button>
+        <p id="logPickWhere"></p>
+      </div>
+      <div id="logPickList"></div>
+      <p id="logPickStatus" class="sub"></p>
+      <label id="logPickCompressWrap"><input type="checkbox" id="logPickCompress" checked>压缩导出</label>
+      <p id="logPickCompressNote" class="sub"></p>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" id="logPickExport">导出</button>
+    </div>
+  </dialog>
+
+  <dialog id="alarmDialog">
+    <div class="dialog-head">
+      <h3>异常说明</h3>
+      <button type="button" id="alarmClose" class="ghost">关闭</button>
+    </div>
+    <p id="alarmDetailMeta" class="muted"></p>
+    <pre id="alarmDetail" class="payload"></pre>
+  </dialog>
+
+  <dialog id="topicDialog">
+    <div class="dialog-head">
+      <h3>订阅话题</h3>
+      <button type="button" id="topicCancel" class="ghost">关闭</button>
+    </div>
+    <p id="topicRobot" class="muted"></p>
+    <div id="topicSwitches"></div>
+  </dialog>
+
+  <dialog id="detailDialog">
+    <div class="detail-layout">
+      <div class="detail-main">
+        <div class="dialog-head">
+          <h3 id="detailTitle">话题详情</h3>
+          <button type="button" id="detailClose" class="ghost">关闭</button>
+        </div>
+        <p id="detailMeta" class="muted"></p>
+        <div id="detailMessages"></div>
+      </div>
+      <aside id="payloadPane" hidden>
+        <div class="dialog-head">
+          <h3 id="payloadTitle">报文</h3>
+          <button type="button" id="payloadClose" class="ghost">关闭</button>
+        </div>
+        <pre id="payloadBody" class="payload"></pre>
+      </aside>
+    </div>
+  </dialog>
+
+  <dialog id="scenarioDialog">
+    <div class="dialog-head">
+      <h3 id="scenarioTitle">地图统计</h3>
+      <button type="button" id="scenarioClose" class="ghost">关闭</button>
+    </div>
+    <p id="scenarioMeta" class="muted"></p>
+    <div id="scenarioStats"></div>
+  </dialog>
+
+  <dialog id="scenarioCreateDialog">
+    <form id="scenarioCreateForm">
+      <h3>新增场景</h3>
+      <label>标识
+        <input id="scenarioNewId" required maxlength="64" autocomplete="off" placeholder="例如 demo-pick">
+      </label>
+      <label>名称
+        <input id="scenarioNewName" required maxlength="80" autocomplete="off">
+      </label>
+      <label>场地
+        <input id="scenarioNewSite" maxlength="80" autocomplete="off">
+      </label>
+      <label>仓库
+        <input id="scenarioNewWarehouse" maxlength="80" autocomplete="off">
+      </label>
+      <label>说明
+        <textarea id="scenarioNewSummary" maxlength="4000" rows="3"></textarea>
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="scenarioCreateCancel">取消</button>
+        <button type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="layoutGenerateDialog">
+    <form id="layoutGenerateForm">
+      <h3>生成场景</h3>
+      <p class="muted">向布局服务要一张完整地图。只有生成成功并带有路网时，才会新建场景。</p>
+      <label>方式
+        <select id="layoutMode">
+          <option value="generate">生成新布局</option>
+          <option value="pull">拉取已有方案</option>
+        </select>
+      </label>
+      <label>场景标识
+        <input id="layoutScenarioId" required maxlength="64" autocomplete="off" placeholder="例如 layout-demo">
+      </label>
+      <label>名称
+        <input id="layoutName" maxlength="80" autocomplete="off" placeholder="留空时用地图组名称">
+      </label>
+      <label>服务地址
+        <input id="layoutBaseURL" autocomplete="off" placeholder="留空时用环境变量 WAREHOUSE_CREATE_URL">
+      </label>
+      <div id="layoutPullFields" hidden>
+        <label>方案编号
+          <input id="layoutId" maxlength="80" autocomplete="off" placeholder="layoutId">
+        </label>
+      </div>
+      <div id="layoutGenerateFields">
+        <div class="layout-grid">
+          <label>场地
+            <input id="layoutWhsId" value="EZ" maxlength="80" autocomplete="off">
+          </label>
+          <label>库区
+            <input id="layoutWhsArea" value="WH-02" maxlength="80" autocomplete="off">
+          </label>
+          <label>区域
+            <input id="layoutRegionId" value="RACK-A" maxlength="80" autocomplete="off">
+          </label>
+          <label>类型
+            <select id="layoutRegionType">
+              <option value="rack">货架</option>
+              <option value="stack">堆垛</option>
+            </select>
+          </label>
+          <label>长（米）
+            <input id="layoutLength" type="number" min="0" step="any" value="30">
+          </label>
+          <label>宽（米）
+            <input id="layoutWidth" type="number" min="0" step="any" value="20">
+          </label>
+          <label>高（米）
+            <input id="layoutHeight" type="number" min="0" step="any" value="8">
+          </label>
+          <label>目标库位
+            <input id="layoutSlots" type="number" min="1" step="1" value="48">
+          </label>
+          <label>载具代码
+            <input id="layoutCarrierCode" value="PLT" maxlength="40" autocomplete="off">
+          </label>
+          <label>载具长（毫米）
+            <input id="layoutCarrierL" type="number" min="0" step="any" value="1200">
+          </label>
+          <label>载具宽（毫米）
+            <input id="layoutCarrierW" type="number" min="0" step="any" value="1000">
+          </label>
+          <label>载具高（毫米）
+            <input id="layoutCarrierH" type="number" min="0" step="any" value="1200">
+          </label>
+          <label>载具重（千克）
+            <input id="layoutCarrierKg" type="number" min="0" step="any" value="800">
+          </label>
+          <label>指定车型
+            <input id="layoutForklift" maxlength="40" autocomplete="off" placeholder="留空则自动选型">
+          </label>
+        </div>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" id="layoutGenerateCancel">取消</button>
+        <button type="submit" id="layoutGenerateSubmit">生成</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="mapPreview" aria-label="地图预览">
+    <div class="map-stage">
+      <canvas id="mapCanvas" width="880" height="640"></canvas>
+      <div id="mapCoord" class="coord-readout" hidden></div>
+      <div class="map-bar">
+        <span id="mapEditStatus" hidden>编辑地图</span>
+        <div class="map-toggles">
+          <label><input type="checkbox" id="mapShowCorridor"> 走廊</label>
+          <label><input type="checkbox" id="mapShowJunction"> 路口</label>
+          <label><input type="checkbox" id="mapShowDirection"> 方向</label>
+          <label><input type="checkbox" id="mapShowGrid"> 坐标</label>
+          <button type="button" id="mapRotateLeft">左旋</button>
+          <button type="button" id="mapRotateRight">右旋</button>
+        </div>
+      </div>
+      <button type="button" id="mapPreviewClose" class="ghost">关闭</button>
+      <div class="map-browse" hidden>
+        <details class="map-fold" open>
+          <summary>搜索</summary>
+          <input id="mapBrowseSearch" maxlength="80" placeholder="点、线、库位名、区域、文字" autocomplete="off">
+          <button type="button" id="mapBrowseSearchGo">搜索</button>
+          <p id="mapBrowseSearchNote" class="map-file-note" hidden></p>
+        </details>
+        <details class="map-fold" open>
+          <summary>最短路径</summary>
+          <p class="map-check-help">按地图行驶方向（含单向线）计算最短路，并在图上高亮。</p>
+          <label class="map-field">起点库位
+            <input id="mapBrowsePathFrom" list="mapBrowseSlotNames" maxlength="80" placeholder="库位名称或节点 ID" autocomplete="off">
+          </label>
+          <label class="map-field">终点库位
+            <input id="mapBrowsePathTo" list="mapBrowseSlotNames" maxlength="80" placeholder="库位名称或节点 ID" autocomplete="off">
+          </label>
+          <datalist id="mapBrowseSlotNames"></datalist>
+          <div class="map-grid">
+            <button type="button" id="mapBrowsePathGo">计算最短线路</button>
+            <button type="button" id="mapBrowsePathClear">清除</button>
+          </div>
+          <p id="mapBrowsePathNote" class="map-file-note" hidden></p>
+        </details>
+      </div>
+      <div id="layoutReview" class="layout-review" hidden>
+        <p id="layoutReviewTitle" class="layout-review-title">复核地图</p>
+        <p class="map-check-help">勾选要检查的项。未勾选的不检查，也不修改。</p>
+        <label><input type="checkbox" id="layoutReviewConnect"> 连通</label>
+        <label><input type="checkbox" id="layoutReviewPose" checked> 朝向</label>
+        <label><input type="checkbox" id="layoutReviewStorage" checked> 库区</label>
+        <label><input type="checkbox" id="layoutReviewFix"> 尝试一键解决</label>
+        <p id="layoutReviewNote" class="map-file-note"></p>
+        <div class="map-grid">
+          <button type="button" id="layoutReviewCheck">检查</button>
+          <button type="button" id="layoutReviewApply" disabled>应用</button>
+          <button type="button" id="layoutReviewNext" hidden>下一张</button>
+          <button type="button" id="layoutReviewEnter">进入编辑器</button>
+          <button type="button" id="layoutReviewSkip">跳过</button>
+        </div>
+      </div>
+      <div class="map-edit" hidden>
+        <details class="map-fold" open>
+          <summary>绘制</summary>
+          <div class="map-grid">
+            <button type="button" data-tool="select" class="on">选择</button>
+            <button type="button" data-tool="point">画点</button>
+            <button type="button" data-tool="line" title="左键选起点/落点连线；靠近已有线自动捕捉；右键退出连线">直线</button>
+            <button type="button" data-tool="curve" title="左键选起点/落点连线；靠近已有线自动捕捉；右键退出连线">曲线</button>
+            <button type="button" data-tool="text">文字</button>
+            <button type="button" data-tool="region">画框</button>
+            <button type="button" data-tool="measure">测距</button>
+            <button type="button" data-tool="box">批量选择</button>
+          </div>
+        </details>
+        <details class="map-fold" open>
+          <summary>编辑</summary>
+          <div class="map-grid">
+            <button type="button" id="mapDelete" disabled>删除</button>
+            <button type="button" id="mapUndo" disabled>撤销</button>
+            <button type="button" id="mapRedo" disabled>重做</button>
+            <button type="button" id="mapStraighten" disabled>拉直</button>
+            <button type="button" id="mapInterpolate" disabled>插补</button>
+          </div>
+        </details>
+        <details class="map-fold" open>
+          <summary>检查</summary>
+          <p class="map-check-help">连通：沿行驶方向看，点能不能互相开到。单向线只算允许的方向。</p>
+          <p class="map-check-help">朝向：车头经过该点的方向。普通路顺着开。库位倒车进入，车头朝通道，上下两排方向相反。</p>
+          <p class="map-check-help">库区：从库位沿支路走到通道口的线要标成库区，倒车进入。自旋只留在通道口，支路里面不自旋。</p>
+          <div class="map-grid map-check-actions">
+            <button type="button" id="mapConnect">连通</button>
+            <button type="button" id="mapPose">朝向</button>
+            <button type="button" id="mapStorage">库区</button>
+          </div>
+          <p id="mapCheckNote" class="map-file-note" hidden></p>
+          <button type="button" id="mapCheckFix" disabled>一键解决</button>
+        </details>
+        <details class="map-fold" open>
+          <summary>搜索</summary>
+          <input id="mapSearch" maxlength="80" placeholder="点、线、库位名、区域、文字" autocomplete="off">
+          <button type="button" id="mapSearchGo">搜索</button>
+          <p id="mapSearchNote" class="map-file-note" hidden></p>
+        </details>
+        <details class="map-fold" open>
+          <summary>最短路径</summary>
+          <p class="map-check-help">按地图行驶方向（含单向线）计算最短路，并在图上高亮。</p>
+          <label class="map-field">起点库位
+            <input id="mapPathFrom" list="mapSlotNames" maxlength="80" placeholder="库位名称或节点 ID" autocomplete="off">
+          </label>
+          <label class="map-field">终点库位
+            <input id="mapPathTo" list="mapSlotNames" maxlength="80" placeholder="库位名称或节点 ID" autocomplete="off">
+          </label>
+          <datalist id="mapSlotNames"></datalist>
+          <div class="map-grid">
+            <button type="button" id="mapPathGo">计算最短线路</button>
+            <button type="button" id="mapPathClear">清除</button>
+          </div>
+          <p id="mapPathNote" class="map-file-note" hidden></p>
+        </details>
+        <details class="map-fold" open>
+          <summary>参数</summary>
+          <label class="map-field">分辨率
+            <input id="mapResolution" type="number" min="0" step="0.1" value="0.5">
+          </label>
+          <label class="map-field">文字
+            <input id="mapLabelText" maxlength="40" value="标注" autocomplete="off">
+          </label>
+        </details>
+        <details class="map-fold map-file" open>
+          <summary>文件</summary>
+          <div class="map-grid">
+            <button type="button" id="mapExport">导出</button>
+            <button type="button" id="mapImport">导入</button>
+            <button type="button" id="mapSave">保存</button>
+          </div>
+          <input id="mapImportFile" type="file" accept="application/json,.json" hidden>
+          <p id="mapFileNote" class="map-file-note" hidden></p>
+        </details>
+      </div>
+      <aside class="map-props" hidden>
+        <h4>属性</h4>
+        <div id="mapProps"></div>
+      </aside>
+      <div id="mapTip"></div>
+      <div id="mapContext" class="map-menu" hidden></div>
+      <form id="mapBatch" class="map-batch" hidden novalidate></form>
+    </div>
+  </dialog>
+
+  <dialog id="mapEditDialog">
+    <form id="mapEditForm">
+      <h3>编辑地图</h3>
+      <p id="mapEditName" class="muted"></p>
+      <label>文件
+        <input id="mapEditFile" maxlength="200" autocomplete="off">
+      </label>
+      <label>说明
+        <textarea id="mapEditDescription" maxlength="4000" rows="4"></textarea>
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="mapEditCancel">取消</button>
+        <button type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="mapCreateDialog">
+    <form id="mapCreateForm">
+      <h3 id="mapCreateTitle">新增地图</h3>
+      <p id="mapCreateScenario" class="muted"></p>
+      <label>标识
+        <input id="mapNewId" required maxlength="64" autocomplete="off" placeholder="例如 site-f1">
+      </label>
+      <label>文件名
+        <input id="mapNewFile" maxlength="200" autocomplete="off" placeholder="默认 标识.json">
+      </label>
+      <label>说明
+        <textarea id="mapNewDescription" maxlength="4000" rows="3"></textarea>
+      </label>
+      <label id="mapNewImportWrap" hidden>地图 JSON
+        <input id="mapNewImportFile" type="file" accept="application/json,.json">
+        <span class="muted">编辑器导出的地图，或现场地图组（如安吉南区）。现场地图会生成路网、库位、库区和列区。</span>
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="mapCreateCancel">取消</button>
+        <button type="submit" id="mapCreateSubmit">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="poseDialog">
+    <div class="pose-layout">
+      <form id="poseForm">
+        <h3>重定位</h3>
+        <p id="poseName" class="muted"></p>
+        <label>地图
+          <select id="poseMap" required></select>
+        </label>
+        <div class="pose-position">
+          <label>X
+            <input id="poseX" type="number" step="any" required>
+          </label>
+          <label>Y
+            <input id="poseY" type="number" step="any" required>
+          </label>
+          <label>朝向
+            <input id="poseTheta" type="number" step="any" required>
+          </label>
+          <button type="button" id="poseShortcut">快捷输入</button>
+        </div>
+        <p id="poseHint" class="muted">保存后写入位姿文件。车辆启动后会自动下发重定位即时动作。</p>
+        <div class="dialog-actions">
+          <button type="button" id="poseCancel">取消</button>
+          <div class="dialog-actions-end">
+            <button type="submit" id="poseSave">保存</button>
+          </div>
+        </div>
+      </form>
+      <aside id="posePicker" hidden>
+        <h3>快捷输入</h3>
+        <input id="poseFilter" placeholder="搜索编号" autocomplete="off">
+        <div id="posePoints"></div>
+      </aside>
+    </div>
+  </dialog>
+
+  <dialog id="taskTemplateDialog">
+    <div class="pose-layout">
+    <form id="taskTemplateForm">
+      <h3 id="taskTemplateTitle">新增任务模板</h3>
+      <label>名称
+        <input id="taskTemplateName" maxlength="80" required autocomplete="off">
+      </label>
+      <label>场景
+        <select id="taskTemplateScenario" required></select>
+      </label>
+      <p class="muted">取货和放货只使用这个场景里的库位。任务按模板的场景下发，不能改到别的场景。</p>
+      <label>机器人组
+        <select id="taskTemplateGroup"></select>
+      </label>
+      <p class="muted">指定组后，自动派车只在该组内选车；也可再指定默认车辆。</p>
+      <label>默认车辆
+        <select id="taskTemplateRobot"></select>
+      </label>
+      <div class="task-meta">
+        <label>优先级
+          <input id="taskTemplatePriority" type="number" min="0" max="100" value="0" required>
+        </label>
+        <label class="check">循环
+          <input id="taskTemplateLoop" type="checkbox">
+        </label>
+      </div>
+      <div class="task-action-head">
+        <h3>动作</h3>
+        <button type="button" id="taskActionAdd" class="ghost">添加动作</button>
+      </div>
+      <div id="taskActions"></div>
+      <div class="dialog-actions">
+        <button type="button" id="taskTemplateCancel">取消</button>
+        <button type="submit">保存</button>
+      </div>
+    </form>
+    <aside id="slotPicker" hidden>
+      <h3>选择库位</h3>
+      <label>地图
+        <select id="slotMap"></select>
+      </label>
+      <input id="slotFilter" placeholder="搜索库位名称" autocomplete="off">
+      <div id="slotNames"></div>
+    </aside>
+    </div>
+  </dialog>
+
+  <dialog id="robotGroupDialog">
+    <form id="robotGroupForm">
+      <h3>机器人组</h3>
+      <p class="muted">任务模板可指定组；自动派车时只从组成员里选车。保存写入 config。</p>
+      <div id="robotGroupRows"></div>
+      <div class="dialog-actions" style="justify-content:space-between">
+        <button type="button" id="robotGroupAdd" class="ghost">添加组</button>
+        <span>
+          <button type="button" id="robotGroupCancel">取消</button>
+          <button type="submit">保存</button>
+        </span>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="taskSettingsDialog">
+    <form id="taskSettingsForm">
+      <div class="dialog-head">
+        <h3>任务设置</h3>
+        <button type="button" id="taskSettingsCancel" class="ghost">关闭</button>
+      </div>
+      <section class="wms-panel">
+        <div class="wms-panel-head">
+          <h4>WMS 对接</h4>
+          <p class="muted">控制台作 RCS 收单；按 ClientId 回调。空地址不推送；有 Client 列表时仅「允许创建」的可以调用发布、查询、取消、清除和调整优先级。</p>
+        </div>
+        <div class="wms-global">
+          <label class="switch">
+            <input id="wmsEnabled" type="checkbox">
+            <span>启用对外回调</span>
+          </label>
+          <label>默认场景
+            <select id="wmsScenario"></select>
+          </label>
+          <label>HTTP 超时
+            <input id="wmsTimeout" type="number" min="1000" step="500" value="5000" placeholder="ms">
+          </label>
+        </div>
+        <div class="wms-clients-head">
+          <h5>Client 列表</h5>
+          <button type="button" id="wmsClientAdd" class="ghost">新增 Client</button>
+        </div>
+        <div id="wmsClientRows"></div>
+      </section>
+      <div class="dialog-actions">
+        <button type="button" id="taskSettingsCancel2" class="ghost">取消</button>
+        <button type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="holdContinueDialog">
+    <form id="holdContinueForm">
+      <h3>继续执行</h3>
+      <p class="muted">先复位车上还没结束的订单，再把车挪到能衔接原订单的位置，清错后重新下发。回到上一节点时，用的是订单里记下的坐标和航向，不是车现在的位置。</p>
+      <label>继续方式
+        <select id="holdContinueTarget">
+          <option value="node" selected>上一节点</option>
+          <option value="park">待命点</option>
+          <option value="forward">前向规划</option>
+        </select>
+      </label>
+      <p class="muted">选择前向规划后，只沿车头正方向找路，不选倒车。找不到这种线路时弹窗提示。</p>
+      <div class="dialog-actions">
+        <button type="button" id="holdContinueCancel">取消</button>
+        <button type="submit">开始</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="planMessageDialog">
+    <form method="dialog">
+      <h3 id="planMessageTitle">提示</h3>
+      <p id="planMessageBody"></p>
+      <div class="dialog-actions">
+        <button type="submit">知道了</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="holdFinishDialog">
+    <form id="holdFinishForm">
+      <h3>强制完成</h3>
+      <p class="muted">勾选的步骤会先做完，再把任务标成完成并向仓储管理系统上报完成。不勾选就直接完成。三项都默认不勾。</p>
+      <label class="check">复位订单
+        <input id="holdFinishReset" type="checkbox">
+      </label>
+      <label class="check">清错
+        <input id="holdFinishClear" type="checkbox">
+      </label>
+      <label class="check">重定位
+        <input id="holdFinishRelocate" type="checkbox">
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="holdFinishCancel">取消</button>
+        <button type="submit">确认完成</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="taskCreateDialog">
+    <form id="taskCreateForm">
+      <h3>按模板创建任务</h3>
+      <p id="taskCreateName" class="muted"></p>
+      <p id="taskCreateScenario" class="muted"></p>
+      <p id="taskCreateGroup" class="muted"></p>
+      <label>车辆
+        <select id="taskCreateRobot"></select>
+      </label>
+      <label>优先级
+        <input id="taskCreatePriority" type="number" min="0" max="100" required>
+      </label>
+      <label class="check">循环执行
+        <input id="taskCreateLoop" type="checkbox">
+      </label>
+      <p class="muted">不指定车辆时，任务先排队，有匹配能力的空闲车会在发单时接上（若模板指定了机器人组，则只在该组内选车）。循环和优先级只作用于这一条任务。</p>
+      <div class="dialog-actions">
+        <button type="button" id="taskCreateCancel">取消</button>
+        <button type="submit">创建</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="taskOrderDialog">
+    <form method="dialog">
+      <h3>订单报文</h3>
+      <p class="muted">左边是每次下发的概要。点一条，右边才显示这条报文的完整内容。</p>
+      <div class="order-layout">
+        <div id="taskOrderList"></div>
+        <pre id="taskOrderDetail">选择一条订单查看完整报文。</pre>
+      </div>
+      <div class="dialog-actions">
+        <button type="submit">关闭</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="kindDialog">
+    <form id="kindForm">
+      <h3 id="kindDialogTitle">编辑类型</h3>
+      <label>名称
+        <input id="kindName" required maxlength="40" autocomplete="off">
+      </label>
+      <label id="kindProtocolField">协议类型
+        <select id="kindProtocol" required></select>
+      </label>
+      <p id="kindProtocolFixed" class="kind-fixed" hidden></p>
+      <div class="kind-sizes">
+        <p id="kindSizeHint" class="muted"></p>
+        <div class="kind-grid">
+          <label>宽（米）<input id="kindWidth" type="number" min="0" max="1000" step="0.001" value="0"></label>
+          <label>深（米）<input id="kindDepth" type="number" min="0" max="1000" step="0.001" value="0"></label>
+          <label>高（米）<input id="kindHeight" type="number" min="0" max="1000" step="0.001" value="0"></label>
+        </div>
+        <div class="kind-grid" id="kindCarrierFields">
+          <label>重量（千克）<input id="kindWeight" type="number" min="0" max="1000" step="0.01" value="0"></label>
+          <label>支腿宽（米）<input id="kindLegWidth" type="number" min="0" max="1000" step="0.001" value="0"></label>
+          <label>支腿高（米）<input id="kindLegHeight" type="number" min="0" max="1000" step="0.001" value="0"></label>
+        </div>
+      </div>
+      <label>说明
+        <textarea id="kindNote" maxlength="200" rows="3"></textarea>
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="kindCancel">取消</button>
+        <button type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="editDialog">
+    <form id="editForm">
+      <h3>编辑车辆</h3>
+      <label>名称
+        <input id="editAlias" type="text" maxlength="64" autocomplete="off" placeholder="留空则用 车型-编号">
+      </label>
+      <p class="muted">改名称后车型不变。网关 serialNumber 和话题会改成新名称，需重新启动车辆。</p>
+      <label>车型
+        <select id="editType" required></select>
+      </label>
+      <label>编号
+        <input id="editIndex" type="number" min="1" max="9999" required>
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="editCancel">取消</button>
+        <button type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+  <script src="./prototype.js"></script>
+  <script src="./source/app.js"></script>
+  <script src="./launch.js"></script>
+</body>
+</html>

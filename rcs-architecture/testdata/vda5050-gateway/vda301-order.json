@@ -1,0 +1,63 @@
+{
+  "headerId": 1,
+  "timestamp": "2026-12-17T08:00:00.000Z",
+  "version": "3.0.1",
+  "manufacturer": "LAB",
+  "serialNumber": "LAB-VDA301",
+  "orderId": "LAB-301-O1",
+  "orderUpdateId": 0,
+  "nodes": [
+    {
+      "nodeId": "A",
+      "sequenceId": 0,
+      "released": true,
+      "nodePosition": {
+        "x": 0,
+        "y": 0,
+        "theta": 0,
+        "mapId": "LAB-F1"
+      },
+      "actions": []
+    },
+    {
+      "nodeId": "B",
+      "sequenceId": 2,
+      "released": true,
+      "nodePosition": {
+        "x": 2,
+        "y": 0,
+        "theta": 0,
+        "mapId": "LAB-F1"
+      },
+      "actions": []
+    },
+    {
+      "nodeId": "C",
+      "sequenceId": 4,
+      "released": false,
+      "nodePosition": {
+        "x": 4,
+        "y": 0,
+        "theta": 0,
+        "mapId": "LAB-F1"
+      },
+      "actions": []
+    }
+  ],
+  "edges": [
+    {
+      "edgeId": "AB",
+      "sequenceId": 1,
+      "released": true,
+      "maxSpeed": 0.25,
+      "actions": []
+    },
+    {
+      "edgeId": "BC",
+      "sequenceId": 3,
+      "released": false,
+      "maxSpeed": 0.25,
+      "actions": []
+    }
+  ]
+}
