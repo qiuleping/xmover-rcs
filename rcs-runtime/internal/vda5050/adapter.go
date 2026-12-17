@@ -22,13 +22,25 @@ import (
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 )
 
+// orderTrack 记录适配器最近一次成功下发的订单图尾段，用于续单校验
+// （VDA 5050 3.0.1 订单规则：续单首节点衔接前一已释放段末节点、序号连续）。
+type orderTrack struct {
+	has        bool
+	orderID    string
+	update     int
+	tailSeq    int
+	lastNodeID string
+}
+
 // deviceState 是适配器维护的车辆现场状态（按报文顺序合并，旧报文不推进）。
 type deviceState struct {
 	mu                sync.Mutex
 	cfg               *VehicleConfig
+	staleAfter        time.Duration // 位姿与状态新鲜度阈值（Service 配置）
 	online            bool
-	generation        uint64 // 连接代次：每次 ONLINE 递增（重连恢复基线）
-	lastHeaderID      int    // 状态报文序号（单调递增校验）
+	generation        uint64    // 连接代次：每次 ONLINE 递增（重连恢复基线）
+	lastHeaderID      int       // 状态报文序号（单调递增校验）
+	lastStateMsgAt    time.Time // 最近接受状态报文声明的可信时间（单调校验）
 	lastOrderID       string
 	lastOrderUpdateID int
 	actionStates      map[string]string // actionId → VDA actionStatus
@@ -37,11 +49,13 @@ type deviceState struct {
 	soc               *float64
 	load              *rcsv1.ObservedLoad
 	pose              *rcsv1.Pose
+	poseAt            time.Time // 最近一次有效定位更新的接收时间（心跳不刷新）
 	faults            []*rcsv1.Issue
 	currentMapID      string                 // 车辆最新状态声明的地图
 	pendingMap        *rcsv1.PrepareRobotMap // 待装载地图（D11 简化：状态核对）
 	snapshotSeq       uint64
 	lastStateAt       time.Time
+	sentOrder         orderTrack // 最近成功发布的订单图尾段（续单依据）
 }
 
 // commandRef 是已发送命令的协议关联（稳定命令 ID → 协议引用）。
@@ -84,6 +98,7 @@ func NewService(cfg Config, logger *slog.Logger) *Service {
 		}
 		s.devices[v.ID] = &deviceState{
 			cfg:          &v,
+			staleAfter:   time.Duration(cfg.StaleAfter) * time.Second,
 			actionStates: make(map[string]string),
 			mode:         rcsv1.DeviceSnapshot_OPERATING_MODE_UNSPECIFIED,
 		}
@@ -287,6 +302,9 @@ func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest
 	switch ref.kind {
 	case "order":
 		if err := s.publishOrder(d, req); err != nil {
+			if st, ok := status.FromError(err); ok && st.Code() != codes.Unknown {
+				return nil, err
+			}
 			return nil, status.Errorf(codes.Internal, "INTERNAL_ERROR: 订单下发失败: %v", err)
 		}
 	case "action":
@@ -338,26 +356,133 @@ func (s *Service) buildProtocolRef(d *deviceState, kind string, req *rcsv1.SendC
 }
 
 // publishOrder 构造并发布 VDA 订单报文（2.1.0/3.0.1 共用结构）。
+// 发布前严格校验订单图与序号：节点/边序号交错连续（node 0 → edge 1 → node 2）；
+// 续单（updateIndex > 0）必须衔接前一已发布订单的末节点且序号连续。
 func (s *Service) publishOrder(d *deviceState, req *rcsv1.SendCommandRequest) error {
-	order := req.GetRobotOrder()
-	om := orderMessage{
-		HeaderId: s.nextHeader(), Timestamp: nowString(), Version: d.cfg.Protocol,
-		OrderId: order.GetRobotOrderKey(), OrderUpdateId: int(order.GetUpdateIndex()),
+	d.mu.Lock()
+	prev := d.sentOrder
+	protocol := d.cfg.Protocol
+	d.mu.Unlock()
+	om, track, err := buildOrderMessage(req.GetRobotOrder(), prev, s.nextHeader(), nowString(), protocol)
+	if err != nil {
+		return status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: %v", err)
 	}
-	for i, n := range order.GetNodes() {
+	if err := s.publishJSON(topics(s.ns, protocol, d.cfg.ID)["order"], om); err != nil {
+		return status.Errorf(codes.Internal, "INTERNAL_ERROR: 订单下发失败: %v", err)
+	}
+	d.mu.Lock()
+	d.sentOrder = track
+	d.mu.Unlock()
+	return nil
+}
+
+// buildOrderMessage 按 VDA 5050 订单规则生成报文并返回新的尾段跟踪。
+//
+// 订单图校验：至少一个节点、节点/边标识唯一非空、边数 = 节点数 - 1 且
+// 边 i 连接节点 i 与节点 i+1（未授权/跨节点边拒绝）；基础订单（updateIndex=0）
+// 序号 node 0 → edge 1 → node 2 ... 全部已释放；续单（updateIndex>0）必须与
+// 上一订单同 ID、更新号连续、首节点为上一末节点（锚点未释放），新增节点/边
+// 序号从原尾段连续递增并标记已释放。
+func buildOrderMessage(order *rcsv1.RobotOrder, prev orderTrack, header int, ts, version string) (*orderMessage, orderTrack, error) {
+	key := order.GetRobotOrderKey()
+	if key == "" {
+		return nil, orderTrack{}, fmt.Errorf("缺少 robotOrderKey")
+	}
+	nodes := order.GetNodes()
+	edges := order.GetEdges()
+	if len(nodes) == 0 {
+		return nil, orderTrack{}, fmt.Errorf("订单缺少节点")
+	}
+	if len(edges) != len(nodes)-1 {
+		return nil, orderTrack{}, fmt.Errorf("订单边数 %d 与节点数 %d 不匹配", len(edges), len(nodes))
+	}
+	seenNodes := make(map[string]bool, len(nodes))
+	for i, n := range nodes {
+		id := n.GetNodeId()
+		if id == "" {
+			return nil, orderTrack{}, fmt.Errorf("节点 %d 缺少 nodeId", i)
+		}
+		if seenNodes[id] {
+			return nil, orderTrack{}, fmt.Errorf("节点 %q 重复", id)
+		}
+		seenNodes[id] = true
+	}
+	seenEdges := make(map[string]bool, len(edges))
+	for i, e := range edges {
+		id := e.GetEdgeId()
+		if id == "" {
+			return nil, orderTrack{}, fmt.Errorf("边 %d 缺少 edgeId", i)
+		}
+		if seenEdges[id] {
+			return nil, orderTrack{}, fmt.Errorf("边 %q 重复", id)
+		}
+		seenEdges[id] = true
+		// 边必须连接相邻节点（订单图连续且边属于订单内节点）。
+		if e.GetStartNodeId() != nodes[i].GetNodeId() || e.GetEndNodeId() != nodes[i+1].GetNodeId() {
+			return nil, orderTrack{}, fmt.Errorf("边 %q 必须连接节点 %q 与 %q",
+				id, nodes[i].GetNodeId(), nodes[i+1].GetNodeId())
+		}
+	}
+
+	update := int(order.GetUpdateIndex())
+	baseSeq := 0
+	releaseFrom := 0
+	if update > 0 {
+		// 续单：必须同订单 ID、更新号连续，首节点衔接上一已释放段末节点。
+		if !prev.has || prev.orderID != key {
+			return nil, orderTrack{}, fmt.Errorf("续单 %q 缺少同订单前序报文", key)
+		}
+		if update != prev.update+1 {
+			return nil, orderTrack{}, fmt.Errorf("续单更新号 %d 必须为 %d", update, prev.update+1)
+		}
+		if nodes[0].GetNodeId() != prev.lastNodeID {
+			return nil, orderTrack{}, fmt.Errorf("续单首节点 %q 必须衔接上一末节点 %q",
+				nodes[0].GetNodeId(), prev.lastNodeID)
+		}
+		// 锚点沿用原序号且不重复标记释放，后续新增边/节点序号连续递增。
+		baseSeq = prev.tailSeq
+		releaseFrom = 1
+	}
+
+	om := &orderMessage{
+		HeaderId: header, Timestamp: ts, Version: version,
+		OrderId: key, OrderUpdateId: update,
+		Actions: []actionMsg{},
+	}
+	nextSeq := baseSeq
+	for i, n := range nodes {
+		seq := nextSeq
+		if i == 0 && update > 0 {
+			seq = prev.tailSeq // 锚点：沿用上一末节点序号
+		} else if i > 0 {
+			nextSeq += 2 // 节点前有一条边（占 +1），故节点间步进 2
+			seq = nextSeq
+		}
+		released := i >= releaseFrom
 		om.Nodes = append(om.Nodes, orderNode{
-			NodeId: n.GetNodeId(), SequenceId: i, Released: true,
+			NodeId: n.GetNodeId(), SequenceId: seq, Released: released,
 			Position: pos{X: n.GetPose().GetXM(), Y: n.GetPose().GetYM(),
 				Theta: n.GetPose().GetHeadingRad(), MapId: n.GetPose().GetMapId()},
 		})
 	}
-	for i, e := range order.GetEdges() {
+	edgeSeq := baseSeq
+	for i, e := range edges {
+		if update > 0 {
+			edgeSeq = prev.tailSeq + 1 + 2*i
+		} else {
+			edgeSeq = 1 + 2*i
+		}
 		om.Edges = append(om.Edges, orderEdge{
-			EdgeId: e.GetEdgeId(), SequenceId: i, Released: true,
+			EdgeId: e.GetEdgeId(), SequenceId: edgeSeq, Released: true,
 			StartNodeId: e.GetStartNodeId(), EndNodeId: e.GetEndNodeId(),
 		})
 	}
-	return s.publishJSON(topics(s.ns, d.cfg.Protocol, d.cfg.ID)["order"], om)
+	// 尾段序号：基础订单为 2(n-1)；续单自原尾段连续递增 2(n-1)（锚点不计新元素）。
+	tailSeq := nextSeq
+	return om, orderTrack{
+		has: true, orderID: key, update: update,
+		tailSeq: tailSeq, lastNodeID: nodes[len(nodes)-1].GetNodeId(),
+	}, nil
 }
 
 // publishAction 构造并发布即时动作报文（actionId=commandId 稳定）。

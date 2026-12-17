@@ -169,6 +169,154 @@ func TestInferExecutionState(t *testing.T) {
 	}
 }
 
+// TestBuildOrderStrictEncoding 订单严格编码：节点/边交错序号、续单衔接与非法订单拒绝（Q03）。
+func TestBuildOrderStrictEncoding(t *testing.T) {
+	node := func(id string) *rcsv1.RouteNode {
+		return &rcsv1.RouteNode{NodeId: id, Pose: &rcsv1.Pose{MapId: "map-sim", XM: 1, YM: 2}}
+	}
+	edge := func(id, start, end string) *rcsv1.RouteEdge {
+		return &rcsv1.RouteEdge{EdgeId: id, StartNodeId: start, EndNodeId: end}
+	}
+	// 基础订单：node 0 → edge 1 → node 2 → edge 3 → node 4，全部已释放。
+	base := &rcsv1.RobotOrder{
+		RobotOrderKey: "RK-1", UpdateIndex: 0,
+		Nodes: []*rcsv1.RouteNode{node("N1"), node("N2"), node("N3")},
+		Edges: []*rcsv1.RouteEdge{edge("E1", "N1", "N2"), edge("E2", "N2", "N3")},
+	}
+	om, track, err := buildOrderMessage(base, orderTrack{}, 1, "2026-12-17T00:00:00.000Z", VersionVDA301)
+	if err != nil {
+		t.Fatalf("基础订单应通过: %v", err)
+	}
+	if len(om.Nodes) != 3 || len(om.Edges) != 2 {
+		t.Fatalf("节点/边数量错误: %+v", om)
+	}
+	for i, n := range om.Nodes {
+		if n.SequenceId != 2*i || !n.Released {
+			t.Errorf("节点 %d 序号/释放错误: %+v（期望序号 %d、已释放）", i, n, 2*i)
+		}
+	}
+	for i, e := range om.Edges {
+		if e.SequenceId != 2*i+1 || !e.Released {
+			t.Errorf("边 %d 序号/释放错误: %+v（期望序号 %d、已释放）", i, e, 2*i+1)
+		}
+	}
+	if !track.has || track.orderID != "RK-1" || track.update != 0 || track.tailSeq != 4 || track.lastNodeID != "N3" {
+		t.Errorf("尾段跟踪错误: %+v", track)
+	}
+
+	// 续单：首节点锚定上一末节点 N3，新增 N4 与边 E3，序号自尾段连续递增。
+	cont := &rcsv1.RobotOrder{
+		RobotOrderKey: "RK-1", UpdateIndex: 1,
+		Nodes: []*rcsv1.RouteNode{node("N3"), node("N4")},
+		Edges: []*rcsv1.RouteEdge{edge("E3", "N3", "N4")},
+	}
+	om2, track2, err := buildOrderMessage(cont, track, 2, "2026-12-17T00:00:01.000Z", VersionVDA301)
+	if err != nil {
+		t.Fatalf("续单应通过: %v", err)
+	}
+	if om2.Nodes[0].SequenceId != 4 || om2.Nodes[0].Released {
+		t.Errorf("续单锚点应为原序号 4 且未释放: %+v", om2.Nodes[0])
+	}
+	if om2.Edges[0].SequenceId != 5 || !om2.Edges[0].Released {
+		t.Errorf("续单新增边序号应为 5 且已释放: %+v", om2.Edges[0])
+	}
+	if om2.Nodes[1].SequenceId != 6 || !om2.Nodes[1].Released {
+		t.Errorf("续单新增节点序号应为 6 且已释放: %+v", om2.Nodes[1])
+	}
+	if track2.update != 1 || track2.tailSeq != 6 || track2.lastNodeID != "N4" {
+		t.Errorf("续单尾段跟踪错误: %+v", track2)
+	}
+
+	// 非法订单：无节点、边数不符、跨节点边、重复节点、无前序续单、更新号跳跃、锚点不符。
+	bad := []*rcsv1.RobotOrder{
+		{RobotOrderKey: "B1"},
+		{RobotOrderKey: "B2", Nodes: []*rcsv1.RouteNode{node("N1"), node("N2")}},
+		{RobotOrderKey: "B3", Nodes: []*rcsv1.RouteNode{node("N1"), node("N2")},
+			Edges: []*rcsv1.RouteEdge{edge("E1", "N1", "N2"), edge("E2", "N2", "N1")}},
+		{RobotOrderKey: "B4", Nodes: []*rcsv1.RouteNode{node("N1"), node("N1")},
+			Edges: []*rcsv1.RouteEdge{edge("E1", "N1", "N1")}},
+		{RobotOrderKey: "B5", Nodes: []*rcsv1.RouteNode{node("N1"), node("N2")},
+			Edges: []*rcsv1.RouteEdge{edge("E1", "N1", "N3")}},
+		{RobotOrderKey: "RK-1", UpdateIndex: 1,
+			Nodes: []*rcsv1.RouteNode{node("N3"), node("N4")},
+			Edges: []*rcsv1.RouteEdge{edge("E3", "N3", "N4")}},
+		{RobotOrderKey: "RK-1", UpdateIndex: 3,
+			Nodes: []*rcsv1.RouteNode{node("N4"), node("N5")},
+			Edges: []*rcsv1.RouteEdge{edge("E4", "N4", "N5")}},
+		{RobotOrderKey: "RK-1", UpdateIndex: 2,
+			Nodes: []*rcsv1.RouteNode{node("N9"), node("N10")},
+			Edges: []*rcsv1.RouteEdge{edge("E9", "N9", "N10")}},
+	}
+	for i, order := range bad {
+		if _, _, err := buildOrderMessage(order, track2, 3, "2026-12-17T00:00:02.000Z", VersionVDA301); err == nil {
+			t.Errorf("非法订单 %d 应被拒绝: %+v", i, order)
+		}
+	}
+}
+
+// TestNormalizePositionTimeAndOrder 状态归一化：定位有效性、可信时间、活动订单与位姿新鲜度（Q03）。
+func TestNormalizePositionTimeAndOrder(t *testing.T) {
+	d := testDevice(VersionVDA301)
+	d.staleAfter = time.Hour
+	falseVal, trueVal := false, true
+
+	// 定位未初始化：坐标不采信，快照无位姿（位置未知）。
+	s1 := statePayload("3.0.1", "ORD-1", 0, 1)
+	s1.Timestamp = "2026-12-17T10:00:00.000Z"
+	s1.AgvPosition = pos{X: 9, Y: 9, MapId: "map-sim", PositionInitialized: &falseVal}
+	if !applyState(d, s1, time.Now().Add(-time.Second)) {
+		t.Fatalf("状态应接受")
+	}
+	if snap := buildSnapshot(d); snap.GetPose() != nil {
+		t.Errorf("定位未初始化不应输出位姿: %+v", snap.GetPose())
+	}
+
+	// 定位有效：采信坐标并记录位姿时间。
+	s2 := statePayload("3.0.1", "ORD-1", 0, 2)
+	s2.Timestamp = "2026-12-17T10:00:01.000Z"
+	s2.AgvPosition = pos{X: 3, Y: 4, Theta: 1, MapId: "map-sim", PositionInitialized: &trueVal}
+	if !applyState(d, s2, time.Now().Add(-time.Second)) {
+		t.Fatalf("状态应接受")
+	}
+	if snap := buildSnapshot(d); snap.GetPose() == nil || snap.GetPose().GetXM() != 3 {
+		t.Fatalf("定位有效应输出位姿: %+v", snap.GetPose())
+	}
+
+	// 仅心跳刷新（无定位）：位姿时间不更新，超过新鲜度阈值后不再输出位姿。
+	d.mu.Lock()
+	d.staleAfter = 50 * time.Millisecond
+	d.poseAt = time.Now().Add(-time.Second) // 模拟数秒前采集的位姿
+	d.mu.Unlock()
+	heartbeat := statePayload("3.0.1", "ORD-1", 0, 3)
+	heartbeat.Timestamp = "2026-12-17T10:00:02.000Z"
+	if !applyState(d, heartbeat, time.Now()) {
+		t.Fatalf("心跳状态应接受")
+	}
+	if snap := buildSnapshot(d); snap.GetPose() != nil {
+		t.Errorf("心跳刷新不应让旧位姿保持新鲜: %+v", snap.GetPose())
+	}
+
+	// 可信时间回退：声明时间早于已接受状态 → 拒绝。
+	oldTime := statePayload("3.0.1", "ORD-OLD", 0, 4)
+	oldTime.Timestamp = "2026-12-17T09:59:59.000Z"
+	if applyState(d, oldTime, time.Now()) {
+		t.Errorf("可信时间回退应拒绝")
+	}
+	// 订单未知：车辆状态声明 orderId 为空 → 清除旧活动订单证据。
+	noOrder := statePayload("3.0.1", "", 0, 5)
+	noOrder.Timestamp = "2026-12-17T10:00:03.000Z"
+	if !applyState(d, noOrder, time.Now()) {
+		t.Fatalf("无订单状态应接受")
+	}
+	snap := buildSnapshot(d)
+	if len(snap.GetActiveProtocolCommands()) != 0 {
+		t.Errorf("订单为空应清除活动订单: %+v", snap.GetActiveProtocolCommands())
+	}
+	if st := inferOrderState(d, &rcsv1.ProtocolCommandRef{OrderId: "ORD-1", OrderUpdateId: protoUint32(0)}); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
+		t.Errorf("订单未知应推断 UNKNOWN，got %v", st)
+	}
+}
+
 func TestBuildOrderMapping(t *testing.T) {
 	// 稳定映射：orderId=robotOrderKey、orderUpdateId=updateIndex；actionId=commandId。
 	cfg := Config{SiteID: "site-a", Namespace: "ns", Vehicles: []VehicleConfig{

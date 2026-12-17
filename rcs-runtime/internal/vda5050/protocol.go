@@ -23,12 +23,14 @@ const (
 	topicInstantActions = "/instantActions/"
 )
 
-// pos 是 VDA 5050 位姿。
+// pos 是 VDA 5050 位姿；PositionInitialized 仅状态报文的 agvPosition 使用，
+// 表示 x/y/theta 是否有效（缺省按旧报文启发式判定）。
 type pos struct {
-	X     float64 `json:"x"`
-	Y     float64 `json:"y"`
-	Theta float64 `json:"theta"`
-	MapId string  `json:"mapId"`
+	X                   float64 `json:"x"`
+	Y                   float64 `json:"y"`
+	Theta               float64 `json:"theta"`
+	MapId               string  `json:"mapId"`
+	PositionInitialized *bool   `json:"positionInitialized,omitempty"`
 }
 
 // orderNode 是订单节点。

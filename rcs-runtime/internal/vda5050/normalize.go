@@ -53,6 +53,8 @@ func normalizeLoad(l loadInfo) *rcsv1.ObservedLoad {
 }
 
 // buildSnapshot 组装设备快照：模式、位姿、电量、载荷、故障与活动协议命令。
+// 位姿仅在定位有效且未超期时输出（心跳刷新不会让旧位姿看起来新鲜）；活动订单
+// 仅保留车辆当前声明的订单（订单为空表示订单未知）。
 func buildSnapshot(d *deviceState) *rcsv1.DeviceSnapshot {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -65,7 +67,7 @@ func buildSnapshot(d *deviceState) *rcsv1.DeviceSnapshot {
 	if !d.lastStateAt.IsZero() {
 		snap.ObservedAt = timestamppb.New(d.lastStateAt)
 	}
-	if d.pose != nil {
+	if d.pose != nil && (d.staleAfter <= 0 || time.Since(d.poseAt) <= d.staleAfter) {
 		snap.Pose = d.pose
 	}
 	if d.soc != nil {
@@ -94,8 +96,29 @@ func buildSnapshot(d *deviceState) *rcsv1.DeviceSnapshot {
 	return snap
 }
 
-// applyState 应用状态报文：版本与序号校验通过后更新设备状态（旧状态不推进）。
-// 返回是否接受；非预期版本、旧 headerId 与旧订单更新号被拒绝。
+// positionValid 判断状态报文定位是否有效：显式 positionInitialized 以其为准；
+// 旧报文缺省时按地图标识或非零坐标判定（全零且无地图视为定位未知）。
+func positionValid(p pos) bool {
+	if p.PositionInitialized != nil {
+		return *p.PositionInitialized
+	}
+	return p.MapId != "" || p.X != 0 || p.Y != 0
+}
+
+// parseStateTime 解析状态报文声明的可信时间；空或格式非法返回零值。
+func parseStateTime(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// applyState 应用状态报文：版本、可信时间与序号校验通过后更新设备状态（旧状态不推进）。
+// 返回是否接受；非预期版本、旧 headerId、旧可信时间与旧订单更新号被拒绝。
 func applyState(d *deviceState, s *stateMessage, at time.Time) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -103,20 +126,31 @@ func applyState(d *deviceState, s *stateMessage, at time.Time) bool {
 	if s.Version != d.cfg.Protocol {
 		return false
 	}
+	// 可信时间：报文声明的状态时间回退视为乱序旧状态（时钟不可信或迟到）拒绝。
+	if msgAt := parseStateTime(s.Timestamp); !msgAt.IsZero() {
+		if !d.lastStateMsgAt.IsZero() && msgAt.Before(d.lastStateMsgAt) {
+			return false
+		}
+		d.lastStateMsgAt = msgAt
+	}
 	// 旧状态：headerId 单调递增，重复或更小序号不推进。
 	if s.HeaderId > 0 && s.HeaderId <= d.lastHeaderID {
 		return false
 	}
 	// 旧订单更新号：同订单回退更新号不推进当前订单（终态后补发的旧状态忽略）。
-	if s.OrderId == d.lastOrderID && s.OrderUpdateId < d.lastOrderUpdateID {
+	if s.OrderId != "" && s.OrderId == d.lastOrderID && s.OrderUpdateId < d.lastOrderUpdateID {
 		return false
 	}
 	if s.HeaderId > 0 {
 		d.lastHeaderID = s.HeaderId
 	}
+	// 活动订单以车辆当前声明为准：orderId 为空表示订单未知，清除旧订单证据。
 	if s.OrderId != "" {
 		d.lastOrderID = s.OrderId
 		d.lastOrderUpdateID = s.OrderUpdateId
+	} else {
+		d.lastOrderID = ""
+		d.lastOrderUpdateID = 0
 	}
 	d.driving = s.Driving
 	// 动作进度：合并最新 actionStates（保留各动作最后状态）。
@@ -143,13 +177,14 @@ func applyState(d *deviceState, s *stateMessage, at time.Time) bool {
 	if len(s.Errors) > 0 {
 		d.mode = rcsv1.DeviceSnapshot_FAULTED
 	}
-	// 位姿、电量、载荷与地图。
-	if s.AgvPosition.X != 0 || s.AgvPosition.Y != 0 || s.AgvPosition.MapId != "" {
+	// 位姿只在定位有效时更新；心跳或无定位报文不刷新位姿时间（旧位姿按期失效）。
+	if positionValid(s.AgvPosition) {
 		d.pose = &rcsv1.Pose{
 			MapId: s.AgvPosition.MapId, FrameId: s.AgvPosition.MapId,
 			XM: s.AgvPosition.X, YM: s.AgvPosition.Y,
 			HeadingRad: protoFloat(s.AgvPosition.Theta),
 		}
+		d.poseAt = at
 		d.currentMapID = s.AgvPosition.MapId
 	}
 	if s.BatteryState != nil {

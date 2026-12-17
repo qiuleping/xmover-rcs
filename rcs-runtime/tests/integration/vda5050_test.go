@@ -181,6 +181,7 @@ func TestVDA5050OrderAndRecovery(t *testing.T) {
 			{NodeId: "N1", Pose: &rcsv1.Pose{MapId: "map-sim", FrameId: "map-sim", XM: 1, YM: 1}},
 			{NodeId: "N2", Pose: &rcsv1.Pose{MapId: "map-sim", FrameId: "map-sim", XM: 5, YM: 1}},
 		},
+		Edges: []*rcsv1.RouteEdge{{EdgeId: "E1", StartNodeId: "N1", EndNodeId: "N2"}},
 	}
 	rep, err := client.SendCommand(ctx, robotOrderReq("site-a", "AGV-21", "CMD-O1", 1, order))
 	if err != nil {

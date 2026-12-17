@@ -55,6 +55,15 @@ type actionMessage struct {
 	ActionParameters map[string]any `json:"actionParameters"`
 }
 
+// edgeMessage 是订单边（解析校验与构造报文共用）。
+type edgeMessage struct {
+	EdgeId      string `json:"edgeId"`
+	SequenceId  int    `json:"sequenceId"`
+	Released    bool   `json:"released"`
+	StartNodeId string `json:"startNodeId"`
+	EndNodeId   string `json:"endNodeId"`
+}
+
 // actionStateMsg 是状态报文中的动作进度。
 type actionStateMsg struct {
 	ActionId     string `json:"actionId"`
@@ -250,10 +259,14 @@ func (v *VehicleSim) handleMessage(_ mqtt.Client, msg mqtt.Message) {
 	}
 }
 
-// handleOrder 校验订单：同订单低更新号去重或忽略，新订单异步执行。
+// handleOrder 校验订单：严格校验节点/边交错序号与连通性，同订单低更新号去重或忽略，新订单异步执行。
 func (v *VehicleSim) handleOrder(payload []byte) {
 	var om orderMessage
 	if err := json.Unmarshal(payload, &om); err != nil {
+		v.rec.Record("order_bad", v.id, err.Error())
+		return
+	}
+	if err := validateOrderShapes(om); err != nil {
 		v.rec.Record("order_bad", v.id, err.Error())
 		return
 	}
@@ -422,8 +435,41 @@ func (v *VehicleSim) topicState() string          { return v.prefix() + "/state/
 func (v *VehicleSim) topicConnection() string     { return v.prefix() + "/connection/" + v.id }
 func (v *VehicleSim) topicInstantActions() string { return v.prefix() + "/instantActions/" + v.id }
 
-// buildOrder 构造可发布的订单报文（场景与测试复用）。
+// validateOrderShapes 按 VDA 5050 订单规则校验报文形状：节点序号 0/2/4...，
+// 边序号 1/3/5... 且边 i 连接节点 i 与节点 i+1（严格仿真拒绝不合规订单）。
+func validateOrderShapes(om orderMessage) error {
+	if len(om.Nodes) == 0 {
+		return fmt.Errorf("订单 %s 缺少节点", om.OrderId)
+	}
+	if len(om.Edges) != len(om.Nodes)-1 {
+		return fmt.Errorf("订单 %s 边数 %d 与节点数 %d 不匹配", om.OrderId, len(om.Edges), len(om.Nodes))
+	}
+	for i, n := range om.Nodes {
+		if n.SequenceId != 2*i {
+			return fmt.Errorf("订单 %s 节点 %s 序号 %d 应为 %d", om.OrderId, n.NodeId, n.SequenceId, 2*i)
+		}
+	}
+	for i, raw := range om.Edges {
+		var e edgeMessage
+		if err := json.Unmarshal(raw, &e); err != nil {
+			return fmt.Errorf("订单 %s 边 %d 无法解析: %v", om.OrderId, i, err)
+		}
+		if e.SequenceId != 2*i+1 {
+			return fmt.Errorf("订单 %s 边 %s 序号 %d 应为 %d", om.OrderId, e.EdgeId, e.SequenceId, 2*i+1)
+		}
+		if e.StartNodeId != om.Nodes[i].NodeId || e.EndNodeId != om.Nodes[i+1].NodeId {
+			return fmt.Errorf("订单 %s 边 %s 未连接相邻节点", om.OrderId, e.EdgeId)
+		}
+	}
+	return nil
+}
+
+// buildOrder 构造可发布的订单报文（场景与测试复用）：节点/边序号交错连续。
 func buildOrder(orderID string, updateID int, version string, actions ...actionMessage) orderMessage {
+	edge, _ := json.Marshal(edgeMessage{
+		EdgeId: "E1", SequenceId: 1, Released: true,
+		StartNodeId: "N1", EndNodeId: "N2",
+	})
 	return orderMessage{
 		HeaderId: 1, Timestamp: nowString(), Version: version,
 		OrderId: orderID, OrderUpdateId: updateID,
@@ -431,9 +477,10 @@ func buildOrder(orderID string, updateID int, version string, actions ...actionM
 			NodeId: "N1", SequenceId: 0, Released: true,
 			Position: posMessage{X: 1, Y: 1, Theta: 0, MapId: "map-sim"},
 		}, {
-			NodeId: "N2", SequenceId: 1, Released: true,
+			NodeId: "N2", SequenceId: 2, Released: true,
 			Position: posMessage{X: 5, Y: 1, Theta: 0, MapId: "map-sim"},
 		}},
+		Edges:   []json.RawMessage{edge},
 		Actions: actions,
 	}
 }
