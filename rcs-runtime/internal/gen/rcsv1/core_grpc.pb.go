@@ -747,8 +747,9 @@ var CallbackOutbox_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	ReleaseActivation_ActivateRelease_FullMethodName     = "/rcs.v1.ReleaseActivation/ActivateRelease"
-	ReleaseActivation_GetActivationStatus_FullMethodName = "/rcs.v1.ReleaseActivation/GetActivationStatus"
+	ReleaseActivation_ActivateRelease_FullMethodName           = "/rcs.v1.ReleaseActivation/ActivateRelease"
+	ReleaseActivation_GetActivationStatus_FullMethodName       = "/rcs.v1.ReleaseActivation/GetActivationStatus"
+	ReleaseActivation_GetActivationCapabilities_FullMethodName = "/rcs.v1.ReleaseActivation/GetActivationCapabilities"
 )
 
 // ReleaseActivationClient is the client API for ReleaseActivation service.
@@ -757,6 +758,8 @@ const (
 type ReleaseActivationClient interface {
 	ActivateRelease(ctx context.Context, in *ActivateReleaseRequest, opts ...grpc.CallOption) (*ReleaseView, error)
 	GetActivationStatus(ctx context.Context, in *GetActivationStatusRequest, opts ...grpc.CallOption) (*ReleaseView, error)
+	// D01-1 新增：能力探测。rcs-map 写 v2 清单前必须调用；旧核心返回 UNIMPLEMENTED。
+	GetActivationCapabilities(ctx context.Context, in *GetActivationCapabilitiesRequest, opts ...grpc.CallOption) (*ActivationCapabilities, error)
 }
 
 type releaseActivationClient struct {
@@ -787,12 +790,24 @@ func (c *releaseActivationClient) GetActivationStatus(ctx context.Context, in *G
 	return out, nil
 }
 
+func (c *releaseActivationClient) GetActivationCapabilities(ctx context.Context, in *GetActivationCapabilitiesRequest, opts ...grpc.CallOption) (*ActivationCapabilities, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ActivationCapabilities)
+	err := c.cc.Invoke(ctx, ReleaseActivation_GetActivationCapabilities_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ReleaseActivationServer is the server API for ReleaseActivation service.
 // All implementations must embed UnimplementedReleaseActivationServer
 // for forward compatibility.
 type ReleaseActivationServer interface {
 	ActivateRelease(context.Context, *ActivateReleaseRequest) (*ReleaseView, error)
 	GetActivationStatus(context.Context, *GetActivationStatusRequest) (*ReleaseView, error)
+	// D01-1 新增：能力探测。rcs-map 写 v2 清单前必须调用；旧核心返回 UNIMPLEMENTED。
+	GetActivationCapabilities(context.Context, *GetActivationCapabilitiesRequest) (*ActivationCapabilities, error)
 	mustEmbedUnimplementedReleaseActivationServer()
 }
 
@@ -808,6 +823,9 @@ func (UnimplementedReleaseActivationServer) ActivateRelease(context.Context, *Ac
 }
 func (UnimplementedReleaseActivationServer) GetActivationStatus(context.Context, *GetActivationStatusRequest) (*ReleaseView, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetActivationStatus not implemented")
+}
+func (UnimplementedReleaseActivationServer) GetActivationCapabilities(context.Context, *GetActivationCapabilitiesRequest) (*ActivationCapabilities, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetActivationCapabilities not implemented")
 }
 func (UnimplementedReleaseActivationServer) mustEmbedUnimplementedReleaseActivationServer() {}
 func (UnimplementedReleaseActivationServer) testEmbeddedByValue()                           {}
@@ -866,6 +884,24 @@ func _ReleaseActivation_GetActivationStatus_Handler(srv interface{}, ctx context
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ReleaseActivation_GetActivationCapabilities_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetActivationCapabilitiesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ReleaseActivationServer).GetActivationCapabilities(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ReleaseActivation_GetActivationCapabilities_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ReleaseActivationServer).GetActivationCapabilities(ctx, req.(*GetActivationCapabilitiesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ReleaseActivation_ServiceDesc is the grpc.ServiceDesc for ReleaseActivation service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -880,6 +916,10 @@ var ReleaseActivation_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetActivationStatus",
 			Handler:    _ReleaseActivation_GetActivationStatus_Handler,
+		},
+		{
+			MethodName: "GetActivationCapabilities",
+			Handler:    _ReleaseActivation_GetActivationCapabilities_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

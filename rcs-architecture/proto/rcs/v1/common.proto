@@ -20,9 +20,20 @@ message BusinessActor {
 }
 
 message Issue {
+  enum Severity {
+    SEVERITY_UNSPECIFIED = 0; // 未声明：由 ValidationReport.passed 兜底（passed=false 视为 BLOCKING）
+    SEVERITY_INFO = 1;
+    SEVERITY_WARNING = 2;
+    SEVERITY_BLOCKING = 3;
+  }
+
   string code = 1;
-  string subject = 2;
+  string subject = 2;   // 保留：旧调用方的自由文本对象描述
   string message = 3;
+  Severity severity = 4;
+  string documentId = 5;
+  string objectId = 6;
+  string fieldPath = 7;
 }
 
 // Used as a gRPC error detail. reason is a stable RCS business error code.
