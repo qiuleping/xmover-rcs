@@ -222,3 +222,9 @@ Linux CI 定义见 [.github/workflows/ci.yml](../.github/workflows/ci.yml)（Q09
 2026-12-17 按代码质量评估队列修复 Q12（地图草稿浏览器往返可能改变交通数据）。[internal/api/ui_html.go](internal/api/ui_html.go) 地图编辑器前端：新增 `numOr` 保留显式 0 容量（节点 `waitingCapacity` 与冲突组 `capacity` 在收集/读取两侧不再被 `|| 1` 覆盖成 1，仅 undefined/null/空串取缺省 1），新增 `txt` 统一 HTML 文本转义（路网点/冲突组下拉选项用安全文本，防节点/组 ID 拼接 innerHTML 注入）。
 
 验证结果：新增 `TestQ12EditorZeroCapacityAndSafeText`（断言收集/读取两侧 numOr 保留 0、页面无 `waitingCapacity || 1`/`capacity || 1` 旧逻辑、下拉选项 txt 转义）；既有 D16 管理路由与编辑器界面测试全部通过；全量 `go test ./...`（真 PG）通过；`gofmt`、`go vet ./...`、`go build ./cmd/...` 通过。
+
+## Q08 修复验证记录
+
+2026-12-17 按代码质量评估队列修复 Q08（调度容量计算仍停留在轮次快照及局部事务）。[internal/core/commit.go](internal/core/commit.go) 容量完整核算：`activeResourceCapacity` 现场未登记占用与已有预约共存时也计 1（不再只在预约合计为零时加算），同资源已有 OCCUPIED/UNKNOWN 预约时避免与物理实占重复计数；`CommitFirstSegment`/`CommitChargingReservation` 资源父行改用 `ON CONFLICT DO NOTHING` 幂等创建（Q08 首次资源并发只保留一行父行，败方得到干净的 VERSION/CAPACITY_CONFLICT 而非裸数据库错误），首次与既有资源统一走容量复核（含等待点），不再跳过首次登记的容量检查；`CommitCoordinator.Submit`/`SubmitCharging` 先占冲突键再占工作槽（同一热键等待不堵工作槽，工作槽仅覆盖实际 DB 提交段）。
+
+验证结果：新增 [tests/integration/q08_test.go](tests/integration/q08_test.go) 2 项真 PG 用例——`TestQ08UnregisteredOccupancyWithReservations`（容量 2 资源预约+实占共存后第二放行 `CAPACITY_CONFLICT`）、`TestQ08FirstTimeResourceConcurrent`（无父行新资源两个并发放行恰一成功、败方干净版本/容量冲突、父行与有效预约各一份不超授）；既有 D14/D15 调度/交通/策略/充电用例全量回归通过；全量 `go test ./...`（真 PG）通过；`gofmt`、`go vet ./...`、`go build ./cmd/...` 通过。

@@ -91,26 +91,21 @@ func (c *CommitCoordinator) keyLock(key string) *sync.Mutex {
 }
 
 // Submit 占用全部冲突键（固定顺序）后执行事务提交；独立资源有界并行。
+// Q08 先占冲突键再占工作槽：同一热键等待不堵工作槽，工作槽仅覆盖实际 DB 提交段。
 func (c *CommitCoordinator) Submit(ctx context.Context, in *CommitIntent) (*CommitResult, error) {
+	ms := c.acquireLocks(c.conflictKeys(in))
+	defer c.releaseLocks(ms)
 	select {
 	case c.workers <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 	defer func() { <-c.workers }()
-	ms := c.acquireLocks(c.conflictKeys(in))
-	defer c.releaseLocks(ms)
 	return c.store.CommitFirstSegment(ctx, in)
 }
 
 // SubmitCharging 占用冲突键后提交补电预约（桩位 + 供电配额，D15 充电建模为资源预约）。
 func (c *CommitCoordinator) SubmitCharging(ctx context.Context, in *ChargingIntent) (*CommitResult, error) {
-	select {
-	case c.workers <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	defer func() { <-c.workers }()
 	keys := make(map[string]bool)
 	keys["veh:"+in.SiteID+":"+in.VehicleID] = true
 	for _, g := range in.Grants {
@@ -121,8 +116,15 @@ func (c *CommitCoordinator) SubmitCharging(ctx context.Context, in *ChargingInte
 		ordered = append(ordered, k)
 	}
 	sort.Strings(ordered)
+	// Q08 先占冲突键再占工作槽：热键等待不堵工作槽，工作槽仅覆盖实际 DB 提交段。
 	ms := c.acquireLocks(ordered)
 	defer c.releaseLocks(ms)
+	select {
+	case c.workers <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-c.workers }()
 	return c.store.CommitChargingReservation(ctx, in)
 }
 
@@ -238,59 +240,76 @@ func (s *Store) CommitFirstSegment(ctx context.Context, in *CommitIntent) (*Comm
 		}
 		allAlready = false
 
+		// 资源父行探测：不存在视为首次登记（Q08 并发首发统一用幂等创建）。
 		var authState string
 		var authVer, capacity int64
-		created := false
+		detected := true
 		err = tx.QueryRow(ctx,
 			`SELECT state, authorization_version, capacity_unit
 			 FROM rcs_core.resource_authorizations WHERE site_id=$1 AND physical_resource_id=$2 FOR UPDATE`,
 			in.SiteID, g.ResourceID).Scan(&authState, &authVer, &capacity)
 		switch {
 		case err == store.ErrNoRows:
-			if g.ExpectedAuthVersion != 0 {
-				return nil, versionConflict("资源授权版本已推进: " + g.ResourceID)
-			}
-			created = true
+			detected = false
 		case err != nil:
 			return nil, err
 		}
-		if !created && uint64(authVer) != g.ExpectedAuthVersion {
-			return nil, versionConflict("资源授权版本已推进: " + g.ResourceID)
-		}
-		// 保护状态：实占/未知期间禁止新放行（既有授权与实占按现场证据推进）。
-		if !created && (authState == "OCCUPIED" || authState == "UNKNOWN") {
-			return nil, status.Errorf(codes.FailedPrecondition,
-				"RESOURCE_PROTECTED: 资源 %s 处于 %s 保护", g.ResourceID, authState)
-		}
-		var newVer uint64
-		if created {
-			// 资源首次登记：容量来自快照，插入最终父行（版本 1）。
+		created := false
+		if !detected {
+			// 首次登记：旧快照带非零版本视为过期；容量来自快照。
+			if g.ExpectedAuthVersion != 0 {
+				return nil, versionConflict("资源授权版本已推进: " + g.ResourceID)
+			}
 			capacity = int64(g.ExpectedCapacity)
 			if capacity < 1 {
 				capacity = 1
 			}
-			if _, err := tx.Exec(ctx,
+			// 幂等创建父行：并发首发只保留一行（ON CONFLICT DO NOTHING），
+			// 随后锁定该行按既有容量复核推进，避免重复父行与覆盖（Q08）。
+			tag, err := tx.Exec(ctx,
 				`INSERT INTO rcs_core.resource_authorizations
-				 (site_id, physical_resource_id, authorization_version, state, reserved_by,
+				 (site_id, physical_resource_id, authorization_version, state,
 				  capacity_unit, owner_domain_id, conflict_group_id)
-				 VALUES ($1,$2,1,'RESERVED',$3,$4,$5,$6)`,
-				in.SiteID, g.ResourceID, in.TaskID, capacity,
-				nullableString(in.DomainID), g.ConflictGroupID); err != nil {
-				return nil, err
-			}
-			newVer = 1
-		} else {
-			// 容量复核：预约+授权+实占+未知 + 本次。
-			used, err := activeResourceCapacity(ctx, tx, in.SiteID, g.ResourceID)
+				 VALUES ($1,$2,1,'RELEASED',$3,$4,$5)
+				 ON CONFLICT (site_id, physical_resource_id) DO NOTHING`,
+				in.SiteID, g.ResourceID, capacity,
+				nullableString(in.DomainID), g.ConflictGroupID)
 			if err != nil {
 				return nil, err
 			}
-			if used+int64(g.CapacityUnit) > capacity {
-				return nil, status.Errorf(codes.FailedPrecondition,
-					"CAPACITY_CONFLICT: 资源 %s 容量不足（%d/%d）",
-					g.ResourceID, used+int64(g.CapacityUnit), capacity)
+			created = tag.RowsAffected() == 1
+			// 重新锁定读取（并发首发可能已被其他事务创建：按既有行复核版本与容量）。
+			if err := tx.QueryRow(ctx,
+				`SELECT state, authorization_version, capacity_unit
+				 FROM rcs_core.resource_authorizations WHERE site_id=$1 AND physical_resource_id=$2 FOR UPDATE`,
+				in.SiteID, g.ResourceID).Scan(&authState, &authVer, &capacity); err != nil {
+				return nil, err
 			}
-			newVer = uint64(authVer) + 1
+			if !created && uint64(authVer) != g.ExpectedAuthVersion {
+				return nil, versionConflict("资源授权版本已推进: " + g.ResourceID)
+			}
+		}
+		if detected && uint64(authVer) != g.ExpectedAuthVersion {
+			return nil, versionConflict("资源授权版本已推进: " + g.ResourceID)
+		}
+		// 保护状态：实占/未知期间禁止新放行（既有授权与实占按现场证据推进）。
+		if authState == "OCCUPIED" || authState == "UNKNOWN" {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"RESOURCE_PROTECTED: 资源 %s 处于 %s 保护", g.ResourceID, authState)
+		}
+		// 容量复核（Q08：首次资源与既有资源统一核算；现场未登记占用与预约共存也计数）。
+		used, err := activeResourceCapacity(ctx, tx, in.SiteID, g.ResourceID)
+		if err != nil {
+			return nil, err
+		}
+		if used+int64(g.CapacityUnit) > capacity {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"CAPACITY_CONFLICT: 资源 %s 容量不足（%d/%d）",
+				g.ResourceID, used+int64(g.CapacityUnit), capacity)
+		}
+		newVer := uint64(authVer)
+		if !created {
+			newVer++
 		}
 		// 等待点容量复核（放行需段末合法等待点）。
 		if g.WaitPointID != "" {
@@ -318,15 +337,13 @@ func (s *Store) CommitFirstSegment(ctx context.Context, in *CommitIntent) (*Comm
 		}
 		res.ReservationIDs = append(res.ReservationIDs, reservationID)
 		res.ResourceVersions[g.ResourceID] = newVer
-		if !created {
-			newState := strongestState(authState, "RESERVED")
-			if _, err := tx.Exec(ctx,
-				`UPDATE rcs_core.resource_authorizations
-				 SET authorization_version=$3, state=$4, reserved_by=$5, updated_at=now()
-				 WHERE site_id=$1 AND physical_resource_id=$2`,
-				in.SiteID, g.ResourceID, newVer, newState, in.TaskID); err != nil {
-				return nil, err
-			}
+		newState := strongestState(authState, "RESERVED")
+		if _, err := tx.Exec(ctx,
+			`UPDATE rcs_core.resource_authorizations
+			 SET authorization_version=$3, state=$4, reserved_by=$5, updated_at=now()
+			 WHERE site_id=$1 AND physical_resource_id=$2`,
+			in.SiteID, g.ResourceID, newVer, newState, in.TaskID); err != nil {
+			return nil, err
 		}
 	}
 	res.AlreadyCommitted = allAlready
@@ -410,56 +427,72 @@ func (s *Store) CommitChargingReservation(ctx context.Context, in *ChargingInten
 	sort.Slice(grants, func(i, j int) bool { return grants[i].ResourceID < grants[j].ResourceID })
 	res := &CommitResult{ResourceVersions: make(map[string]uint64)}
 	for _, g := range grants {
+		// 桩位/供电配额资源父行（固定锁序）：Q08 首次资源统一用幂等创建，
+		// 容量复核含现场未登记占用与预约共存计数。
 		var authState string
 		var authVer, capacity int64
-		created := false
+		detected := true
 		err = tx.QueryRow(ctx,
 			`SELECT state, authorization_version, capacity_unit
 			 FROM rcs_core.resource_authorizations WHERE site_id=$1 AND physical_resource_id=$2 FOR UPDATE`,
 			in.SiteID, g.ResourceID).Scan(&authState, &authVer, &capacity)
 		switch {
 		case err == store.ErrNoRows:
-			if g.ExpectedAuthVersion != 0 {
-				return nil, versionConflict("资源授权版本已推进: " + g.ResourceID)
-			}
-			created = true
+			detected = false
 		case err != nil:
 			return nil, err
 		}
-		if !created && uint64(authVer) != g.ExpectedAuthVersion {
-			return nil, versionConflict("资源授权版本已推进: " + g.ResourceID)
-		}
-		if !created && (authState == "OCCUPIED" || authState == "UNKNOWN") {
-			return nil, status.Errorf(codes.FailedPrecondition,
-				"RESOURCE_PROTECTED: 桩位资源 %s 处于 %s 保护", g.ResourceID, authState)
-		}
-		var newVer uint64
-		if created {
+		created := false
+		if !detected {
+			if g.ExpectedAuthVersion != 0 {
+				return nil, versionConflict("资源授权版本已推进: " + g.ResourceID)
+			}
 			capacity = int64(g.ExpectedCapacity)
 			if capacity < 1 {
 				capacity = 1
 			}
-			if _, err := tx.Exec(ctx,
+			tag, err := tx.Exec(ctx,
 				`INSERT INTO rcs_core.resource_authorizations
-				 (site_id, physical_resource_id, authorization_version, state, reserved_by,
+				 (site_id, physical_resource_id, authorization_version, state,
 				  capacity_unit, owner_domain_id, conflict_group_id)
-				 VALUES ($1,$2,1,'RESERVED',$3,$4,$5,$6)`,
-				in.SiteID, g.ResourceID, in.VehicleID, capacity,
-				nullableString(in.DomainID), g.ConflictGroupID); err != nil {
-				return nil, err
-			}
-			newVer = 1
-		} else {
-			used, err := activeResourceCapacity(ctx, tx, in.SiteID, g.ResourceID)
+				 VALUES ($1,$2,1,'RELEASED',$3,$4,$5)
+				 ON CONFLICT (site_id, physical_resource_id) DO NOTHING`,
+				in.SiteID, g.ResourceID, capacity,
+				nullableString(in.DomainID), g.ConflictGroupID)
 			if err != nil {
 				return nil, err
 			}
-			if used+int64(g.CapacityUnit) > capacity {
-				return nil, status.Errorf(codes.FailedPrecondition,
-					"CAPACITY_CONFLICT: 桩位资源 %s 容量不足（%d/%d）",
-					g.ResourceID, used+int64(g.CapacityUnit), capacity)
+			created = tag.RowsAffected() == 1
+			if err := tx.QueryRow(ctx,
+				`SELECT state, authorization_version, capacity_unit
+				 FROM rcs_core.resource_authorizations WHERE site_id=$1 AND physical_resource_id=$2 FOR UPDATE`,
+				in.SiteID, g.ResourceID).Scan(&authState, &authVer, &capacity); err != nil {
+				return nil, err
 			}
-			newVer = uint64(authVer) + 1
+			if !created && uint64(authVer) != g.ExpectedAuthVersion {
+				return nil, versionConflict("资源授权版本已推进: " + g.ResourceID)
+			}
+		}
+		if detected && uint64(authVer) != g.ExpectedAuthVersion {
+			return nil, versionConflict("资源授权版本已推进: " + g.ResourceID)
+		}
+		if authState == "OCCUPIED" || authState == "UNKNOWN" {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"RESOURCE_PROTECTED: 桩位资源 %s 处于 %s 保护", g.ResourceID, authState)
+		}
+		// 容量复核（首次与既有资源统一核算）。
+		used, err := activeResourceCapacity(ctx, tx, in.SiteID, g.ResourceID)
+		if err != nil {
+			return nil, err
+		}
+		if used+int64(g.CapacityUnit) > capacity {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"CAPACITY_CONFLICT: 桩位资源 %s 容量不足（%d/%d）",
+				g.ResourceID, used+int64(g.CapacityUnit), capacity)
+		}
+		newVer := uint64(authVer)
+		if !created {
+			newVer++
 		}
 		reservationID := newID()
 		if _, err := tx.Exec(ctx,
@@ -474,15 +507,13 @@ func (s *Store) CommitChargingReservation(ctx context.Context, in *ChargingInten
 		}
 		res.ReservationIDs = append(res.ReservationIDs, reservationID)
 		res.ResourceVersions[g.ResourceID] = newVer
-		if !created {
-			newState := strongestState(authState, "RESERVED")
-			if _, err := tx.Exec(ctx,
-				`UPDATE rcs_core.resource_authorizations
-				 SET authorization_version=$3, state=$4, reserved_by=$5, updated_at=now()
-				 WHERE site_id=$1 AND physical_resource_id=$2`,
-				in.SiteID, g.ResourceID, newVer, newState, in.VehicleID); err != nil {
-				return nil, err
-			}
+		newState := strongestState(authState, "RESERVED")
+		if _, err := tx.Exec(ctx,
+			`UPDATE rcs_core.resource_authorizations
+			 SET authorization_version=$3, state=$4, reserved_by=$5, updated_at=now()
+			 WHERE site_id=$1 AND physical_resource_id=$2`,
+			in.SiteID, g.ResourceID, newVer, newState, in.VehicleID); err != nil {
+			return nil, err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -502,14 +533,19 @@ func activeResourceCapacity(ctx context.Context, q store.Querier, siteID, resour
 		siteID, resourceID).Scan(&used); err != nil {
 		return 0, err
 	}
-	if used == 0 {
-		// 现场未登记占用：按 1 计（冻结容量，03 §2）。
-		var occ string
+	// Q08：现场未登记占用与预约共存时也计 1（不再只在预约合计为零时加算）；
+	// 若同资源已有 OCCUPIED/UNKNOWN 预约（同一物理占用的预约侧记录），避免重复计数。
+	var occ string
+	if err := q.QueryRow(ctx,
+		`SELECT occupancy FROM rcs_core.device_occupancy
+		 WHERE site_id=$1 AND physical_resource_id=$2`,
+		siteID, resourceID).Scan(&occ); err == nil && (occ == "occupied" || occ == "unknown") {
+		var occReserved int64
 		if err := q.QueryRow(ctx,
-			`SELECT occupancy FROM rcs_core.device_occupancy
-			 WHERE site_id=$1 AND physical_resource_id=$2`,
-			siteID, resourceID).Scan(&occ); err == nil && (occ == "occupied" || occ == "unknown") {
-			used = 1
+			`SELECT count(*) FROM rcs_core.resource_reservations
+			 WHERE site_id=$1 AND physical_resource_id=$2 AND state IN ('OCCUPIED','UNKNOWN')`,
+			siteID, resourceID).Scan(&occReserved); err == nil && occReserved == 0 {
+			used++
 		}
 	}
 	return used, nil
