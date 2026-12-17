@@ -22,13 +22,17 @@ import (
 )
 
 // ServerTLSOption 返回 gRPC 服务端 TLS 凭据选项：未配置返回 nil（明文兼容），
-// 配置错误返回启动错误。
+// 配置错误返回启动错误；RCS_TLS_REQUIRE=1 强制模式下未配置证书同样启动报错
+// （Q04 生产私网强制可验证身份）。
 func ServerTLSOption(getenv func(string) string) (grpc.ServerOption, error) {
 	cfg, err := loadTLSEnv(getenv, "RCS_TLS_CA", "RCS_TLS_CERT", "RCS_TLS_KEY")
 	if err != nil {
 		return nil, err
 	}
 	if cfg == nil {
+		if TLSEnforced(getenv) {
+			return nil, errors.New("TLS 强制模式：RCS_TLS_CA/RCS_TLS_CERT/RCS_TLS_KEY 必须配置")
+		}
 		return nil, nil
 	}
 	tlsCfg, err := serverTLSConfig(cfg)
@@ -39,7 +43,7 @@ func ServerTLSOption(getenv func(string) string) (grpc.ServerOption, error) {
 }
 
 // ClientTLSOption 返回 gRPC 客户端安全凭据选项：未配置返回明文选项（兼容），
-// 配置错误返回启动错误。
+// 配置错误返回启动错误；RCS_TLS_REQUIRE=1 强制模式下未配置证书同样启动报错。
 func ClientTLSOption(getenv func(string) string) (grpc.DialOption, error) {
 	cfg, err := loadTLSEnv(getenv, "RCS_TLS_CA",
 		"RCS_TLS_CLIENT_CERT", "RCS_TLS_CLIENT_KEY")
@@ -47,6 +51,9 @@ func ClientTLSOption(getenv func(string) string) (grpc.DialOption, error) {
 		return nil, err
 	}
 	if cfg == nil {
+		if TLSEnforced(getenv) {
+			return nil, errors.New("TLS 强制模式：RCS_TLS_CA/RCS_TLS_CLIENT_CERT/RCS_TLS_CLIENT_KEY 必须配置")
+		}
 		return grpc.WithTransportCredentials(insecure.NewCredentials()), nil
 	}
 	tlsCfg, err := clientTLSConfig(cfg)

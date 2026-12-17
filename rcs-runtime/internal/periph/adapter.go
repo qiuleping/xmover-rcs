@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/platform"
 )
 
 // 配额大小（08契约 §7：控制回执、遥测及查询分别配额）。
@@ -156,12 +157,14 @@ func terminalPeriphState(state rcsv1.ExecutionState) bool {
 	return false
 }
 
-// checkSite 校验请求站点归属（组隔离：站点内设备仅本站点可见）。
-func (s *Service) checkSite(ctx *rcsv1.RequestContext) error {
-	if ctx == nil || ctx.GetSiteId() != s.siteID {
+// checkSite 校验请求站点归属与调用方角色（Q04 方法级角色矩阵：适配器命令/查询
+// 仅允许 core 角色，遥测允许设备适配层，诊断允许 wms 运维；明文无证书放行兼容）。
+func (s *Service) checkSite(ctx context.Context, reqCtx *rcsv1.RequestContext,
+	allowedRoles ...string) error {
+	if reqCtx == nil || reqCtx.GetSiteId() != s.siteID {
 		return status.Error(codes.PermissionDenied, "SITE_ACCESS_DENIED")
 	}
-	return nil
+	return platform.CheckPeerRole(ctx, allowedRoles...)
 }
 
 // device 返回设备；未配置返回 nil。
@@ -185,7 +188,7 @@ func checkSession(d *deviceState, session *rcsv1.DeviceSession) error {
 
 // GetCapabilities 返回设施能力矩阵（动作、参数 Schema、查询/去重能力）。
 func (s *Service) GetCapabilities(ctx context.Context, req *rcsv1.DeviceRequest) (*rcsv1.DeviceCapabilities, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext(), "core", "wms", "robot", "periph"); err != nil {
 		return nil, err
 	}
 	d := s.device(req.GetDeviceId())
@@ -200,7 +203,7 @@ func (s *Service) GetCapabilities(ctx context.Context, req *rcsv1.DeviceRequest)
 
 // GetDeviceState 返回归一化快照；长期无活动标记状态失联。
 func (s *Service) GetDeviceState(ctx context.Context, req *rcsv1.DeviceRequest) (*rcsv1.DeviceSnapshot, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext(), "core", "wms", "robot", "periph"); err != nil {
 		return nil, err
 	}
 	d := s.device(req.GetDeviceId())
@@ -239,7 +242,7 @@ func (s *Service) buildSnapshot(d *deviceState) *rcsv1.DeviceSnapshot {
 
 // SendCommand 下发设施动作：Schema 校验、会话校验、驱动握手。
 func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest) (*rcsv1.SendCommandReply, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext(), "core", "wms", "robot", "periph"); err != nil {
 		return nil, err
 	}
 	d := s.device(req.GetTarget().GetDeviceId())
@@ -287,7 +290,7 @@ func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest
 
 // QueryExecution 按命令查询驱动执行状态（现场证据）。
 func (s *Service) QueryExecution(ctx context.Context, req *rcsv1.QueryExecutionRequest) (*rcsv1.QueryExecutionReply, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext(), "core", "wms", "robot", "periph"); err != nil {
 		return nil, err
 	}
 	d := s.device(req.GetTarget().GetDeviceId())
@@ -319,7 +322,7 @@ func (s *Service) QueryExecution(ctx context.Context, req *rcsv1.QueryExecutionR
 // ReportTelemetry 上报有界批次：单批超过上限的样本丢弃；遥测写入配额拥塞时
 // 整批丢弃并计数（08契约 §7 允许拥塞时合并、降采样或丢弃）。
 func (s *Service) ReportTelemetry(ctx context.Context, req *rcsv1.ReportTelemetryRequest) (*rcsv1.ReportTelemetryReply, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext(), "core", "wms", "robot", "periph"); err != nil {
 		return nil, err
 	}
 	batch := req.GetSamples()
@@ -353,7 +356,7 @@ func (s *Service) ReportTelemetry(ctx context.Context, req *rcsv1.ReportTelemetr
 // QueryDiagnostics 查询观测投影：按对象、指标、时间范围分页，返回最新可信
 // 样本时间与完整性标记（诊断聚合不可用时控制证据仍来自设备接入通道）。
 func (s *Service) QueryDiagnostics(ctx context.Context, req *rcsv1.QueryDiagnosticsRequest) (*rcsv1.QueryDiagnosticsReply, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext(), "core", "wms", "robot", "periph"); err != nil {
 		return nil, err
 	}
 	if req.GetSubjectId() == "" || req.GetMetricName() == "" {

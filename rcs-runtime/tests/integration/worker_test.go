@@ -91,7 +91,7 @@ func newFakeRobotAdapter(t *testing.T, store *core.Store, siteID, deviceID,
 		t.Fatalf("读取会话失败: %v", err)
 	}
 	rep, err := store.StartDeviceSession(ctx, siteID, deviceID, connectionID, "fake.v1",
-		cur.GetSessionGeneration())
+		cur.GetSessionGeneration(), "", "")
 	if err != nil {
 		t.Fatalf("登记会话失败: %v", err)
 	}
@@ -201,7 +201,7 @@ func seedWorkerSite(t *testing.T, testURL, siteID, vehicleID string) {
 // submitLoadWaitUnload 提交 WMS 有序动作 load → wait → unload 任务并返回 taskID。
 func submitLoadWaitUnload(t *testing.T, store *core.Store, siteID, extID string) string {
 	t.Helper()
-	rep, err := store.SubmitTask(context.Background(), siteID, "test",
+	rep, err := store.SubmitTask(context.Background(), siteID, "test", "",
 		taskSpec(extID, rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL,
 			actionSpec(rcsv1.TaskAction_LOAD, "P-01"),
 			actionSpec(rcsv1.TaskAction_WAIT, "P-01"),

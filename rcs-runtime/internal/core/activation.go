@@ -105,6 +105,15 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 				 WHERE activation_id=$1`, activationID); err != nil {
 				return nil, err
 			}
+			// 拒绝也是业务变更：审计与事务同写（Q04 关键审计可靠）。
+			if err := recordAuditTx(ctx, tx, siteID, &rcsv1.AuditRecord{
+				RequestId:   req.GetContext().GetRequestId(),
+				PrincipalId: req.GetRequestedBy().GetPrincipalId(),
+				Action:      "release.activate", ObjectKey: activationID,
+				Result: "error:VERSION_CONFLICT",
+			}); err != nil {
+				return nil, err
+			}
 			if err := tx.Commit(ctx); err != nil {
 				return nil, err
 			}
@@ -128,6 +137,14 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 				 WHERE activation_id=$1`, activationID); err != nil {
 				return nil, err
 			}
+			// 进入排空是业务变更：审计与事务同写（Q04 关键审计可靠）。
+			if err := recordAuditTx(ctx, tx, siteID, &rcsv1.AuditRecord{
+				RequestId:   req.GetContext().GetRequestId(),
+				PrincipalId: req.GetRequestedBy().GetPrincipalId(),
+				Action:      "release.activate", ObjectKey: activationID, Result: auditResultOK,
+			}); err != nil {
+				return nil, err
+			}
 			if err := tx.Commit(ctx); err != nil {
 				return nil, err
 			}
@@ -147,6 +164,14 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 		 ON CONFLICT (site_id) DO UPDATE
 		 SET activation_id=$2, release_id=$3, updated_at=now()`,
 		siteID, activationID, releaseID); err != nil {
+		return nil, err
+	}
+	// 激活生效是业务变更：审计与事务同写（Q04 关键审计可靠）。
+	if err := recordAuditTx(ctx, tx, siteID, &rcsv1.AuditRecord{
+		RequestId:   req.GetContext().GetRequestId(),
+		PrincipalId: req.GetRequestedBy().GetPrincipalId(),
+		Action:      "release.activate", ObjectKey: activationID, Result: auditResultOK,
+	}); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -243,21 +268,24 @@ func activationView(state, activationID, releaseID, activeID string) *rcsv1.Rele
 	}
 }
 
-// ActivateRelease 是 ReleaseActivation 服务方法：登记并完成比较切换（站点隔离）。
+// ActivateRelease 是 ReleaseActivation 服务方法：登记并完成比较切换（站点隔离；
+// 发布激活审计由存储事务同事务写入，Q04 关键审计可靠）。
 func (s *Service) ActivateRelease(ctx context.Context, req *rcsv1.ActivateReleaseRequest) (*rcsv1.ReleaseView, error) {
 	if err := s.checkSite(ctx, req.GetContext(), req.GetRequestedBy()); err != nil {
 		return nil, err
 	}
-	view, err := s.store.ActivateRelease(ctx, s.siteID, req)
-	// 发布激活审计：按激活 ID 记录发布人（已核验操作身份）与结果（08契约 §1 核心记录审计）。
-	s.recordAudit(ctx, req.GetContext().GetRequestId(), s.sourceID(req.GetRequestedBy()),
-		"release.activate", req.GetActivationId(), auditOutcome(err), nil)
-	return view, err
+	if err := s.checkPeerRole(ctx, "map"); err != nil {
+		return nil, err
+	}
+	return s.store.ActivateRelease(ctx, s.siteID, req)
 }
 
 // GetActivationStatus 是 ReleaseActivation 服务方法：按激活 ID 查询状态。
 func (s *Service) GetActivationStatus(ctx context.Context, req *rcsv1.GetActivationStatusRequest) (*rcsv1.ReleaseView, error) {
 	if err := s.checkSite(ctx, req.GetContext(), nil); err != nil {
+		return nil, err
+	}
+	if err := s.checkPeerRole(ctx, "map"); err != nil {
 		return nil, err
 	}
 	return s.store.GetActivationStatus(ctx, s.siteID, req.GetActivationId())

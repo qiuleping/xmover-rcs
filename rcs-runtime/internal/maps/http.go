@@ -5,21 +5,27 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // maxLayoutBody 限制布局请求体大小（布局含完整路网与库位，按实际联调放大）。
 const maxLayoutBody = 64 << 20 // 64 MiB
 
 // Handler 是 rcs-map 的 HTTP 入口：布局接收路由与健康/就绪探针。
-// 布局接收路由由布局生成服务调用（00布局结果接收接口.md），鉴权在 D17 落实。
+// 布局接收路由由布局生成服务调用（00布局结果接收接口.md）；Q04 起支持可选
+// 布局令牌（RCS_MAP_LAYOUT_TOKEN）：配置后 Bearer 鉴权，无令牌调用拒绝
+// （未配置保持明文兼容既有部署）。
 type Handler struct {
-	receiver *LayoutReceiver
-	logger   *slog.Logger
+	receiver    *LayoutReceiver
+	logger      *slog.Logger
+	layoutToken string
 }
 
-// NewHandler 组装布局接收路由与探针。
-func NewHandler(receiver *LayoutReceiver, logger *slog.Logger) http.Handler {
-	h := &Handler{receiver: receiver, logger: logger}
+// NewHandler 组装布局接收路由与探针；layoutToken 为空时不启用令牌鉴权。
+func NewHandler(receiver *LayoutReceiver, logger *slog.Logger, layoutToken string) http.Handler {
+	h := &Handler{receiver: receiver, logger: logger, layoutToken: layoutToken}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/warehouse/layouts/generate", h.layoutGenerate)
 	mux.HandleFunc("GET /healthz", h.health)
@@ -27,8 +33,27 @@ func NewHandler(receiver *LayoutReceiver, logger *slog.Logger) http.Handler {
 	return mux
 }
 
+// checkLayoutIdentity 校验布局调用方身份：配置令牌后必须携带匹配的 Bearer 令牌，
+// 无身份或令牌不符返回 401（Q04 无身份布局调用拒绝）。
+func (h *Handler) checkLayoutIdentity(r *http.Request) error {
+	if h.layoutToken == "" {
+		return nil
+	}
+	auth := r.Header.Get("Authorization")
+	const prefix = "Bearer "
+	if len(auth) <= len(prefix) || auth[:len(prefix)] != prefix ||
+		auth[len(prefix):] != h.layoutToken {
+		return status.Error(codes.Unauthenticated, "AUTHENTICATION_REQUIRED: 缺少或非法布局令牌")
+	}
+	return nil
+}
+
 // layoutGenerate 接收布局生成结果：请求体为原响应 data 对象，响应只有 code/msg。
 func (h *Handler) layoutGenerate(w http.ResponseWriter, r *http.Request) {
+	if err := h.checkLayoutIdentity(r); err != nil {
+		h.respond(w, http.StatusUnauthorized, -1, err.Error())
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxLayoutBody)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {

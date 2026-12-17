@@ -50,7 +50,7 @@ func main() {
 
 	// HTTP：布局接收路由与健康/就绪探针。
 	httpServer := &http.Server{
-		Handler:           maps.NewHandler(maps.NewLayoutReceiver(st), logger),
+		Handler:           maps.NewHandler(maps.NewLayoutReceiver(st), logger, cfg.LayoutToken),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       30 * time.Second,
 	}

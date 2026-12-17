@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/platform"
 )
 
 // Service 是 rcs-map 的 MapRelease gRPC 实现（D08 草稿与修订比较更新，D09 发布闭环：
@@ -27,17 +28,18 @@ func NewService(store *Store, siteID string, core rcsv1.ReleaseActivationClient)
 	return &Service{store: store, siteID: siteID, core: core}
 }
 
-// checkSite 校验请求站点归属。
-func (s *Service) checkSite(ctx *rcsv1.RequestContext) error {
-	if ctx == nil || ctx.GetSiteId() != s.siteID {
+// checkSite 校验请求站点归属与调用方角色（Q04 方法级角色矩阵：
+// MapRelease 仅允许 wms 角色调用，明文无证书放行兼容既有部署）。
+func (s *Service) checkSite(ctx context.Context, reqCtx *rcsv1.RequestContext) error {
+	if reqCtx == nil || reqCtx.GetSiteId() != s.siteID {
 		return status.Error(codes.PermissionDenied, "SITE_ACCESS_DENIED")
 	}
-	return nil
+	return platform.CheckPeerRole(ctx, "wms")
 }
 
 // CreateDraft 创建空草稿；以 operationId 为草稿 ID，重复操作按 operationId 幂等（08契约 §5）。
 func (s *Service) CreateDraft(ctx context.Context, req *rcsv1.CreateDraftRequest) (*rcsv1.DraftView, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext()); err != nil {
 		return nil, err
 	}
 	if req.GetOperationId() == "" {
@@ -48,7 +50,7 @@ func (s *Service) CreateDraft(ctx context.Context, req *rcsv1.CreateDraftRequest
 
 // GetDraft 返回草稿视图。
 func (s *Service) GetDraft(ctx context.Context, req *rcsv1.GetDraftRequest) (*rcsv1.DraftView, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext()); err != nil {
 		return nil, err
 	}
 	return s.store.GetDraft(ctx, req.GetDraftId())
@@ -56,7 +58,7 @@ func (s *Service) GetDraft(ctx context.Context, req *rcsv1.GetDraftRequest) (*rc
 
 // GetDraftDocument 按草稿版本返回文档内容：布局地图文档转换为 MapDocument。
 func (s *Service) GetDraftDocument(ctx context.Context, req *rcsv1.GetDraftDocumentRequest) (*rcsv1.DraftDocument, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext()); err != nil {
 		return nil, err
 	}
 	content, err := s.store.GetDraftDocument(ctx, req.GetDraftId(), req.GetDraftRevision(), req.GetDocumentId())
@@ -126,7 +128,7 @@ func convertMapDocument(content []byte) (*rcsv1.MapDocument, error) {
 
 // UpdateDraftDocument 修订比较更新：版本不匹配返回冲突，匹配时递增版本并应用变更。
 func (s *Service) UpdateDraftDocument(ctx context.Context, req *rcsv1.UpdateDraftDocumentRequest) (*rcsv1.DraftView, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext()); err != nil {
 		return nil, err
 	}
 	change := DraftChange{}
@@ -148,7 +150,7 @@ func (s *Service) UpdateDraftDocument(ctx context.Context, req *rcsv1.UpdateDraf
 
 // ValidateDraft 校验草稿：加载全部文档并检查引用闭合（D09 扩展为完整校验）。
 func (s *Service) ValidateDraft(ctx context.Context, req *rcsv1.ValidateDraftRequest) (*rcsv1.ValidationReport, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext()); err != nil {
 		return nil, err
 	}
 	view, err := s.store.GetDraft(ctx, req.GetDraftId())

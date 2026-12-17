@@ -21,6 +21,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/platform"
 )
 
 // orderTrack 记录适配器最近一次成功下发的订单图尾段，用于续单校验
@@ -204,12 +205,14 @@ func deviceFromTopic(topic string) string {
 	return parts[len(parts)-1]
 }
 
-// checkSite 校验请求站点归属（调用方站点必须等于本服务站点）。
-func (s *Service) checkSite(ctx *rcsv1.RequestContext) error {
-	if ctx == nil || ctx.GetSiteId() != s.siteID {
+// checkSite 校验请求站点归属与调用方角色（Q04 方法级角色矩阵：
+// RobotAdapter 命令/查询仅允许 core 角色调用；明文无证书放行兼容）。
+func (s *Service) checkSite(ctx context.Context, reqCtx *rcsv1.RequestContext,
+	allowedRoles ...string) error {
+	if reqCtx == nil || reqCtx.GetSiteId() != s.siteID {
 		return status.Error(codes.PermissionDenied, "SITE_ACCESS_DENIED")
 	}
-	return nil
+	return platform.CheckPeerRole(ctx, allowedRoles...)
 }
 
 // device 返回设备状态；未配置返回 nil。
@@ -219,7 +222,7 @@ func (s *Service) device(deviceID string) *deviceState {
 
 // GetCapabilities 返回设备能力矩阵（动作、参数 Schema、查询与去重能力、地图版本）。
 func (s *Service) GetCapabilities(ctx context.Context, req *rcsv1.DeviceRequest) (*rcsv1.DeviceCapabilities, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext(), "core"); err != nil {
 		return nil, err
 	}
 	d := s.device(req.GetDeviceId())
@@ -244,7 +247,7 @@ func (s *Service) GetCapabilities(ctx context.Context, req *rcsv1.DeviceRequest)
 
 // GetDeviceState 返回最新归一化快照；长期无反馈标记离线。
 func (s *Service) GetDeviceState(ctx context.Context, req *rcsv1.DeviceRequest) (*rcsv1.DeviceSnapshot, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext(), "core"); err != nil {
 		return nil, err
 	}
 	d := s.device(req.GetDeviceId())
@@ -265,7 +268,7 @@ func (s *Service) GetDeviceState(ctx context.Context, req *rcsv1.DeviceRequest) 
 // SendCommand 下发命令：订单、即时动作或地图准备。
 // 只接受机器人载荷；校验能力、发送期限；同 commandId 重试复用稳定协议引用。
 func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest) (*rcsv1.SendCommandReply, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext(), "core"); err != nil {
 		return nil, err
 	}
 	d := s.device(req.GetTarget().GetDeviceId())
@@ -530,7 +533,7 @@ func (s *Service) nextHeader() int {
 
 // QueryExecution 按命令的协议关联与最新现场状态推断执行结果（订单证据）。
 func (s *Service) QueryExecution(ctx context.Context, req *rcsv1.QueryExecutionRequest) (*rcsv1.QueryExecutionReply, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext(), "core"); err != nil {
 		return nil, err
 	}
 	d := s.device(req.GetTarget().GetDeviceId())

@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/platform"
 )
 
 // Service 是 rcs-lua 的 LuaRuntime gRPC 实现。
@@ -44,12 +45,18 @@ func (s *Service) LoadWorkflow(ctx context.Context, req *rcsv1.LoadWorkflowReque
 	if err := s.checkCaller(req.GetContext()); err != nil {
 		return nil, err
 	}
+	if err := platform.CheckPeerRole(ctx, "core"); err != nil {
+		return nil, err
+	}
 	return s.rt.LoadWorkflow(req)
 }
 
 // EvaluateNextStep 求值下一步意图（沙箱、预算与输出规模控制）。
 func (s *Service) EvaluateNextStep(ctx context.Context, req *rcsv1.EvaluateNextStepRequest) (*rcsv1.EvaluateNextStepReply, error) {
 	if err := s.checkCaller(req.GetContext()); err != nil {
+		return nil, err
+	}
+	if err := platform.CheckPeerRole(ctx, "core"); err != nil {
 		return nil, err
 	}
 	return s.rt.Evaluate(ctx, req)

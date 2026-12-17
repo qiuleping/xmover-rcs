@@ -65,7 +65,9 @@ func nullableString(s string) any {
 // ---------- 受理 ----------
 
 // SubmitTask 受理单任务：同键同参返回已有，同键异参业务冲突。
-func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID string, task *rcsv1.TaskSpec) (*rcsv1.SubmitTaskReply, error) {
+// 受理审计与业务同事务（Q04 关键审计可靠，requestID 为调用方追踪 ID）。
+func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID, requestID string,
+	task *rcsv1.TaskSpec) (*rcsv1.SubmitTaskReply, error) {
 	if err := validateTask(task); err != nil {
 		return nil, err
 	}
@@ -122,6 +124,13 @@ func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID string, task *r
 		1, admittedWmsStatus(task)); err != nil {
 		return nil, err
 	}
+	// 受理审计与业务同事务：业务提交则审计必在（审计失败整体回滚）。
+	if err := recordAuditTx(ctx, tx, siteID, &rcsv1.AuditRecord{
+		RequestId: requestID, PrincipalId: sourceID, Action: "task.submit",
+		ObjectKey: task.GetExternalTaskId(), Result: auditResultOK,
+	}); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
@@ -139,7 +148,8 @@ func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID string, task *r
 }
 
 // SubmitBatch 整组受理批次任务：任一任务或依赖非法则整组拒绝，无部分受理。
-func (s *Store) SubmitBatch(ctx context.Context, siteID, sourceID, externalBatchID string,
+// 批次受理审计与业务同事务（Q04 关键审计可靠）。
+func (s *Store) SubmitBatch(ctx context.Context, siteID, sourceID, externalBatchID, requestID string,
 	tasks []*rcsv1.TaskSpec) (*rcsv1.SubmitBatchReply, error) {
 	if externalBatchID == "" || len(tasks) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 批次缺少外部键或任务")
@@ -247,6 +257,13 @@ func (s *Store) SubmitBatch(ctx context.Context, siteID, sourceID, externalBatch
 			1, admittedWmsStatus(t)); err != nil {
 			return nil, err
 		}
+	}
+	// 批次受理审计与业务同事务：审计失败则整组回滚，无部分受理。
+	if err := recordAuditTx(ctx, tx, siteID, &rcsv1.AuditRecord{
+		RequestId: requestID, PrincipalId: sourceID, Action: "task.submit.batch",
+		ObjectKey: externalBatchID, Result: auditResultOK,
+	}); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
@@ -551,8 +568,10 @@ func (s *Store) buildBatchView(ctx context.Context, tx store.Tx, batchID, siteID
 // ---------- 控制操作 ----------
 
 // ControlTask 执行等待态控制、暂停恢复、优先级调整或终态归档。
-// operation_id 幂等：重复请求返回既有结果。
-func (s *Store) ControlTask(ctx context.Context, req *rcsv1.ControlTaskRequest, siteID string) (*rcsv1.OperationView, error) {
+// operation_id 幂等：重复请求返回既有结果；控制审计与业务同事务
+// （Q04 关键审计可靠，principalID 为已核验操作者）。
+func (s *Store) ControlTask(ctx context.Context, req *rcsv1.ControlTaskRequest,
+	siteID, principalID string) (*rcsv1.OperationView, error) {
 	if req.GetOperationId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少 operationId")
 	}
@@ -654,6 +673,13 @@ func (s *Store) ControlTask(ctx context.Context, req *rcsv1.ControlTaskRequest, 
 		 VALUES ($1,$2,$3,$4,$5,$6)`,
 		req.GetOperationId(), siteID, r.taskID, int32(req.GetAction()),
 		opView.GetState().String(), string(opJSON)); err != nil {
+		return nil, err
+	}
+	// 控制审计与业务同事务：业务提交则审计必在（审计失败整体回滚）。
+	if err := recordAuditTx(ctx, tx, siteID, &rcsv1.AuditRecord{
+		RequestId: req.GetContext().GetRequestId(), PrincipalId: principalID,
+		Action: "task.control", ObjectKey: r.taskID, Result: auditResultOK,
+	}); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {

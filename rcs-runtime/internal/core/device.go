@@ -44,10 +44,34 @@ func (s *Store) GetDeviceSession(ctx context.Context, siteID, deviceID string) (
 	return &rcsv1.DeviceSession{DeviceId: deviceID, SessionGeneration: uint64(generation)}, nil
 }
 
+// GetDeviceSessionPeer 返回设备会话登记的传输身份（principal/role），供服务层
+// 按设备归属核验调用方身份（Q04 设备组授权；无记录返回空）。
+func (s *Store) GetDeviceSessionPeer(ctx context.Context, siteID, deviceID string) (string, string, error) {
+	var principal, role *string
+	err := s.db.QueryRow(ctx,
+		`SELECT peer_principal, peer_role FROM rcs_core.device_sessions
+		 WHERE device_id=$1 AND site_id=$2`, deviceID, siteID).Scan(&principal, &role)
+	if err == store.ErrNoRows {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	outP, outR := "", ""
+	if principal != nil {
+		outP = *principal
+	}
+	if role != nil {
+		outR = *role
+	}
+	return outP, outR, nil
+}
+
 // StartDeviceSession 登记设备会话：重放同一连接幂等返回原会话；
 // 新连接通过比较版本取得新代次；旧代次登记拒绝（08契约 §4）。
+// peerPrincipal/peerRole 为调用方传输身份（Q04 设备组绑定，明文调用为空）。
 func (s *Store) StartDeviceSession(ctx context.Context, siteID, deviceID, connectionID,
-	profileRevision string, expectedGeneration uint64) (*rcsv1.StartDeviceSessionReply, error) {
+	profileRevision string, expectedGeneration uint64, peerPrincipal, peerRole string) (*rcsv1.StartDeviceSessionReply, error) {
 	if deviceID == "" || connectionID == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少设备或连接标识")
 	}
@@ -72,9 +96,11 @@ func (s *Store) StartDeviceSession(ctx context.Context, siteID, deviceID, connec
 		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO rcs_core.device_sessions
-			 (device_id, site_id, session_generation, connection_id, device_profile_revision)
-			 VALUES ($1,$2,1,$3,$4)`,
-			deviceID, siteID, connectionID, nullableString(profileRevision)); err != nil {
+			 (device_id, site_id, session_generation, connection_id, device_profile_revision,
+			  peer_principal, peer_role)
+			 VALUES ($1,$2,1,$3,$4,$5,$6)`,
+			deviceID, siteID, connectionID, nullableString(profileRevision),
+			nullableString(peerPrincipal), nullableString(peerRole)); err != nil {
 			return nil, err
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -104,13 +130,15 @@ func (s *Store) StartDeviceSession(ctx context.Context, siteID, deviceID, connec
 			"VERSION_CONFLICT: 会话已被其他连接推进，需重新读取")
 	}
 	next := cur + 1
-	// 新连接建立新会话基线：解除上一代次遗留的序号缺口冻结。
+	// 新连接建立新会话基线：解除上一代次遗留的序号缺口冻结，并绑定调用方身份。
 	if _, err := tx.Exec(ctx,
 		`UPDATE rcs_core.device_sessions
 		 SET session_generation=$3, connection_id=$4, device_profile_revision=$5,
+		     peer_principal=$6, peer_role=$7,
 		     frozen=false, frozen_reason=NULL, frozen_at=NULL, updated_at=now()
 		 WHERE device_id=$1 AND site_id=$2`,
-		deviceID, siteID, next, connectionID, nullableString(profileRevision)); err != nil {
+		deviceID, siteID, next, connectionID, nullableString(profileRevision),
+		nullableString(peerPrincipal), nullableString(peerRole)); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {

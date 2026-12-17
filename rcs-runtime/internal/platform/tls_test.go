@@ -29,7 +29,8 @@ func envFrom(m map[string]string) func(string) string {
 	return func(k string) string { return m[k] }
 }
 
-// TestTLSConfigParsing 配置解析：全空明文、部分配置报错、齐备通过。
+// TestTLSConfigParsing 配置解析：全空明文、部分配置报错、齐备通过；Q04 强制
+// 模式（RCS_TLS_REQUIRE=1）下未配置证书即启动报错。
 func TestTLSConfigParsing(t *testing.T) {
 	empty := envFrom(map[string]string{})
 	if opt, err := ServerTLSOption(empty); err != nil || opt != nil {
@@ -44,6 +45,14 @@ func TestTLSConfigParsing(t *testing.T) {
 	}
 	if _, err := ClientTLSOption(partial); err == nil {
 		t.Fatalf("客户端部分配置应报错，实际未报错")
+	}
+	// Q04 强制模式：RCS_TLS_REQUIRE=1 且未配置证书 → 启动报错。
+	require := envFrom(map[string]string{"RCS_TLS_REQUIRE": "1"})
+	if _, err := ServerTLSOption(require); err == nil {
+		t.Fatalf("强制模式下未配置服务端证书应报错，实际未报错")
+	}
+	if _, err := ClientTLSOption(require); err == nil {
+		t.Fatalf("强制模式下未配置客户端证书应报错，实际未报错")
 	}
 }
 
@@ -127,6 +136,93 @@ func tlsCheck(env func(string) string, addr string) (*healthv1.HealthCheckRespon
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	return healthv1.NewHealthClient(conn).Check(ctx, &healthv1.HealthCheckRequest{Service: "rcs.test"})
+}
+
+// TestPeerIdentityFromTLS 验证 Q04 对端身份提取：证书 CN→principal、OU→角色。
+func TestPeerIdentityFromTLS(t *testing.T) {
+	dir := t.TempDir()
+	ca, caKey := testCA(t, "site-ca")
+	serverCert, serverKey := testCert(t, ca, caKey, "rcs-core", true, "127.0.0.1")
+	clientCert, clientKey := testCertRole(t, ca, caKey, "rcs-api", "wms", false, "")
+
+	serverOpt, err := ServerTLSOption(envFrom(map[string]string{
+		"RCS_TLS_CA":   writeTemp(t, dir, "ca.pem", ca),
+		"RCS_TLS_CERT": writeTemp(t, dir, "server.pem", serverCert),
+		"RCS_TLS_KEY":  writeTemp(t, dir, "server-key.pem", serverKey),
+	}))
+	if err != nil {
+		t.Fatalf("服务端 TLS 配置失败: %v", err)
+	}
+	var gotPrincipal, gotRole string
+	interceptor := func(ctx context.Context, req any, info *grpc.UnaryServerInfo,
+		handler grpc.UnaryHandler) (any, error) {
+		gotPrincipal, gotRole, _ = PeerIdentity(ctx)
+		return handler(ctx, req)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("监听失败: %v", err)
+	}
+	gs := grpc.NewServer(serverOpt, grpc.UnaryInterceptor(interceptor))
+	healthSvc := health.NewServer()
+	healthSvc.SetServingStatus("rcs.test", healthv1.HealthCheckResponse_SERVING)
+	healthv1.RegisterHealthServer(gs, healthSvc)
+	go func() { _ = gs.Serve(lis) }()
+	t.Cleanup(gs.Stop)
+
+	if _, err := tlsCheck(envFrom(map[string]string{
+		"RCS_TLS_CA":          writeTemp(t, dir, "ca-client.pem", ca),
+		"RCS_TLS_CLIENT_CERT": writeTemp(t, dir, "client.pem", clientCert),
+		"RCS_TLS_CLIENT_KEY":  writeTemp(t, dir, "client-key.pem", clientKey),
+		"RCS_TLS_SERVER_NAME": "127.0.0.1",
+	}), lis.Addr().String()); err != nil {
+		t.Fatalf("TLS 调用失败: %v", err)
+	}
+	if gotPrincipal != "rcs-api" || gotRole != "wms" {
+		t.Fatalf("对端身份提取 %s/%s，期望 rcs-api/wms", gotPrincipal, gotRole)
+	}
+}
+
+// testCertRole 用 CA 签发带角色（OU）的叶子证书（Q04 角色矩阵测试用）。
+func testCertRole(t *testing.T, caPEM string, caKeyPEM string, cn, role string,
+	isServer bool, ip string) (string, string) {
+	t.Helper()
+	ca, err := parseCert(caPEM)
+	if err != nil {
+		t.Fatalf("解析 CA 失败: %v", err)
+	}
+	caKey, err := parseKey(caKeyPEM)
+	if err != nil {
+		t.Fatalf("解析 CA 私钥失败: %v", err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("生成叶子私钥失败: %v", err)
+	}
+	subject := pkix.Name{CommonName: cn}
+	if role != "" {
+		subject.OrganizationalUnit = []string{role}
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      subject,
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	if isServer && ip != "" {
+		tmpl.IPAddresses = []net.IP{net.ParseIP(ip)}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, &key.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("创建叶子证书失败: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatalf("编码叶子私钥失败: %v", err)
+	}
+	return pemCert(der), string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}))
 }
 
 // testCA 生成自签 CA 证书与私钥，返回 PEM。

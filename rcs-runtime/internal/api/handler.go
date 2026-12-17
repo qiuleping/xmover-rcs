@@ -144,6 +144,9 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	taskReq.Context.RequestId = req.ReqId
+	// 外部身份在已签收的接入层绑定并传递（Q04）：ClientId 经登记校验后作为
+	// 已认证操作者身份传给核心，核心按接入身份解析任务来源与审计操作者。
+	taskReq.Actor = &rcsv1.BusinessActor{PrincipalId: req.ClientId}
 	var reply *rcsv1.SubmitTaskReply
 	err = h.callCore(r.Context(), func(ctx context.Context) error {
 		var callErr error
@@ -269,6 +272,8 @@ func (h *Handler) controlAction(w http.ResponseWriter, req V213Request, external
 		TaskId:      task.GetTaskId(),
 		Action:      action,
 		Condition:   condition,
+		// 已认证 ClientId 作为操作者身份传给核心（Q04 外部身份绑定传递）。
+		Actor: &rcsv1.BusinessActor{PrincipalId: req.ClientId},
 	}
 	if newPriority != nil {
 		controlReq.NewPriorityClass = *newPriority

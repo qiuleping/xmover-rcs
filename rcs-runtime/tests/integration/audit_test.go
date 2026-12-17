@@ -292,7 +292,7 @@ func TestD17AdminOpsRoutesAndDeniedAudit(t *testing.T) {
 	taskClient, releaseClient, opsClient, _, testURL := startCoreOps(t, "site-a")
 	store := startCoreStore(t, testURL)
 	// 受理任务并上报遥测，为积压与诊断提供数据。
-	if _, err := store.SubmitTask(ctx, "site-a", "wms-1",
+	if _, err := store.SubmitTask(ctx, "site-a", "wms-1", "",
 		taskSpec("T-OPS-1", rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL,
 			actionSpec(rcsv1.TaskAction_LOAD, "P-01"))); err != nil {
 		t.Fatalf("受理任务失败: %v", err)

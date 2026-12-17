@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/store"
 )
 
 // auditResultOK 是审计结果成功码。
@@ -38,6 +39,38 @@ func (s *Store) RecordAudit(ctx context.Context, siteID string, rec *rcsv1.Audit
 		return status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 审计补充信息非法: %v", err)
 	}
 	_, err := s.db.Exec(ctx,
+		`INSERT INTO rcs_core.audit_log
+		 (site_id, request_id, principal_id, action, object_key, result, detail, occurred_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+		siteID, rec.GetRequestId(), rec.GetPrincipalId(), rec.GetAction(),
+		rec.GetObjectKey(), rec.GetResult(), detailJSON, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	rec.SiteId = siteID
+	rec.OccurredAt = timestamppb.Now()
+	return nil
+}
+
+// recordAuditTx 在业务事务内写审计记录（Q04 关键审计可靠）：业务提交则审计必在，
+// 审计写失败则业务整体回滚，消除"业务已变更而审计缺失"窗口。
+// 受理、控制、发布激活等关键操作使用本入口；交接/补偿等辅助审计保持尽力而为。
+func recordAuditTx(ctx context.Context, tx store.Tx, siteID string, rec *rcsv1.AuditRecord) error {
+	if rec == nil || rec.GetAction() == "" || rec.GetObjectKey() == "" || rec.GetResult() == "" {
+		return status.Error(codes.InvalidArgument, "INVALID_REQUEST: 审计记录缺少必填项")
+	}
+	if rec.GetSiteId() == "" {
+		rec.SiteId = siteID
+	}
+	detail := rec.GetDetail()
+	if detail == "" {
+		detail = "{}"
+	}
+	var detailJSON any
+	if err := json.Unmarshal([]byte(detail), &detailJSON); err != nil {
+		return status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 审计补充信息非法: %v", err)
+	}
+	_, err := tx.Exec(ctx,
 		`INSERT INTO rcs_core.audit_log
 		 (site_id, request_id, principal_id, action, object_key, result, detail, occurred_at)
 		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,

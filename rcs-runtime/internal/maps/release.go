@@ -191,7 +191,7 @@ func optString(s string) *string {
 
 // RequestRelease 是 MapRelease 服务方法：冻结草稿（或回退引用）并提交核心激活（08契约 §5）。
 func (s *Service) RequestRelease(ctx context.Context, req *rcsv1.RequestReleaseRequest) (*rcsv1.ReleaseView, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext()); err != nil {
 		return nil, err
 	}
 	if req.GetOperationId() == "" {
@@ -238,7 +238,7 @@ func (s *Service) RequestRelease(ctx context.Context, req *rcsv1.RequestReleaseR
 
 // GetRelease 是 MapRelease 服务方法：按激活 ID 向核心查询最终状态（配置服务对账）。
 func (s *Service) GetRelease(ctx context.Context, req *rcsv1.GetReleaseRequest) (*rcsv1.ReleaseView, error) {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(ctx, req.GetContext()); err != nil {
 		return nil, err
 	}
 	if s.core == nil {
@@ -252,7 +252,7 @@ func (s *Service) GetRelease(ctx context.Context, req *rcsv1.GetReleaseRequest) 
 // FetchReleaseArtifact 是 MapRelease 服务方法：流式交付制品，校验摘要与短期读取授权。
 func (s *Service) FetchReleaseArtifact(req *rcsv1.FetchReleaseArtifactRequest,
 	stream rcsv1.MapRelease_FetchReleaseArtifactServer) error {
-	if err := s.checkSite(req.GetContext()); err != nil {
+	if err := s.checkSite(stream.Context(), req.GetContext()); err != nil {
 		return err
 	}
 	sha, _, content, err := s.store.GetArtifact(stream.Context(), req.GetReleaseId(), req.GetArtifactId())

@@ -37,7 +37,7 @@ func startMapEnv(t *testing.T) (*maps.Store, http.Handler, string) {
 		t.Fatalf("创建地图存储失败: %v", err)
 	}
 	t.Cleanup(store.Close)
-	handler := maps.NewHandler(maps.NewLayoutReceiver(store), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler := maps.NewHandler(maps.NewLayoutReceiver(store), slog.New(slog.NewTextHandler(io.Discard, nil)), "")
 	return store, handler, testURL
 }
 
