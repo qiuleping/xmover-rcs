@@ -1,0 +1,66 @@
+/* D16-2 骨架样式：仅提供最小可读布局，具体工作台样式随编辑器界面迭代。 */
+:root {
+  color: #1e293b;
+  background: #f8fafc;
+  font-family: system-ui, 'Microsoft YaHei', sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+.shell {
+  min-height: 100vh;
+}
+
+.shell__header {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 12px 20px;
+  background: #0f172a;
+  color: #fff;
+}
+
+.shell__header h1 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.shell__tag {
+  font-size: 12px;
+  color: #93c5fd;
+}
+
+.shell__body {
+  padding: 24px 20px;
+}
+
+.shell__note {
+  margin: 0 0 16px;
+  font-size: 14px;
+  color: #475569;
+}
+
+.shell__panels {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.shell__panels li {
+  padding: 6px 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 999px;
+  background: #fff;
+  font-size: 13px;
+  color: #334155;
+}

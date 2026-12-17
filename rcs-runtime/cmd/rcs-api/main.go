@@ -78,6 +78,7 @@ func main() {
 	admin := api.NewAdminHandler(cfg, mapClient, ops, periphClient, logger)
 	root.Handle("/api/", admin)
 	root.Handle("/ui/", admin)
+	logger.Info("map editor ui mode", "mode", cfg.MapUI)
 
 	// 回传工作者：状态回调地址与 RCS 身份配置齐备时启动（独立于入站 handler）。
 	workerCtx, workerCancel := context.WithCancel(context.Background())
