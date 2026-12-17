@@ -26,9 +26,8 @@ message Issue {
     SEVERITY_WARNING = 2;
     SEVERITY_BLOCKING = 3;
   }
-
   string code = 1;
-  string subject = 2;   // 保留：旧调用方的自由文本对象描述
+  string subject = 2; // 保留：旧调用方的自由文本对象描述
   string message = 3;
   Severity severity = 4;
   string documentId = 5;

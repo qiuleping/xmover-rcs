@@ -50,7 +50,7 @@ type MapReleaseClient interface {
 	RequestRelease(ctx context.Context, in *RequestReleaseRequest, opts ...grpc.CallOption) (*ReleaseView, error)
 	GetRelease(ctx context.Context, in *GetReleaseRequest, opts ...grpc.CallOption) (*ReleaseView, error)
 	FetchReleaseArtifact(ctx context.Context, in *FetchReleaseArtifactRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ArtifactChunk], error)
-	// D01-1 新增：草稿批量写入、路线试算、导入、导出、差异与发布列表。
+	// 本期新增 7 个（草稿批量变更、路线预览、导入预览/提交、导出、差异、发布列表）。
 	ApplyDraftChanges(ctx context.Context, in *ApplyDraftChangesRequest, opts ...grpc.CallOption) (*DraftView, error)
 	PreviewRoute(ctx context.Context, in *PreviewRouteRequest, opts ...grpc.CallOption) (*PreviewRouteReply, error)
 	PreviewImport(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[ImportUploadChunk, ImportPreview], error)
@@ -253,7 +253,7 @@ type MapReleaseServer interface {
 	RequestRelease(context.Context, *RequestReleaseRequest) (*ReleaseView, error)
 	GetRelease(context.Context, *GetReleaseRequest) (*ReleaseView, error)
 	FetchReleaseArtifact(*FetchReleaseArtifactRequest, grpc.ServerStreamingServer[ArtifactChunk]) error
-	// D01-1 新增：草稿批量写入、路线试算、导入、导出、差异与发布列表。
+	// 本期新增 7 个（草稿批量变更、路线预览、导入预览/提交、导出、差异、发布列表）。
 	ApplyDraftChanges(context.Context, *ApplyDraftChangesRequest) (*DraftView, error)
 	PreviewRoute(context.Context, *PreviewRouteRequest) (*PreviewRouteReply, error)
 	PreviewImport(grpc.ClientStreamingServer[ImportUploadChunk, ImportPreview]) error

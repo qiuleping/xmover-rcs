@@ -20,7 +20,7 @@ service MapRelease {
   rpc GetRelease(GetReleaseRequest) returns (ReleaseView);
   rpc FetchReleaseArtifact(FetchReleaseArtifactRequest) returns (stream ArtifactChunk);
 
-  // D01-1 新增：草稿批量写入、路线试算、导入、导出、差异与发布列表。
+  // 本期新增 7 个（草稿批量变更、路线预览、导入预览/提交、导出、差异、发布列表）。
   rpc ApplyDraftChanges(ApplyDraftChangesRequest) returns (DraftView);
   rpc PreviewRoute(PreviewRouteRequest) returns (PreviewRouteReply);
   rpc PreviewImport(stream ImportUploadChunk) returns (ImportPreview);
@@ -28,6 +28,11 @@ service MapRelease {
   rpc ExportDraft(ExportDraftRequest) returns (stream DraftExportChunk);
   rpc GetDraftDiff(GetDraftDiffRequest) returns (DraftDiffReply);
   rpc ListReleases(ListReleasesRequest) returns (ListReleasesReply);
+}
+
+message MapPoint {
+  double xM = 1;
+  double yM = 2;
 }
 
 message MapNode {
@@ -58,7 +63,7 @@ message MapNode {
   NodePurpose purpose = 6;
   repeated double allowedHeadingRad = 7; // 空=不限；弧度
   TurnConstraint turnConstraint = 8;
-  reserved 9; // 预留给 optional double minTurnRadiusM；启用前须先移除此行（S11）
+  reserved 9; // 预留给 optional double minTurnRadiusM；启用前须先移除此行
 }
 
 message MapEdge {
@@ -98,6 +103,36 @@ message ConflictGroup {
   uint32 capacity = 4;
 }
 
+message FacilityBinding {
+  enum FacilityType {
+    FACILITY_TYPE_UNSPECIFIED = 0;
+    FACILITY_TYPE_GATE = 1;
+    FACILITY_TYPE_ELEVATOR = 2;
+    FACILITY_TYPE_CONVEYOR = 3;
+    FACILITY_TYPE_TRANSFER = 4;
+    FACILITY_TYPE_OTHER = 5;
+  }
+  enum Direction {
+    DIRECTION_UNSPECIFIED = 0;
+    DIRECTION_INBOUND = 1;  // 相对设施：车辆进入设施
+    DIRECTION_OUTBOUND = 2; // 相对设施：车辆驶出设施
+    DIRECTION_THROUGH = 3;  // 穿越（门/共享通道）
+  }
+  string facilityId = 1;
+  FacilityType type = 2;
+  Direction direction = 3;
+  string facilityConfigId = 4; // 引用 04 已登记的设施能力配置
+}
+
+message VehicleTypeLimit {
+  string vehicleTypeId = 1;
+  optional double maxLoadKg = 2;
+  optional double maxWidthM = 3;
+  optional double maxLengthM = 4;
+  optional double maxHeightM = 5;
+  repeated string requiredCapabilityIds = 6;
+}
+
 message MapConnection {
   enum ConnectionType {
     CONNECTION_TYPE_UNSPECIFIED = 0;
@@ -117,11 +152,41 @@ message MapConnection {
   repeated string physicalResourceIds = 8;
   repeated string allowedVehicleTypes = 9;
   ConnectionType connectionType = 10;
-  string fromDockNodeId = 11;               // 源图落点，属于 fromMapId
-  string toDockNodeId = 12;                 // 目标图落点，属于 toMapId
+  string fromDockNodeId = 11; // 源图落点，属于 fromMapId
+  string toDockNodeId = 12;   // 目标图落点，属于 toMapId
   FacilityBinding facility = 13;
   repeated VehicleTypeLimit vehicleTypeLimits = 14;
-  optional uint32 capacity = 15;            // 未声明=1；0=禁止通行
+  optional uint32 capacity = 15; // 未声明=1；0=禁止通行
+}
+
+message MapRegion {
+  enum RegionKind {
+    REGION_KIND_UNSPECIFIED = 0;
+    REGION_KIND_DISPLAY = 1;
+    REGION_KIND_SPEED_LIMIT = 2;
+    REGION_KIND_NO_ENTRY = 3;
+    REGION_KIND_STORAGE = 4;
+    REGION_KIND_RAIL_ENTRY = 5;
+  }
+  string regionId = 1;
+  RegionKind kind = 2;
+  repeated MapPoint polygon = 3;
+  optional double speedLimitMps = 4;
+  repeated string allowedVehicleTypes = 5;
+  string displayLabel = 6;
+}
+
+message MapNodeRef {
+  string mapId = 1;
+  string nodeId = 2;
+}
+
+message MapScene {
+  string sceneId = 1;
+  string displayName = 2;
+  repeated string mapIds = 3;
+  repeated MapNodeRef entryPoints = 4;
+  repeated string allowedVehicleTypes = 5;
 }
 
 message ExternalStationBinding {
@@ -145,7 +210,7 @@ message MapDocument {
   repeated ExternalStationBinding externalStations = 10;
   repeated MapRegion regions = 11;
   repeated MapScene scenes = 12;
-  string schemaVersion = 13; // 空=v1；新编辑器写 v2；写入侧据此拒绝降级回写（M2）
+  string schemaVersion = 13; // 空=v1；新编辑器写 v2；写入侧据此拒绝降级回写
 }
 
 message DeviceProfileDocument {
@@ -180,7 +245,6 @@ message DraftDocument {
     COMPATIBILITY_CURRENT = 1;
     COMPATIBILITY_READ_ONLY = 2; // 含未知字段，仅可查看；禁止回写
   }
-
   string documentId = 1;
   oneof content {
     MapDocument mapDocument = 2;
@@ -222,7 +286,7 @@ message UpdateDraftDocumentRequest {
     DraftDocument putDocument = 6;
     string removeDocumentId = 7;
   }
-  string writerSchemaVersion = 8; // 空=v1；新 map 的降级检测依赖此值（N2）
+  string writerSchemaVersion = 8; // 空=v1；新 map 的降级检测依赖此值
 }
 
 message DraftView {
@@ -230,7 +294,7 @@ message DraftView {
   uint64 draftRevision = 2;
   string baseReleaseId = 3;
   repeated string documentIds = 4;
-  string supportedSchemaVersion = 5; // 服务端支持的最高文档 schema；空=v1（M2）
+  string supportedSchemaVersion = 5; // 服务端支持的最高文档 schema；空=v1
 }
 
 message ValidateDraftRequest {
@@ -245,7 +309,7 @@ message ValidationReport {
   uint64 draftRevision = 2;
   bool passed = 3;
   repeated Issue issues = 4;
-  string compilerVersion = 5;             // 空=未声明
+  string compilerVersion = 5;            // 空=未声明
   google.protobuf.Timestamp validatedAt = 6;
 }
 
@@ -280,7 +344,7 @@ message ArtifactRef {
 }
 
 message ReleaseManifest {
-  VersionSet versions = 1;   // v2 时 releaseId/mapRevision/domainRevision/deviceProfileRevision 必填（S-a）
+  VersionSet versions = 1;   // v2 时 releaseId/mapRevision/domainRevision/deviceProfileRevision 必填
   repeated ArtifactRef artifacts = 2;
   string formatVersion = 3;  // 空=v1（legacy protojson）；新编译器写 v2
 }
@@ -292,7 +356,7 @@ message ActivateReleaseRequest {
   ArtifactRef manifest = 4;
   optional string expectedActiveActivationId = 5;
   BusinessActor requestedBy = 6;
-  string formatVersion = 7; // 新 map 必填；空=按 v1 放行并记 Issue（兼容旧 map，N1）
+  string formatVersion = 7; // 新 map 必填；空=按 v1 放行并记 Issue（兼容旧 map）
 }
 
 message GetActivationStatusRequest {
@@ -332,89 +396,15 @@ message ArtifactChunk {
   bytes data = 2;
 }
 
-// ---------------------------------------------------------------------------
-// D01-1 契约落地（地图编辑器与 VDA5050 网关）：新增消息与枚举。
-// 依据 rcs.v1 契约变更最终稿 §3.2–§3.5，字段编号即契约，禁止改号、删号或复用。
-// ---------------------------------------------------------------------------
+// ---------- 草稿批量变更与路线预览 ----------
 
-// MapPoint 是二维坐标点，用于几何控制点与区域多边形。
-message MapPoint {
-  double xM = 1;
-  double yM = 2;
-}
-
-// FacilityBinding 声明连接段经过的设施；direction 一律相对设施表达。
-message FacilityBinding {
-  enum FacilityType {
-    FACILITY_TYPE_UNSPECIFIED = 0;
-    FACILITY_TYPE_GATE = 1;
-    FACILITY_TYPE_ELEVATOR = 2;
-    FACILITY_TYPE_CONVEYOR = 3;
-    FACILITY_TYPE_TRANSFER = 4;
-    FACILITY_TYPE_OTHER = 5;
-  }
-  enum Direction {
-    DIRECTION_UNSPECIFIED = 0;
-    DIRECTION_INBOUND = 1;  // 相对设施：车辆进入设施
-    DIRECTION_OUTBOUND = 2; // 相对设施：车辆驶出设施
-    DIRECTION_THROUGH = 3;  // 穿越（门/共享通道）
-  }
-  string facilityId = 1;
-  FacilityType type = 2;
-  Direction direction = 3;
-  string facilityConfigId = 4; // 引用 04 已登记的设施能力配置
-}
-
-// VehicleTypeLimit 声明连接段的车型与载荷上限。
-message VehicleTypeLimit {
-  string vehicleTypeId = 1;
-  optional double maxLoadKg = 2;
-  optional double maxWidthM = 3;
-  optional double maxLengthM = 4;
-  optional double maxHeightM = 5;
-  repeated string requiredCapabilityIds = 6;
-}
-
-// MapRegion 是地图区域；限速/禁行类参与通行判定，展示类仅用于渲染。
-message MapRegion {
-  enum RegionKind {
-    REGION_KIND_UNSPECIFIED = 0;
-    REGION_KIND_DISPLAY = 1;
-    REGION_KIND_SPEED_LIMIT = 2;
-    REGION_KIND_NO_ENTRY = 3;
-    REGION_KIND_STORAGE = 4;
-    REGION_KIND_RAIL_ENTRY = 5;
-  }
-  string regionId = 1;
-  RegionKind kind = 2;
-  repeated MapPoint polygon = 3;
-  optional double speedLimitMps = 4;
-  repeated string allowedVehicleTypes = 5;
-  string displayLabel = 6;
-}
-
-message MapNodeRef {
-  string mapId = 1;
-  string nodeId = 2;
-}
-
-// MapScene 是场景声明；跨图按 sceneId 聚合校验，不引入 workflowId/WorkflowRef。
-message MapScene {
-  string sceneId = 1;
-  string displayName = 2;
-  repeated string mapIds = 3;
-  repeated MapNodeRef entryPoints = 4;
-  repeated string allowedVehicleTypes = 5;
-}
-
-// RemoveDraftDocument 为空消息：出现在 oneof 中即表示删除（追加墓碑）。
-message RemoveDraftDocument {}
+message RemoveDraftDocument {} // 空消息：出现在 oneof 中即表示删除
 
 message DraftDocumentChange {
   string documentId = 1; // 权威值；putDocument.documentId 必须为空或相同
   oneof change {
     DraftDocument putDocument = 2;
-    RemoveDraftDocument remove = 3; // 存在=删除
+    RemoveDraftDocument remove = 3; // 存在=删除（追加墓碑）
   }
 }
 
@@ -425,7 +415,7 @@ message ApplyDraftChangesRequest {
   string draftId = 4;
   uint64 expectedDraftRevision = 5;
   repeated DraftDocumentChange changes = 6; // 空=INVALID_ARGUMENT；documentId 重复=INVALID_ARGUMENT
-  string writerSchemaVersion = 7; // 写入方文档 schema；空=v1；高于服务端支持集即拒绝（M2）
+  string writerSchemaVersion = 7; // 写入方文档 schema；空=v1；高于服务端支持集即拒绝
 }
 
 enum RoutePreviewMode {
@@ -482,8 +472,10 @@ message PreviewRouteReply {
   uint64 estimatedTravelMs = 7;
   repeated Issue issues = 8;
   string vehicleTypeId = 9;        // 回显实际试算车型
-  optional double headingRad = 10; // 回显实际采用的车头方向；两者保证结果可复现
+  optional double headingRad = 10; // 回显实际采用的车头方向
 }
+
+// ---------- 导入预览与提交 ----------
 
 enum ImportFormat {
   IMPORT_FORMAT_UNSPECIFIED = 0;
@@ -551,7 +543,7 @@ message ImportPreview {
   repeated Issue issues = 9;
   repeated ImportPendingItem pendingItems = 10;
   google.protobuf.Timestamp expiresAt = 11; // 过期后须重新预览
-  string sourceRef = 12;                   // 回显 ImportUploadHeader.sourceRef，供 ApplyImport 核对
+  string sourceRef = 12;                   // 回显 ImportUploadHeader.sourceRef
 }
 
 message ImportDocumentDecision {
@@ -569,8 +561,10 @@ message ApplyImportRequest {
   uint64 expectedDraftRevision = 6;
   repeated ImportIdMapping confirmedMappings = 7;
   repeated ImportDocumentDecision decisions = 8; // 空=按预览建议
-  string writerSchemaVersion = 9;                // 写入方文档 schema；空=v1（M2）
+  string writerSchemaVersion = 9;                // 写入方文档 schema；空=v1
 }
+
+// ---------- 导出、差异、发布列表 ----------
 
 message ExportDraftRequest {
   RequestContext context = 1;
@@ -668,7 +662,7 @@ message ReleaseSummary {
   string requestedBy = 5;
   string baseReleaseId = 6;
   repeated Issue issues = 7;
-  string draftId = 8;        // 回溯发布来源草稿（S7）
+  string draftId = 8;        // 回溯发布来源草稿
   uint64 draftRevision = 9;  // 回溯发布来源修订
 }
 

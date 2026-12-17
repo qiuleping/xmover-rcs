@@ -6,7 +6,9 @@ package maps
 
 import (
 	"errors"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // MapConfig 是 rcs-map 配置：站点、制品域数据库、监听地址与核心激活客户端地址。
@@ -18,19 +20,38 @@ type MapConfig struct {
 	CoreAddr    string
 	LayoutToken string // 布局接收 Bearer 令牌（Q04 可选身份；空则不启用）
 	GrantSecret string // 制品读取授权签名密钥（Q06；空则未签名兼容）
+
+	ImportTTL             time.Duration // 导入候选有效期（R5：默认 30 分钟，站点可配）
+	ExportFormatVersion   string        // 草稿导出默认格式版本（R12）
+	ManifestFormatVersion string        // 发布清单格式版本（R13：空按 v1；v2 需版本四项）
 }
 
 // LoadConfig 从环境变量加载 rcs-map 配置，缺失必填项时报告字段名。
 // 数据库连接由适配层配置（store.LoadDBConfig，RCS_DB_DSN/RCS_PG_URL）负责。
 func LoadConfig(getenv func(string) string) (MapConfig, error) {
+	importTTL := defaultImportTTL
+	if raw := strings.TrimSpace(getenv("RCS_MAP_IMPORT_TTL_MINUTES")); raw != "" {
+		minutes, err := strconv.Atoi(raw)
+		if err != nil || minutes <= 0 {
+			return MapConfig{}, errors.New("RCS_MAP_IMPORT_TTL_MINUTES 必须是正整数（分钟）")
+		}
+		importTTL = time.Duration(minutes) * time.Minute
+	}
+	manifestFormat := strings.TrimSpace(getenv("RCS_MAP_MANIFEST_FORMAT_VERSION"))
+	if !isSupportedSchemaVersion(manifestFormat) {
+		return MapConfig{}, errors.New("RCS_MAP_MANIFEST_FORMAT_VERSION 仅支持 v1/v2")
+	}
 	cfg := MapConfig{
-		SiteID:      strings.TrimSpace(getenv("RCS_SITE_ID")),
-		PGURL:       strings.TrimSpace(getenv("RCS_PG_URL")),
-		HTTPAddr:    envOr(getenv, "RCS_MAP_HTTP_ADDR", "127.0.0.1:9082"),
-		GRPCAddr:    envOr(getenv, "RCS_MAP_GRPC_ADDR", "127.0.0.1:9083"),
-		CoreAddr:    envOr(getenv, "RCS_CORE_ADDR", ""),
-		LayoutToken: strings.TrimSpace(getenv("RCS_MAP_LAYOUT_TOKEN")),
-		GrantSecret: strings.TrimSpace(getenv("RCS_MAP_GRANT_SECRET")),
+		SiteID:                strings.TrimSpace(getenv("RCS_SITE_ID")),
+		PGURL:                 strings.TrimSpace(getenv("RCS_PG_URL")),
+		HTTPAddr:              envOr(getenv, "RCS_MAP_HTTP_ADDR", "127.0.0.1:9082"),
+		GRPCAddr:              envOr(getenv, "RCS_MAP_GRPC_ADDR", "127.0.0.1:9083"),
+		CoreAddr:              envOr(getenv, "RCS_CORE_ADDR", ""),
+		LayoutToken:           strings.TrimSpace(getenv("RCS_MAP_LAYOUT_TOKEN")),
+		GrantSecret:           strings.TrimSpace(getenv("RCS_MAP_GRANT_SECRET")),
+		ImportTTL:             importTTL,
+		ExportFormatVersion:   envOr(getenv, "RCS_MAP_EXPORT_FORMAT_VERSION", defaultExportFormatVersion),
+		ManifestFormatVersion: normalizeSchemaVersion(manifestFormat),
 	}
 	var problems []error
 	if cfg.SiteID == "" {

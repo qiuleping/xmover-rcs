@@ -96,7 +96,12 @@ func main() {
 		logger.Info("rcs-map core client ready", "coreAddr", cfg.CoreAddr)
 	}
 	grpcServer := grpc.NewServer(serverOpts...)
-	rcsv1.RegisterMapReleaseServer(grpcServer, maps.NewService(st, cfg.SiteID, core, cfg.GrantSecret))
+	rcsv1.RegisterMapReleaseServer(grpcServer, maps.NewServiceWithOptions(
+		st, cfg.SiteID, core, cfg.GrantSecret, maps.ServiceOptions{
+			ImportTTL:             cfg.ImportTTL,
+			ExportFormatVersion:   cfg.ExportFormatVersion,
+			ManifestFormatVersion: cfg.ManifestFormatVersion,
+		}))
 	grpcListener, err := net.Listen("tcp", cfg.GRPCAddr)
 	if err != nil {
 		logger.Error("listen grpc", "addr", cfg.GRPCAddr, "error", err)

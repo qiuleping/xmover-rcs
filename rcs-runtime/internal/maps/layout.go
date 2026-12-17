@@ -64,6 +64,7 @@ func (r *LayoutReceiver) Receive(ctx context.Context, body []byte) LayoutResult 
 	disp, err := r.store.ReceiveLayout(ctx, LayoutReceipt{
 		RequestId: top.RequestId, MapGroupId: top.MapGroupId, Hash: top.Hash,
 		MapGroupName: top.GroupName, WhsId: top.WhsId, WhsAreaId: top.WhsAreaId,
+		RawPayload: body, // 原报文留存：布局结果可按 requestId 重新预览（08 §8.2）
 	}, docs)
 	if err != nil {
 		return LayoutResult{HTTPStatus: 500, Code: -1, Msg: errLayoutInternal.Error()}
