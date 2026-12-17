@@ -102,11 +102,12 @@ func TestD17AuditOperationsAndQuery(t *testing.T) {
 		t.Fatalf("取消任务失败: %v", err)
 	}
 
-	// 发布激活：登记激活落审计（发布人身份）。
+	// 发布激活：登记激活落审计（发布人身份）；D09-1 起需真实制品完成执行域投影。
+	manifest := seedReleaseArtifacts(t, pgxMustConn(t, testURL), "rel-audit-1")
 	activateReq := &rcsv1.ActivateReleaseRequest{
 		Context:      &rcsv1.RequestContext{SiteId: "site-a", RequestId: "REQ-AUDIT-3"},
 		ActivationId: "act-audit-1", ReleaseId: "rel-audit-1",
-		Manifest: manifestRef(), RequestedBy: &rcsv1.BusinessActor{PrincipalId: "operator-zhang"},
+		Manifest: manifest, RequestedBy: &rcsv1.BusinessActor{PrincipalId: "operator-zhang"},
 	}
 	if _, err := releaseClient.ActivateRelease(ctx, activateReq); err != nil {
 		t.Fatalf("发布激活失败: %v", err)
