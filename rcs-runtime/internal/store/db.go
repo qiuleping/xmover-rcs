@@ -9,12 +9,16 @@ import (
 	"context"
 	"errors"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// ErrNoRows 是适配层统一的"未找到"哨兵（与 pgx 一致，业务层按此定位缺失对象）。
-var ErrNoRows = pgx.ErrNoRows
+// ErrNoRows 是适配层统一的"未找到"哨兵（Q10 与驱动解耦：适配器把驱动层的
+// 无行错误转换为本哨兵，业务层按此定位缺失对象，不依赖 pgx 类型）。
+var ErrNoRows = errors.New("rcs.store: no rows in result set")
+
+// ErrCommitUnknown 是提交结果未知哨兵（Q10）：适配器在 Commit 阶段收到连接类
+// 错误时返回，表示服务器可能已提交、应答中断；业务层应重查确认而不是直接失败。
+var ErrCommitUnknown = errors.New("rcs.store: commit result unknown")
 
 // CommandTag 表示一条已执行语句的结果（影响行数等）。
 type CommandTag interface {
@@ -65,15 +69,16 @@ const (
 	ErrClassUnique                     // 唯一业务键冲突（同键异参）
 	ErrClassVersionConflict            // 版本/序列化/锁冲突（可确认未提交）
 	ErrClassUnavailable                // 存储不可用
-	ErrClassResultUnknown              // 提交结果未知
+	ErrClassResultUnknown              // 提交结果未知（驱动/Commit 路径映射）
 )
 
-// Classify 把驱动错误转换为业务可处理的类别。
+// Classify 把驱动错误转换为业务可处理的类别（Q10：无行错误按适配层哨兵判定，
+// 不再直接关联 pgx.ErrNoRows；其余按 SQLSTATE 归类）。
 func Classify(err error) ErrorClass {
 	if err == nil {
 		return ErrClassUnknown
 	}
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, ErrNoRows) {
 		return ErrClassNotFound
 	}
 	var pgErr *pgconn.PgError

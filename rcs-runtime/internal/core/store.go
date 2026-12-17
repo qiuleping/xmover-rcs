@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"sort"
 	"time"
 
@@ -158,6 +159,11 @@ func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID, requestID stri
 			return nil, err
 		}
 		if err := tx.Commit(ctx); err != nil {
+			// Q10 提交应答中断（连接类错误、服务器可能已提交）：重查确认——
+			// 已提交则下一轮进入同参重放，未提交则重试受理，不直接失败。
+			if errors.Is(err, store.ErrCommitUnknown) && attempt == 0 {
+				continue
+			}
 			return nil, err
 		}
 		return &rcsv1.SubmitTaskReply{
@@ -322,6 +328,10 @@ func (s *Store) SubmitBatch(ctx context.Context, siteID, sourceID, externalBatch
 			return nil, err
 		}
 		if err := tx.Commit(ctx); err != nil {
+			// Q10 提交应答中断：重查确认（已提交则重放，未提交则重试受理）。
+			if errors.Is(err, store.ErrCommitUnknown) && attempt == 0 {
+				continue
+			}
 			return nil, err
 		}
 		return &rcsv1.SubmitBatchReply{

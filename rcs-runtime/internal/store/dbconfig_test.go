@@ -4,7 +4,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -85,7 +84,7 @@ func TestClassifyErrorClasses(t *testing.T) {
 		want ErrorClass
 	}{
 		{"nil", nil, ErrClassUnknown},
-		{"未找到", pgx.ErrNoRows, ErrClassNotFound},
+		{"未找到（适配层哨兵）", ErrNoRows, ErrClassNotFound},
 		{"唯一冲突", &pgconn.PgError{Code: "23505"}, ErrClassUnique},
 		{"序列化失败", &pgconn.PgError{Code: "40001"}, ErrClassVersionConflict},
 		{"死锁", &pgconn.PgError{Code: "40P01"}, ErrClassVersionConflict},

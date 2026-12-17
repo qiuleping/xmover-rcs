@@ -7,6 +7,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -38,9 +39,9 @@ func (p *Postgres) Begin(ctx context.Context) (store.Tx, error) {
 	return &txWrapper{tx: tx}, nil
 }
 
-// QueryRow 执行单行查询（pgx.Row 满足适配层 Row 接口）。
+// QueryRow 执行单行查询（包装 pgx.Row：驱动无行错误转换为适配层 ErrNoRows，Q10）。
 func (p *Postgres) QueryRow(ctx context.Context, sql string, args ...any) store.Row {
-	return p.pool.QueryRow(ctx, sql, args...)
+	return &rowWrapper{row: p.pool.QueryRow(ctx, sql, args...)}
 }
 
 // Query 执行多行查询（pgx.Rows 满足适配层 Rows 接口）。
@@ -66,13 +67,29 @@ func (p *Postgres) Close() {
 	p.pool.Close()
 }
 
+// rowWrapper 包装 pgx.Row：Scan 时把驱动无行错误转换为适配层 ErrNoRows
+// （Q10 业务层不依赖 pgx 类型）。
+type rowWrapper struct {
+	row pgx.Row
+}
+
+func (w *rowWrapper) Scan(dest ...any) error {
+	if err := w.row.Scan(dest...); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return store.ErrNoRows
+		}
+		return err
+	}
+	return nil
+}
+
 // txWrapper 把 pgx.Tx 包装为适配层 Tx（方法返回类型转为适配层接口）。
 type txWrapper struct {
 	tx pgx.Tx
 }
 
 func (w *txWrapper) QueryRow(ctx context.Context, sql string, args ...any) store.Row {
-	return w.tx.QueryRow(ctx, sql, args...)
+	return &rowWrapper{row: w.tx.QueryRow(ctx, sql, args...)}
 }
 
 func (w *txWrapper) Query(ctx context.Context, sql string, args ...any) (store.Rows, error) {
@@ -91,7 +108,19 @@ func (w *txWrapper) Exec(ctx context.Context, sql string, args ...any) (store.Co
 	return tag, nil
 }
 
-func (w *txWrapper) Commit(ctx context.Context) error { return w.tx.Commit(ctx) }
+// Commit 提交事务；连接类错误映射为提交结果未知哨兵（Q10：服务器可能已提交、
+// 应答中断，业务层重查确认而非直接失败）。
+func (w *txWrapper) Commit(ctx context.Context) error {
+	err := w.tx.Commit(ctx)
+	if err == nil {
+		return nil
+	}
+	if store.Classify(err) == store.ErrClassUnavailable {
+		return store.ErrCommitUnknown
+	}
+	return err
+}
+
 func (w *txWrapper) Rollback(ctx context.Context) error {
 	return w.tx.Rollback(ctx)
 }
@@ -115,7 +144,7 @@ func (c *connWrapper) Begin(ctx context.Context) (store.Tx, error) {
 }
 
 func (c *connWrapper) QueryRow(ctx context.Context, sql string, args ...any) store.Row {
-	return c.conn.QueryRow(ctx, sql, args...)
+	return &rowWrapper{row: c.conn.QueryRow(ctx, sql, args...)}
 }
 
 func (c *connWrapper) Query(ctx context.Context, sql string, args ...any) (store.Rows, error) {

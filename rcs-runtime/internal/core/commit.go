@@ -8,6 +8,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 	"sync"
@@ -364,6 +365,24 @@ func (s *Store) CommitFirstSegment(ctx context.Context, in *CommitIntent) (*Comm
 	}
 
 	if err := tx.Commit(ctx); err != nil {
+		// Q10 提交应答中断（服务器可能已提交）：重查幂等预约确认已放行。
+		if errors.Is(err, store.ErrCommitUnknown) {
+			for _, g := range grants {
+				var existingID string
+				if err := s.db.QueryRow(ctx,
+					`SELECT reservation_id FROM rcs_core.resource_reservations
+					 WHERE site_id=$1 AND task_id=$2 AND physical_resource_id=$3
+					   AND state='RESERVED' AND window_start=$4 AND window_end=$5`,
+					in.SiteID, in.TaskID, g.ResourceID, g.WindowStart, g.WindowEnd).Scan(&existingID); err == nil {
+					res.ReservationIDs = append(res.ReservationIDs, existingID)
+				}
+			}
+			if len(res.ReservationIDs) > 0 {
+				res.AlreadyCommitted = true
+				return res, nil
+			}
+			return nil, err
+		}
 		return nil, err
 	}
 	return res, nil

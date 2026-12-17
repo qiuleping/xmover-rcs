@@ -228,3 +228,9 @@ Linux CI 定义见 [.github/workflows/ci.yml](../.github/workflows/ci.yml)（Q09
 2026-12-17 按代码质量评估队列修复 Q08（调度容量计算仍停留在轮次快照及局部事务）。[internal/core/commit.go](internal/core/commit.go) 容量完整核算：`activeResourceCapacity` 现场未登记占用与已有预约共存时也计 1（不再只在预约合计为零时加算），同资源已有 OCCUPIED/UNKNOWN 预约时避免与物理实占重复计数；`CommitFirstSegment`/`CommitChargingReservation` 资源父行改用 `ON CONFLICT DO NOTHING` 幂等创建（Q08 首次资源并发只保留一行父行，败方得到干净的 VERSION/CAPACITY_CONFLICT 而非裸数据库错误），首次与既有资源统一走容量复核（含等待点），不再跳过首次登记的容量检查；`CommitCoordinator.Submit`/`SubmitCharging` 先占冲突键再占工作槽（同一热键等待不堵工作槽，工作槽仅覆盖实际 DB 提交段）。
 
 验证结果：新增 [tests/integration/q08_test.go](tests/integration/q08_test.go) 2 项真 PG 用例——`TestQ08UnregisteredOccupancyWithReservations`（容量 2 资源预约+实占共存后第二放行 `CAPACITY_CONFLICT`）、`TestQ08FirstTimeResourceConcurrent`（无父行新资源两个并发放行恰一成功、败方干净版本/容量冲突、父行与有效预约各一份不超授）；既有 D14/D15 调度/交通/策略/充电用例全量回归通过；全量 `go test ./...`（真 PG）通过；`gofmt`、`go vet ./...`、`go build ./cmd/...` 通过。
+
+## Q10 修复验证记录
+
+2026-12-17 按代码质量评估队列修复 Q10（业务持久化接口暴露 PostgreSQL 语义，收敛第一步）。[internal/store/db.go](internal/store/db.go) `ErrNoRows` 改为适配层独立哨兵（不再直接关联 pgx.ErrNoRows），新增 `ErrCommitUnknown` 提交结果未知哨兵，`Classify` 按适配层哨兵归类无行错误；[internal/store/postgres/postgres.go](internal/store/postgres/postgres.go) 新增 `rowWrapper` 把驱动无行错误转换为 `store.ErrNoRows`（连接池与事务、连接包装三条 QueryRow 路径），`txWrapper.Commit` 把连接类提交错误映射为 `ErrCommitUnknown`（序列化/死锁等可确认未提交的错误原样返回）；[internal/core/store.go](internal/core/store.go) `SubmitTask`/`SubmitBatch` 提交应答中断（ErrCommitUnknown）时重查确认——已提交则下一轮同参重放、未提交则重试受理；[internal/core/commit.go](internal/core/commit.go) `CommitFirstSegment` 提交应答中断时重查幂等预约返回 `AlreadyCommitted`。
+
+验证结果：新增 [internal/store/postgres/postgres_test.go](internal/store/postgres/postgres_test.go) 单测（桩驱动）——`TestQ10ErrNoRowsDecoupled`（哨兵独立于 pgx、rowWrapper 转换无行错误与非无行错误透传、成功扫描 nil）、`TestQ10CommitUnknownMapping`（连接类提交错误映射 `ErrCommitUnknown`、序列化类原样返回、成功 nil）；`dbconfig_test.go` 错误类别转换按适配层哨兵回归；全量 `go test ./...`（真 PG，含受理/资源/续投/迁移共用契约）通过；`gofmt`、`go vet ./...`、`go build ./cmd/...` 通过。
