@@ -345,3 +345,39 @@ func TestAdminAuthorizationAndUI(t *testing.T) {
 		t.Fatalf("界面应包含地图编辑器标题")
 	}
 }
+
+// TestQ12EditorZeroCapacityAndSafeText 地图编辑器零容量保持与安全 DOM 文本（Q12）：
+// 页面脚本保留显式 0 容量（不再用 || 1 覆盖），下拉选项统一文本转义。
+func TestQ12EditorZeroCapacityAndSafeText(t *testing.T) {
+	srv := startAdminGatewayFor(t)
+	resp := adminReq(t, srv, "GET", "/ui/", "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("地图编辑器应 200，实际 %d", resp.StatusCode)
+	}
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	html := buf.String()
+
+	// 收集与读取两侧都保留显式 0（numOr 缺省仅 undefined/null/空串）。
+	if !strings.Contains(html, "numOr(nodes[id].waitingCapacity, 1)") {
+		t.Errorf("collectDocument 缺少零容量保持：waitingCapacity 应经 numOr 保留 0")
+	}
+	if !strings.Contains(html, "numOr(n.waitingCapacity, 1)") {
+		t.Errorf("applyDocument 缺少零容量保持：读取持久化文档应保留 0")
+	}
+	if !strings.Contains(html, "numOr(g.capacity, 1)") {
+		t.Errorf("冲突组容量缺少零容量保持")
+	}
+	// 旧 bug：|| 1 把显式 0 改成一，必须消除。
+	if strings.Contains(html, "waitingCapacity || 1") || strings.Contains(html, "capacity || 1") ||
+		strings.Contains(html, "g.capacity || 1") {
+		t.Errorf("页面仍存在 || 1 覆盖显式 0 的旧逻辑")
+	}
+	// 安全 DOM 文本：下拉选项统一 txt 转义。
+	if !strings.Contains(html, "\"<option>\" + txt(n) + \"</option>\"") {
+		t.Errorf("路网点下拉选项未使用 txt 安全转义")
+	}
+	if !strings.Contains(html, "function txt(s)") {
+		t.Errorf("页面缺少 txt 安全文本转义函数")
+	}
+}

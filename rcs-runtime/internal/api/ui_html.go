@@ -267,7 +267,7 @@ function refreshTableState() {
     const sel = row.querySelector("select.pointSel");
     if (!sel) return;
     const current = sel.value;
-    sel.innerHTML = Object.keys(nodes).map((n) => "<option>" + n + "</option>").join("");
+    sel.innerHTML = Object.keys(nodes).map((n) => "<option>" + txt(n) + "</option>").join("");
     if (nodes[current]) sel.value = current;
   });
   renderEdgeGroupOptions();
@@ -280,7 +280,7 @@ function renderEdgeGroupOptions() {
     const sel = row.querySelector("select.groupSel");
     if (!sel) return;
     const current = sel.value;
-    sel.innerHTML = groups.map((g) => "<option>" + g.conflictGroupId + "</option>").join("");
+    sel.innerHTML = groups.map((g) => "<option>" + txt(g.conflictGroupId) + "</option>").join("");
     if (groups.some((g) => g.conflictGroupId === current)) sel.value = current;
   });
 }
@@ -294,7 +294,7 @@ function renderGroups() {
       "<td><input value='" + esc(g.conflictGroupId) + "' data-k='conflictGroupId'></td>" +
       "<td><input value='" + esc(g.physicalResourceId || "") + "' data-k='physicalResourceId'></td>" +
       "<td><input value='" + esc(g.ownerDomainId || "") + "' data-k='ownerDomainId'></td>" +
-      "<td><input type='number' min='1' value='" + (g.capacity || 1) + "' data-k='capacity'></td>" +
+      "<td><input type='number' min='0' value='" + numOr(g.capacity, 1) + "' data-k='capacity'></td>" +
       "<td><button class='btn danger' data-i='" + i + "' data-act='delGroup'>删</button></td>";
     tbody.appendChild(tr);
   });
@@ -333,7 +333,7 @@ function renderStations() {
       "<td><select class='pointSel'></select></td>" +
       "<td><button class='btn danger' data-i='" + i + "' data-act='delStation'>删</button></td>";
     const sel = tr.querySelector("select.pointSel");
-    sel.innerHTML = Object.keys(nodes).map((n) => "<option>" + n + "</option>").join("");
+    sel.innerHTML = Object.keys(nodes).map((n) => "<option>" + txt(n) + "</option>").join("");
     if (nodes[s.stationPointId]) sel.value = s.stationPointId;
     tbody.appendChild(tr);
   });
@@ -358,7 +358,7 @@ document.addEventListener("input", (ev) => {
   const row = t.closest("tr");
   const i = Array.prototype.indexOf.call(row.parentNode.children, row);
   const kind = row.parentNode.id;
-  if (kind === "groupsTbl") { groups[i][t.dataset.k] = t.dataset.k === "capacity" ? (+t.value || 1) : t.value; }
+  if (kind === "groupsTbl") { groups[i][t.dataset.k] = t.dataset.k === "capacity" ? numOr(t.value, 1) : t.value; }
   if (kind === "connsTbl") { conns[i][t.dataset.k] = t.value; }
   if (kind === "stationsTbl") { stations[i][t.dataset.k] = t.dataset.k === "layer" ? +t.value : t.value; }
 });
@@ -382,7 +382,7 @@ function collectDocument() {
     nodes: Object.keys(nodes).map((id) => ({
       nodeId: id,
       pose: { xM: nodes[id].x, yM: nodes[id].y },
-      waitingCapacity: nodes[id].waitingCapacity || 1,
+      waitingCapacity: numOr(nodes[id].waitingCapacity, 1),
       stationPointId: nodes[id].stationPointId || undefined,
       allowedActions: nodes[id].allowedActions || [],
     })),
@@ -393,7 +393,7 @@ function collectDocument() {
       roadClass: edges[id].roadClass,
       conflictGroupIds: edges[id].conflictGroupIds || [],
     })),
-    conflictGroups: groups.map((g) => ({ conflictGroupId: g.conflictGroupId, physicalResourceId: g.physicalResourceId, ownerDomainId: g.ownerDomainId, capacity: g.capacity || 1 })),
+    conflictGroups: groups.map((g) => ({ conflictGroupId: g.conflictGroupId, physicalResourceId: g.physicalResourceId, ownerDomainId: g.ownerDomainId, capacity: numOr(g.capacity, 1) })),
     connections: conns.map((c) => ({ connectionId: c.connectionId, fromMapId: c.fromMapId, fromNodeId: c.fromNodeId, toMapId: c.toMapId, toNodeId: c.toNodeId, fromDomainId: c.fromDomainId, toDomainId: c.toDomainId })),
     externalStations: stations.map((s) => ({ sourceId: s.sourceId, externalStationCode: s.externalStationCode, layer: s.layer, stationPointId: s.stationPointId })),
   };
@@ -409,18 +409,26 @@ function applyDocument(doc) {
   (doc.nodes || []).forEach((n) => {
     const x = n.pose && n.pose.xM !== undefined ? n.pose.xM : 0;
     const y = n.pose && n.pose.yM !== undefined ? n.pose.yM : 0;
-    nodes[n.nodeId] = { x, y, waitingCapacity: n.waitingCapacity || 1, stationPointId: n.stationPointId || "" };
+    nodes[n.nodeId] = { x, y, waitingCapacity: numOr(n.waitingCapacity, 1), stationPointId: n.stationPointId || "" };
   });
   (doc.edges || []).forEach((e) => {
     edges[e.edgeId] = { from: e.fromNodeId, to: e.toNodeId, roadClass: e.roadClass || "BRANCH", conflictGroupIds: e.conflictGroupIds || [] };
   });
-  groups = (doc.conflictGroups || []).map((g) => ({ conflictGroupId: g.conflictGroupId, physicalResourceId: g.physicalResourceId || "", ownerDomainId: g.ownerDomainId || "", capacity: g.capacity || 1 }));
+  groups = (doc.conflictGroups || []).map((g) => ({ conflictGroupId: g.conflictGroupId, physicalResourceId: g.physicalResourceId || "", ownerDomainId: g.ownerDomainId || "", capacity: numOr(g.capacity, 1) }));
   conns = (doc.connections || []).map((c) => ({ connectionId: c.connectionId, fromMapId: c.fromMapId || "", fromNodeId: c.fromNodeId || "", toMapId: c.toMapId || "", toNodeId: c.toNodeId || "", fromDomainId: c.fromDomainId || "", toDomainId: c.toDomainId || "" }));
   stations = (doc.externalStations || []).map((s) => ({ sourceId: s.sourceId || "", externalStationCode: s.externalStationCode || "", layer: s.layer || 0, stationPointId: s.stationPointId || "" }));
   renderGroups(); renderConns(); renderStations(); render();
 }
 
 function esc(s) { return String(s).replace(/"/g, "&quot;"); }
+function txt(s) {
+  // Q12 安全 DOM 文本：统一转义，防止节点/组 ID 等拼接 innerHTML 时注入。
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function numOr(v, def) {
+  // Q12 保留显式 0：仅 undefined/null 用缺省值（不再用 || 把 0 改成 1）。
+  return v === undefined || v === null || v === "" ? def : v;
+}
 
 // ---------- 操作 ----------
 $("newDraft").addEventListener("click", async () => {
