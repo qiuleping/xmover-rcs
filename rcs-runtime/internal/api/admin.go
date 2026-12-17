@@ -62,8 +62,21 @@ func NewAdminHandler(cfg Config, mapClient rcsv1.MapReleaseClient,
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/ops/outbox-backlog", h.opsOutboxBacklog)
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/ops/diagnostics", h.opsDiagnostics)
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/ops/audit", h.opsAudit)
-	// 地图编辑器静态界面（D16 前端）。
-	mux.HandleFunc("GET /ui/", h.mapEditorUI)
+	// 地图编辑器静态界面（D16 前端；D16-2 增加 RCS_MAP_UI 三态开关）。
+	// legacy：旧 /ui/ 单页，/ui/next/ 明确 404；new：两条路径均指向 Vue 产物；
+	// both：旧单页与新入口并存。
+	mapUI := newMapUIHandler()
+	switch h.cfg.mapUIMode() {
+	case mapUINew:
+		mux.Handle("GET /ui/", mapUI)
+		mux.Handle("GET /ui/next/", mapUI)
+	case mapUIBoth:
+		mux.HandleFunc("GET /ui/", h.mapEditorUI)
+		mux.Handle("GET /ui/next/", mapUI)
+	default:
+		mux.HandleFunc("GET /ui/", h.mapEditorUI)
+		mux.HandleFunc("GET /ui/next/", mapEditorNextDisabled)
+	}
 	return mux
 }
 

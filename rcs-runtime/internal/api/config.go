@@ -22,6 +22,22 @@ type Config struct {
 	MapAddr             string            // rcs-map gRPC 地址（配置后启用地图管理路由）
 	AdminTokens         map[string]string // 管理令牌 → 站点（Bearer 鉴权，08契约 §5）
 	PeriphAddr          string            // rcs-periph gRPC 地址（配置后启用运维诊断路由，D17）
+	MapUI               string            // 地图编辑器界面模式：legacy/new/both（D16-2，默认 legacy）
+}
+
+// 地图编辑器界面模式（D16-2）：旧 /ui/ 单页、新版 Vue 产物或两者并存。
+const (
+	mapUILegacy = "legacy"
+	mapUINew    = "new"
+	mapUIBoth   = "both"
+)
+
+// mapUIMode 返回规范化后的界面模式；直接构造 Config 时零值按 legacy 处理。
+func (c Config) mapUIMode() string {
+	if c.MapUI == "" {
+		return mapUILegacy
+	}
+	return c.MapUI
 }
 
 // LoadConfig 从环境变量加载 rcs-api 配置，缺失必填项时报告字段名。
@@ -36,6 +52,16 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		CallbackClientID:    getenv("RCS_WMS_CALLBACK_CLIENT_ID"),
 		MapAddr:             getenv("RCS_MAP_ADDR"),
 		PeriphAddr:          getenv("RCS_PERIPH_ADDR"),
+		MapUI:               getenv("RCS_MAP_UI"),
+	}
+	// D16-2 界面开关：未配置默认 legacy，仅接受 legacy/new/both。
+	if cfg.MapUI == "" {
+		cfg.MapUI = mapUILegacy
+	}
+	switch cfg.MapUI {
+	case mapUILegacy, mapUINew, mapUIBoth:
+	default:
+		return Config{}, fmt.Errorf("配置 RCS_MAP_UI 非法值 %q（可选 legacy/new/both）", cfg.MapUI)
 	}
 	if cfg.HTTPAddr == "" {
 		cfg.HTTPAddr = "127.0.0.1:8080"
