@@ -8,6 +8,7 @@ package integration
 import (
 	"context"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -408,6 +409,428 @@ func TestHandoverAndCompensation(t *testing.T) {
 	}
 	if actor != "operator-zhang" {
 		t.Fatalf("补偿操作者 %s，期望 operator-zhang（首条保留）", actor)
+	}
+}
+
+// TestCommandPermitAuthoritativeGuards 发令许可权威校验（Q02）：设备控制版本、
+// 调度域冻结、人工接管、发送尝试处置状态、命令完成、资源授权与序号缺口冻结。
+func TestCommandPermitAuthoritativeGuards(t *testing.T) {
+	ctx := context.Background()
+	taskClient, _, testURL := startCore(t, "site-a")
+	store, err := core.NewStore(ctx, testURL)
+	if err != nil {
+		t.Fatalf("创建存储失败: %v", err)
+	}
+	t.Cleanup(store.Close)
+	conn := pgxMustConn(t, testURL)
+
+	rep, err := taskClient.SubmitTask(ctx, &rcsv1.SubmitTaskRequest{
+		Context: devCtx("site-a"),
+		Task: taskSpec("Q02-001", rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL,
+			actionSpec(rcsv1.TaskAction_LOAD, "P-01")),
+	})
+	if err != nil {
+		t.Fatalf("受理任务失败: %v", err)
+	}
+	taskID := rep.GetTask().GetTaskId()
+	if _, err := store.StartDeviceSession(ctx, "site-a", "AGV-1", "conn-1", "sim.v1", 0); err != nil {
+		t.Fatalf("会话登记失败: %v", err)
+	}
+	// 车辆登记：控制版本 2、归属调度域 D1（active）。
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO rcs_core.scheduling_domains (domain_id, site_id, state) VALUES ('D1','site-a','active')`); err != nil {
+		t.Fatalf("插入调度域失败: %v", err)
+	}
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO rcs_core.vehicles (vehicle_id, site_id, current_domain_id, device_control_version)
+		 VALUES ('AGV-1','site-a','D1',2)`); err != nil {
+		t.Fatalf("插入车辆失败: %v", err)
+	}
+
+	wf := &rcsv1.WorkflowRef{WorkflowId: "wf-q02", WorkflowRevision: "r1", RuntimeAbi: "rcs.lua.v1"}
+	commitAction := func(key string, cpVersion uint64, targetResource string) {
+		t.Helper()
+		reply := &rcsv1.EvaluateNextStepReply{
+			Step:           &rcsv1.StepKey{Key: key, Iteration: 1},
+			NextCheckpoint: &structpb.Struct{},
+			Intent: &rcsv1.EvaluateNextStepReply_Action{
+				Action: &rcsv1.WorkflowActionIntent{
+					ActionType: "conveyor.request_transfer", Parameters: &structpb.Struct{},
+					TargetResourceId: targetResource,
+				},
+			},
+		}
+		if _, err := store.CommitWorkflowStep(ctx, "site-a", &core.WorkflowStepCommit{
+			TaskID: taskID, ExpectedTaskVersion: 1, Workflow: wf,
+			EvaluationID: "ev-" + key, InputsDigest: "d-" + key,
+			ExpectedCheckpointVersion: cpVersion, Reply: reply,
+		}); err != nil {
+			t.Fatalf("提交意图 %s 失败: %v", key, err)
+		}
+	}
+	registerAttempt := func(device string, gen uint64, cmd, step, orderID string) {
+		t.Helper()
+		expires := time.Now().Add(time.Minute)
+		if _, err := store.RegisterSendAttempt(ctx, &core.SendAttemptInput{
+			SiteID: "site-a", DeviceID: device, SessionGeneration: gen,
+			CommandID: cmd, AttemptNo: 1, TaskID: taskID, StepKey: step, StepIteration: 1,
+			ProtocolRef: &rcsv1.ProtocolCommandRef{
+				ProtocolVersion: "2.1.0", OrderId: orderID, OrderUpdateId: protoU32(0),
+			},
+			ExpiresAt: &expires,
+		}); err != nil {
+			t.Fatalf("登记发送尝试 %s 失败: %v", cmd, err)
+		}
+	}
+	permit := func(device string, gen uint64, cmd string, ctl uint64) (*rcsv1.CheckCommandPermitReply, error) {
+		return store.CheckCommandPermit(ctx, "site-a", &rcsv1.CheckCommandPermitRequest{
+			Context:   devCtx("site-a"),
+			Target:    &rcsv1.DeviceSession{DeviceId: device, SessionGeneration: gen},
+			CommandId: cmd, AttemptNo: 1, DeviceControlVersion: ctl,
+		})
+	}
+
+	commitAction("pick1", 0, "")
+	registerAttempt("AGV-1", 1, "CMD-G1", "pick1", "RO-1")
+	commitAction("pick2", 1, "lift-1")
+	registerAttempt("AGV-1", 1, "CMD-G2", "pick2", "RO-2")
+
+	// 1. 设备控制版本不一致拒绝；一致放行。
+	if _, err := permit("AGV-1", 1, "CMD-G1", 0); status.Code(err) != codes.FailedPrecondition ||
+		!containsMsg(err, "VERSION_CONFLICT") {
+		t.Fatalf("控制版本不一致应拒绝: %v", err)
+	}
+	if _, err := permit("AGV-1", 1, "CMD-G1", 2); err != nil {
+		t.Fatalf("控制版本一致应许可: %v", err)
+	}
+	// 2. 所属调度域冻结拒绝。
+	if _, err := conn.Exec(ctx,
+		`UPDATE rcs_core.scheduling_domains SET state='frozen' WHERE domain_id='D1'`); err != nil {
+		t.Fatalf("冻结域失败: %v", err)
+	}
+	if _, err := permit("AGV-1", 1, "CMD-G1", 2); status.Code(err) != codes.FailedPrecondition ||
+		!containsMsg(err, "DOMAIN_FROZEN") {
+		t.Fatalf("调度域冻结应拒绝: %v", err)
+	}
+	if _, err := conn.Exec(ctx,
+		`UPDATE rcs_core.scheduling_domains SET state='active' WHERE domain_id='D1'`); err != nil {
+		t.Fatalf("解冻域失败: %v", err)
+	}
+	// 3. 人工接管（MANUAL）拒绝，恢复自动模式后放行。
+	if _, err := store.ReportDeviceState(ctx, "site-a", &rcsv1.ReportDeviceStateRequest{
+		Context: devCtx("site-a"),
+		Snapshot: &rcsv1.DeviceSnapshot{
+			Session:     &rcsv1.DeviceSession{DeviceId: "AGV-1", SessionGeneration: 1},
+			SnapshotSeq: 1, Mode: rcsv1.DeviceSnapshot_MANUAL,
+		},
+	}); err != nil {
+		t.Fatalf("上报人工接管失败: %v", err)
+	}
+	if _, err := permit("AGV-1", 1, "CMD-G1", 2); status.Code(err) != codes.FailedPrecondition ||
+		!containsMsg(err, "MANUAL_TAKEOVER") {
+		t.Fatalf("人工接管应拒绝外发: %v", err)
+	}
+	if _, err := store.ReportDeviceState(ctx, "site-a", &rcsv1.ReportDeviceStateRequest{
+		Context: devCtx("site-a"),
+		Snapshot: &rcsv1.DeviceSnapshot{
+			Session:     &rcsv1.DeviceSession{DeviceId: "AGV-1", SessionGeneration: 1},
+			SnapshotSeq: 2, Mode: rcsv1.DeviceSnapshot_AUTOMATIC,
+		},
+	}); err != nil {
+		t.Fatalf("恢复自动模式失败: %v", err)
+	}
+	if _, err := permit("AGV-1", 1, "CMD-G1", 2); err != nil {
+		t.Fatalf("恢复自动模式应许可: %v", err)
+	}
+	// 4. 发送尝试处置状态非可外发（disposition 读出必须用于拒绝）。
+	if _, err := conn.Exec(ctx,
+		`UPDATE rcs_core.send_attempts SET disposition='failed' WHERE command_id='CMD-G1'`); err != nil {
+		t.Fatalf("设置处置态失败: %v", err)
+	}
+	if _, err := permit("AGV-1", 1, "CMD-G1", 2); status.Code(err) != codes.FailedPrecondition ||
+		!containsMsg(err, "COMMAND_CLOSED") {
+		t.Fatalf("处置态不可外发应拒绝: %v", err)
+	}
+	if _, err := conn.Exec(ctx,
+		`UPDATE rcs_core.send_attempts SET disposition='committed' WHERE command_id='CMD-G1'`); err != nil {
+		t.Fatalf("恢复处置态失败: %v", err)
+	}
+
+	// 5. 协议引用冲突的执行证据拒绝，命令结果保持 attempted。
+	reportExec := func(eventID string, seq uint64, orderID string, st rcsv1.ExecutionState) error {
+		_, err := store.ReportControlEvent(ctx, "site-a", &rcsv1.ReportControlEventRequest{
+			Context: devCtx("site-a"),
+			Session: &rcsv1.DeviceSession{DeviceId: "AGV-1", SessionGeneration: 1},
+			EventId: eventID, ControlSeq: seq, ObservedAt: timestamppb.Now(),
+			Evidence: &rcsv1.ReportControlEventRequest_Execution{
+				Execution: &rcsv1.ExecutionEvidence{
+					CommandId: "CMD-G1", State: st, EvidenceSource: "sim.adapter",
+					ProtocolRef: &rcsv1.ProtocolCommandRef{
+						ProtocolVersion: "2.1.0", OrderId: orderID, OrderUpdateId: protoU32(0),
+					},
+				},
+			},
+		})
+		return err
+	}
+	if err := reportExec("EV-MISMATCH", 1, "RO-OTHER", rcsv1.ExecutionState_EXECUTION_SUCCEEDED); status.Code(err) != codes.FailedPrecondition ||
+		!containsMsg(err, "EVIDENCE_MISMATCH") {
+		t.Fatalf("协议引用冲突证据应拒绝: %v", err)
+	}
+	if st := commandResult(t, testURL, "CMD-G1"); st != "attempted" {
+		t.Fatalf("冲突证据不应推进命令结果: %s", st)
+	}
+	// 匹配协议引用的执行证据推进成功，随后命令已完成拒绝再次外发。
+	if err := reportExec("EV-OK", 1, "RO-1", rcsv1.ExecutionState_EXECUTION_SUCCEEDED); err != nil {
+		t.Fatalf("执行证据失败: %v", err)
+	}
+	if st := commandResult(t, testURL, "CMD-G1"); st != "succeeded" {
+		t.Fatalf("命令结果 %s，期望 succeeded", st)
+	}
+	if _, err := permit("AGV-1", 1, "CMD-G1", 2); status.Code(err) != codes.FailedPrecondition ||
+		!containsMsg(err, "COMMAND_COMPLETED") {
+		t.Fatalf("命令已结束应拒绝外发: %v", err)
+	}
+
+	// 6. 资源授权：无有效预约拒绝，登记本设备预约后许可。
+	if _, err := permit("AGV-1", 1, "CMD-G2", 2); status.Code(err) != codes.FailedPrecondition ||
+		!containsMsg(err, "RESOURCE_AUTH_MISSING") {
+		t.Fatalf("无资源授权应拒绝: %v", err)
+	}
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO rcs_core.resource_reservations
+		 (reservation_id, site_id, domain_id, physical_resource_id, conflict_group_id,
+		  task_id, vehicle_id, capacity_unit, window_start, window_end, state)
+		 VALUES ('res-q02','site-a','D1','lift-1','cg', $1, 'AGV-1', 1, now(), now()+interval '10 minutes', 'RESERVED')`,
+		taskID); err != nil {
+		t.Fatalf("插入预约失败: %v", err)
+	}
+	if _, err := permit("AGV-1", 1, "CMD-G2", 2); err != nil {
+		t.Fatalf("有资源授权应许可: %v", err)
+	}
+
+	// 7. 序号缺口持久冻结：新设备 AGV-2 缺口后许可拒绝；新会话解除冻结但旧代次尝试拒绝。
+	if _, err := store.StartDeviceSession(ctx, "site-a", "AGV-2", "conn-1", "sim.v1", 0); err != nil {
+		t.Fatalf("AGV-2 会话登记失败: %v", err)
+	}
+	commitAction("pick3", 2, "")
+	registerAttempt("AGV-2", 1, "CMD-G3", "pick3", "RO-3")
+	reportOcc := func(device string, gen uint64, eventID string, seq uint64) error {
+		ver := uint64(1)
+		_, err := store.ReportControlEvent(ctx, "site-a", &rcsv1.ReportControlEventRequest{
+			Context: devCtx("site-a"),
+			Session: &rcsv1.DeviceSession{DeviceId: device, SessionGeneration: gen},
+			EventId: eventID, ControlSeq: seq, ObservedAt: timestamppb.Now(),
+			Evidence: &rcsv1.ReportControlEventRequest_Occupancy{
+				Occupancy: &rcsv1.ResourceObservation{
+					ResourceId: "lift-2", Occupancy: rcsv1.OccupancyState_OCCUPANCY_OCCUPIED,
+					AuthorizationVersion: &ver, SensorOrSourceId: device, ObservedAt: timestamppb.Now(),
+				},
+			},
+		})
+		return err
+	}
+	if err := reportOcc("AGV-2", 1, "EV-GAP", 2); status.Code(err) != codes.FailedPrecondition ||
+		!containsMsg(err, "CONTROL_SEQ_GAP") {
+		t.Fatalf("序号缺口应拒绝: %v", err)
+	}
+	var frozen bool
+	var frozenReason *string
+	if err := conn.QueryRow(ctx,
+		`SELECT frozen, frozen_reason FROM rcs_core.device_sessions WHERE device_id='AGV-2'`).
+		Scan(&frozen, &frozenReason); err != nil || !frozen || frozenReason == nil || *frozenReason != "CONTROL_SEQ_GAP" {
+		t.Fatalf("序号缺口应持久冻结: frozen=%v reason=%v err=%v", frozen, frozenReason, err)
+	}
+	if _, err := permit("AGV-2", 1, "CMD-G3", 0); status.Code(err) != codes.FailedPrecondition ||
+		!containsMsg(err, "DEVICE_FROZEN") {
+		t.Fatalf("设备冻结应拒绝发令许可: %v", err)
+	}
+	// 冻结期间现场证据仍可上报（补齐序号），不阻断对账。
+	if err := reportOcc("AGV-2", 1, "EV-FILL", 1); err != nil {
+		t.Fatalf("冻结期间证据上报应允许: %v", err)
+	}
+	// 新会话（重连）解除冻结；旧代次发送尝试仍拒绝，新代次尝试允许。
+	if _, err := store.StartDeviceSession(ctx, "site-a", "AGV-2", "conn-2", "sim.v1", 1); err != nil {
+		t.Fatalf("AGV-2 新会话失败: %v", err)
+	}
+	if _, err := permit("AGV-2", 2, "CMD-G3", 0); status.Code(err) != codes.FailedPrecondition ||
+		!containsMsg(err, "STALE_SESSION") {
+		t.Fatalf("旧代次发送尝试应拒绝: %v", err)
+	}
+	commitAction("pick4", 3, "")
+	registerAttempt("AGV-2", 2, "CMD-G4", "pick4", "RO-4")
+	if _, err := permit("AGV-2", 2, "CMD-G4", 0); err != nil {
+		t.Fatalf("新会话解除冻结后应许可: %v", err)
+	}
+}
+
+// TestOccupancyVersionAndTimeProtection 实占证据单调与保护（Q02）：
+// 旧授权版本不得释放/降级当前保护（转未知保持保护）；旧观测时间不推进状态。
+func TestOccupancyVersionAndTimeProtection(t *testing.T) {
+	ctx := context.Background()
+	_, store, testURL := startCoreEvents(t, "site-a")
+	if _, err := store.StartDeviceSession(ctx, "site-a", "LIFT-1", "conn-1", "sim.v1", 0); err != nil {
+		t.Fatalf("会话登记失败: %v", err)
+	}
+	conn := pgxMustConn(t, testURL)
+	t0 := time.Now().UTC()
+	report := func(eventID string, seq uint64, state rcsv1.OccupancyState, ver uint64, at time.Time) error {
+		_, err := store.ReportControlEvent(ctx, "site-a", &rcsv1.ReportControlEventRequest{
+			Context: devCtx("site-a"),
+			Session: &rcsv1.DeviceSession{DeviceId: "LIFT-1", SessionGeneration: 1},
+			EventId: eventID, ControlSeq: seq, ObservedAt: timestamppb.New(at),
+			Evidence: &rcsv1.ReportControlEventRequest_Occupancy{
+				Occupancy: &rcsv1.ResourceObservation{
+					ResourceId: "lift-occ", Occupancy: state,
+					AuthorizationVersion: &ver, SensorOrSourceId: "LIFT-1",
+					ObservedAt: timestamppb.New(at),
+				},
+			},
+		})
+		return err
+	}
+	// 1. 新授权版本占用确认。
+	if err := report("EV-O1", 1, rcsv1.OccupancyState_OCCUPANCY_OCCUPIED, 5, t0); err != nil {
+		t.Fatalf("实占上报失败: %v", err)
+	}
+	if st := occupancyState(t, testURL, "lift-occ"); st != "occupied" {
+		t.Fatalf("实占状态 %s，期望 occupied", st)
+	}
+	// 2. 旧授权版本（3 < 5）声称清空：不得释放保护，转为 unknown 且保留较新授权版本。
+	if err := report("EV-O2", 2, rcsv1.OccupancyState_OCCUPANCY_CLEAR, 3, t0.Add(time.Second)); err != nil {
+		t.Fatalf("旧版本证据登记失败: %v", err)
+	}
+	var occ string
+	var ver int64
+	if err := conn.QueryRow(ctx,
+		`SELECT occupancy, authorization_version FROM rcs_core.device_occupancy WHERE physical_resource_id='lift-occ'`).
+		Scan(&occ, &ver); err != nil {
+		t.Fatalf("查询实占失败: %v", err)
+	}
+	if occ != "unknown" || ver != 5 {
+		t.Fatalf("旧授权版本应保持保护: occupancy=%s version=%d（期望 unknown/5）", occ, ver)
+	}
+	// 3. 观测时间回退（旧证据）不推进实占状态。
+	if err := report("EV-O3", 3, rcsv1.OccupancyState_OCCUPANCY_CLEAR, 6, t0.Add(-time.Second)); err != nil {
+		t.Fatalf("旧时间证据登记失败: %v", err)
+	}
+	if err := conn.QueryRow(ctx,
+		`SELECT occupancy, authorization_version FROM rcs_core.device_occupancy WHERE physical_resource_id='lift-occ'`).
+		Scan(&occ, &ver); err != nil {
+		t.Fatalf("查询实占失败: %v", err)
+	}
+	if occ != "unknown" || ver != 5 {
+		t.Fatalf("旧观测时间不应推进实占: occupancy=%s version=%d", occ, ver)
+	}
+	// 4. 较新授权版本与观测时间正常清空。
+	if err := report("EV-O4", 4, rcsv1.OccupancyState_OCCUPANCY_CLEAR, 6, t0.Add(2*time.Second)); err != nil {
+		t.Fatalf("新版本清空失败: %v", err)
+	}
+	if err := conn.QueryRow(ctx,
+		`SELECT occupancy, authorization_version FROM rcs_core.device_occupancy WHERE physical_resource_id='lift-occ'`).
+		Scan(&occ, &ver); err != nil {
+		t.Fatalf("查询实占失败: %v", err)
+	}
+	if occ != "clear" || ver != 6 {
+		t.Fatalf("新版本清空未生效: occupancy=%s version=%d（期望 clear/6）", occ, ver)
+	}
+}
+
+// TestSessionSwitchEvidenceAtomic 换会话与回执同时发生（Q02）：二者在会话行锁上
+// 串行，回执要么按旧代次完整生效（结果与事件同事务落库），要么以 STALE_SESSION
+// 拒绝且无部分写入。
+func TestSessionSwitchEvidenceAtomic(t *testing.T) {
+	ctx := context.Background()
+	client, store, testURL := startCoreEvents(t, "site-a")
+	taskClient, _ := startCoreOn(t, testURL, "site-a")
+	conn := pgxMustConn(t, testURL)
+
+	rep, err := taskClient.SubmitTask(ctx, &rcsv1.SubmitTaskRequest{
+		Context: devCtx("site-a"),
+		Task: taskSpec("Q02-ATOM", rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL,
+			actionSpec(rcsv1.TaskAction_LOAD, "P-01")),
+	})
+	if err != nil {
+		t.Fatalf("受理任务失败: %v", err)
+	}
+	taskID := rep.GetTask().GetTaskId()
+	if _, err := client.StartDeviceSession(ctx, sessionReq("site-a", "AGV-1", "conn-1", 0)); err != nil {
+		t.Fatalf("会话登记失败: %v", err)
+	}
+	wf := &rcsv1.WorkflowRef{WorkflowId: "wf-q02-atom", WorkflowRevision: "r1", RuntimeAbi: "rcs.lua.v1"}
+	if _, err := store.CommitWorkflowStep(ctx, "site-a", &core.WorkflowStepCommit{
+		TaskID: taskID, ExpectedTaskVersion: 1, Workflow: wf,
+		EvaluationID: "ev-atom", InputsDigest: "d-atom", ExpectedCheckpointVersion: 0,
+		Reply: &rcsv1.EvaluateNextStepReply{
+			Step: &rcsv1.StepKey{Key: "pick", Iteration: 1}, NextCheckpoint: &structpb.Struct{},
+			Intent: &rcsv1.EvaluateNextStepReply_Action{
+				Action: &rcsv1.WorkflowActionIntent{ActionType: "conveyor.request_transfer", Parameters: &structpb.Struct{}},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("提交意图失败: %v", err)
+	}
+	if _, err := store.RegisterSendAttempt(ctx, &core.SendAttemptInput{
+		SiteID: "site-a", DeviceID: "AGV-1", SessionGeneration: 1,
+		CommandID: "CMD-ATOM", AttemptNo: 1, TaskID: taskID, StepKey: "pick", StepIteration: 1,
+		ProtocolRef: &rcsv1.ProtocolCommandRef{ProtocolVersion: "2.1.0", OrderId: "RO-ATOM", OrderUpdateId: protoU32(0)},
+	}); err != nil {
+		t.Fatalf("登记发送尝试失败: %v", err)
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var switchErr, reportErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, switchErr = client.StartDeviceSession(ctx, sessionReq("site-a", "AGV-1", "conn-2", 1))
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, reportErr = store.ReportControlEvent(ctx, "site-a", &rcsv1.ReportControlEventRequest{
+			Context: devCtx("site-a"),
+			Session: &rcsv1.DeviceSession{DeviceId: "AGV-1", SessionGeneration: 1},
+			EventId: "EV-ATOM", ControlSeq: 1, ObservedAt: timestamppb.Now(),
+			Evidence: &rcsv1.ReportControlEventRequest_Execution{
+				Execution: &rcsv1.ExecutionEvidence{
+					CommandId: "CMD-ATOM", State: rcsv1.ExecutionState_EXECUTION_SUCCEEDED,
+					EvidenceSource: "sim.adapter",
+				},
+			},
+		})
+	}()
+	close(start)
+	wg.Wait()
+	if switchErr != nil {
+		t.Fatalf("新会话登记应成功: %v", switchErr)
+	}
+	var events int
+	if err := conn.QueryRow(ctx,
+		`SELECT count(*) FROM rcs_core.control_events WHERE device_id='AGV-1' AND event_id='EV-ATOM'`).
+		Scan(&events); err != nil {
+		t.Fatalf("查询控制事件失败: %v", err)
+	}
+	if reportErr == nil {
+		// 回执先于换会话生效：结果与事件同事务落库。
+		if events != 1 || commandResult(t, testURL, "CMD-ATOM") != "succeeded" {
+			t.Fatalf("回执成功时应完整生效: events=%d result=%s", events, commandResult(t, testURL, "CMD-ATOM"))
+		}
+	} else {
+		// 会话先推进：旧代次回执拒绝且无部分写入。
+		if status.Code(reportErr) != codes.FailedPrecondition || !containsMsg(reportErr, "STALE_SESSION") {
+			t.Fatalf("旧代次回执应 STALE_SESSION: %v", reportErr)
+		}
+		if events != 0 || commandResult(t, testURL, "CMD-ATOM") != "attempted" {
+			t.Fatalf("拒绝的回执不应部分写入: events=%d result=%s", events, commandResult(t, testURL, "CMD-ATOM"))
+		}
+	}
+	var gen int64
+	if err := conn.QueryRow(ctx,
+		`SELECT session_generation FROM rcs_core.device_sessions WHERE device_id='AGV-1'`).Scan(&gen); err != nil || gen != 2 {
+		t.Fatalf("会话代次 %d，期望 2（err=%v）", gen, err)
 	}
 }
 

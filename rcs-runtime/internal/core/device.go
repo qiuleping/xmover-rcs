@@ -104,9 +104,11 @@ func (s *Store) StartDeviceSession(ctx context.Context, siteID, deviceID, connec
 			"VERSION_CONFLICT: 会话已被其他连接推进，需重新读取")
 	}
 	next := cur + 1
+	// 新连接建立新会话基线：解除上一代次遗留的序号缺口冻结。
 	if _, err := tx.Exec(ctx,
 		`UPDATE rcs_core.device_sessions
-		 SET session_generation=$3, connection_id=$4, device_profile_revision=$5, updated_at=now()
+		 SET session_generation=$3, connection_id=$4, device_profile_revision=$5,
+		     frozen=false, frozen_reason=NULL, frozen_at=NULL, updated_at=now()
 		 WHERE device_id=$1 AND site_id=$2`,
 		deviceID, siteID, next, connectionID, nullableString(profileRevision)); err != nil {
 		return nil, err
@@ -132,51 +134,191 @@ func (s *Store) currentGeneration(ctx context.Context, deviceID, siteID string) 
 	return uint64(gen), nil
 }
 
-// CheckCommandPermit 复核命令外发许可：持久化意图、会话代次、发送尝试
-// 与到期时间，返回本次发令的最晚时间（08契约 §4）。
+// CheckCommandPermit 复核命令外发许可：在单一权威事务内锁定会话行、发送尝试
+// 与命令意图，核对会话代次、设备冻结、处置状态、到期时间、命令终态、设备控制
+// 版本、调度域派发权、设备当前快照（人工接管/故障/离线）与资源授权，返回本次
+// 发令的最晚时间（08契约 §4、Q02 修复）。
 func (s *Store) CheckCommandPermit(ctx context.Context, siteID string,
 	req *rcsv1.CheckCommandPermitRequest) (*rcsv1.CheckCommandPermitReply, error) {
 	deviceID := req.GetTarget().GetDeviceId()
-	if deviceID == "" || req.GetCommandId() == "" {
+	commandID := req.GetCommandId()
+	if deviceID == "" || commandID == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少设备或命令")
 	}
-	// 会话代次匹配（旧代次无法获得新发令许可）。
-	gen, err := s.currentGeneration(ctx, deviceID, siteID)
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if gen != req.GetTarget().GetSessionGeneration() {
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// 1. 锁会话行：换会话与许可判定串行（同一事务内比较当前代次与冻结状态）。
+	var gen int64
+	var frozen bool
+	var frozenReason *string
+	err = tx.QueryRow(ctx,
+		`SELECT session_generation, frozen, frozen_reason FROM rcs_core.device_sessions
+		 WHERE device_id=$1 AND site_id=$2 FOR UPDATE`, deviceID, siteID).
+		Scan(&gen, &frozen, &frozenReason)
+	if err == store.ErrNoRows {
+		return nil, status.Error(codes.FailedPrecondition, "STALE_SESSION: 设备无会话登记，拒绝发令许可")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if gen != int64(req.GetTarget().GetSessionGeneration()) {
 		return nil, status.Error(codes.FailedPrecondition,
 			"STALE_SESSION: 会话代次不匹配，拒绝发令许可")
 	}
-	// 发送尝试必须已登记且未完成（disposition committed/attempted）。
-	var disposition string
+	if frozen {
+		reason := ""
+		if frozenReason != nil {
+			reason = *frozenReason
+		}
+		return nil, status.Errorf(codes.FailedPrecondition, "DEVICE_FROZEN: 设备已冻结等待对账（%s）", reason)
+	}
+
+	// 2. 发送尝试：归属站点与当前会话、处置态仍在可外发范围、未到期。
+	var disposition, attemptSite string
+	var attemptGen int64
 	var expiresAt *time.Time
-	err = s.db.QueryRow(ctx,
-		`SELECT disposition, expires_at FROM rcs_core.send_attempts
-		 WHERE device_id=$1 AND command_id=$2 AND attempt_no=$3`,
-		deviceID, req.GetCommandId(), req.GetAttemptNo()).
-		Scan(&disposition, &expiresAt)
+	err = tx.QueryRow(ctx,
+		`SELECT disposition, site_id, session_generation, expires_at FROM rcs_core.send_attempts
+		 WHERE device_id=$1 AND command_id=$2 AND attempt_no=$3 FOR UPDATE`,
+		deviceID, commandID, req.GetAttemptNo()).
+		Scan(&disposition, &attemptSite, &attemptGen, &expiresAt)
 	if err == store.ErrNoRows {
 		return nil, status.Error(codes.NotFound, "COMMAND_NOT_FOUND: 发送尝试未登记")
 	}
 	if err != nil {
 		return nil, err
 	}
+	if attemptSite != siteID {
+		return nil, status.Error(codes.NotFound, "COMMAND_NOT_FOUND: 发送尝试不属于本站点")
+	}
+	if attemptGen != gen {
+		return nil, status.Error(codes.FailedPrecondition, "STALE_SESSION: 发送尝试属于旧会话代次")
+	}
+	// 处置状态必须仍可外发；已拒绝/终态/结果不明不再许可（此前读出字段未使用）。
+	if disposition != "committed" && disposition != "attempted" {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"COMMAND_CLOSED: 发送尝试处置状态 %s 不允许外发", disposition)
+	}
 	if expiresAt != nil && expiresAt.Before(time.Now()) {
 		return nil, status.Error(codes.FailedPrecondition,
 			"COMMAND_EXPIRED: 命令已过到期时间，拒绝外发")
 	}
+
+	// 3. 命令意图：必须绑定当前设备，且未进入终态（命令已结束时拒绝外发）。
+	var intentDevice *string
+	var intentState string
+	var resultState *string
+	var targetResource string
+	err = tx.QueryRow(ctx,
+		`SELECT device_id, state, result_state, target_resource_id FROM rcs_core.command_intents
+		 WHERE command_id=$1 AND site_id=$2 FOR UPDATE`, commandID, siteID).
+		Scan(&intentDevice, &intentState, &resultState, &targetResource)
+	if err == store.ErrNoRows {
+		return nil, status.Error(codes.NotFound, "COMMAND_NOT_FOUND: 命令意图未登记")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if intentDevice == nil || *intentDevice != deviceID {
+		return nil, status.Error(codes.FailedPrecondition, "COMMAND_DEVICE_MISMATCH: 命令意图未绑定当前设备")
+	}
+	if resultState != nil && commandTerminal(*resultState) {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"COMMAND_COMPLETED: 命令已结束（%s），拒绝外发", *resultState)
+	}
+	if intentState != "committed" && intentState != "attempted" {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"COMMAND_COMPLETED: 命令意图状态 %s，拒绝外发", intentState)
+	}
+
+	// 4. 车辆归属与站点派发权：设备控制版本一致、所属调度域未冻结（有车辆登记时校验）。
+	var storedCtl int64
+	var domainState *string
+	err = tx.QueryRow(ctx,
+		`SELECT v.device_control_version, d.state
+		 FROM rcs_core.vehicles v
+		 LEFT JOIN rcs_core.scheduling_domains d ON d.domain_id=v.current_domain_id AND d.site_id=v.site_id
+		 WHERE v.vehicle_id=$1 AND v.site_id=$2`, deviceID, siteID).
+		Scan(&storedCtl, &domainState)
+	switch {
+	case err == store.ErrNoRows:
+		// 未登记车辆的兼容路径：设备级校验仍生效。
+	case err != nil:
+		return nil, err
+	default:
+		if req.GetDeviceControlVersion() != uint64(storedCtl) {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"VERSION_CONFLICT: 设备控制版本 %d 与当前 %d 不一致",
+				req.GetDeviceControlVersion(), storedCtl)
+		}
+		if domainState != nil && *domainState == "frozen" {
+			return nil, status.Error(codes.FailedPrecondition, "DOMAIN_FROZEN: 所属调度域已冻结，拒绝外发")
+		}
+	}
+
+	// 5. 当前设备快照：人工接管、故障或离线时拒绝外发（无快照的兼容路径跳过）。
+	var snapMode *string
+	err = tx.QueryRow(ctx,
+		`SELECT snapshot->>'mode' FROM rcs_core.device_states WHERE device_id=$1 AND site_id=$2`,
+		deviceID, siteID).Scan(&snapMode)
+	if err != nil && err != store.ErrNoRows {
+		return nil, err
+	}
+	if snapMode != nil {
+		switch *snapMode {
+		case "MANUAL":
+			return nil, status.Error(codes.FailedPrecondition,
+				"DEVICE_MANUAL_TAKEOVER: 车辆已人工接管，拒绝外发")
+		case "FAULTED":
+			return nil, status.Error(codes.FailedPrecondition, "DEVICE_FAULTED: 车辆故障，拒绝外发")
+		case "OFFLINE":
+			return nil, status.Error(codes.FailedPrecondition, "DEVICE_OFFLINE: 车辆离线，拒绝外发")
+		}
+	}
+
+	// 6. 资源授权：命令意图绑定目标物理资源时须持有本设备有效的资源预约授权。
+	if targetResource != "" {
+		var active int
+		if err := tx.QueryRow(ctx,
+			`SELECT count(*) FROM rcs_core.resource_reservations
+			 WHERE site_id=$1 AND physical_resource_id=$2 AND vehicle_id=$3
+			   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED')
+			   AND window_end >= now()`, siteID, targetResource, deviceID).Scan(&active); err != nil {
+			return nil, err
+		}
+		if active == 0 {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"RESOURCE_AUTH_MISSING: 资源 %s 无本设备有效授权，拒绝外发", targetResource)
+		}
+	}
+
 	var until *timestamppb.Timestamp
 	if expiresAt != nil {
 		until = timestamppb.New(*expiresAt)
 	}
+	// 只读事务提交释放锁；许可结论与事务内观察到的会话/命令/资源状态一致。
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
 	return &rcsv1.CheckCommandPermitReply{PermittedUntil: until}, nil
 }
 
-// ReportControlEvent 持久化可靠控制事件：eventId 幂等、会话代次校验、
-// 会话内 controlSeq 单调（重复序号拒绝，缺口触发对账）。
-// 按证据类型更新命令结果、资源实占或设备状态。
+// commandTerminal 判断命令结果状态是否为终态（终态不再允许外发或被新证据覆盖）。
+func commandTerminal(state string) bool {
+	switch state {
+	case cmdSucceeded, cmdFailed, cmdRejected, cmdUnknown:
+		return true
+	}
+	return false
+}
+
+// ReportControlEvent 持久化可靠控制事件：eventId 幂等、会话代次在校验事务内
+// 核对（换会话与回执写入串行）、会话内 controlSeq 单调（重复序号拒绝，缺口
+// 持久冻结设备），并绑定设备/协议更新命令结果与资源实占（08契约 §4、Q02）。
 func (s *Store) ReportControlEvent(ctx context.Context, siteID string,
 	req *rcsv1.ReportControlEventRequest) (*rcsv1.ReportControlEventReply, error) {
 	deviceID := req.GetSession().GetDeviceId()
@@ -184,21 +326,26 @@ func (s *Store) ReportControlEvent(ctx context.Context, siteID string,
 	if deviceID == "" || eventID == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少设备或事件 ID")
 	}
-	// 会话代次校验：旧代次回执拒绝（04 §2 旧会话消息不能推进现场状态）。
-	gen, err := s.currentGeneration(ctx, deviceID, siteID)
-	if err != nil {
-		return nil, err
-	}
-	if gen != req.GetSession().GetSessionGeneration() {
-		return nil, status.Error(codes.FailedPrecondition,
-			"STALE_SESSION: 旧代次回执拒绝")
-	}
 
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// 会话代次校验：锁定会话行后比较；旧代次回执拒绝（旧会话消息不能推进现场状态）。
+	var gen int64
+	err = tx.QueryRow(ctx,
+		`SELECT session_generation FROM rcs_core.device_sessions
+		 WHERE device_id=$1 AND site_id=$2 FOR UPDATE`, deviceID, siteID).Scan(&gen)
+	if err == store.ErrNoRows {
+		gen = 0
+	} else if err != nil {
+		return nil, err
+	}
+	if uint64(gen) != req.GetSession().GetSessionGeneration() {
+		return nil, status.Error(codes.FailedPrecondition, "STALE_SESSION: 旧代次回执拒绝")
+	}
 
 	// eventId 幂等：重复同事件返回原处理结果。
 	var committedSeq int64
@@ -217,15 +364,34 @@ func (s *Store) ReportControlEvent(ctx context.Context, siteID string,
 		return nil, err
 	}
 
-	// controlSeq 单调：同会话内必须为已确认序号 +1（重复与缺口拒绝并触发对账）。
+	// controlSeq 单调：同会话内必须为已确认序号 +1；缺口持久冻结设备（待对账或新会话恢复）。
 	var maxSeq int64
-	_ = tx.QueryRow(ctx,
+	if err := tx.QueryRow(ctx,
 		`SELECT coalesce(max(control_seq), 0) FROM rcs_core.control_events
 		 WHERE device_id=$1 AND session_generation=$2`,
-		deviceID, req.GetSession().GetSessionGeneration()).Scan(&maxSeq)
-	if req.GetControlSeq() == 0 || req.GetControlSeq() != uint64(maxSeq)+1 {
+		deviceID, req.GetSession().GetSessionGeneration()).Scan(&maxSeq); err != nil {
+		return nil, err
+	}
+	expected := uint64(maxSeq) + 1
+	if req.GetControlSeq() == 0 {
+		return nil, status.Error(codes.FailedPrecondition, "CONTROL_SEQ_GAP: 序号非法")
+	}
+	if req.GetControlSeq() > expected {
+		// 序号缺口：持久化设备冻结（提交冻结后返回错误，后续发令许可被拒，现场证据仍可补齐）。
+		if _, err := tx.Exec(ctx,
+			`UPDATE rcs_core.device_sessions
+			 SET frozen=true, frozen_reason='CONTROL_SEQ_GAP', frozen_at=now(), updated_at=now()
+			 WHERE device_id=$1 AND site_id=$2`, deviceID, siteID); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, err
+		}
 		return nil, status.Error(codes.FailedPrecondition,
-			"CONTROL_SEQ_GAP: 序号缺口或重复，触发冻结与对账")
+			"CONTROL_SEQ_GAP: 序号缺口，已冻结设备等待对账")
+	}
+	if req.GetControlSeq() != expected {
+		return nil, status.Error(codes.FailedPrecondition, "CONTROL_SEQ_GAP: 重复序号")
 	}
 
 	// 分类处理证据。
@@ -295,7 +461,8 @@ func marshalEvidence(v any) ([]byte, error) {
 	return []byte("{}"), nil
 }
 
-// applyExecutionEvidence 按执行证据更新命令意图结果（幂等：终态只生效一次）。
+// applyExecutionEvidence 按执行证据更新命令意图结果：绑定命令归属设备、核对
+// 协议关联、终态只生效一次（幂等），冲突证据拒绝且不改写状态（Q02）。
 func applyExecutionEvidence(ctx context.Context, tx store.Tx, siteID, deviceID string,
 	ev *rcsv1.ExecutionEvidence) error {
 	if ev == nil {
@@ -305,14 +472,83 @@ func applyExecutionEvidence(ctx context.Context, tx store.Tx, siteID, deviceID s
 	if result == "" {
 		return nil // 执行中/未知不改变终态
 	}
-	// 关联命令意图：按 command_id 更新结果；仅当当前非终态才推进（终态幂等）。
-	_, err := tx.Exec(ctx,
+	commandID := ev.GetCommandId()
+	if commandID == "" {
+		return status.Error(codes.InvalidArgument, "INVALID_REQUEST: 执行证据缺少命令 ID")
+	}
+	// 锁定命令意图：必须归属当前设备（防跨设备冒用或串号推进结果）。
+	var intentDevice *string
+	var resultState *string
+	err := tx.QueryRow(ctx,
+		`SELECT device_id, result_state FROM rcs_core.command_intents
+		 WHERE command_id=$1 AND site_id=$2 FOR UPDATE`, commandID, siteID).
+		Scan(&intentDevice, &resultState)
+	if err == store.ErrNoRows {
+		return status.Error(codes.NotFound, "COMMAND_NOT_FOUND: 命令意图未登记")
+	}
+	if err != nil {
+		return err
+	}
+	if intentDevice == nil || *intentDevice != deviceID {
+		return status.Error(codes.FailedPrecondition,
+			"COMMAND_DEVICE_MISMATCH: 执行证据与命令归属设备不一致")
+	}
+	// 协议关联核对：证据携带协议引用时须与最近发送尝试登记的协议引用一致。
+	if ev.GetProtocolRef() != nil {
+		var attemptRef []byte
+		err := tx.QueryRow(ctx,
+			`SELECT protocol_ref FROM rcs_core.send_attempts
+			 WHERE device_id=$1 AND command_id=$2 AND site_id=$3
+			 ORDER BY attempt_no DESC LIMIT 1`, deviceID, commandID, siteID).Scan(&attemptRef)
+		switch {
+		case err == nil && len(attemptRef) > 0:
+			var stored rcsv1.ProtocolCommandRef
+			if uerr := protojson.Unmarshal(attemptRef, &stored); uerr == nil &&
+				protocolRefConflict(&stored, ev.GetProtocolRef()) {
+				return status.Error(codes.FailedPrecondition,
+					"EVIDENCE_MISMATCH: 执行证据协议引用与已登记发送尝试不一致")
+			}
+		case err != nil && err != store.ErrNoRows:
+			return err
+		}
+	}
+	// 终态幂等：已终态保持原结果（动作只生效一次，不被后续证据覆盖）。
+	if resultState != nil && commandTerminal(*resultState) {
+		return nil
+	}
+	_, err = tx.Exec(ctx,
 		`UPDATE rcs_core.command_intents
-		 SET result_state=$3
-		 WHERE command_id=$1 AND site_id=$2
+		 SET result_state=$4
+		 WHERE command_id=$1 AND site_id=$2 AND device_id=$3
 		   AND (result_state IS NULL OR result_state IN ('committed','attempted'))`,
-		ev.GetCommandId(), siteID, result)
+		commandID, siteID, deviceID, result)
 	return err
+}
+
+// protocolRefConflict 判断执行证据协议引用与已登记协议引用是否冲突
+// （同一订单/更新号/动作/外设请求标识指向不同目标）。
+func protocolRefConflict(stored, ev *rcsv1.ProtocolCommandRef) bool {
+	if stored == nil || ev == nil {
+		return false
+	}
+	if stored.GetOrderId() != "" || ev.GetOrderId() != "" {
+		if stored.GetOrderId() != ev.GetOrderId() {
+			return true
+		}
+		if stored.OrderUpdateId != nil && ev.OrderUpdateId != nil &&
+			*stored.OrderUpdateId != *ev.OrderUpdateId {
+			return true
+		}
+	}
+	if stored.GetActionId() != "" && ev.GetActionId() != "" &&
+		stored.GetActionId() != ev.GetActionId() {
+		return true
+	}
+	if stored.GetPeripheralRequestId() != "" && ev.GetPeripheralRequestId() != "" &&
+		stored.GetPeripheralRequestId() != ev.GetPeripheralRequestId() {
+		return true
+	}
+	return false
 }
 
 // executionResult 把执行状态映射为命令结果；非终态返回空串。
@@ -333,11 +569,15 @@ func executionResult(state rcsv1.ExecutionState) string {
 	}
 }
 
-// applyOccupancyEvidence 更新资源实占；未知占用保持保护（不释放授权）。
+// applyOccupancyEvidence 更新资源实占：比较观测时间与原授权版本（单调约束），
+// 旧观测不推进；旧授权版本与当前冲突时转为未知占用保持资源保护（Q02）。
 func applyOccupancyEvidence(ctx context.Context, tx store.Tx, siteID, deviceID string,
 	obs *rcsv1.ResourceObservation) error {
 	if obs == nil {
 		return nil
+	}
+	if obs.GetResourceId() == "" {
+		return status.Error(codes.InvalidArgument, "INVALID_REQUEST: 占用证据缺少资源 ID")
 	}
 	occupancy := "unknown"
 	switch obs.GetOccupancy() {
@@ -346,20 +586,51 @@ func applyOccupancyEvidence(ctx context.Context, tx store.Tx, siteID, deviceID s
 	case rcsv1.OccupancyState_OCCUPANCY_OCCUPIED:
 		occupancy = "occupied"
 	}
-	ver := int64(obs.GetAuthorizationVersion())
-	if obs.AuthorizationVersion == nil {
-		ver = 0
+	ver := int64(0)
+	if obs.AuthorizationVersion != nil {
+		ver = int64(*obs.AuthorizationVersion)
 	}
-	_, err := tx.Exec(ctx,
-		`INSERT INTO rcs_core.device_occupancy
-		 (site_id, physical_resource_id, device_id, occupancy, authorization_version,
-		  sensor_or_source_id, observed_at)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7)
-		 ON CONFLICT (site_id, physical_resource_id) DO UPDATE
+	observedAt := time.Now().UTC()
+	if obs.GetObservedAt() != nil {
+		observedAt = obs.GetObservedAt().AsTime()
+	}
+	var existingOcc string
+	var existingVer int64
+	var existingObserved time.Time
+	err := tx.QueryRow(ctx,
+		`SELECT occupancy, authorization_version, observed_at FROM rcs_core.device_occupancy
+		 WHERE site_id=$1 AND physical_resource_id=$2 FOR UPDATE`,
+		siteID, obs.GetResourceId()).Scan(&existingOcc, &existingVer, &existingObserved)
+	switch {
+	case err == store.ErrNoRows:
+		_, err = tx.Exec(ctx,
+			`INSERT INTO rcs_core.device_occupancy
+			 (site_id, physical_resource_id, device_id, occupancy, authorization_version,
+			  sensor_or_source_id, observed_at)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+			siteID, obs.GetResourceId(), deviceID, occupancy, ver,
+			nullableString(obs.GetSensorOrSourceId()), observedAt)
+		return err
+	case err != nil:
+		return err
+	}
+	// 观测时间回退：旧证据不推进实占状态（保持当前保护）。
+	if !observedAt.After(existingObserved) {
+		return nil
+	}
+	nextOcc, nextVer := occupancy, ver
+	// 旧授权版本冲突：不允许用旧版本释放/降级当前保护，转为未知占用并保留较新版本。
+	if ver < existingVer {
+		nextOcc = "unknown"
+		nextVer = existingVer
+	}
+	_, err = tx.Exec(ctx,
+		`UPDATE rcs_core.device_occupancy
 		 SET device_id=$3, occupancy=$4, authorization_version=$5,
-		     sensor_or_source_id=$6, observed_at=$7`,
-		siteID, obs.GetResourceId(), deviceID, occupancy, ver,
-		nullableString(obs.GetSensorOrSourceId()), obs.GetObservedAt().AsTime())
+		     sensor_or_source_id=$6, observed_at=$7
+		 WHERE site_id=$1 AND physical_resource_id=$2`,
+		siteID, obs.GetResourceId(), deviceID, nextOcc, nextVer,
+		nullableString(obs.GetSensorOrSourceId()), observedAt)
 	return err
 }
 
