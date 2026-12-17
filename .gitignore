@@ -11,6 +11,10 @@ tmp/
 .screenshots/
 deb/
 
+# 本地产物与派生文档（不纳入远端仓库）
+monitor-ops/
+scheduling-design/
+
 # 第三方源码基线（固定版本，见 scheduling-design/doc/03部署版本与目录清单.md）
 scheduling-design/upstream/
 monitor-ops/nginx/nginx-ui-source/
