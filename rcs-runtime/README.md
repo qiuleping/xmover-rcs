@@ -19,7 +19,7 @@
 
 ## 构建与启动
 
-本地开发和测试环境为本机 WSL（Ubuntu 18.04）。日常编码、构建、单元测试、集成测试和仿真测试均在该 WSL 发行版内进行。生产服务节点使用 Ubuntu Server 24.04。 [生产部署版本清单](../scheduling-design/doc/03部署版本与目录清单.md#1-操作系统与数据库)
+本地开发和测试环境为本机 WSL（Ubuntu 18.04）。日常编码、构建、单元测试、集成测试和仿真测试均在该 WSL 发行版内进行。生产服务节点使用 Ubuntu Server 24.04。生产部署版本清单见 `scheduling-design/doc/03部署版本与目录清单.md`（该目录为本地派生文档，未纳入本仓库）。
 
 Go 基线为 `1.27.5`。当前 Go module 路径为 `rcs.local/runtime`，待确定正式仓库地址后统一调整 `go.mod`、内部导入及 Proto 生成映射。 [Go 官方下载](https://go.dev/dl/)
 
