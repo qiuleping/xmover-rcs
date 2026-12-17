@@ -27,6 +27,13 @@ const (
 	MapRelease_RequestRelease_FullMethodName       = "/rcs.v1.MapRelease/RequestRelease"
 	MapRelease_GetRelease_FullMethodName           = "/rcs.v1.MapRelease/GetRelease"
 	MapRelease_FetchReleaseArtifact_FullMethodName = "/rcs.v1.MapRelease/FetchReleaseArtifact"
+	MapRelease_ApplyDraftChanges_FullMethodName    = "/rcs.v1.MapRelease/ApplyDraftChanges"
+	MapRelease_PreviewRoute_FullMethodName         = "/rcs.v1.MapRelease/PreviewRoute"
+	MapRelease_PreviewImport_FullMethodName        = "/rcs.v1.MapRelease/PreviewImport"
+	MapRelease_ApplyImport_FullMethodName          = "/rcs.v1.MapRelease/ApplyImport"
+	MapRelease_ExportDraft_FullMethodName          = "/rcs.v1.MapRelease/ExportDraft"
+	MapRelease_GetDraftDiff_FullMethodName         = "/rcs.v1.MapRelease/GetDraftDiff"
+	MapRelease_ListReleases_FullMethodName         = "/rcs.v1.MapRelease/ListReleases"
 )
 
 // MapReleaseClient is the client API for MapRelease service.
@@ -43,6 +50,14 @@ type MapReleaseClient interface {
 	RequestRelease(ctx context.Context, in *RequestReleaseRequest, opts ...grpc.CallOption) (*ReleaseView, error)
 	GetRelease(ctx context.Context, in *GetReleaseRequest, opts ...grpc.CallOption) (*ReleaseView, error)
 	FetchReleaseArtifact(ctx context.Context, in *FetchReleaseArtifactRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ArtifactChunk], error)
+	// 本期新增 7 个（草稿批量变更、路线预览、导入预览/提交、导出、差异、发布列表）。
+	ApplyDraftChanges(ctx context.Context, in *ApplyDraftChangesRequest, opts ...grpc.CallOption) (*DraftView, error)
+	PreviewRoute(ctx context.Context, in *PreviewRouteRequest, opts ...grpc.CallOption) (*PreviewRouteReply, error)
+	PreviewImport(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[ImportUploadChunk, ImportPreview], error)
+	ApplyImport(ctx context.Context, in *ApplyImportRequest, opts ...grpc.CallOption) (*DraftView, error)
+	ExportDraft(ctx context.Context, in *ExportDraftRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[DraftExportChunk], error)
+	GetDraftDiff(ctx context.Context, in *GetDraftDiffRequest, opts ...grpc.CallOption) (*DraftDiffReply, error)
+	ListReleases(ctx context.Context, in *ListReleasesRequest, opts ...grpc.CallOption) (*ListReleasesReply, error)
 }
 
 type mapReleaseClient struct {
@@ -142,6 +157,88 @@ func (c *mapReleaseClient) FetchReleaseArtifact(ctx context.Context, in *FetchRe
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type MapRelease_FetchReleaseArtifactClient = grpc.ServerStreamingClient[ArtifactChunk]
 
+func (c *mapReleaseClient) ApplyDraftChanges(ctx context.Context, in *ApplyDraftChangesRequest, opts ...grpc.CallOption) (*DraftView, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DraftView)
+	err := c.cc.Invoke(ctx, MapRelease_ApplyDraftChanges_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *mapReleaseClient) PreviewRoute(ctx context.Context, in *PreviewRouteRequest, opts ...grpc.CallOption) (*PreviewRouteReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PreviewRouteReply)
+	err := c.cc.Invoke(ctx, MapRelease_PreviewRoute_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *mapReleaseClient) PreviewImport(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[ImportUploadChunk, ImportPreview], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &MapRelease_ServiceDesc.Streams[1], MapRelease_PreviewImport_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ImportUploadChunk, ImportPreview]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type MapRelease_PreviewImportClient = grpc.ClientStreamingClient[ImportUploadChunk, ImportPreview]
+
+func (c *mapReleaseClient) ApplyImport(ctx context.Context, in *ApplyImportRequest, opts ...grpc.CallOption) (*DraftView, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DraftView)
+	err := c.cc.Invoke(ctx, MapRelease_ApplyImport_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *mapReleaseClient) ExportDraft(ctx context.Context, in *ExportDraftRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[DraftExportChunk], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &MapRelease_ServiceDesc.Streams[2], MapRelease_ExportDraft_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ExportDraftRequest, DraftExportChunk]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type MapRelease_ExportDraftClient = grpc.ServerStreamingClient[DraftExportChunk]
+
+func (c *mapReleaseClient) GetDraftDiff(ctx context.Context, in *GetDraftDiffRequest, opts ...grpc.CallOption) (*DraftDiffReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DraftDiffReply)
+	err := c.cc.Invoke(ctx, MapRelease_GetDraftDiff_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *mapReleaseClient) ListReleases(ctx context.Context, in *ListReleasesRequest, opts ...grpc.CallOption) (*ListReleasesReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListReleasesReply)
+	err := c.cc.Invoke(ctx, MapRelease_ListReleases_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // MapReleaseServer is the server API for MapRelease service.
 // All implementations must embed UnimplementedMapReleaseServer
 // for forward compatibility.
@@ -156,6 +253,14 @@ type MapReleaseServer interface {
 	RequestRelease(context.Context, *RequestReleaseRequest) (*ReleaseView, error)
 	GetRelease(context.Context, *GetReleaseRequest) (*ReleaseView, error)
 	FetchReleaseArtifact(*FetchReleaseArtifactRequest, grpc.ServerStreamingServer[ArtifactChunk]) error
+	// 本期新增 7 个（草稿批量变更、路线预览、导入预览/提交、导出、差异、发布列表）。
+	ApplyDraftChanges(context.Context, *ApplyDraftChangesRequest) (*DraftView, error)
+	PreviewRoute(context.Context, *PreviewRouteRequest) (*PreviewRouteReply, error)
+	PreviewImport(grpc.ClientStreamingServer[ImportUploadChunk, ImportPreview]) error
+	ApplyImport(context.Context, *ApplyImportRequest) (*DraftView, error)
+	ExportDraft(*ExportDraftRequest, grpc.ServerStreamingServer[DraftExportChunk]) error
+	GetDraftDiff(context.Context, *GetDraftDiffRequest) (*DraftDiffReply, error)
+	ListReleases(context.Context, *ListReleasesRequest) (*ListReleasesReply, error)
 	mustEmbedUnimplementedMapReleaseServer()
 }
 
@@ -189,6 +294,27 @@ func (UnimplementedMapReleaseServer) GetRelease(context.Context, *GetReleaseRequ
 }
 func (UnimplementedMapReleaseServer) FetchReleaseArtifact(*FetchReleaseArtifactRequest, grpc.ServerStreamingServer[ArtifactChunk]) error {
 	return status.Error(codes.Unimplemented, "method FetchReleaseArtifact not implemented")
+}
+func (UnimplementedMapReleaseServer) ApplyDraftChanges(context.Context, *ApplyDraftChangesRequest) (*DraftView, error) {
+	return nil, status.Error(codes.Unimplemented, "method ApplyDraftChanges not implemented")
+}
+func (UnimplementedMapReleaseServer) PreviewRoute(context.Context, *PreviewRouteRequest) (*PreviewRouteReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method PreviewRoute not implemented")
+}
+func (UnimplementedMapReleaseServer) PreviewImport(grpc.ClientStreamingServer[ImportUploadChunk, ImportPreview]) error {
+	return status.Error(codes.Unimplemented, "method PreviewImport not implemented")
+}
+func (UnimplementedMapReleaseServer) ApplyImport(context.Context, *ApplyImportRequest) (*DraftView, error) {
+	return nil, status.Error(codes.Unimplemented, "method ApplyImport not implemented")
+}
+func (UnimplementedMapReleaseServer) ExportDraft(*ExportDraftRequest, grpc.ServerStreamingServer[DraftExportChunk]) error {
+	return status.Error(codes.Unimplemented, "method ExportDraft not implemented")
+}
+func (UnimplementedMapReleaseServer) GetDraftDiff(context.Context, *GetDraftDiffRequest) (*DraftDiffReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetDraftDiff not implemented")
+}
+func (UnimplementedMapReleaseServer) ListReleases(context.Context, *ListReleasesRequest) (*ListReleasesReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListReleases not implemented")
 }
 func (UnimplementedMapReleaseServer) mustEmbedUnimplementedMapReleaseServer() {}
 func (UnimplementedMapReleaseServer) testEmbeddedByValue()                    {}
@@ -348,6 +474,114 @@ func _MapRelease_FetchReleaseArtifact_Handler(srv interface{}, stream grpc.Serve
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type MapRelease_FetchReleaseArtifactServer = grpc.ServerStreamingServer[ArtifactChunk]
 
+func _MapRelease_ApplyDraftChanges_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ApplyDraftChangesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MapReleaseServer).ApplyDraftChanges(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MapRelease_ApplyDraftChanges_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MapReleaseServer).ApplyDraftChanges(ctx, req.(*ApplyDraftChangesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MapRelease_PreviewRoute_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PreviewRouteRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MapReleaseServer).PreviewRoute(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MapRelease_PreviewRoute_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MapReleaseServer).PreviewRoute(ctx, req.(*PreviewRouteRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MapRelease_PreviewImport_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(MapReleaseServer).PreviewImport(&grpc.GenericServerStream[ImportUploadChunk, ImportPreview]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type MapRelease_PreviewImportServer = grpc.ClientStreamingServer[ImportUploadChunk, ImportPreview]
+
+func _MapRelease_ApplyImport_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ApplyImportRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MapReleaseServer).ApplyImport(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MapRelease_ApplyImport_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MapReleaseServer).ApplyImport(ctx, req.(*ApplyImportRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MapRelease_ExportDraft_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ExportDraftRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(MapReleaseServer).ExportDraft(m, &grpc.GenericServerStream[ExportDraftRequest, DraftExportChunk]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type MapRelease_ExportDraftServer = grpc.ServerStreamingServer[DraftExportChunk]
+
+func _MapRelease_GetDraftDiff_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetDraftDiffRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MapReleaseServer).GetDraftDiff(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MapRelease_GetDraftDiff_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MapReleaseServer).GetDraftDiff(ctx, req.(*GetDraftDiffRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MapRelease_ListReleases_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListReleasesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MapReleaseServer).ListReleases(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MapRelease_ListReleases_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MapReleaseServer).ListReleases(ctx, req.(*ListReleasesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // MapRelease_ServiceDesc is the grpc.ServiceDesc for MapRelease service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -383,11 +617,41 @@ var MapRelease_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "GetRelease",
 			Handler:    _MapRelease_GetRelease_Handler,
 		},
+		{
+			MethodName: "ApplyDraftChanges",
+			Handler:    _MapRelease_ApplyDraftChanges_Handler,
+		},
+		{
+			MethodName: "PreviewRoute",
+			Handler:    _MapRelease_PreviewRoute_Handler,
+		},
+		{
+			MethodName: "ApplyImport",
+			Handler:    _MapRelease_ApplyImport_Handler,
+		},
+		{
+			MethodName: "GetDraftDiff",
+			Handler:    _MapRelease_GetDraftDiff_Handler,
+		},
+		{
+			MethodName: "ListReleases",
+			Handler:    _MapRelease_ListReleases_Handler,
+		},
 	},
 	Streams: []grpc.StreamDesc{
 		{
 			StreamName:    "FetchReleaseArtifact",
 			Handler:       _MapRelease_FetchReleaseArtifact_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "PreviewImport",
+			Handler:       _MapRelease_PreviewImport_Handler,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "ExportDraft",
+			Handler:       _MapRelease_ExportDraft_Handler,
 			ServerStreams: true,
 		},
 	},

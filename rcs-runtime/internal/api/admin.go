@@ -57,6 +57,14 @@ func NewAdminHandler(cfg Config, mapClient rcsv1.MapReleaseClient,
 	mux.HandleFunc("POST /api/v1/sites/{siteId}/map-drafts/{draftId}/validate", h.validateDraft)
 	mux.HandleFunc("POST /api/v1/sites/{siteId}/releases", h.requestRelease)
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/releases/{activationId}", h.getRelease)
+	// 地图编辑器扩展路由（D08/D09 地图侧，§5 RPC 与 HTTP 映射）。
+	mux.HandleFunc("PATCH /api/v1/sites/{siteId}/map-drafts/{draftId}/documents", h.applyDraftChanges)
+	mux.HandleFunc("POST /api/v1/sites/{siteId}/map-drafts/{draftId}/route-preview", h.previewRoute)
+	mux.HandleFunc("POST /api/v1/sites/{siteId}/map-drafts/{draftId}/imports/preview", h.previewImport)
+	mux.HandleFunc("POST /api/v1/sites/{siteId}/map-drafts/{draftId}/imports/{importId}/apply", h.applyImport)
+	mux.HandleFunc("GET /api/v1/sites/{siteId}/map-drafts/{draftId}/export", h.exportDraft)
+	mux.HandleFunc("GET /api/v1/sites/{siteId}/map-drafts/{draftId}/diff", h.draftDiff)
+	mux.HandleFunc("GET /api/v1/sites/{siteId}/releases", h.listReleases)
 	// 运维只读路由（D17：监控链路/回传积压/诊断缺样/业务影响/按 ID 审计）。
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/ops/status", h.opsStatus)
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/ops/outbox-backlog", h.opsOutboxBacklog)
@@ -243,6 +251,7 @@ func (h *AdminHandler) putDocument(w http.ResponseWriter, r *http.Request) {
 		OperationId           string          `json:"operationId"`
 		ExpectedDraftRevision uint64          `json:"expectedDraftRevision"`
 		Document              json.RawMessage `json:"document"`
+		WriterSchemaVersion   string          `json:"writerSchemaVersion"`
 	}
 	if err := json.Unmarshal(body, &in); err != nil || in.OperationId == "" || len(in.Document) == 0 {
 		h.writeErr(w, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少 operationId 或 document"))
@@ -261,6 +270,7 @@ func (h *AdminHandler) putDocument(w http.ResponseWriter, r *http.Request) {
 		Context: reqCtx, Actor: actor, OperationId: in.OperationId, DraftId: r.PathValue("draftId"),
 		ExpectedDraftRevision: in.ExpectedDraftRevision,
 		Change:                &rcsv1.UpdateDraftDocumentRequest_PutDocument{PutDocument: doc},
+		WriterSchemaVersion:   in.WriterSchemaVersion,
 	})
 	if err != nil {
 		h.writeErr(w, err)
@@ -444,6 +454,12 @@ func (h *AdminHandler) writeErr(w http.ResponseWriter, err error) {
 		httpStatus = http.StatusBadRequest
 	case codes.AlreadyExists, codes.FailedPrecondition, codes.Aborted:
 		httpStatus = http.StatusConflict
+	case codes.ResourceExhausted:
+		// 试算预算/并发耗尽：429 + Retry-After（M7）。
+		httpStatus = http.StatusTooManyRequests
+	case codes.Unimplemented:
+		// 旧服务未实现新方法：501，调用方按版本不一致处理。
+		httpStatus = http.StatusNotImplemented
 	case codes.PermissionDenied:
 		httpStatus = http.StatusForbidden
 	case codes.Unauthenticated:
@@ -453,6 +469,10 @@ func (h *AdminHandler) writeErr(w http.ResponseWriter, err error) {
 	}
 	h.logger.Warn("admin route rejected", "reason", st.Message(), "code", st.Code().String())
 	w.Header().Set("Content-Type", "application/json")
+	if st.Code() == codes.ResourceExhausted {
+		// 退避提示：预算恢复后按同一业务键重试（不半途改用新修订）。
+		w.Header().Set("Retry-After", "1")
+	}
 	w.WriteHeader(httpStatus)
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"code": st.Code().String(), "msg": st.Message(),

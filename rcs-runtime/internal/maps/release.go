@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -34,28 +35,42 @@ type releaseFrozen struct {
 
 // FreezeRelease 冻结验证通过的草稿：生成不可变 releaseId，保存清单与制品（事务）。
 // 制品摘要针对发布时保存的原始字节计算（08契约 §5），发布后不可变。
+// 发布门禁（N4）：草稿含只读（未知字段）或无法解析的文档时拒绝发布，不生成制品。
+// formatVersion 为清单格式版本（可选，缺省 v1）：v2 时清单必填版本四项
+// （releaseId/mapRevision/domainRevision/deviceProfileRevision），空值写为 "v1"。
 func (s *Store) FreezeRelease(ctx context.Context, draftID string, revision uint64,
-	operationID, requestedBy, rollbackReleaseID string) (*releaseFrozen, error) {
-	view, err := s.GetDraft(ctx, draftID)
+	operationID, requestedBy, rollbackReleaseID string, formatVersion ...string) (*releaseFrozen, error) {
+	snap, err := s.LoadSnapshot(ctx, draftID, revision)
 	if err != nil {
 		return nil, err
 	}
-	if view.GetDraftRevision() != revision {
-		return nil, status.Errorf(codes.FailedPrecondition,
-			"REVISION_CONFLICT: 当前草稿版本 %d，期望 %d", view.GetDraftRevision(), revision)
+	format := ""
+	if len(formatVersion) > 0 {
+		format = formatVersion[0]
 	}
-	docs := make([]DraftDocument, 0, len(view.GetDocumentIds()))
-	for _, docID := range view.GetDocumentIds() {
-		content, err := s.GetDraftDocument(ctx, draftID, revision, docID)
-		if err != nil {
-			return nil, err
+	if snap.Revision != int64(revision) {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"REVISION_CONFLICT: 当前草稿版本 %d，期望 %d", snap.Revision, revision)
+	}
+	docs := make([]DraftDocument, 0, len(snap.Documents))
+	for _, d := range snap.Documents {
+		doc, decodedCompat, err := decodeStoredDocument(d.Content, d.DocumentID)
+		// 发布门禁：只读文档只能查看或在新区块中重建，禁止冻结为发布制品。
+		if mergeCompatibility(int32(d.Compatibility), decodedCompat) == rcsv1.DraftDocument_COMPATIBILITY_READ_ONLY {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"DOCUMENT_READ_ONLY: 文档 %s 为只读（含未知字段），不能发布", d.DocumentID)
 		}
-		docs = append(docs, DraftDocument{DocumentId: docID, Content: content})
+		if err != nil || doc == nil {
+			return nil, status.Errorf(codes.DataLoss, "DOCUMENT_CORRUPTED: 文档 %s 无法解析", d.DocumentID)
+		}
+		docs = append(docs, DraftDocument{DocumentId: d.DocumentID, Content: d.Content})
 	}
 	if len(docs) == 0 {
 		return nil, status.Error(codes.FailedPrecondition, "INVALID_REQUEST: 草稿没有可发布的文档")
 	}
 
+	releaseID := newReleaseID("rel")
+	activationID := newReleaseID("act")
 	// 文档制品清单（摘要为原始字节 SHA-256）。
 	refs := make([]*rcsv1.ArtifactRef, 0, len(docs))
 	for _, d := range docs {
@@ -67,7 +82,12 @@ func (s *Store) FreezeRelease(ctx context.Context, draftID string, revision uint
 			ContentType: "application/json",
 		})
 	}
-	manifestJSON, _ := protojson.Marshal(&rcsv1.ReleaseManifest{Artifacts: refs})
+	manifest := &rcsv1.ReleaseManifest{
+		Artifacts:     refs,
+		Versions:      releaseVersions(releaseID, snap),
+		FormatVersion: normalizeSchemaVersion(format),
+	}
+	manifestJSON, _ := protojson.Marshal(manifest)
 	manifestSum := sha256.Sum256(manifestJSON)
 	manifestRef := &rcsv1.ArtifactRef{
 		ArtifactId:  manifestArtifactID,
@@ -75,9 +95,6 @@ func (s *Store) FreezeRelease(ctx context.Context, draftID string, revision uint
 		SizeBytes:   uint64(len(manifestJSON)),
 		ContentType: "application/json",
 	}
-
-	releaseID := newReleaseID("rel")
-	activationID := newReleaseID("act")
 	refJSON, _ := protojson.Marshal(manifestRef)
 
 	tx, err := s.db.Begin(ctx)
@@ -87,10 +104,12 @@ func (s *Store) FreezeRelease(ctx context.Context, draftID string, revision uint
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO rcs_map.release_requests
-		 (release_id, activation_id, draft_id, draft_revision, rollback_release_id, manifest, requested_by, operation_id)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+		 (release_id, activation_id, draft_id, draft_revision, rollback_release_id, manifest,
+		  requested_by, operation_id, base_release_id, format_version)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
 		releaseID, activationID, draftID, revision,
-		nullableString(rollbackReleaseID), refJSON, requestedBy, operationID); err != nil {
+		nullableString(rollbackReleaseID), refJSON, requestedBy, operationID,
+		nullableString(snap.BaseReleaseID), manifest.GetFormatVersion()); err != nil {
 		return nil, err
 	}
 	// 清单制品 + 文档制品整组保存。
@@ -115,6 +134,55 @@ func (s *Store) FreezeRelease(ctx context.Context, draftID string, revision uint
 		return nil, err
 	}
 	return &releaseFrozen{ReleaseId: releaseID, ActivationId: activationID, ManifestRef: manifestRef}, nil
+}
+
+// releaseVersions 生成发布清单的版本集合（v2 清单要求四项非空）。
+// mapRevision 取地图文档内容摘要，domainRevision 取域与冲突组摘要，
+// deviceProfileRevision 取外设配置文档摘要；均按内容确定性计算，可复现。
+func releaseVersions(releaseID string, snap *DraftSnapshot) *rcsv1.VersionSet {
+	mapHash := sha256.New()
+	domainHash := sha256.New()
+	profileHash := sha256.New()
+	domains := make(map[string]bool)
+	for _, d := range snap.Documents { // 快照已按 documentId 排序，摘要可复现
+		doc, _, err := decodeStoredDocument(d.Content, d.DocumentID)
+		if err != nil {
+			continue
+		}
+		switch {
+		case doc.GetMapDocument() != nil:
+			mapHash.Write([]byte(d.DocumentID))
+			mapHash.Write(d.Content)
+			for _, cg := range doc.GetMapDocument().GetConflictGroups() {
+				domains[cg.GetOwnerDomainId()] = true
+			}
+			if dm := doc.GetMapDocument().GetDomainId(); dm != "" {
+				domains[dm] = true
+			}
+		case doc.GetDeviceProfile() != nil:
+			profileHash.Write([]byte(d.DocumentID))
+			profileHash.Write(d.Content)
+		}
+	}
+	domainIDs := make([]string, 0, len(domains))
+	for dm := range domains {
+		domainIDs = append(domainIDs, dm)
+	}
+	sort.Strings(domainIDs)
+	for _, dm := range domainIDs {
+		domainHash.Write([]byte(dm))
+	}
+	return &rcsv1.VersionSet{
+		ReleaseId:             releaseID,
+		MapRevision:           shortHash(mapHash.Sum(nil)),
+		DomainRevision:        shortHash(domainHash.Sum(nil)),
+		DeviceProfileRevision: shortHash(profileHash.Sum(nil)),
+	}
+}
+
+// shortHash 截取摘要前 16 个 hex 字符作为可读版本号。
+func shortHash(sum []byte) string {
+	return hex.EncodeToString(sum)[:16]
 }
 
 // ReleaseForRollback 读取已发布版本的清单引用（回退目标）。
@@ -257,7 +325,7 @@ func (s *Service) RequestRelease(ctx context.Context, req *rcsv1.RequestReleaseR
 	switch target := req.GetTarget().(type) {
 	case *rcsv1.RequestReleaseRequest_Draft:
 		frozen, err = s.store.FreezeRelease(ctx, target.Draft.GetDraftId(), target.Draft.GetDraftRevision(),
-			req.GetOperationId(), req.GetActor().GetPrincipalId(), "")
+			req.GetOperationId(), req.GetActor().GetPrincipalId(), "", s.opts.ManifestFormatVersion)
 	case *rcsv1.RequestReleaseRequest_RollbackReleaseId:
 		// 回退：引用已发布的 releaseId，重新提交激活请求切换指针（原发布记录保留）。
 		manifestRef, mErr := s.store.ReleaseForRollback(ctx, target.RollbackReleaseId)
@@ -280,7 +348,7 @@ func (s *Service) RequestRelease(ctx context.Context, req *rcsv1.RequestReleaseR
 	if err := s.store.VerifyReleaseArtifacts(ctx, frozen.ReleaseId, frozen.ManifestRef); err != nil {
 		return nil, err
 	}
-	// 提交核心激活：传入清单制品引用与预期当前激活 ID（比较切换由核心事务复核）。
+	// 提交核心激活：传入清单制品引用、清单格式版本与预期当前激活 ID（比较切换由核心事务复核）。
 	view, err := s.core.ActivateRelease(ctx, &rcsv1.ActivateReleaseRequest{
 		Context:                    req.GetContext(),
 		ActivationId:               frozen.ActivationId,
@@ -288,6 +356,7 @@ func (s *Service) RequestRelease(ctx context.Context, req *rcsv1.RequestReleaseR
 		Manifest:                   frozen.ManifestRef,
 		ExpectedActiveActivationId: optString(req.GetExpectedActiveActivationId()),
 		RequestedBy:                req.GetActor(),
+		FormatVersion:              normalizeSchemaVersion(s.opts.ManifestFormatVersion),
 	})
 	if err != nil {
 		return nil, err

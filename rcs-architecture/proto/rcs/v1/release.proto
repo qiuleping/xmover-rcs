@@ -6,6 +6,7 @@ package rcs.v1;
 option go_package = "rcs.local/runtime/internal/gen/rcsv1";
 
 import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
 import "rcs/v1/common.proto";
 
 // Implemented by rcs-map. Artifact reads are limited to authorized services.
@@ -18,14 +19,51 @@ service MapRelease {
   rpc RequestRelease(RequestReleaseRequest) returns (ReleaseView);
   rpc GetRelease(GetReleaseRequest) returns (ReleaseView);
   rpc FetchReleaseArtifact(FetchReleaseArtifactRequest) returns (stream ArtifactChunk);
+
+  // 本期新增 7 个（草稿批量变更、路线预览、导入预览/提交、导出、差异、发布列表）。
+  rpc ApplyDraftChanges(ApplyDraftChangesRequest) returns (DraftView);
+  rpc PreviewRoute(PreviewRouteRequest) returns (PreviewRouteReply);
+  rpc PreviewImport(stream ImportUploadChunk) returns (ImportPreview);
+  rpc ApplyImport(ApplyImportRequest) returns (DraftView);
+  rpc ExportDraft(ExportDraftRequest) returns (stream DraftExportChunk);
+  rpc GetDraftDiff(GetDraftDiffRequest) returns (DraftDiffReply);
+  rpc ListReleases(ListReleasesRequest) returns (ListReleasesReply);
+}
+
+message MapPoint {
+  double xM = 1;
+  double yM = 2;
 }
 
 message MapNode {
+  enum NodePurpose {
+    NODE_PURPOSE_UNSPECIFIED = 0;
+    NODE_PURPOSE_WAYPOINT = 1;
+    NODE_PURPOSE_PASS_THROUGH = 2; // 要求 waitingCapacity=0
+    NODE_PURPOSE_WAITING = 3;
+    NODE_PURPOSE_STATION = 4;
+    NODE_PURPOSE_STORAGE = 5;
+    NODE_PURPOSE_CHARGING = 6;
+    NODE_PURPOSE_DOCKING = 7;
+    NODE_PURPOSE_RAIL_ENTRY = 8;
+  }
+  enum TurnConstraint {
+    TURN_CONSTRAINT_UNSPECIFIED = 0;
+    TURN_CONSTRAINT_FREE = 1;
+    TURN_CONSTRAINT_NO_IN_PLACE_TURN = 2;
+    TURN_CONSTRAINT_EXIT_HEADING_ONLY = 3;
+    TURN_CONSTRAINT_REVERSE_ENTRY_REQUIRED = 4;
+  }
+
   string nodeId = 1;
   Pose pose = 2;
   uint32 waitingCapacity = 3;
   string stationPointId = 4;
-  repeated string allowedActions = 5;
+  repeated string allowedActions = 5;    // 保留，不删除
+  NodePurpose purpose = 6;
+  repeated double allowedHeadingRad = 7; // 空=不限；弧度
+  TurnConstraint turnConstraint = 8;
+  reserved 9; // 预留给 optional double minTurnRadiusM；启用前须先移除此行
 }
 
 message MapEdge {
@@ -34,15 +72,28 @@ message MapEdge {
     MAIN = 1;
     BRANCH = 2;
   }
+  enum TravelDirection {
+    TRAVEL_DIRECTION_UNSPECIFIED = 0;  // 未声明：按车型能力与几何推导，旧图按正向
+    TRAVEL_DIRECTION_FORWARD_ONLY = 1; // 车头朝 toNodeId
+    TRAVEL_DIRECTION_REVERSE_ONLY = 2; // 倒车通过（车头朝 fromNodeId）
+    TRAVEL_DIRECTION_BOTH = 3;
+  }
+
   string edgeId = 1;
   string fromNodeId = 2;
   string toNodeId = 3;
   RoadClass roadClass = 4;
   double lengthM = 5;
-  uint32 nominalTravelMs = 6;
+  uint32 nominalTravelMs = 6;            // 仅估计回退，不参与通行判定
   repeated string allowedVehicleTypes = 7;
   repeated string conflictGroupIds = 8;
   optional double maxLoadKg = 9;
+  string segmentId = 10;                 // 正反向共享；空=无共享
+  repeated MapPoint geometryPoints = 11; // 固定 4 点 P0..P3（含首末端点），from→to；空=直线
+  optional double leftWidthM = 12;       // 沿 from→to 左侧；未声明=未知，不按 0
+  optional double rightWidthM = 13;      // 沿 from→to 右侧；未声明=未知，不按 0
+  optional double speedLimitMps = 14;    // 米/秒；缺省按车型与 roadClass
+  TravelDirection travelDirection = 15;
 }
 
 message ConflictGroup {
@@ -52,7 +103,45 @@ message ConflictGroup {
   uint32 capacity = 4;
 }
 
+message FacilityBinding {
+  enum FacilityType {
+    FACILITY_TYPE_UNSPECIFIED = 0;
+    FACILITY_TYPE_GATE = 1;
+    FACILITY_TYPE_ELEVATOR = 2;
+    FACILITY_TYPE_CONVEYOR = 3;
+    FACILITY_TYPE_TRANSFER = 4;
+    FACILITY_TYPE_OTHER = 5;
+  }
+  enum Direction {
+    DIRECTION_UNSPECIFIED = 0;
+    DIRECTION_INBOUND = 1;  // 相对设施：车辆进入设施
+    DIRECTION_OUTBOUND = 2; // 相对设施：车辆驶出设施
+    DIRECTION_THROUGH = 3;  // 穿越（门/共享通道）
+  }
+  string facilityId = 1;
+  FacilityType type = 2;
+  Direction direction = 3;
+  string facilityConfigId = 4; // 引用 04 已登记的设施能力配置
+}
+
+message VehicleTypeLimit {
+  string vehicleTypeId = 1;
+  optional double maxLoadKg = 2;
+  optional double maxWidthM = 3;
+  optional double maxLengthM = 4;
+  optional double maxHeightM = 5;
+  repeated string requiredCapabilityIds = 6;
+}
+
 message MapConnection {
+  enum ConnectionType {
+    CONNECTION_TYPE_UNSPECIFIED = 0;
+    CONNECTION_TYPE_SAME_FLOOR = 1;
+    CONNECTION_TYPE_CROSS_FLOOR = 2;
+    CONNECTION_TYPE_CROSS_DOMAIN = 3;
+    CONNECTION_TYPE_FACILITY_PASSAGE = 4;
+  }
+
   string connectionId = 1;
   string fromMapId = 2;
   string fromNodeId = 3;
@@ -62,6 +151,42 @@ message MapConnection {
   string toDomainId = 7;
   repeated string physicalResourceIds = 8;
   repeated string allowedVehicleTypes = 9;
+  ConnectionType connectionType = 10;
+  string fromDockNodeId = 11; // 源图落点，属于 fromMapId
+  string toDockNodeId = 12;   // 目标图落点，属于 toMapId
+  FacilityBinding facility = 13;
+  repeated VehicleTypeLimit vehicleTypeLimits = 14;
+  optional uint32 capacity = 15; // 未声明=1；0=禁止通行
+}
+
+message MapRegion {
+  enum RegionKind {
+    REGION_KIND_UNSPECIFIED = 0;
+    REGION_KIND_DISPLAY = 1;
+    REGION_KIND_SPEED_LIMIT = 2;
+    REGION_KIND_NO_ENTRY = 3;
+    REGION_KIND_STORAGE = 4;
+    REGION_KIND_RAIL_ENTRY = 5;
+  }
+  string regionId = 1;
+  RegionKind kind = 2;
+  repeated MapPoint polygon = 3;
+  optional double speedLimitMps = 4;
+  repeated string allowedVehicleTypes = 5;
+  string displayLabel = 6;
+}
+
+message MapNodeRef {
+  string mapId = 1;
+  string nodeId = 2;
+}
+
+message MapScene {
+  string sceneId = 1;
+  string displayName = 2;
+  repeated string mapIds = 3;
+  repeated MapNodeRef entryPoints = 4;
+  repeated string allowedVehicleTypes = 5;
 }
 
 message ExternalStationBinding {
@@ -83,6 +208,9 @@ message MapDocument {
   repeated ConflictGroup conflictGroups = 8;
   repeated MapConnection connections = 9;
   repeated ExternalStationBinding externalStations = 10;
+  repeated MapRegion regions = 11;
+  repeated MapScene scenes = 12;
+  string schemaVersion = 13; // 空=v1；新编辑器写 v2；写入侧据此拒绝降级回写
 }
 
 message DeviceProfileDocument {
@@ -112,6 +240,11 @@ message StrategyDocument {
 }
 
 message DraftDocument {
+  enum Compatibility {
+    COMPATIBILITY_UNSPECIFIED = 0;
+    COMPATIBILITY_CURRENT = 1;
+    COMPATIBILITY_READ_ONLY = 2; // 含未知字段，仅可查看；禁止回写
+  }
   string documentId = 1;
   oneof content {
     MapDocument mapDocument = 2;
@@ -119,6 +252,7 @@ message DraftDocument {
     WorkflowDocument workflow = 4;
     StrategyDocument strategy = 5;
   }
+  Compatibility compatibility = 6; // 读取侧容错标记；写入侧必须拒绝 READ_ONLY 文档
 }
 
 message CreateDraftRequest {
@@ -152,6 +286,7 @@ message UpdateDraftDocumentRequest {
     DraftDocument putDocument = 6;
     string removeDocumentId = 7;
   }
+  string writerSchemaVersion = 8; // 空=v1；新 map 的降级检测依赖此值
 }
 
 message DraftView {
@@ -159,6 +294,7 @@ message DraftView {
   uint64 draftRevision = 2;
   string baseReleaseId = 3;
   repeated string documentIds = 4;
+  string supportedSchemaVersion = 5; // 服务端支持的最高文档 schema；空=v1
 }
 
 message ValidateDraftRequest {
@@ -173,6 +309,8 @@ message ValidationReport {
   uint64 draftRevision = 2;
   bool passed = 3;
   repeated Issue issues = 4;
+  string compilerVersion = 5;            // 空=未声明
+  google.protobuf.Timestamp validatedAt = 6;
 }
 
 message DraftRevision {
@@ -206,8 +344,9 @@ message ArtifactRef {
 }
 
 message ReleaseManifest {
-  VersionSet versions = 1;
+  VersionSet versions = 1;   // v2 时 releaseId/mapRevision/domainRevision/deviceProfileRevision 必填
   repeated ArtifactRef artifacts = 2;
+  string formatVersion = 3;  // 空=v1（legacy protojson）；新编译器写 v2
 }
 
 message ActivateReleaseRequest {
@@ -217,6 +356,7 @@ message ActivateReleaseRequest {
   ArtifactRef manifest = 4;
   optional string expectedActiveActivationId = 5;
   BusinessActor requestedBy = 6;
+  string formatVersion = 7; // 新 map 必填；空=按 v1 放行并记 Issue（兼容旧 map）
 }
 
 message GetActivationStatusRequest {
@@ -254,4 +394,280 @@ message FetchReleaseArtifactRequest {
 message ArtifactChunk {
   uint64 offset = 1;
   bytes data = 2;
+}
+
+// ---------- 草稿批量变更与路线预览 ----------
+
+message RemoveDraftDocument {} // 空消息：出现在 oneof 中即表示删除
+
+message DraftDocumentChange {
+  string documentId = 1; // 权威值；putDocument.documentId 必须为空或相同
+  oneof change {
+    DraftDocument putDocument = 2;
+    RemoveDraftDocument remove = 3; // 存在=删除（追加墓碑）
+  }
+}
+
+message ApplyDraftChangesRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string operationId = 3;          // 站点内幂等键
+  string draftId = 4;
+  uint64 expectedDraftRevision = 5;
+  repeated DraftDocumentChange changes = 6; // 空=INVALID_ARGUMENT；documentId 重复=INVALID_ARGUMENT
+  string writerSchemaVersion = 7; // 写入方文档 schema；空=v1；高于服务端支持集即拒绝
+}
+
+enum RoutePreviewMode {
+  ROUTE_PREVIEW_MODE_UNSPECIFIED = 0; // 显式非法：INVALID_ARGUMENT
+  ROUTE_PREVIEW_MODE_TOPOLOGY = 1;
+  ROUTE_PREVIEW_MODE_TRAVERSABLE = 2;
+}
+
+message RouteLoad {
+  optional double massKg = 1;
+  optional double lengthM = 2;
+  optional double widthM = 3;
+  optional double heightM = 4;
+}
+
+message RouteSegment {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_EDGE = 1;
+    KIND_CONNECTION = 2;
+  }
+  Kind kind = 1;
+  string mapId = 2;                 // 平面段所属图；连接段为 fromMapId
+  string toMapId = 3;               // 仅连接段
+  string objectId = 4;              // edgeId 或 connectionId
+  string fromNodeId = 5;
+  string toNodeId = 6;
+  double distanceM = 7;             // 仅平面距离；连接段为 0
+  uint64 estimatedTravelMs = 8;
+  repeated string physicalResourceIds = 9;
+}
+
+message PreviewRouteRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string draftId = 3;
+  uint64 draftRevision = 4;
+  string sceneId = 5;               // 空=不做场景约束
+  RoutePreviewMode mode = 6;
+  MapNodeRef from = 7;
+  MapNodeRef to = 8;
+  string vehicleTypeId = 9;
+  optional double headingRad = 10;  // 缺省取 from.pose.headingRad；都没有返回待补条件
+  RouteLoad load = 11;              // 缺省按空载
+}
+
+message PreviewRouteReply {
+  string draftId = 1;
+  uint64 draftRevision = 2;
+  string sceneId = 3;
+  bool reachable = 4;               // 试算成功但不可达=false，RPC 仍 OK
+  repeated RouteSegment segments = 5;
+  double distanceM = 6;
+  uint64 estimatedTravelMs = 7;
+  repeated Issue issues = 8;
+  string vehicleTypeId = 9;        // 回显实际试算车型
+  optional double headingRad = 10; // 回显实际采用的车头方向
+}
+
+// ---------- 导入预览与提交 ----------
+
+enum ImportFormat {
+  IMPORT_FORMAT_UNSPECIFIED = 0;
+  IMPORT_FORMAT_SIMULATOR_GEOMETRY = 1;
+  IMPORT_FORMAT_MAP_EDITOR_EXPORT = 2;
+  IMPORT_FORMAT_RCS_MAP_PACKAGE = 3;
+  IMPORT_FORMAT_WAREHOUSE_LAYOUT_RESULT = 4;
+}
+
+message ImportUploadHeader {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string draftId = 3;
+  uint64 draftRevision = 4;
+  ImportFormat format = 5;
+  string formatVersion = 6;   // 空=按 format 默认
+  string sourceRef = 7;       // 布局结果填 requestId
+  uint64 totalSizeBytes = 8;  // 0=未知
+  bytes sha256 = 9;           // 空=服务端计算；非空必须匹配
+}
+
+message ImportUploadChunk {
+  oneof content {
+    ImportUploadHeader header = 1; // 必须首帧且仅一次
+    bytes data = 2;
+  }
+}
+
+message ImportIdMapping {
+  string sourceId = 1;
+  string targetId = 2;
+  string targetMapId = 3;
+  MapObjectKind kind = 4; // NODE/EDGE/REGION/CONNECTION/EXTERNAL_STATION
+}
+
+message ImportDocument {
+  string documentId = 1;
+  string sourceMapId = 2;
+  string suggestedTargetMapId = 3;
+  bool suggestedCreateNewMap = 4;
+  uint32 nodeCount = 5;
+  uint32 edgeCount = 6;
+  uint32 regionCount = 7;
+  uint32 connectionCount = 8;
+  bytes sha256 = 9;
+  repeated string unmappedFields = 10;
+}
+
+message ImportPendingItem {
+  string code = 1;
+  string objectId = 2;
+  string fieldPath = 3;
+  string message = 4;
+}
+
+message ImportPreview {
+  string importId = 1;       // 服务端签发，绑定站点/草稿/修订/摘要
+  string draftId = 2;
+  uint64 draftRevision = 3;
+  ImportFormat format = 4;
+  string formatVersion = 5;
+  bytes sourceSha256 = 6;
+  repeated ImportDocument documents = 7;
+  repeated ImportIdMapping idMappings = 8;
+  repeated Issue issues = 9;
+  repeated ImportPendingItem pendingItems = 10;
+  google.protobuf.Timestamp expiresAt = 11; // 过期后须重新预览
+  string sourceRef = 12;                   // 回显 ImportUploadHeader.sourceRef
+}
+
+message ImportDocumentDecision {
+  string documentId = 1;
+  string targetMapId = 2;
+  bool createNewMap = 3;
+}
+
+message ApplyImportRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string operationId = 3;
+  string draftId = 4;
+  string importId = 5;
+  uint64 expectedDraftRevision = 6;
+  repeated ImportIdMapping confirmedMappings = 7;
+  repeated ImportDocumentDecision decisions = 8; // 空=按预览建议
+  string writerSchemaVersion = 9;                // 写入方文档 schema；空=v1
+}
+
+// ---------- 导出、差异、发布列表 ----------
+
+message ExportDraftRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string draftId = 3;
+  uint64 draftRevision = 4;
+  string formatVersion = 5; // 空=服务端默认
+}
+
+message DraftExportManifest {
+  string draftId = 1;
+  uint64 draftRevision = 2;
+  string formatVersion = 3;
+  repeated ArtifactRef artifacts = 4; // artifactId=documentId
+  bytes bundleSha256 = 5;
+  uint64 bundleSizeBytes = 6;
+  google.protobuf.Timestamp generatedAt = 7;
+}
+
+message DraftExportChunk {
+  oneof content {
+    DraftExportManifest manifest = 1; // 必须首帧
+    ArtifactChunk data = 2;           // 复用既有块结构
+  }
+}
+
+enum MapObjectKind {
+  MAP_OBJECT_KIND_UNSPECIFIED = 0;
+  MAP_OBJECT_KIND_NODE = 1;
+  MAP_OBJECT_KIND_EDGE = 2;
+  MAP_OBJECT_KIND_REGION = 3;
+  MAP_OBJECT_KIND_CONNECTION = 4;
+  MAP_OBJECT_KIND_EXTERNAL_STATION = 5;
+  MAP_OBJECT_KIND_CONFLICT_GROUP = 6;
+  MAP_OBJECT_KIND_DOCUMENT = 7;
+}
+
+enum DiffChange {
+  DIFF_CHANGE_UNSPECIFIED = 0;
+  DIFF_CHANGE_ADDED = 1;
+  DIFF_CHANGE_REMOVED = 2;
+  DIFF_CHANGE_MODIFIED = 3;
+}
+
+message ObjectDiff {
+  string documentId = 1;
+  MapObjectKind kind = 2;
+  string objectId = 3;
+  DiffChange change = 4;
+  repeated string fieldPaths = 5;
+}
+
+message ReferenceImpact {
+  string objectId = 1;
+  string referenceKind = 2;
+  string referencedId = 3;
+  string referencedMapId = 4;
+}
+
+message GetDraftDiffRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string draftId = 3;
+  uint64 draftRevision = 4;
+  string baseReleaseId = 5; // 空=当前激活版本
+  uint32 pageSize = 6;
+  string pageToken = 7;
+}
+
+message DraftDiffReply {
+  string draftId = 1;
+  uint64 draftRevision = 2;
+  string baseReleaseId = 3;
+  repeated ObjectDiff objects = 4;
+  repeated ReferenceImpact referenceImpacts = 5;
+  repeated string affectedDomains = 6;
+  repeated string physicalResourceIds = 7;
+  repeated Issue issues = 8;
+  string nextPageToken = 9;
+}
+
+message ListReleasesRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  uint32 pageSize = 3;
+  string pageToken = 4;                 // 不透明游标，createdAt 倒序
+  optional ReleaseView.State state = 5; // 空=全部
+}
+
+message ReleaseSummary {
+  string activationId = 1;
+  string releaseId = 2;
+  ReleaseView.State state = 3;
+  google.protobuf.Timestamp createdAt = 4;
+  string requestedBy = 5;
+  string baseReleaseId = 6;
+  repeated Issue issues = 7;
+  string draftId = 8;        // 回溯发布来源草稿
+  uint64 draftRevision = 9;  // 回溯发布来源修订
+}
+
+message ListReleasesReply {
+  repeated ReleaseSummary releases = 1;
+  string nextPageToken = 2;
+  uint64 totalCount = 3; // 当前过滤条件下总数；0=未统计
 }
