@@ -161,8 +161,9 @@ func (s *Service) SubmitTask(ctx context.Context, req *rcsv1.SubmitTaskRequest) 
 	if err := s.checkPeerRole(ctx, roleWMS); err != nil {
 		return nil, err
 	}
-	return s.store.SubmitTask(ctx, s.siteID, s.sourceID(req.GetActor()),
+	rep, err := s.store.SubmitTask(ctx, s.siteID, s.sourceID(req.GetActor()),
 		req.GetContext().GetRequestId(), req.GetTask())
+	return rep, wrapStoreErr(err, "任务受理")
 }
 
 // SubmitBatch 整组受理批次任务（任一非法整组拒绝；批次受理审计与业务同事务）。
@@ -173,8 +174,9 @@ func (s *Service) SubmitBatch(ctx context.Context, req *rcsv1.SubmitBatchRequest
 	if err := s.checkPeerRole(ctx, roleWMS); err != nil {
 		return nil, err
 	}
-	return s.store.SubmitBatch(ctx, s.siteID, s.sourceID(req.GetActor()),
+	rep, err := s.store.SubmitBatch(ctx, s.siteID, s.sourceID(req.GetActor()),
 		req.GetExternalBatchId(), req.GetContext().GetRequestId(), req.GetTasks())
+	return rep, wrapStoreErr(err, "批次受理")
 }
 
 // GetTask 按内部或外部任务键查询。
@@ -185,7 +187,8 @@ func (s *Service) GetTask(ctx context.Context, req *rcsv1.GetTaskRequest) (*rcsv
 	if err := s.checkPeerRole(ctx, roleWMS); err != nil {
 		return nil, err
 	}
-	return s.store.GetTask(ctx, s.siteID, req)
+	view, err := s.store.GetTask(ctx, s.siteID, req)
+	return view, wrapStoreErr(err, "任务查询")
 }
 
 // GetBatch 按批次键查询批次及任务视图。
@@ -196,7 +199,8 @@ func (s *Service) GetBatch(ctx context.Context, req *rcsv1.GetBatchRequest) (*rc
 	if err := s.checkPeerRole(ctx, roleWMS); err != nil {
 		return nil, err
 	}
-	return s.store.GetBatch(ctx, s.siteID, req)
+	batch, err := s.store.GetBatch(ctx, s.siteID, req)
+	return batch, wrapStoreErr(err, "批次查询")
 }
 
 // ControlTask 执行等待态控制、暂停恢复、优先级调整或终态归档（审计同事务）。
@@ -210,7 +214,8 @@ func (s *Service) ControlTask(ctx context.Context, req *rcsv1.ControlTaskRequest
 	if req.GetTaskId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少 taskId")
 	}
-	return s.store.ControlTask(ctx, req, s.siteID, s.sourceID(req.GetActor()))
+	op, err := s.store.ControlTask(ctx, req, s.siteID, s.sourceID(req.GetActor()))
+	return op, wrapStoreErr(err, "任务控制")
 }
 
 // GetOperation 查询控制操作结果。
@@ -221,7 +226,8 @@ func (s *Service) GetOperation(ctx context.Context, req *rcsv1.GetOperationReque
 	if err := s.checkPeerRole(ctx, roleWMS); err != nil {
 		return nil, err
 	}
-	return s.store.GetOperation(ctx, s.siteID, req.GetTaskId(), req.GetOperationId())
+	op, err := s.store.GetOperation(ctx, s.siteID, req.GetTaskId(), req.GetOperationId())
+	return op, wrapStoreErr(err, "操作查询")
 }
 
 // ListTaskHandovers 分页查询任务交接记录。
@@ -235,8 +241,9 @@ func (s *Service) ListTaskHandovers(ctx context.Context, req *rcsv1.ListTaskHand
 	if req.GetTaskId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少 taskId")
 	}
-	return s.store.ListTaskHandovers(ctx, s.siteID, req.GetTaskId(),
+	rep, err := s.store.ListTaskHandovers(ctx, s.siteID, req.GetTaskId(),
 		req.GetPageSize(), req.GetPageToken())
+	return rep, wrapStoreErr(err, "交接查询")
 }
 
 // ClaimEvents 领取站点目的端的 Outbox 事件（D06 回传投递）。
@@ -250,8 +257,9 @@ func (s *Service) ClaimEvents(ctx context.Context, req *rcsv1.ClaimEventsRequest
 	if req.GetDestinationId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少 destinationId")
 	}
-	return s.store.ClaimEvents(ctx, s.siteID, req.GetClaimId(), req.GetWorkerId(),
+	rep, err := s.store.ClaimEvents(ctx, s.siteID, req.GetClaimId(), req.GetWorkerId(),
 		req.GetDestinationId(), req.GetLimit())
+	return rep, wrapStoreErr(err, "事件领取")
 }
 
 // RecordDelivery 登记 Outbox 投递结果（租约核对与重试退避）。
@@ -262,9 +270,10 @@ func (s *Service) RecordDelivery(ctx context.Context, req *rcsv1.RecordDeliveryR
 	if err := s.checkPeerRole(ctx, roleWMS); err != nil {
 		return nil, err
 	}
-	return s.store.RecordDelivery(ctx, s.siteID, req.GetWorkerId(), req.GetEventId(),
+	rep, err := s.store.RecordDelivery(ctx, s.siteID, req.GetWorkerId(), req.GetEventId(),
 		req.GetLeaseToken(), req.GetOutcome(), req.GetHttpStatus(), req.GetReason().GetMessage(),
 		req.GetRetryAfterMs())
+	return rep, wrapStoreErr(err, "投递登记")
 }
 
 // ---------- DeviceEvents（D13 发令与现场证据） ----------
@@ -283,7 +292,8 @@ func (s *Service) GetDeviceSession(ctx context.Context, req *rcsv1.DeviceRequest
 	if req.GetDeviceId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少 deviceId")
 	}
-	return s.store.GetDeviceSession(ctx, s.siteID, req.GetDeviceId())
+	sess, err := s.store.GetDeviceSession(ctx, s.siteID, req.GetDeviceId())
+	return sess, wrapStoreErr(err, "会话查询")
 }
 
 // StartDeviceSession 登记设备会话（重放幂等、新连接比较版本取得新代次；
@@ -296,8 +306,9 @@ func (s *Service) StartDeviceSession(ctx context.Context, req *rcsv1.StartDevice
 		return nil, err
 	}
 	principal, role, _ := platform.PeerIdentity(ctx)
-	return s.store.StartDeviceSession(ctx, s.siteID, req.GetDeviceId(), req.GetConnectionId(),
+	rep, err := s.store.StartDeviceSession(ctx, s.siteID, req.GetDeviceId(), req.GetConnectionId(),
 		req.GetDeviceProfileRevision(), req.GetExpectedSessionGeneration(), principal, role)
+	return rep, wrapStoreErr(err, "会话登记")
 }
 
 // CheckCommandPermit 复核命令外发许可（持久化意图、会话、发送尝试与到期时间）。
@@ -311,7 +322,8 @@ func (s *Service) CheckCommandPermit(ctx context.Context, req *rcsv1.CheckComman
 	if err := s.checkDeviceAccess(ctx, req.GetTarget().GetDeviceId()); err != nil {
 		return nil, err
 	}
-	return s.store.CheckCommandPermit(ctx, s.siteID, req)
+	rep, err := s.store.CheckCommandPermit(ctx, s.siteID, req)
+	return rep, wrapStoreErr(err, "命令许可")
 }
 
 // ReportControlEvent 持久化可靠控制事件（eventId 幂等、controlSeq 单调、旧代次拒绝）。
@@ -325,7 +337,8 @@ func (s *Service) ReportControlEvent(ctx context.Context, req *rcsv1.ReportContr
 	if err := s.checkDeviceAccess(ctx, req.GetSession().GetDeviceId()); err != nil {
 		return nil, err
 	}
-	return s.store.ReportControlEvent(ctx, s.siteID, req)
+	rep, err := s.store.ReportControlEvent(ctx, s.siteID, req)
+	return rep, wrapStoreErr(err, "控制事件上报")
 }
 
 // ReportDeviceState 上报设备状态快照（fullSnapshot 基线、普通快照按序合并）。
@@ -339,7 +352,8 @@ func (s *Service) ReportDeviceState(ctx context.Context, req *rcsv1.ReportDevice
 	if err := s.checkDeviceAccess(ctx, req.GetSnapshot().GetSession().GetDeviceId()); err != nil {
 		return nil, err
 	}
-	return s.store.ReportDeviceState(ctx, s.siteID, req)
+	rep, err := s.store.ReportDeviceState(ctx, s.siteID, req)
+	return rep, wrapStoreErr(err, "设备状态上报")
 }
 
 // ---------- OpsStatus（D17 运维与审计接口） ----------
@@ -352,7 +366,8 @@ func (s *Service) GetBusinessHealth(ctx context.Context, req *rcsv1.RequestConte
 	if err := s.checkPeerRole(ctx, roleWMS, "ops"); err != nil {
 		return nil, err
 	}
-	return s.store.GetBusinessHealth(ctx, s.siteID)
+	rep, err := s.store.GetBusinessHealth(ctx, s.siteID)
+	return rep, wrapStoreErr(err, "业务健康查询")
 }
 
 // GetOutboxBacklog 是 OpsStatus 服务方法：返回回传积压统计（运维只读）。
@@ -363,7 +378,8 @@ func (s *Service) GetOutboxBacklog(ctx context.Context, req *rcsv1.RequestContex
 	if err := s.checkPeerRole(ctx, roleWMS, "ops"); err != nil {
 		return nil, err
 	}
-	return s.store.GetOutboxBacklog(ctx, s.siteID)
+	rep, err := s.store.GetOutboxBacklog(ctx, s.siteID)
+	return rep, wrapStoreErr(err, "回传积压查询")
 }
 
 // QueryAuditLog 是 OpsStatus 服务方法：按请求 ID/操作者/动作/结果查询审计（按 ID 审计）。
@@ -374,7 +390,8 @@ func (s *Service) QueryAuditLog(ctx context.Context, req *rcsv1.QueryAuditLogReq
 	if err := s.checkPeerRole(ctx, roleWMS, "ops"); err != nil {
 		return nil, err
 	}
-	return s.store.QueryAuditLog(ctx, s.siteID, req)
+	rep, err := s.store.QueryAuditLog(ctx, s.siteID, req)
+	return rep, wrapStoreErr(err, "审计查询")
 }
 
 // RecordAudit 是 OpsStatus 服务方法：供管理路由登记越权/操作审计（rcs-api 代理入口）。
@@ -386,7 +403,7 @@ func (s *Service) RecordAudit(ctx context.Context, req *rcsv1.RecordAuditRequest
 		return nil, err
 	}
 	if err := s.store.RecordAudit(ctx, s.siteID, req.GetRecord()); err != nil {
-		return nil, err
+		return nil, wrapStoreErr(err, "审计登记")
 	}
 	return &rcsv1.RecordAuditReply{}, nil
 }

@@ -8,6 +8,7 @@ package store
 import (
 	"context"
 	"errors"
+	"net"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -80,6 +81,11 @@ func Classify(err error) ErrorClass {
 	}
 	if errors.Is(err, ErrNoRows) {
 		return ErrClassNotFound
+	}
+	// 网络层错误（连接失败/断开）视为存储不可用（Q10 语义收敛：不依赖驱动类型）。
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return ErrClassUnavailable
 	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {

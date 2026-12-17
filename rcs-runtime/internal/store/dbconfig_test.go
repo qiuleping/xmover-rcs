@@ -1,7 +1,9 @@
 package store
 
 import (
+	"net"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -91,6 +93,7 @@ func TestClassifyErrorClasses(t *testing.T) {
 		{"锁不可用", &pgconn.PgError{Code: "55P03"}, ErrClassVersionConflict},
 		{"连接不可用", &pgconn.PgError{Code: "08006"}, ErrClassUnavailable},
 		{"管理关闭", &pgconn.PgError{Code: "57P01"}, ErrClassUnavailable},
+		{"网络层错误", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}, ErrClassUnavailable},
 		{"其他", &pgconn.PgError{Code: "22012"}, ErrClassUnknown},
 	}
 	for _, c := range cases {
