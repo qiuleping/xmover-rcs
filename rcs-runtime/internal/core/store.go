@@ -66,6 +66,8 @@ func nullableString(s string) any {
 
 // SubmitTask 受理单任务：同键同参返回已有，同键异参业务冲突。
 // 受理审计与业务同事务（Q04 关键审计可靠，requestID 为调用方追踪 ID）。
+// Q07 并发首次受理：唯一约束竞争失败后回滚并以新事务重读，进入幂等分支，
+// 不再向上抛裸数据库错误。
 func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID, requestID string,
 	task *rcsv1.TaskSpec) (*rcsv1.SubmitTaskReply, error) {
 	if err := validateTask(task); err != nil {
@@ -76,79 +78,107 @@ func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID, requestID stri
 		return nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: %v", err)
 	}
 
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	// 幂等受理：同键行加锁后比对摘要。
-	existing, found, err := lockTaskByExternal(ctx, tx, siteID, sourceID, task.GetExternalTaskId())
-	if err != nil {
-		return nil, err
-	}
-	if found {
-		if existing.digest != digest {
-			return nil, status.Error(codes.AlreadyExists, "IDEMPOTENCY_CONFLICT: 同键异参")
-		}
-		return &rcsv1.SubmitTaskReply{
-			Disposition: rcsv1.SubmissionDisposition_SUBMISSION_REPLAYED,
-			Task:        taskView(existing),
-		}, nil
-	}
-
-	state := int32(rcsv1.TaskState_TASK_ACCEPTED)
-	taskID := newID()
-	// 新任务锁定当前激活版本（03统一资源交通与地图.md §5，受理事务内读取）。
-	activationID, _ := s.currentActivation(ctx, tx, siteID)
-	// 新任务固定当前策略版本组合（D15 热加载：受理后保持原版本）。
-	policyRevision, _ := currentPolicyRevision(ctx, tx, siteID)
-	if len(task.GetDependencies()) > 0 {
-		// 单任务依赖校验：前驱同站点且无环；有依赖的任务进入等待依赖态。
-		graph, err := resolveDependencies(ctx, tx, siteID, []*rcsv1.TaskSpec{task},
-			map[string]string{task.GetExternalTaskId(): taskID})
+	for attempt := 0; attempt < 2; attempt++ {
+		tx, err := s.db.Begin(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if len(graph[taskID]) > 0 {
-			state = int32(rcsv1.TaskState_TASK_WAITING_DEPENDENCY)
+
+		// 幂等受理：同键行加锁后比对摘要。
+		existing, found, err := lockTaskByExternal(ctx, tx, siteID, sourceID, task.GetExternalTaskId())
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
 		}
+		if found {
+			if existing.digest != digest {
+				_ = tx.Rollback(ctx)
+				return nil, status.Error(codes.AlreadyExists, "IDEMPOTENCY_CONFLICT: 同键异参")
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return nil, err
+			}
+			return &rcsv1.SubmitTaskReply{
+				Disposition: rcsv1.SubmissionDisposition_SUBMISSION_REPLAYED,
+				Task:        taskView(existing),
+			}, nil
+		}
+
+		state := int32(rcsv1.TaskState_TASK_ACCEPTED)
+		taskID := newID()
+		// 新任务锁定当前激活版本（03统一资源交通与地图.md §5，受理事务内读取）；
+		// Q07 区分无版本与查询失败：无版本返回空，查询失败整体拒绝。
+		activationID, err := s.currentActivation(ctx, tx, siteID)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
+		}
+		// 新任务固定当前策略版本组合（D15 热加载：受理后保持原版本）。
+		policyRevision, err := currentPolicyRevision(ctx, tx, siteID)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
+		}
+		if len(task.GetDependencies()) > 0 {
+			// 单任务依赖校验：前驱同站点且无环；有依赖的任务进入等待依赖态。
+			graph, err := resolveDependencies(ctx, tx, siteID, []*rcsv1.TaskSpec{task},
+				map[string]string{task.GetExternalTaskId(): taskID})
+			if err != nil {
+				_ = tx.Rollback(ctx)
+				return nil, err
+			}
+			if len(graph[taskID]) > 0 {
+				state = int32(rcsv1.TaskState_TASK_WAITING_DEPENDENCY)
+			}
+		}
+		if err := insertTask(ctx, tx, siteID, sourceID, task, taskID, state, digest, activationID, policyRevision); err != nil {
+			// 并发首次受理竞争：另一事务已提交同键（唯一约束命中），回滚后重读
+			// 进入同参重放或异参冲突分支。
+			_ = tx.Rollback(ctx)
+			if attempt == 0 && store.Classify(err) == store.ErrClassUnique {
+				continue
+			}
+			return nil, err
+		}
+		if err := insertDependencies(ctx, tx, taskID, task.GetDependencies()); err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
+		}
+		if err := writeTaskEvent(ctx, tx, siteID, siteID, sourceID, taskID, task.GetExternalTaskId(),
+			1, admittedWmsStatus(task)); err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
+		}
+		// 受理审计与业务同事务：业务提交则审计必在（审计失败整体回滚）。
+		if err := recordAuditTx(ctx, tx, siteID, &rcsv1.AuditRecord{
+			RequestId: requestID, PrincipalId: sourceID, Action: "task.submit",
+			ObjectKey: task.GetExternalTaskId(), Result: auditResultOK,
+		}); err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, err
+		}
+		return &rcsv1.SubmitTaskReply{
+			Disposition: rcsv1.SubmissionDisposition_SUBMISSION_CREATED,
+			Task: &rcsv1.TaskView{
+				TaskId:         taskID,
+				ExternalTaskId: task.GetExternalTaskId(),
+				TaskVersion:    1,
+				State:          rcsv1.TaskState(state),
+				UpdatedAt:      timestamppb.Now(),
+				WmsStatus:      &rcsv1.WmsTaskStatus{State: rcsv1.WmsTaskStatus_WAIT},
+			},
+		}, nil
 	}
-	if err := insertTask(ctx, tx, siteID, sourceID, task, taskID, state, digest, activationID, policyRevision); err != nil {
-		return nil, err
-	}
-	if err := insertDependencies(ctx, tx, taskID, task.GetDependencies()); err != nil {
-		return nil, err
-	}
-	if err := writeTaskEvent(ctx, tx, siteID, siteID, sourceID, taskID, task.GetExternalTaskId(),
-		1, admittedWmsStatus(task)); err != nil {
-		return nil, err
-	}
-	// 受理审计与业务同事务：业务提交则审计必在（审计失败整体回滚）。
-	if err := recordAuditTx(ctx, tx, siteID, &rcsv1.AuditRecord{
-		RequestId: requestID, PrincipalId: sourceID, Action: "task.submit",
-		ObjectKey: task.GetExternalTaskId(), Result: auditResultOK,
-	}); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
-	}
-	return &rcsv1.SubmitTaskReply{
-		Disposition: rcsv1.SubmissionDisposition_SUBMISSION_CREATED,
-		Task: &rcsv1.TaskView{
-			TaskId:         taskID,
-			ExternalTaskId: task.GetExternalTaskId(),
-			TaskVersion:    1,
-			State:          rcsv1.TaskState(state),
-			UpdatedAt:      timestamppb.Now(),
-			WmsStatus:      &rcsv1.WmsTaskStatus{State: rcsv1.WmsTaskStatus_WAIT},
-		},
-	}, nil
+	// 重试两次后仍冲突：按幂等冲突返回（理论上唯一约束已被占用）。
+	return nil, status.Error(codes.AlreadyExists, "IDEMPOTENCY_CONFLICT: 并发受理竞争")
 }
 
 // SubmitBatch 整组受理批次任务：任一任务或依赖非法则整组拒绝，无部分受理。
 // 批次受理审计与业务同事务（Q04 关键审计可靠）。
+// Q07 并发首次受理：唯一约束竞争失败后回滚并以新事务重读，进入幂等分支。
 func (s *Store) SubmitBatch(ctx context.Context, siteID, sourceID, externalBatchID, requestID string,
 	tasks []*rcsv1.TaskSpec) (*rcsv1.SubmitBatchReply, error) {
 	if externalBatchID == "" || len(tasks) == 0 {
@@ -183,95 +213,123 @@ func (s *Store) SubmitBatch(ctx context.Context, siteID, sourceID, externalBatch
 		}
 	}
 
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	// 批次幂等：同批次键已受理时比对摘要。
-	var existingBatchID string
-	if err := tx.QueryRow(ctx,
-		`SELECT batch_id FROM rcs_core.batches
-		 WHERE site_id=$1 AND source_id=$2 AND external_batch_id=$3`,
-		siteID, sourceID, externalBatchID).Scan(&existingBatchID); err == nil {
-		var stored string
-		_ = tx.QueryRow(ctx,
-			`SELECT string_agg(request_digest, '' ORDER BY request_digest) FROM rcs_core.tasks
-			 WHERE task_id IN (SELECT task_id FROM rcs_core.batch_tasks WHERE batch_id=$1)`,
-			existingBatchID).Scan(&stored)
-		if stored != batchDigest {
-			return nil, status.Error(codes.AlreadyExists, "IDEMPOTENCY_CONFLICT: 同批次异参")
-		}
-		view, err := s.buildBatchView(ctx, tx, existingBatchID, siteID)
+	for attempt := 0; attempt < 2; attempt++ {
+		tx, err := s.db.Begin(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return &rcsv1.SubmitBatchReply{
-			Disposition: rcsv1.SubmissionDisposition_SUBMISSION_REPLAYED,
-			Batch:       view,
-		}, nil
-	} else if err != store.ErrNoRows {
-		return nil, err
-	}
 
-	// 预分配任务 ID 并解析依赖图（环检测与跨站点引用校验）。
-	ids := make(map[string]string, len(tasks))
-	for _, t := range tasks {
-		ids[t.GetExternalTaskId()] = newID()
-	}
-	graph, err := resolveDependencies(ctx, tx, siteID, tasks, ids)
-	if err != nil {
-		return nil, err
-	}
-
-	batchID := newID()
-	if _, err := tx.Exec(ctx,
-		`INSERT INTO rcs_core.batches (batch_id, site_id, source_id, external_batch_id, state)
-		 VALUES ($1,$2,$3,$4,'active')`,
-		batchID, siteID, sourceID, externalBatchID); err != nil {
-		return nil, err
-	}
-	// 批量受理：组内任务同事务锁定当前激活版本（03 §5）。
-	activationID, _ := s.currentActivation(ctx, tx, siteID)
-	policyRevision, _ := currentPolicyRevision(ctx, tx, siteID)
-	for _, t := range tasks {
-		taskID := ids[t.GetExternalTaskId()]
-		state := int32(rcsv1.TaskState_TASK_ACCEPTED)
-		if len(graph[taskID]) > 0 {
-			state = int32(rcsv1.TaskState_TASK_WAITING_DEPENDENCY)
-		}
-		if err := insertTask(ctx, tx, siteID, sourceID, t, taskID, state, "", activationID, policyRevision); err != nil {
+		// 批次幂等：同批次键已受理时比对摘要。
+		var existingBatchID string
+		if err := tx.QueryRow(ctx,
+			`SELECT batch_id FROM rcs_core.batches
+			 WHERE site_id=$1 AND source_id=$2 AND external_batch_id=$3`,
+			siteID, sourceID, externalBatchID).Scan(&existingBatchID); err == nil {
+			var stored string
+			_ = tx.QueryRow(ctx,
+				`SELECT string_agg(request_digest, '' ORDER BY request_digest) FROM rcs_core.tasks
+				 WHERE task_id IN (SELECT task_id FROM rcs_core.batch_tasks WHERE batch_id=$1)`,
+				existingBatchID).Scan(&stored)
+			if stored != batchDigest {
+				_ = tx.Rollback(ctx)
+				return nil, status.Error(codes.AlreadyExists, "IDEMPOTENCY_CONFLICT: 同批次异参")
+			}
+			view, err := s.buildBatchView(ctx, tx, existingBatchID, siteID)
+			if err != nil {
+				_ = tx.Rollback(ctx)
+				return nil, err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return nil, err
+			}
+			return &rcsv1.SubmitBatchReply{
+				Disposition: rcsv1.SubmissionDisposition_SUBMISSION_REPLAYED,
+				Batch:       view,
+			}, nil
+		} else if err != store.ErrNoRows {
+			_ = tx.Rollback(ctx)
 			return nil, err
 		}
+
+		// 预分配任务 ID 并解析依赖图（环检测与跨站点引用校验）。
+		ids := make(map[string]string, len(tasks))
+		for _, t := range tasks {
+			ids[t.GetExternalTaskId()] = newID()
+		}
+		graph, err := resolveDependencies(ctx, tx, siteID, tasks, ids)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
+		}
+
+		batchID := newID()
 		if _, err := tx.Exec(ctx,
-			`INSERT INTO rcs_core.batch_tasks (batch_id, task_id) VALUES ($1,$2)`,
-			batchID, taskID); err != nil {
+			`INSERT INTO rcs_core.batches (batch_id, site_id, source_id, external_batch_id, state)
+			 VALUES ($1,$2,$3,$4,'active')`,
+			batchID, siteID, sourceID, externalBatchID); err != nil {
+			_ = tx.Rollback(ctx)
+			// 并发首次受理竞争：另一事务已提交同批次键（唯一约束命中），回滚后重读。
+			if attempt == 0 && store.Classify(err) == store.ErrClassUnique {
+				continue
+			}
 			return nil, err
 		}
-		if err := insertDependencies(ctx, tx, taskID, t.GetDependencies()); err != nil {
+		// 批量受理：组内任务同事务锁定当前激活版本（03 §5）；
+		// Q07 区分无版本与查询失败：无版本返回空，查询失败整组拒绝。
+		activationID, err := s.currentActivation(ctx, tx, siteID)
+		if err != nil {
+			_ = tx.Rollback(ctx)
 			return nil, err
 		}
-		// 每任务受理事件与状态同事务写入。
-		if err := writeTaskEvent(ctx, tx, siteID, siteID, sourceID, taskID, t.GetExternalTaskId(),
-			1, admittedWmsStatus(t)); err != nil {
+		policyRevision, err := currentPolicyRevision(ctx, tx, siteID)
+		if err != nil {
+			_ = tx.Rollback(ctx)
 			return nil, err
 		}
+		for _, t := range tasks {
+			taskID := ids[t.GetExternalTaskId()]
+			state := int32(rcsv1.TaskState_TASK_ACCEPTED)
+			if len(graph[taskID]) > 0 {
+				state = int32(rcsv1.TaskState_TASK_WAITING_DEPENDENCY)
+			}
+			if err := insertTask(ctx, tx, siteID, sourceID, t, taskID, state, "", activationID, policyRevision); err != nil {
+				_ = tx.Rollback(ctx)
+				return nil, err
+			}
+			if _, err := tx.Exec(ctx,
+				`INSERT INTO rcs_core.batch_tasks (batch_id, task_id) VALUES ($1,$2)`,
+				batchID, taskID); err != nil {
+				_ = tx.Rollback(ctx)
+				return nil, err
+			}
+			if err := insertDependencies(ctx, tx, taskID, t.GetDependencies()); err != nil {
+				_ = tx.Rollback(ctx)
+				return nil, err
+			}
+			// 每任务受理事件与状态同事务写入。
+			if err := writeTaskEvent(ctx, tx, siteID, siteID, sourceID, taskID, t.GetExternalTaskId(),
+				1, admittedWmsStatus(t)); err != nil {
+				_ = tx.Rollback(ctx)
+				return nil, err
+			}
+		}
+		// 批次受理审计与业务同事务：审计失败则整组回滚，无部分受理。
+		if err := recordAuditTx(ctx, tx, siteID, &rcsv1.AuditRecord{
+			RequestId: requestID, PrincipalId: sourceID, Action: "task.submit.batch",
+			ObjectKey: externalBatchID, Result: auditResultOK,
+		}); err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, err
+		}
+		return &rcsv1.SubmitBatchReply{
+			Disposition: rcsv1.SubmissionDisposition_SUBMISSION_CREATED,
+			Batch:       &rcsv1.BatchView{BatchId: batchID, ExternalBatchId: externalBatchID},
+		}, nil
 	}
-	// 批次受理审计与业务同事务：审计失败则整组回滚，无部分受理。
-	if err := recordAuditTx(ctx, tx, siteID, &rcsv1.AuditRecord{
-		RequestId: requestID, PrincipalId: sourceID, Action: "task.submit.batch",
-		ObjectKey: externalBatchID, Result: auditResultOK,
-	}); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
-	}
-	return &rcsv1.SubmitBatchReply{
-		Disposition: rcsv1.SubmissionDisposition_SUBMISSION_CREATED,
-		Batch:       &rcsv1.BatchView{BatchId: batchID, ExternalBatchId: externalBatchID},
-	}, nil
+	return nil, status.Error(codes.AlreadyExists, "IDEMPOTENCY_CONFLICT: 并发受理竞争")
 }
 
 // validateTask 校验单任务基础约束。

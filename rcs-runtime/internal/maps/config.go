@@ -17,6 +17,7 @@ type MapConfig struct {
 	GRPCAddr    string
 	CoreAddr    string
 	LayoutToken string // 布局接收 Bearer 令牌（Q04 可选身份；空则不启用）
+	GrantSecret string // 制品读取授权签名密钥（Q06；空则未签名兼容）
 }
 
 // LoadConfig 从环境变量加载 rcs-map 配置，缺失必填项时报告字段名。
@@ -29,6 +30,7 @@ func LoadConfig(getenv func(string) string) (MapConfig, error) {
 		GRPCAddr:    envOr(getenv, "RCS_MAP_GRPC_ADDR", "127.0.0.1:9083"),
 		CoreAddr:    envOr(getenv, "RCS_CORE_ADDR", ""),
 		LayoutToken: strings.TrimSpace(getenv("RCS_MAP_LAYOUT_TOKEN")),
+		GrantSecret: strings.TrimSpace(getenv("RCS_MAP_GRANT_SECRET")),
 	}
 	var problems []error
 	if cfg.SiteID == "" {

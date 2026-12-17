@@ -2,6 +2,7 @@ package maps
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,6 +16,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/platform"
 )
 
 // artifactChunkSize 制品流式读取分块大小。
@@ -146,6 +148,30 @@ func (s *Store) GetArtifact(ctx context.Context, releaseID, artifactID string) (
 	return sha, size, content, nil
 }
 
+// VerifyReleaseArtifacts 激活前制品内容查验（Q06）：读取清单制品并核对长度与
+// SHA-256，缺失制品或内容与清单不符时拒绝提交激活（回退引用场景可复现缺失）。
+func (s *Store) VerifyReleaseArtifacts(ctx context.Context, releaseID string,
+	ref *rcsv1.ArtifactRef) error {
+	if ref == nil || ref.GetArtifactId() == "" {
+		return status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少清单制品引用")
+	}
+	sha, _, content, err := s.GetArtifact(ctx, releaseID, ref.GetArtifactId())
+	if err != nil {
+		return err // ARTIFACT_NOT_FOUND：缺失制品
+	}
+	if int64(len(content)) != int64(ref.GetSizeBytes()) {
+		return status.Errorf(codes.FailedPrecondition,
+			"ARTIFACT_SIZE_MISMATCH: 制品长度 %d，清单声明 %d", len(content), ref.GetSizeBytes())
+	}
+	sum := sha256.Sum256(content)
+	sumHex := hex.EncodeToString(sum[:])
+	if sumHex != sha || sumHex != hex.EncodeToString(ref.GetSha256()) {
+		return status.Error(codes.FailedPrecondition,
+			"ARTIFACT_DIGEST_MISMATCH: 制品内容与清单摘要不符")
+	}
+	return nil
+}
+
 // newReleaseID 生成发布/激活标识（随机 hex）。
 func newReleaseID(prefix string) string {
 	b := make([]byte, 8)
@@ -155,17 +181,32 @@ func newReleaseID(prefix string) string {
 	return fmt.Sprintf("%s-%s", prefix, hex.EncodeToString(b))
 }
 
-// validateReadGrant 校验车端制品短期读取授权（D09 简化实现，D11/D13/D17 强化）：
-// 授权格式 siteId|deviceId|releaseId|artifactId|sha256|expiryUnix，字段绑定且未过期。
-func validateReadGrant(grant, siteID, releaseID, artifactID, sha string) error {
+// validateReadGrant 校验车端制品短期读取授权（Q06 签名与设备绑定）：
+// 格式 siteId|deviceId|releaseId|artifactId|sha256|expiryUnix|hmacHex，
+// 未配置签名密钥（RCS_MAP_GRANT_SECRET）时兼容旧 6 段未签名格式。
+// 字段（含调用方设备主体）绑定不符、过期或签名非法均拒绝。
+func validateReadGrant(grant, secret, siteID, deviceID, releaseID, artifactID, sha string) error {
 	if grant == "" {
 		return status.Error(codes.PermissionDenied, "READ_GRANT_REQUIRED: 缺少短期读取授权")
 	}
 	parts := strings.Split(grant, "|")
-	if len(parts) != 6 {
+	switch len(parts) {
+	case 6:
+		// 兼容模式：未配置签名密钥时接受字段绑定的旧格式授权。
+		if secret != "" {
+			return status.Error(codes.PermissionDenied, "READ_GRANT_INVALID: 授权未签名")
+		}
+	case 7:
+		payload := strings.Join(parts[:6], "|")
+		if secret == "" || !hmacEqual(grantHMAC(secret, payload), parts[6]) {
+			return status.Error(codes.PermissionDenied, "READ_GRANT_INVALID: 授权签名非法")
+		}
+	default:
 		return status.Error(codes.PermissionDenied, "READ_GRANT_INVALID: 授权格式非法")
 	}
-	if parts[0] != siteID || parts[2] != releaseID || parts[3] != artifactID || parts[4] != sha {
+	// 字段绑定：主体（设备）、发布、制品与摘要任一不符拒绝（错误授权主体验收）。
+	if parts[0] != siteID || parts[1] != deviceID || parts[2] != releaseID ||
+		parts[3] != artifactID || parts[4] != sha {
 		return status.Error(codes.PermissionDenied, "READ_GRANT_MISMATCH: 授权绑定不符")
 	}
 	expiry, err := strconv.ParseInt(parts[5], 10, 64)
@@ -175,10 +216,24 @@ func validateReadGrant(grant, siteID, releaseID, artifactID, sha string) error {
 	return nil
 }
 
-// MakeReadGrant 构造测试用短期读取授权（字段绑定 + 未过期）。
-func MakeReadGrant(siteID, deviceID, releaseID, artifactID, sha string, ttl time.Duration) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%s|%d", siteID, deviceID, releaseID, artifactID, sha,
+// grantHMAC 计算制品读取授权签名（HMAC-SHA256 前 16 字节 hex）。
+func grantHMAC(secret, payload string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(payload))
+	return hex.EncodeToString(mac.Sum(nil)[:16])
+}
+
+// hmacEqual 常量时间比较授权签名。
+func hmacEqual(a, b string) bool {
+	return hmac.Equal([]byte(a), []byte(b))
+}
+
+// MakeReadGrant 构造带签名的短期读取授权（Q06）：字段绑定设备与摘要，
+// 签名由 RCS_MAP_GRANT_SECRET 计算，防伪造（错误主体/过期授权拒绝）。
+func MakeReadGrant(secret, siteID, deviceID, releaseID, artifactID, sha string, ttl time.Duration) string {
+	payload := fmt.Sprintf("%s|%s|%s|%s|%s|%d", siteID, deviceID, releaseID, artifactID, sha,
 		time.Now().Add(ttl).Unix())
+	return payload + "|" + grantHMAC(secret, payload)
 }
 
 // optString 把可选字符串转为 proto optional 指针（空串为 nil）。
@@ -221,6 +276,10 @@ func (s *Service) RequestRelease(ctx context.Context, req *rcsv1.RequestReleaseR
 	if s.core == nil {
 		return nil, status.Error(codes.Unavailable, "DEPENDENCY_UNAVAILABLE: 未配置 rcs-core 地址")
 	}
+	// 激活前制品内容查验（Q06）：读取清单制品核对长度与摘要，缺失/内容不符拒绝。
+	if err := s.store.VerifyReleaseArtifacts(ctx, frozen.ReleaseId, frozen.ManifestRef); err != nil {
+		return nil, err
+	}
 	// 提交核心激活：传入清单制品引用与预期当前激活 ID（比较切换由核心事务复核）。
 	view, err := s.core.ActivateRelease(ctx, &rcsv1.ActivateReleaseRequest{
 		Context:                    req.GetContext(),
@@ -249,11 +308,18 @@ func (s *Service) GetRelease(ctx context.Context, req *rcsv1.GetReleaseRequest) 
 	})
 }
 
-// FetchReleaseArtifact 是 MapRelease 服务方法：流式交付制品，校验摘要与短期读取授权。
+// FetchReleaseArtifact 是 MapRelease 服务方法：流式交付制品，校验摘要、短期读取
+// 授权（签名+设备绑定）与调用方身份（Q06 错误授权主体/过期授权拒绝）。
 func (s *Service) FetchReleaseArtifact(req *rcsv1.FetchReleaseArtifactRequest,
 	stream rcsv1.MapRelease_FetchReleaseArtifactServer) error {
 	if err := s.checkSite(stream.Context(), req.GetContext()); err != nil {
 		return err
+	}
+	// 调用方身份与授权设备绑定（Q04 peer 身份；TLS 强制后必有对端证书）。
+	if principal, _, ok := platform.PeerIdentity(stream.Context()); ok && principal != "" &&
+		principal != req.GetDeviceId() {
+		return status.Error(codes.PermissionDenied,
+			"READ_GRANT_MISMATCH: 调用方身份与授权设备不符")
 	}
 	sha, _, content, err := s.store.GetArtifact(stream.Context(), req.GetReleaseId(), req.GetArtifactId())
 	if err != nil {
@@ -263,8 +329,9 @@ func (s *Service) FetchReleaseArtifact(req *rcsv1.FetchReleaseArtifactRequest,
 	if len(req.GetExpectedSha256()) != 32 || hex.EncodeToString(req.GetExpectedSha256()) != sha {
 		return status.Error(codes.InvalidArgument, "ARTIFACT_DIGEST_MISMATCH: 制品摘要不符")
 	}
-	// 短期读取授权校验（跨站点与绑定不符拒绝）。
-	if err := validateReadGrant(string(req.GetArtifactReadGrant()), req.GetContext().GetSiteId(),
+	// 短期读取授权校验：签名 + 字段绑定（含设备主体） + 未过期。
+	if err := validateReadGrant(string(req.GetArtifactReadGrant()), s.grantSecret,
+		req.GetContext().GetSiteId(), req.GetDeviceId(),
 		req.GetReleaseId(), req.GetArtifactId(), sha); err != nil {
 		return err
 	}

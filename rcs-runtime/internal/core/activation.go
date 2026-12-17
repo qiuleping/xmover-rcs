@@ -50,6 +50,13 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// 站点级稳定锁（Q06 首发竞争）：空站点生效指针无行可锁，事务级 advisory lock
+	// 串行化同一站点的激活切换，保证并发首次激活不产生覆盖（替代仅依赖指针行锁）。
+	if _, err := tx.Exec(ctx,
+		`SELECT pg_advisory_xact_lock(hashtext('rcs-activate:'||$1))`, siteID); err != nil {
+		return nil, err
+	}
+
 	// 幂等/异参检查：同 activationId 原参在终态时返回已有结果，异参冲突；
 	// 原参且仍处于 waiting_drain/pending 时跳过 INSERT 继续推进切换（排空后按原 ID 续激活）。
 	var storedRelease string

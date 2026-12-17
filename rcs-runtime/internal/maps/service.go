@@ -15,26 +15,30 @@ import (
 
 // Service 是 rcs-map 的 MapRelease gRPC 实现（D08 草稿与修订比较更新，D09 发布闭环：
 // RequestRelease 冻结草稿并提交核心激活，FetchReleaseArtifact 校验摘要与短期读取授权）。
-// 站点隔离与授权在 D17 落实。
+// 站点隔离与授权在 D17/Q04 落实；grantSecret 为制品短期读取授权签名密钥（Q06）。
 type Service struct {
 	rcsv1.UnimplementedMapReleaseServer
-	store  *Store
-	siteID string
-	core   rcsv1.ReleaseActivationClient
+	store       *Store
+	siteID      string
+	core        rcsv1.ReleaseActivationClient
+	grantSecret string
 }
 
-// NewService 构造 MapRelease 服务；core 为 rcs-core 激活客户端（可为空，发布时校验）。
-func NewService(store *Store, siteID string, core rcsv1.ReleaseActivationClient) *Service {
-	return &Service{store: store, siteID: siteID, core: core}
+// NewService 构造 MapRelease 服务；core 为 rcs-core 激活客户端（可为空，发布时校验），
+// grantSecret 为空时制品读取授权走未签名兼容模式（生产应配置 RCS_MAP_GRANT_SECRET）。
+func NewService(store *Store, siteID string, core rcsv1.ReleaseActivationClient,
+	grantSecret string) *Service {
+	return &Service{store: store, siteID: siteID, core: core, grantSecret: grantSecret}
 }
 
-// checkSite 校验请求站点归属与调用方角色（Q04 方法级角色矩阵：
-// MapRelease 仅允许 wms 角色调用，明文无证书放行兼容既有部署）。
+// checkSite 校验请求站点归属与调用方角色（Q04 方法级角色矩阵 + Q06 车端制品
+// 读取：MapRelease 允许 wms 运维/管理路由与 robot/periph 车端适配器制品读取；
+// 明文无证书放行兼容既有部署）。
 func (s *Service) checkSite(ctx context.Context, reqCtx *rcsv1.RequestContext) error {
 	if reqCtx == nil || reqCtx.GetSiteId() != s.siteID {
 		return status.Error(codes.PermissionDenied, "SITE_ACCESS_DENIED")
 	}
-	return platform.CheckPeerRole(ctx, "wms")
+	return platform.CheckPeerRole(ctx, "wms", "robot", "periph")
 }
 
 // CreateDraft 创建空草稿；以 operationId 为草稿 ID，重复操作按 operationId 幂等（08契约 §5）。

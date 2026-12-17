@@ -72,7 +72,7 @@ func startMapRelease(t *testing.T, coreRelease rcsv1.ReleaseActivationClient,
 	t.Cleanup(store.Close)
 	lis := bufconn.Listen(1 << 20)
 	gs := grpc.NewServer()
-	rcsv1.RegisterMapReleaseServer(gs, maps.NewService(store, siteID, coreRelease))
+	rcsv1.RegisterMapReleaseServer(gs, maps.NewService(store, siteID, coreRelease, "test-grant-secret"))
 	go func() { _ = gs.Serve(lis) }()
 	t.Cleanup(gs.Stop)
 	conn, err := grpc.NewClient("passthrough:///bufconn",
@@ -150,7 +150,7 @@ func artifactSha(t *testing.T, conn *pgx.Conn, releaseID, artifactID string) []b
 
 // readGrant 构造绑定制品摘要的短期读取授权。
 func readGrant(siteID, releaseID, artifactID string, sha []byte) string {
-	return maps.MakeReadGrant(siteID, "sim-agv", releaseID, artifactID, hex.EncodeToString(sha), time.Minute)
+	return maps.MakeReadGrant("test-grant-secret", siteID, "sim-agv", releaseID, artifactID, hex.EncodeToString(sha), time.Minute)
 }
 
 // fetchArtifact 流式读取制品并返回全部字节。
@@ -293,7 +293,7 @@ func TestReleaseBadDigestAndGrant(t *testing.T) {
 	}
 
 	// 过期授权 → 拒绝。
-	expired := maps.MakeReadGrant("site-a", "sim-agv", view.GetReleaseId(), "map-1",
+	expired := maps.MakeReadGrant("test-grant-secret", "site-a", "sim-agv", view.GetReleaseId(), "map-1",
 		hex.EncodeToString(docSha), -time.Minute)
 	err = fetchErr(t, mapClient, ctx, reqCtx, view.GetReleaseId(), "map-1", docSha, expired)
 	if status.Code(err) != codes.PermissionDenied {
