@@ -42,12 +42,21 @@ type CommitResult struct {
 	AlreadyCommitted bool
 }
 
+// lockEntry 是冲突键锁条目：进程内互斥锁 + 引用计数（当前持有/排队注册数）。
+// 引用计数在协调器锁（mu）临界区内增减，释放后无持有者且无排队等待时回收，
+// 避免长期运行下冲突键锁表无界增长（Q08 热点并发补充）。
+type lockEntry struct {
+	key  string
+	m    *sync.Mutex
+	refs int
+}
+
 // CommitCoordinator 按冲突键排队并限制数据库并发（15 §4.1 有界工作位）。
 type CommitCoordinator struct {
 	store   *Store
 	workers chan struct{}
 	mu      sync.Mutex
-	locks   map[string]*sync.Mutex
+	locks   map[string]*lockEntry
 }
 
 // NewCommitCoordinator 构造提交协调器；workers 为并发事务上限（连接预算内）。
@@ -58,7 +67,7 @@ func NewCommitCoordinator(store *Store, workers int) *CommitCoordinator {
 	return &CommitCoordinator{
 		store:   store,
 		workers: make(chan struct{}, workers),
-		locks:   make(map[string]*sync.Mutex),
+		locks:   make(map[string]*lockEntry),
 	}
 }
 
@@ -79,16 +88,46 @@ func (c *CommitCoordinator) conflictKeys(in *CommitIntent) []string {
 	return out
 }
 
-// keyLock 返回冲突键对应的进程内互斥锁。
-func (c *CommitCoordinator) keyLock(key string) *sync.Mutex {
+// acquireLocks 按固定顺序注册并占用冲突键的进程内锁（与事务内锁序一致，防进程内
+// 死锁）。注册（引用计数）先于占用：排队者也计入引用，释放时据此判断是否可回收。
+func (c *CommitCoordinator) acquireLocks(keys []string) []*lockEntry {
+	es := make([]*lockEntry, 0, len(keys))
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	m := c.locks[key]
-	if m == nil {
-		m = &sync.Mutex{}
-		c.locks[key] = m
+	for _, k := range keys {
+		e := c.locks[k]
+		if e == nil {
+			e = &lockEntry{key: k, m: &sync.Mutex{}}
+			c.locks[k] = e
+		}
+		e.refs++
+		es = append(es, e)
 	}
-	return m
+	c.mu.Unlock()
+	for _, e := range es {
+		e.m.Lock()
+	}
+	return es
+}
+
+// releaseLocks 逆序释放冲突键锁（与获取顺序一致）；引用计数归零且无排队等待时
+// 回收锁条目（TryLock 探测：refs 计数与 mu 临界区保证此时锁必然空闲）。
+func (c *CommitCoordinator) releaseLocks(es []*lockEntry) {
+	for i := len(es) - 1; i >= 0; i-- {
+		es[i].m.Unlock()
+	}
+	c.mu.Lock()
+	for _, e := range es {
+		e.refs--
+		if e.refs <= 0 {
+			e.refs = 0
+			// 防御性探测：无持有者且无排队（排队者必已注册引用）才可安全删除。
+			if e.m.TryLock() {
+				delete(c.locks, e.key)
+				e.m.Unlock()
+			}
+		}
+	}
+	c.mu.Unlock()
 }
 
 // Submit 占用全部冲突键（固定顺序）后执行事务提交；独立资源有界并行。
@@ -127,24 +166,6 @@ func (c *CommitCoordinator) SubmitCharging(ctx context.Context, in *ChargingInte
 	}
 	defer func() { <-c.workers }()
 	return c.store.CommitChargingReservation(ctx, in)
-}
-
-// acquireLocks 按固定顺序占用冲突键的进程内锁（与事务内锁序一致，防进程内死锁）。
-func (c *CommitCoordinator) acquireLocks(keys []string) []*sync.Mutex {
-	ms := make([]*sync.Mutex, 0, len(keys))
-	for _, k := range keys {
-		m := c.keyLock(k)
-		m.Lock()
-		ms = append(ms, m)
-	}
-	return ms
-}
-
-// releaseLocks 逆序释放冲突键锁（与获取顺序一致）。
-func (c *CommitCoordinator) releaseLocks(ms []*sync.Mutex) {
-	for i := len(ms) - 1; i >= 0; i-- {
-		ms[i].Unlock()
-	}
 }
 
 // CommitFirstSegment 事务内提交首段进入许可（固定锁序复核，13 §4.3）。

@@ -6,6 +6,8 @@ package integration
 
 import (
 	"context"
+	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -148,4 +150,130 @@ func TestQ08FirstTimeResourceConcurrent(t *testing.T) {
 	if resv != 1 {
 		t.Errorf("首次资源并发有效预约数 %d，期望 1（容量 1 不超授）", resv)
 	}
+}
+
+// TestQ08HotKeyConcurrent 热键并发压测：N 个不同任务（不同车辆）经
+// CommitCoordinator 按冲突键排队争用同一资源（容量 1），记录 SQL 事务次数
+// （pg_stat_database xact_commit+xact_rollback 差值）、排队时延分布与结果分布，
+// 断言恰一成功、授权版本仅推进一次、有效预约恰一份（无超授）且无裸数据库错误。
+func TestQ08HotKeyConcurrent(t *testing.T) {
+	ctx := context.Background()
+	store, _, testURL := startScheduler(t, "site-a")
+	const n = 12
+	seedDomain(t, testURL, "site-a", "dom-a")
+	for i := 0; i < n; i++ {
+		seedVehicle(t, testURL, "site-a", fmt.Sprintf("V-%d", i), "dom-a", "agv")
+		reportAutoVehicle(t, store, "site-a", fmt.Sprintf("V-%d", i), "N-A")
+	}
+	seedGraphEdge(t, testURL, "site-a", "E1", "N-A", "STA-A", 30, "hot-res", "cg-hot", "WP-H", 1)
+	seedResourceAuth(t, testURL, "site-a", "hot-res", 1, "cg-hot")
+
+	taskIDs := make([]string, n)
+	snaps := make([]*core.Snapshot, n)
+	for i := 0; i < n; i++ {
+		taskIDs[i] = submitTaskAt(t, store, "site-a", fmt.Sprintf("T-%d", i), "STA-A")
+		s, err := store.BuildSnapshot(ctx, "site-a", []string{taskIDs[i]})
+		if err != nil {
+			t.Fatalf("构建快照失败: %v", err)
+		}
+		snaps[i] = s
+	}
+
+	// 提交前 SQL 事务基线（xact_commit + xact_rollback；pg_stat 视图约 500ms 刷新）。
+	time.Sleep(time.Second)
+	before := pgStatXactTotal(t, testURL)
+	coord := core.NewCommitCoordinator(store, 4)
+	type outcome struct {
+		err error
+		dur time.Duration
+	}
+	outs := make([]outcome, n)
+	var wg sync.WaitGroup
+	begin := time.Now()
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			start := time.Now()
+			_, err := coord.Submit(ctx, q08Intent(snaps[i], taskIDs[i],
+				fmt.Sprintf("V-%d", i), "hot-res", "cg-hot", "WP-H", 1, 1))
+			outs[i] = outcome{err: err, dur: time.Since(start)}
+		}(i)
+	}
+	wg.Wait()
+	totalWall := time.Since(begin)
+	time.Sleep(time.Second) // 等 pg_stat 统计刷新后再读增量
+	after := pgStatXactTotal(t, testURL)
+
+	// 结果分布与时延统计。
+	durs := make([]time.Duration, 0, n)
+	ok, versionConflict, capacityConflict, rawErr := 0, 0, 0, 0
+	for _, o := range outs {
+		durs = append(durs, o.dur)
+		switch {
+		case o.err == nil:
+			ok++
+		case status.Code(o.err) == codes.FailedPrecondition &&
+			strings.Contains(o.err.Error(), "VERSION_CONFLICT"):
+			versionConflict++
+		case status.Code(o.err) == codes.FailedPrecondition &&
+			strings.Contains(o.err.Error(), "CAPACITY_CONFLICT"):
+			capacityConflict++
+		default:
+			rawErr++
+		}
+	}
+	sort.Slice(durs, func(i, j int) bool { return durs[i] < durs[j] })
+	pct := func(p float64) time.Duration { return durs[int(float64(len(durs)-1)*p)] }
+	t.Logf("热键并发: 提交=%d 成功=%d 版本冲突=%d 容量冲突=%d 裸错误=%d 总耗时=%v",
+		n, ok, versionConflict, capacityConflict, rawErr, totalWall)
+	t.Logf("热键并发: 排队+提交时延 min=%v p50=%v p95=%v p99=%v max=%v",
+		durs[0], pct(0.5), pct(0.95), pct(0.99), durs[len(durs)-1])
+	t.Logf("热键并发: SQL 事务数=%d（xact_commit+xact_rollback 差值）", after-before)
+
+	// 无超授断言。
+	if ok != 1 {
+		t.Errorf("热键并发应恰一个成功，实际 %d", ok)
+	}
+	if rawErr != 0 {
+		t.Errorf("热键并发不允许裸数据库错误，实际 %d", rawErr)
+	}
+	conn := pgxMustConn(t, testURL)
+	var authVer int64
+	if err := conn.QueryRow(ctx,
+		`SELECT authorization_version FROM rcs_core.resource_authorizations
+		 WHERE site_id='site-a' AND physical_resource_id='hot-res'`).Scan(&authVer); err != nil {
+		t.Fatalf("查询授权版本失败: %v", err)
+	}
+	if authVer != 2 {
+		t.Errorf("热键并发授权版本 %d，期望 2（初始 1 + 成功方推进一次，无超授）", authVer)
+	}
+	var resv int
+	if err := conn.QueryRow(ctx,
+		`SELECT count(*) FROM rcs_core.resource_reservations
+		 WHERE site_id='site-a' AND physical_resource_id='hot-res'
+		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')`).Scan(&resv); err != nil {
+		t.Fatalf("查询预约失败: %v", err)
+	}
+	if resv != 1 {
+		t.Errorf("热键并发有效预约数 %d，期望 1（容量 1 不超授）", resv)
+	}
+}
+
+// pgStatXactTotal 返回当前库的提交+回滚事务数（SQL 事务执行次数近似）。
+func pgStatXactTotal(t *testing.T, testURL string) int64 {
+	t.Helper()
+	ctx := context.Background()
+	conn := pgxMustConn(t, testURL)
+	var db string
+	if err := conn.QueryRow(ctx, `SELECT current_database()`).Scan(&db); err != nil {
+		t.Fatalf("查询当前库失败: %v", err)
+	}
+	var commit, rollback int64
+	if err := conn.QueryRow(ctx,
+		`SELECT xact_commit, xact_rollback FROM pg_stat_database WHERE datname=$1`, db).
+		Scan(&commit, &rollback); err != nil {
+		t.Fatalf("查询事务统计失败: %v", err)
+	}
+	return commit + rollback
 }
