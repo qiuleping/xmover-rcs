@@ -633,7 +633,7 @@ message ActivationCapabilities {
 
 **A1 校验优先级（N1）。** 新 `rcs-map` 必须填 `formatVersion=7`；支持集 `{"","v1","v2"}`，其中 `""` 仅等价 `v1`、不作为独立版本向下游传递。非空且不支持→`REJECTED` + `UNSUPPORTED_MANIFEST_FORMAT`；**为空时按 `v1` 放行并记 `Issue(MANIFEST_FORMAT_ASSUMED_V1)`，不读清单、不判失败**，避免 core-first 窗口误拒全部 v1 激活。
 
-**A2 清单读取（可选增强，N1）。** 默认关闭。仅当站点配置 `core.manifestReadEnabled=true`，且已为 `rcs-core` **服务主体**开通清单制品读取权限（复用 `FetchReleaseArtifact` 的授权改造，不使用设备 `artifactReadGrant`）时启用；启用后读取失败按 A4。未启用时以 A1 为准，**不得**因无法读取清单而拒绝激活。若未来默认开启，授权改造须列入 D09 任务并先于开通。
+**A2 清单读取（未设计、默认关闭，P3）。** A2 **默认关闭**，本期不启用。`FetchReleaseArtifact` 当前的 `artifactReadGrant` 绑定设备主体（`siteId/deviceId/releaseId/artifactId/sha`），核心无法使用；**“允许核心服务主体读清单”的授权分支尚未设计**。启用前必须在 `internal/maps/release.go` 完成以下改造并评审：① 在 `FetchReleaseArtifact` 增加调用方主体判定，只允许同站点 `rcs-core` 服务身份；② 新增“清单读取”授权决策分支，绑定 `releaseId/artifactId/expectedSha256`，不签发设备 grant、不走 deviceId 校验；③ 增加拒绝码 `MANIFEST_READ_FORBIDDEN` 与审计；④ 配置 `core.manifestReadEnabled` 默认 `false`，未完成上述改造不得打开。A2 关闭时一律按 A1（field 7）判定，**不因无法读取清单而拒绝 v1**。
 
 **A3 拒绝终态。** 支持集外格式→激活 `REJECTED`，问题码 `UNSUPPORTED_MANIFEST_FORMAT`，不进入 `WAITING_DRAIN`、不写激活指针、不准备车端地图。`v2` 清单缺必填版本→`MANIFEST_VERSIONS_MISSING`，同样 `REJECTED`；`VersionSet` 必填 `releaseId/mapRevision/domainRevision/deviceProfileRevision`，`workflowRevision/policyRevision` 可为空（S-a）。
 
@@ -642,6 +642,18 @@ message ActivationCapabilities {
 **A5 版本口径。** `ValidationReport.compilerVersion` 是编译器版本，`ReleaseManifest.formatVersion` 是制品格式版本，二者不可互换；试算缓存按 `(siteId, draftId, draftRevision, compilerVersion)` 隔离，激活按 `formatVersion` 判定。
 
 **A6 能力探测与回滚（N5/U1）。** `rcs-map` 写 `v2` 清单前必须调用 `GetActivationCapabilities`：返回 `manifestFormats` 含 `"v2"` 才允许冻结 v2；旧核心无此方法→`UNIMPLEMENTED`，map 只写 v1 并拒绝 v2 冻结（`CORE_CAPABILITY_UNKNOWN`）。**禁止核心单独回滚**到不支持 field 7/能力探测的版本：回滚前必须确认当前激活版本为 `v1` 且无 `v2` 制品，否则拒绝回滚（`CORE_ROLLBACK_UNSUPPORTED`）；详见 §8.6。
+
+**A7 探测失败与 `core==nil`（P4）。** 只有“待写文档含 v2 / 待冻结清单为 v2”时才需要探测；纯 v1 路径不探测。失败处置如下，**任何分支都不得静默降级为 v1**：
+
+| 条件 | 处置 | 业务码/HTTP |
+| --- | --- | --- |
+| `core == nil`（未配置客户端/地址） | 拒绝 v2 操作，提示未配置核心地址 | `CORE_UNREACHABLE` / 503 |
+| `UNAVAILABLE`、`DEADLINE_EXCEEDED`、连接超时 | 拒绝 v2 操作，可重试；默认 2s 超时、1 次重试 | `CORE_UNREACHABLE` / 503 |
+| `UNIMPLEMENTED`（旧核心） | 拒绝 v2 操作，明确“核心不支持能力探测” | `CORE_CAPABILITY_UNKNOWN` / 409 |
+| 探测成功但不含 `"v2"` | 拒绝 v2 操作 | `CORE_CAPABILITY_UNKNOWN` / 409 |
+| 探测成功且含 `"v2"` | 允许冻结 v2 | — |
+
+禁止行为：探测超时/不可达时把 v2 请求改写为 v1 并返回成功；这会让调用方误以为 v2 已生效。
 
 ---
 
@@ -952,7 +964,8 @@ message SendCommandRequest {
 - 续单 `updateIndex>0`：`startSequence = last_confirmed_seq`。`last_confirmed_seq` 只在收到适配器 `ATTEMPTED` 回执后推进，且与 attempt disposition 同事务更新。
 - `REJECTED_BEFORE_SEND`：不推进 confirmed，重试沿用同一 `startSequence`（许可被拒不消耗序号）。
 - `RESULT_UNKNOWN`：不推进 confirmed，并禁止生成下一续单（`SEQUENCE_PENDING_RECONCILIATION`）；`QueryExecution` 确认已执行后补推进，确认未执行则回退 planned。
-- confirmed 以**首个终态证据**推进：`QueryExecution` 或 `ReportControlEvent.execution` 任一先到即推进一次，同 attempt 重复证据幂等；两源结论冲突时进入对账、不推进（S-b）。
+- `ATTEMPTED`：适配器已接手发布，核心在同一事务推进 `last_confirmed_seq = planned`，这是续单读取 confirmed 的**唯一常规推进点**（P2）。
+- `RESULT_UNKNOWN` 补账分支：仅在 `QueryExecution` 或 `ReportControlEvent.execution` 确认“已执行”后补推 `planned` 一次；确认“未执行”则回退 planned、不推进。补账推进对同一 attempt 幂等，两源结论冲突进入对账、不推进。该分支之外不以“首个终态证据”推进 confirmed。
 - 核心计算 `planned = startSequence + 2×(len(nodes)-1)` 写入 attempt ref；适配器编码 `nodes[i]=start+2i`、`edges[i]=start+2i+1`。
 - 适配器校验三值一致：订单 `startSequence`、`CheckCommandPermitReply.lastConfirmedSequence`（续单）、本地跟踪尾序号；任一不一致→`INVALID_ARGUMENT`/`SEQUENCE_STATE_CONFLICT`，零发布。
 - 缺省：无 `startSequence` 时沿用旧推导（基础单 0，续单依适配器内存）；该分支无跨重启保证，仅用于旧核心灰度。
@@ -1101,6 +1114,8 @@ message SendCommandRequest {
 | `internal/gen/rcsv1/release_grpc.pb.go` | 新增 7 个方法（2 个流式）与全方法名常量 |
 | `internal/gen/rcsv1/device.pb.go` | 新增字段/枚举；`CheckCommandPermitReply` 追加 2；服务方法不变 |
 | `internal/gen/rcsv1/common.pb.go` | `Issue.Severity` 与 4–7 字段 |
+| `internal/gen/rcsv1/core.pb.go` | `GetActivationCapabilitiesRequest`、`ActivationCapabilities`（P4） |
+| `internal/gen/rcsv1/core_grpc.pb.go` | `ReleaseActivationClient/Server` 新增 `GetActivationCapabilities`，常量 `ReleaseActivation_GetActivationCapabilities_FullMethodName`（P4） |
 | `scripts/rcs-v1.pb` | 描述符集重新生成（运行时未加载，仅基线） |
 | 编译 | 新类型与现有包无重名；旧代码可直接编译 |
 
@@ -1109,7 +1124,9 @@ message SendCommandRequest {
 | 测试 | 影响 | 需补 |
 | --- | --- | --- |
 | `TestFieldNumbers`（现有 15 条） | 保持通过 | 补 §6.1 新编号断言（至少 `RobotOrder` 5/6/7、`MapEdge` 11–15、`MapDocument` 12/13、`Issue` 4、`ActivateReleaseRequest` 7、`CheckCommandPermitReply` 2） |
-| `TestServiceMethodNames`（现有 9 条） | 保持通过 | 补 7 个 `/rcs.v1.MapRelease/*` |
+| `TestServiceMethodNames`（现有 9 条） | 保持通过 | 补 7 个 `/rcs.v1.MapRelease/*` 与 `/rcs.v1.ReleaseActivation/GetActivationCapabilities`（P4） |
+| `TestFieldNumbers` 增补 | 新增 | `GetActivationCapabilitiesRequest.context=1`、`ActivationCapabilities.manifestFormats=1`、`maxDocumentSchemaVersion=2` |
+| 生成物编译断言 | 新增 | `var _ rcsv1.ReleaseActivationClient = ...`；引用 `ReleaseActivation_GetActivationCapabilities_FullMethodName`，确保 `core.pb.go`/`core_grpc.pb.go` 与 proto 同源（P4） |
 | `TestJSONMappingLowerCamelCase` | 保持通过 | 补 `allowedHeadingRad`、`fromDockNodeId`、`releasedThroughSequence`、`writerSchemaVersion`、`lastConfirmedSequence` |
 | `tests/integration/admin_test.go` | 保持通过 | 批量保存、导入、导出回读、差异分页；新增 `supportedSchemaVersion` 预检与 409 断言 |
 | `tests/integration/device_test.go` | 保持通过 | permit 失败零发布、协议引用不一致、续单边界；边界矩阵固定 `n>=3`，六点 `{start-1,start,start+1,start+2,max,max+2}` × 基础/续单；另加 `n=2` 退化用例单独断言 `start+2==max`（N4） |
@@ -1200,7 +1217,7 @@ go build ./cmd/...
 | `rcs-architecture/08服务间接口契约.md` | §4 比对集、§5 字段/激活校验/能力探测、§8 错误映射 |
 | `rcs-architecture/18地图编辑器设计.md` | §3 字段名与“不引用流程”、§5 字段/只读文档 |
 | `rcs-architecture/19VDA5050网关适配方案.md` | §3 序号/释放/permit 字段与边界表 |
-| `rcs-runtime/internal/gen/rcsv1/*.pb.go`、`scripts/rcs-v1.pb` | 生成物（后续生成，禁止手改） |
+| `rcs-runtime/internal/gen/rcsv1/*.pb.go`（含 `core.pb.go`、`core_grpc.pb.go`）、`scripts/rcs-v1.pb` | 生成物（后续生成，禁止手改） |
 | `rcs-runtime/tests/contract`、`tests/integration` | 新增断言与用例（后续实现） |
 
 ---
@@ -1251,8 +1268,12 @@ go build ./cmd/...
 | N5（报告）`writerSchemaVersion` 无声明块 | **采纳** | §3.7 补 `UpdateDraftDocumentRequest` 完整声明，注明 oneof 6/7、字段 8 |
 | N6（用户）U2 mTLS | **已闭合** | §8.6 第 4 步部署检查单：服务身份白名单 + canary + fail-closed 验证；19 §3 同步 |
 | N6（报告）M9 未执行 | **已执行** | 三份文档实际修改，diff 见交付回复；本表不再以“已同步”代替证据 |
+| P1 证据对不上 | **已提供** | `contract/docs-sync.patch` + `contract/docs/` 三份完整文件 + HEAD/status/sha256（见交付回复） |
+| P2 confirmed 歧义 | **采纳** | R1：`ATTEMPTED` 唯一常规推进；`RESULT_UNKNOWN` 仅补账分支推进一次 |
+| P3 A2 授权 | **采纳** | A2 标注“未设计、默认关闭”；列出 `release.go` 四条改造分支，未完成不得开启 |
+| P4 探测失败处理 | **采纳** | A7：`core==nil`/`UNAVAILABLE`/超时→503、`UNIMPLEMENTED`/不含 v2→409，禁止降级 v1；补 `core.pb.go`/`core_grpc.pb.go` 与方法名断言 |
 | S-a `versions` 过严 | **采纳** | A3 仅要求 `releaseId/mapRevision/domainRevision/deviceProfileRevision` 必填 |
-| S-b 终态证据 | **采纳** | R1 明确首个终态证据（`QueryExecution` 或 `ReportControlEvent.execution`）幂等推进 |
+| S-b 终态证据 | **采纳** | R1 收敛为：`ATTEMPTED` 是唯一常规推进点；`RESULT_UNKNOWN` 仅在补账确认“已执行”后推进一次 |
 | S-c 迁移路径 | **采纳** | R1/R5 写明 `migrations/core|map/` 按序追加 |
 | S-d 窗口风险 | **采纳** | §8.6 第 3 步“只读或停写” |
 | S-e 旧 map 无 v2 | **采纳** | R14 矩阵前提注记 |
