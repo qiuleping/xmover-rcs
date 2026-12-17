@@ -47,7 +47,10 @@ if [ "${#scenes[@]}" -eq 0 ]; then
   exit 1
 fi
 
-# 场景存在时运行 e2e 测试；必需用例被跳过时门禁明确失败。
+# 场景存在时运行 e2e 测试；数据库连接缺省指向开发编排，六服务闭环用例依赖该变量
+# （test-e2e.sh 与 test-integration.sh 各自注入，不依赖上一步环境残留）。
+export RCS_TEST_PG_URL="${RCS_TEST_PG_URL:-postgres://rcs:rcs-dev-secret@127.0.0.1:15432/rcs}"
+# 必需用例被跳过时门禁明确失败。
 set +e
 go test -count=1 -v ./tests/e2e/... 2>&1 | tee "$TEST_LOG"
 status=${PIPESTATUS[0]}
