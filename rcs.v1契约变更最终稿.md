@@ -641,7 +641,7 @@ message ActivationCapabilities {
 
 **A5 版本口径。** `ValidationReport.compilerVersion` 是编译器版本，`ReleaseManifest.formatVersion` 是制品格式版本，二者不可互换；试算缓存按 `(siteId, draftId, draftRevision, compilerVersion)` 隔离，激活按 `formatVersion` 判定。
 
-**A6 能力探测与回滚（N5/U1）。** `rcs-map` 写 `v2` 清单前必须调用 `GetActivationCapabilities`：返回 `manifestFormats` 含 `"v2"` 才允许冻结 v2；旧核心无此方法→`UNIMPLEMENTED`，map 只写 v1 并拒绝 v2 冻结（`CORE_CAPABILITY_UNKNOWN`）。**禁止核心单独回滚**到不支持 field 7/能力探测的版本：回滚前必须确认当前激活版本为 `v1` 且无 `v2` 制品，否则拒绝回滚（`CORE_ROLLBACK_UNSUPPORTED`）；详见 §8.6。
+**A6 能力探测与回滚（N5/U1）。** `rcs-map` 写 `v2` 清单前必须调用 `GetActivationCapabilities`：返回 `manifestFormats` 含 `"v2"` 才允许冻结 v2；旧核心无此方法→`UNIMPLEMENTED`，map 只写 v1 并拒绝 v2 冻结（`CORE_CAPABILITY_UNKNOWN`）。**禁止核心单独回滚**到不支持 field 7/能力探测的版本：回滚前必须确认当前激活版本为 `v1` 且无 `v2` 制品，否则禁止回滚。该约束是部署检查项，**不产生 API 错误码**（E4）；详见 §8.6。
 
 **A7 探测失败与 `core==nil`（P4）。** 只有“待写文档含 v2 / 待冻结清单为 v2”时才需要探测；纯 v1 路径不探测。失败处置如下，**任何分支都不得静默降级为 v1**：
 
@@ -822,12 +822,12 @@ message SendCommandRequest {
 | 场景 | gRPC 状态 | 业务码 | HTTP |
 | --- | --- | --- | --- |
 | 非法引用/参数/空 changes | `INVALID_ARGUMENT` | `INVALID_REQUEST`、`RELEASE_BOUNDARY_*` | 400 |
-| 版本冲突、未知字段、schema 过新/降级、只读文档写入、候选过期、回滚到不支持 v2 的核心 | `FAILED_PRECONDITION` | `VERSION_CONFLICT`、`DOCUMENT_UNKNOWN_FIELDS`、`DOCUMENT_SCHEMA_TOO_NEW`、`DOCUMENT_READ_ONLY`、`IMPORT_EXPIRED`、`CORE_CAPABILITY_UNKNOWN`、`CORE_ROLLBACK_UNSUPPORTED` | 409 |
+| 版本冲突、未知字段、schema 过新/降级、只读文档写入、候选过期 | `FAILED_PRECONDITION` | `VERSION_CONFLICT`、`DOCUMENT_UNKNOWN_FIELDS`、`DOCUMENT_SCHEMA_TOO_NEW`、`DOCUMENT_READ_ONLY`、`IMPORT_EXPIRED`、`CORE_CAPABILITY_UNKNOWN` | 409 |
 | 幂等键同参复用/异参 | `ALREADY_EXISTS` | `IDEMPOTENCY_CONFLICT` | 409 |
 | 校验报告未通过 | `OK`（`ValidateDraft` 正常返回） | — | 422（既有语义） |
 | 试算预算/并发耗尽 | `RESOURCE_EXHAUSTED` | `BACKPRESSURE` | 429 + `Retry-After` |
 | 旧服务未实现新方法 | `UNIMPLEMENTED` | `UNIMPLEMENTED` | 501 |
-| 依赖不可用 | `UNAVAILABLE` | `DEPENDENCY_UNAVAILABLE` | 503 |
+| 依赖不可用（含能力探测不可达） | `UNAVAILABLE` | `DEPENDENCY_UNAVAILABLE`、`CORE_UNREACHABLE` | 503 |
 | 结构性文档损坏 | `DATA_LOSS` | `DOCUMENT_CORRUPTED` | 500 |
 
 `writeErr` 需新增 `Unimplemented→501`、`ResourceExhausted→429` 两个分支；旧路由从不产生这两个状态，现有 422/409 断言不受影响。`DOCUMENT_UNKNOWN_FIELDS` 本质是请求格式问题，但为不改全局映射，复用 `FAILED_PRECONDITION→409`，在 `ErrorDetail` 中以业务码区分。若坚持“业务输入错误一律 422”，需改全局映射并同步现有 8 条路由的集成断言，本期不采纳。
@@ -965,7 +965,7 @@ message SendCommandRequest {
 - `REJECTED_BEFORE_SEND`：不推进 confirmed，重试沿用同一 `startSequence`（许可被拒不消耗序号）。
 - `RESULT_UNKNOWN`：不推进 confirmed，并禁止生成下一续单（`SEQUENCE_PENDING_RECONCILIATION`）；`QueryExecution` 确认已执行后补推进，确认未执行则回退 planned。
 - `ATTEMPTED`：适配器已接手发布，核心在同一事务推进 `last_confirmed_seq = planned`，这是续单读取 confirmed 的**唯一常规推进点**（P2）。
-- `RESULT_UNKNOWN` 补账分支：仅在 `QueryExecution` 或 `ReportControlEvent.execution` 确认“已执行”后补推 `planned` 一次；确认“未执行”则回退 planned、不推进。补账推进对同一 attempt 幂等，两源结论冲突进入对账、不推进。该分支之外不以“首个终态证据”推进 confirmed。
+- `RESULT_UNKNOWN` 补账分支：仅在 `QueryExecution` 或 `ReportControlEvent.execution` 确认“已执行”后补推 `planned` 一次；确认“未执行”则回退 planned、不推进。补账幂等键 = `(attempt, 终态结果)`，同一组合首次推进生效，重复证据不重复推进（E6）；两源结论冲突进入对账。该分支之外不以“首个终态证据”推进 confirmed。
 - 核心计算 `planned = startSequence + 2×(len(nodes)-1)` 写入 attempt ref；适配器编码 `nodes[i]=start+2i`、`edges[i]=start+2i+1`。
 - 适配器校验三值一致：订单 `startSequence`、`CheckCommandPermitReply.lastConfirmedSequence`（续单）、本地跟踪尾序号；任一不一致→`INVALID_ARGUMENT`/`SEQUENCE_STATE_CONFLICT`，零发布。
 - 缺省：无 `startSequence` 时沿用旧推导（基础单 0，续单依适配器内存）；该分支无跨重启保证，仅用于旧核心灰度。
@@ -1043,7 +1043,7 @@ message SendCommandRequest {
 ### R13 清单格式与激活校验（Q15/M1）
 
 - `ReleaseManifest.formatVersion` 空=`v1`（legacy protojson）；新编译器写 `v2`，并同时填写非空 `versions`（当前 `FreezeRelease` 只写 `artifacts`，必须补）。
-- 核心支持集 `{"", "v1", "v2"}`。校验入口按 A1：优先 `ActivateReleaseRequest.formatVersion=7`，缺省时按 A2 读取清单本体。
+- 核心支持集 `{"", "v1", "v2"}`。校验入口按 A1：优先 `ActivateReleaseRequest.formatVersion=7`，缺省时**按 v1 放行，不读取清单**（与 A1/A2 一致，E1）。
 - 请求缺该字段时按 `v1` 放行并记 Issue（A1），不依赖清单读取。旧核心没有 `GetActivationCapabilities`，`rcs-map` 探测失败即只写 `v1`，因此正常链路不会产生“旧核心 + v2”；若绕过探测强行提交 v2，旧核心会放行，属运维违规，由回滚禁令与探测双重约束（A6/§8.6）。
 - 拒绝终态见 A3/A4：`UNSUPPORTED_MANIFEST_FORMAT`、`MANIFEST_VERSIONS_MISSING`、`MANIFEST_FETCH_FAILED`、`ARTIFACT_DIGEST_MISMATCH`；均为 `ActivateRelease` OK + `state=REJECTED`，不写激活指针、不备车端地图。
 
@@ -1056,7 +1056,7 @@ message SendCommandRequest {
 - 写入侧纵深防御（`rcs-map`），**必须拒绝而非丢弃**：
   1. 递归检查 request、change、`DraftDocument`、`MapDocument` 及各嵌套对象的 unknown fields（`ProtoReflect().GetUnknown()`），非空→409 `DOCUMENT_UNKNOWN_FIELDS`，附对象/字段路径；
   2. `writerSchemaVersion` 或文档内 `schemaVersion` 高于支持集→409 `DOCUMENT_SCHEMA_TOO_NEW`；
-  3. **降级检测（N2）**：草稿中已存在 v2 文档，而本次写入方声明 `""`/`v1`→409 `DOCUMENT_SCHEMA_TOO_NEW`。这是「新 map + 旧 api」窗口唯一有效阻断点；
+  3. **降级检测（N2，文档级，E5）**：对每个 `change.documentId`，仅当**该文档当前存储版本为 v2**、且本次对同一文档的写入声明 `""`/`v1` 时→409 `DOCUMENT_SCHEMA_TOO_NEW`；同一草稿内其他 v1 文档不受影响；新建 `documentId` 无历史版本，不触发。显式 `remove` v2 文档允许（删除不等于降级），但须记录审计。
   4. 对 `READ_ONLY` 文档的写入→409 `DOCUMENT_READ_ONLY`；
   5. 结构性解析失败→`DOCUMENT_CORRUPTED`（`DATA_LOSS`），不再统一伪装 `DOCUMENT_PARSE_FAILED`。
 - **READ_ONLY 发布门禁（N4）**：`ValidateDraft` 遇到 READ_ONLY 文档必须返回阻断问题 `DOCUMENT_READ_ONLY`（`passed=false`）；`RequestRelease`/`FreezeRelease` 拒绝发布含 READ_ONLY 文档的草稿，不生成制品。只读文档只能查看或在新版本中重建。
@@ -1065,7 +1065,7 @@ message SendCommandRequest {
 | --- | --- |
 | 新 `rcs-map` + 新 `rcs-api` | 正常；api 预检 + map 侧 unknown-field/降级校验 |
 | 旧 `rcs-map` + 新 `rcs-api` | 旧 map 返回空 `supportedSchemaVersion`（v1）→ 新 api 拒绝写入 v2（409）；旧 map 不能生成 v2 文档 |
-| **新 `rcs-map` + 旧 `rcs-api`** | 旧 api 读响应时把新字段收进 unknown fields、`protojson` 输出**静默丢弃**（200）；回写不带 `writerSchemaVersion`，且 `schemaVersion` 已被丢弃 → **v2 被降级成 v1**。新 map 以“草稿已有 v2 + 写入方声明 v1”判定降级并 409；同时按 §8.6 在 map→api 窗口**冻结草稿编辑**。新 api 的 unknown-field 检查救不了旧 api |
+| **新 `rcs-map` + 旧 `rcs-api`** | 旧 api 读响应时把新字段收进 unknown fields、`protojson` 输出**静默丢弃**（200）；回写不带 `writerSchemaVersion`，且 `schemaVersion` 已被丢弃 → **v2 被降级成 v1**。新 map 以“目标文档当前为 v2 + 写入方声明 v1”判定降级并 409；同时按 §8.6 在 map→api 窗口**冻结草稿编辑**。新 api 的 unknown-field 检查救不了旧 api |
 | 旧 map + 旧 api | 无 v2 文档，行为不变 |
 
 结论：单版本切换仍是部署基线；对「新 map + 旧 api」必须同时具备**降级检测**（代码）与**编辑冻结**（运维），缺一不可；`supportedSchemaVersion` 预检只覆盖「旧 map + 新 api」。
@@ -1143,7 +1143,7 @@ message SendCommandRequest {
 ### 8.6 部署顺序
 
 1. `rcs-core`（支持 field 7 / `VALIDATING` 重试 / `GetActivationCapabilities`；新增 `order_sequence_state`）
-   - 回滚约束：存在 v2 制品或当前激活为 v2 时，禁止回滚到不支持 v2 的核心（`CORE_ROLLBACK_UNSUPPORTED`）；先回退到 v1 并确认无 v2 制品。
+   - 回滚约束：存在 v2 制品或当前激活为 v2 时，禁止回滚到不支持 v2 的核心；先回退到 v1 并确认无 v2 制品。该条是部署检查项，不产生 API 错误码（E4）。
 2. `rcs-map`（新方法 + v2 写入 + 降级检测 + 能力探测 + D08 迁移）
    - 写 v2 前必须 `GetActivationCapabilities` 返回 `"v2"`；旧核心→只写 v1。
 3. `rcs-api` / UI（新路由 + `supportedSchemaVersion` 预检）
@@ -1259,7 +1259,7 @@ go build ./cmd/...
 | 编号 | 结论 | 落点 |
 | --- | --- | --- |
 | N1 core-first 自伤 | **采纳 a+c，b 记录为可选** | A1 空值按 v1 放行 + `MANIFEST_FORMAT_ASSUMED_V1`；A2 降为可选增强且不使用设备 grant；新 map 必填 field 7；核心回滚禁令（A6） |
-| N2 旧 api + 新 map | **采纳** | R14 矩阵更正；map 侧“草稿已有 v2 + 写入方 v1”降级检测 409；§8.6 第 3 步冻结编辑；两段式读取 |
+| N2 旧 api + 新 map | **采纳** | R14 矩阵更正；map 侧“目标文档当前 v2 + 写入方 v1”文档级降级检测 409（E5）；§8.6 第 3 步冻结编辑；两段式读取 |
 | N3（用户）设 R 未设 start | **采纳** | R2 新增字段组合规则：拒绝 `RELEASE_BOUNDARY_REQUIRES_START`，不得回退旧推导 |
 | N3（报告）`ACTIVATING` 不存在 | **采纳** | A4 改为既有 `VALIDATING`；不新增枚举 |
 | N4（用户）n≥3 矩阵 | **采纳** | §8.4 固定 `n>=3`，另加 `n=2` 退化用例单独断言 `start+2==max` |
@@ -1272,6 +1272,17 @@ go build ./cmd/...
 | P2 confirmed 歧义 | **采纳** | R1：`ATTEMPTED` 唯一常规推进；`RESULT_UNKNOWN` 仅补账分支推进一次 |
 | P3 A2 授权 | **采纳** | A2 标注“未设计、默认关闭”；列出 `release.go` 四条改造分支，未完成不得开启 |
 | P4 探测失败处理 | **采纳** | A7：`core==nil`/`UNAVAILABLE`/超时→503、`UNIMPLEMENTED`/不含 v2→409，禁止降级 v1；补 `core.pb.go`/`core_grpc.pb.go` 与方法名断言 |
+
+### 13.4 第四轮复核 E1–E6
+
+| 编号 | 结论 | 落点 |
+| --- | --- | --- |
+| E1 R13 与 A1/A2 矛盾 | **已改** | R13 第二条改为“缺省按 v1 放行，不读取清单”，与 A1/A2/A4 口径一致 |
+| E2 503 缺码 | **已补** | §5 依赖不可用行加入 `CORE_UNREACHABLE` |
+| E3 patch 行尾空格 | **已修** | 清理三份文档行尾空白后重新导出 `docs-sync.patch` |
+| E4 回滚码无返回点 | **已删码** | 改为部署检查项，明确“不产生 API 错误码”；§5/A6/§8.6/08 同步删除 |
+| E5 降级检测误拒 | **已收窄** | 由草稿级改为**文档级**：仅目标文档当前为 v2 且写入 v1 时拒绝；新建文档与同草稿其他 v1 文档不受影响 |
+| E6 补账幂等键 | **已明确** | 幂等键 = `(attempt, 终态结果)`，首次推进生效 |
 | S-a `versions` 过严 | **采纳** | A3 仅要求 `releaseId/mapRevision/domainRevision/deviceProfileRevision` 必填 |
 | S-b 终态证据 | **采纳** | R1 收敛为：`ATTEMPTED` 是唯一常规推进点；`RESULT_UNKNOWN` 仅在补账确认“已执行”后推进一次 |
 | S-c 迁移路径 | **采纳** | R1/R5 写明 `migrations/core|map/` 按序追加 |
