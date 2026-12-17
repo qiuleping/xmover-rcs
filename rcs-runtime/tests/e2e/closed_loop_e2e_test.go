@@ -1,0 +1,417 @@
+// Q01 六服务进程级闭环端到端：以独立二进制启动 rcs-core/rcs-lua/rcs-vda5050/
+// rcs-periph/rcs-api/rcs-simulator 六进程 + 真 PostgreSQL + 嵌入式 MQTT broker，
+// WMS 发布 load→wait→unload 任务，断言任务终态、车辆物理动作计数、预约释放、
+// WMS 回调 finished 与车辆解绑（禁止用测试夹具替代进程内真实装配）。
+//
+// 运行前提：真 PG（RCS_TEST_PG_URL），test-e2e.sh 在依赖健康后设置该变量。
+
+package e2e
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// startBinary 构建并启动 cmd/<target> 二进制（环境变量透传 + 覆盖），测试结束 SIGTERM。
+// 进程日志写回 t.TempDir（失败定位用，避免与测试输出交错）。
+func startBinary(t *testing.T, target string, env []string) {
+	t.Helper()
+	root := moduleRoot(t)
+	bin := filepath.Join(t.TempDir(), target)
+	build := exec.Command("go", "build", "-o", bin, "./cmd/"+target)
+	build.Dir = root
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("构建 %s 失败: %v\n%s", target, err, out)
+	}
+	cmd := exec.Command(bin)
+	cmd.Env = append(os.Environ(), env...)
+	logDir := "/tmp/rcs-e2e-logs"
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatalf("创建日志目录失败: %v", err)
+	}
+	logOut, err := os.Create(filepath.Join(logDir, target+".out.log"))
+	if err != nil {
+		t.Fatalf("创建日志文件失败: %v", err)
+	}
+	logErr, err := os.Create(filepath.Join(logDir, target+".err.log"))
+	if err != nil {
+		t.Fatalf("创建日志文件失败: %v", err)
+	}
+	cmd.Stdout = logOut
+	cmd.Stderr = logErr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("启动 %s 失败: %v", target, err)
+	}
+	t.Cleanup(func() {
+		stopE2EProcess(cmd)
+		_ = logOut.Close()
+		_ = logErr.Close()
+	})
+}
+
+// stopE2EProcess 发送 SIGTERM 并等待进程干净退出。
+func stopE2EProcess(cmd *exec.Cmd) {
+	if cmd.Process == nil {
+		return
+	}
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		_ = cmd.Process.Kill()
+	}
+}
+
+// freePort 预分配一个可用监听地址（host:port，供进程固定监听）。
+func freePort(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("分配端口失败: %v", err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	return addr
+}
+
+// waitTCP 轮询 TCP 端口可连（进程监听就绪）。
+func waitTCP(t *testing.T, addr, what string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
+		if err == nil {
+			conn.Close()
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatalf("等待 %s 监听就绪超时: %s", what, addr)
+}
+
+// waitCond 轮询条件直到超时（失败时报告等待目标）。
+func waitCond(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatalf("等待 %s 超时（%v）", what, timeout)
+}
+
+// ---------- 种子（真 PG） ----------
+
+func seedDomainE2E(t *testing.T, conn *pgx.Conn, siteID, domainID string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO rcs_core.scheduling_domains (domain_id, site_id, state)
+		 VALUES ($1,$2,'active') ON CONFLICT (domain_id) DO NOTHING`,
+		domainID, siteID); err != nil {
+		t.Fatalf("插入调度域失败: %v", err)
+	}
+}
+
+func seedVehicleE2E(t *testing.T, conn *pgx.Conn, siteID, vehicleID, domainID string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO rcs_core.vehicles (vehicle_id, site_id, current_domain_id)
+		 VALUES ($1,$2,$3) ON CONFLICT (vehicle_id) DO UPDATE SET current_domain_id=$3`,
+		vehicleID, siteID, domainID); err != nil {
+		t.Fatalf("插入车辆失败: %v", err)
+	}
+}
+
+func seedGraphEdgeE2E(t *testing.T, conn *pgx.Conn, siteID, edgeID, start, end string,
+	costSec float64, resourceID, conflictGroup, waitPoint string, waitCap int32) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO rcs_core.scheduling_graph
+		 (site_id, graph_version, edge_id, start_node, end_node, cost_seconds,
+		  resource_id, conflict_group_id, wait_point_id, wait_capacity)
+		 VALUES ($1,'v1',$2,$3,$4,$5,$6,$7,$8,$9)
+		 ON CONFLICT (site_id, graph_version, edge_id) DO NOTHING`,
+		siteID, edgeID, start, end, costSec, resourceID, conflictGroup, waitPoint, waitCap); err != nil {
+		t.Fatalf("插入调度图边失败: %v", err)
+	}
+}
+
+func seedResourceAuthE2E(t *testing.T, conn *pgx.Conn, siteID, resourceID string, capacity int, conflictGroup string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO rcs_core.resource_authorizations
+		 (site_id, physical_resource_id, authorization_version, state, capacity_unit, conflict_group_id)
+		 VALUES ($1,$2,1,'RELEASED',$3,$4)
+		 ON CONFLICT (site_id, physical_resource_id) DO UPDATE
+		 SET capacity_unit=$3, conflict_group_id=$4, state='RELEASED'`,
+		siteID, resourceID, capacity, conflictGroup); err != nil {
+		t.Fatalf("插入资源父行失败: %v", err)
+	}
+}
+
+// wmsPublish 以 V2.13 信封向 rcs-api 发布任务（载荷与协议契约一致）。
+func wmsPublish(t *testing.T, apiAddr, clientID, id, priority string, tasks []map[string]any) map[string]any {
+	t.Helper()
+	body := map[string]any{
+		"ReqId":    "E2E-" + id,
+		"ClientId": clientID,
+		"ReqTime":  time.Now().UTC().Format("2006-01-02T15:04:05.9999999"),
+		"Data":     map[string]any{"Id": id, "Priority": priority, "Tasks": tasks},
+	}
+	raw, _ := json.Marshal(body)
+	resp, err := http.Post("http://"+apiAddr+"/ep/rcs/v2.0/task", "application/json", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("WMS 发布失败: %v", err)
+	}
+	defer resp.Body.Close()
+	var env map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+		t.Fatalf("解析发布响应失败: %v", err)
+	}
+	return env
+}
+
+// TestSixServiceClosedLoopE2E 六服务进程级闭环：WMS 发布 load→wait→unload，
+// 断言任务 SUCCEEDED、车辆动作 load/unload 各一次、资源预约释放、
+// WMS 回调收到 finished 与车辆解绑。
+func TestSixServiceClosedLoopE2E(t *testing.T) {
+	if os.Getenv("RCS_TEST_PG_URL") == "" {
+		t.Skip("未设置 RCS_TEST_PG_URL，跳过六服务进程级端到端")
+	}
+	const siteID = "sim-site"
+	ctx := context.Background()
+
+	// 真 PG：一次性临时库 + 全量迁移 + 调度种子（车辆 sim-agv-21 初始图节点 N1）。
+	testURL := newTestDB(t, testPGURL(t))
+	conn := pgxE2EConn(t, testURL)
+	applyE2EMigrations(t, conn)
+	seedDomainE2E(t, conn, siteID, "domain-1")
+	seedVehicleE2E(t, conn, siteID, "sim-agv-21", "domain-1")
+	seedGraphEdgeE2E(t, conn, siteID, "e1", "N1", "P-01", 2, "R-N1P01", "cg1", "WP-P01", 1)
+	seedResourceAuthE2E(t, conn, siteID, "R-N1P01", 1, "cg1")
+
+	// 嵌入式 MQTT broker（车辆/适配器共用）。
+	broker := startE2EBroker(t)
+
+	// 预分配全部监听端口（进程固定监听，避免日志解析依赖）。
+	luaAddr := freePort(t)
+	periphAddr := freePort(t)
+	vdaAddr := freePort(t)
+	coreAddr := freePort(t)
+	apiAddr := freePort(t)
+	simCtrlAddr := freePort(t)
+	simCBAddr := freePort(t)
+
+	// 六进程启动：lua → periph → core → vda5050 → simulator → api。
+	// core 需要 lua/机器人/外设地址；vda5050 与 periph 通过 RCS_CORE_ADDR 上报；
+	// api 需要 core 地址与仿真器回调接收端地址；仿真器 WMS 驱动指向 api。
+	startBinary(t, "rcs-lua", []string{
+		"RCS_SITE_ID=" + siteID,
+		"RCS_GRPC_ADDR=" + luaAddr,
+		"RCS_LUA_ALLOWED_SITES=" + siteID,
+	})
+	startBinary(t, "rcs-periph", []string{
+		"RCS_PERIPH_SITE_ID=" + siteID,
+		"RCS_PERIPH_GRPC_ADDR=" + periphAddr,
+		"RCS_PERIPH_DEVICES=door-01:gate",
+	})
+	startBinary(t, "rcs-core", []string{
+		"RCS_SITE_ID=" + siteID,
+		"RCS_GRPC_ADDR=" + coreAddr,
+		"RCS_PG_URL=" + testURL,
+		"RCS_LUA_ADDR=" + luaAddr,
+		"RCS_ROBOT_ADDR=" + vdaAddr,
+		"RCS_PERIPH_ADDR=" + periphAddr,
+		"RCS_WORKER_INTERVAL_MS=200",
+	})
+	startBinary(t, "rcs-vda5050", []string{
+		"RCS_VDA_SITE_ID=" + siteID,
+		"RCS_VDA_GRPC_ADDR=" + vdaAddr,
+		"RCS_VDA_MQTT_ADDR=" + broker,
+		"RCS_VDA_NS=rcs/sim",
+		"RCS_VDA_VEHICLES=sim-agv-21:2.1.0",
+		"RCS_CORE_ADDR=" + coreAddr,
+	})
+	startBinary(t, "rcs-simulator", []string{
+		"RCS_SIM_SITE_ID=" + siteID,
+		"RCS_SIM_WMS_CLIENT_ID=sim-wms-01",
+		"RCS_SIM_API_ADDR=http://" + apiAddr,
+		"RCS_SIM_CB_ADDR=" + simCBAddr,
+		"RCS_SIM_HTTP_ADDR=" + simCtrlAddr,
+		"RCS_SIM_MQTT_ADDR=" + broker,
+		"RCS_SIM_NS=rcs/sim",
+		"RCS_SIM_VEHICLES=sim-agv-21:2.1.0",
+	})
+	startBinary(t, "rcs-api", []string{
+		"RCS_SITE_ID=" + siteID,
+		"RCS_WMS_CLIENT_ID=sim-wms-01",
+		"RCS_CORE_ADDR=" + coreAddr,
+		"RCS_HTTP_ADDR=" + apiAddr,
+		"RCS_WMS_CALLBACK_STATUS_URL=http://" + simCBAddr + "/external/v2.0/task/status",
+		"RCS_WMS_CALLBACK_CLIENT_ID=RCS-01",
+	})
+
+	// 就绪等待：全部监听端口可连；api 与仿真器探针返回 200。
+	for _, probe := range []struct{ addr, what string }{
+		{luaAddr, "rcs-lua"}, {periphAddr, "rcs-periph"}, {coreAddr, "rcs-core"},
+		{vdaAddr, "rcs-vda5050"}, {apiAddr, "rcs-api"}, {simCtrlAddr, "rcs-simulator 控制"},
+	} {
+		waitTCP(t, probe.addr, probe.what)
+	}
+	waitReady(t, "http://"+apiAddr+"/readyz", "rcs-api 就绪")
+	waitReady(t, "http://"+simCtrlAddr+"/readyz", "rcs-simulator 就绪")
+
+	// 核心闭环前置：仿真车上线并把位置图节点 N1 上报到核心 device_states，
+	// 调度候选依赖车辆位置可达（Q01 验收前提，禁止夹具替代）。
+	waitCond(t, 60*time.Second, "仿真车位置上报核心", func() bool {
+		var frame string
+		_ = conn.QueryRow(ctx,
+			`SELECT snapshot::text FROM rcs_core.device_states WHERE site_id=$1 AND device_id='sim-agv-21'`,
+			siteID).Scan(&frame)
+		// protojson 输出带空格（"frameId": "N1"）。
+		return strings.Contains(frame, `"frameId": "N1"`)
+	})
+
+	// WMS 发布 load→wait→unload（首动作站点 P-01 为调度终点，车辆无需移动）。
+	env := wmsPublish(t, apiAddr, "sim-wms-01", "E2E-T-1", "normal", []map[string]any{
+		{"Type": "load", "Station": "P-01", "Layer": 1},
+		{"Type": "wait", "Station": "P-01", "Layer": 1},
+		{"Type": "unload", "Station": "D-01", "Layer": 1},
+	})
+	if v, _ := env["IsSuccess"].(bool); !v {
+		t.Fatalf("WMS 发布被拒: %+v", env)
+	}
+
+	// 断言 1：任务终态 SUCCEEDED（state=9）且 WMS 投影 finished。
+	waitCond(t, 90*time.Second, "任务终态 SUCCEEDED", func() bool {
+		var state int32
+		var wms string
+		err := conn.QueryRow(ctx,
+			`SELECT state, wms_state FROM rcs_core.tasks WHERE site_id=$1 AND external_task_id='E2E-T-1'`,
+			siteID).Scan(&state, &wms)
+		return err == nil && state == 9 && wms == "finished"
+	})
+
+	// 断言 2：车辆物理动作 load/unload 各一次（records：kind=action）。
+	waitCond(t, 30*time.Second, "车辆动作计数", func() bool {
+		cnt := simActionCounts(t, simCtrlAddr)
+		return cnt["load"] == 1 && cnt["unload"] == 1
+	})
+
+	// 断言 3：车辆解绑（任务终态后 assigned_task_id 置空）。
+	waitCond(t, 30*time.Second, "车辆解绑", func() bool {
+		var assigned *string
+		err := conn.QueryRow(ctx,
+			`SELECT assigned_task_id FROM rcs_core.vehicles WHERE site_id=$1 AND vehicle_id='sim-agv-21'`,
+			siteID).Scan(&assigned)
+		return err == nil && (assigned == nil || *assigned == "")
+	})
+
+	// 断言 4：资源预约释放（无活跃预约残留）。
+	waitCond(t, 30*time.Second, "资源预约释放", func() bool {
+		var n int
+		_ = conn.QueryRow(ctx,
+			`SELECT count(*) FROM rcs_core.resource_reservations
+			 WHERE site_id=$1 AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')`,
+			siteID).Scan(&n)
+		return n == 0
+	})
+
+	// 断言 5：WMS 回调接收端收到 finished 状态回传并入账。
+	waitCond(t, 60*time.Second, "WMS 回调 finished", func() bool {
+		stats := controlJSON(t, "GET", "http://"+simCtrlAddr+"/api/v1/sim/stats", nil)
+		recv, ok := stats["receiver"].(map[string]any)
+		if !ok {
+			return false
+		}
+		return recv["received"].(float64) >= 1 && simBookingFinished(t, simCtrlAddr, "E2E-T-1")
+	})
+}
+
+// waitReady 轮询健康探针直到 200。
+func waitReady(t *testing.T, url, what string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(url)
+		if err == nil {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && strings.Contains(string(body), "ready") {
+				return
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatalf("等待 %s 超时", what)
+}
+
+// simActionCounts 从仿真器 records 统计车辆物理动作类型计数（kind=action）。
+func simActionCounts(t *testing.T, ctrlAddr string) map[string]int {
+	t.Helper()
+	out := map[string]int{}
+	var payload struct {
+		Records []struct {
+			Kind    string `json:"kind"`
+			Subject string `json:"subject"`
+			Detail  string `json:"detail"`
+		} `json:"records"`
+	}
+	resp, err := http.Get("http://" + ctrlAddr + "/api/v1/sim/records")
+	if err != nil {
+		return out
+	}
+	defer resp.Body.Close()
+	_ = json.NewDecoder(resp.Body).Decode(&payload)
+	for _, r := range payload.Records {
+		if r.Kind == "action" && r.Subject == "sim-agv-21" {
+			out[r.Detail]++
+		}
+	}
+	return out
+}
+
+// simBookingFinished 判断回调接收端已入账 finished 状态（booking 记录）。
+func simBookingFinished(t *testing.T, ctrlAddr, taskID string) bool {
+	t.Helper()
+	var payload struct {
+		Records []struct {
+			Kind    string `json:"kind"`
+			Subject string `json:"subject"`
+			Detail  string `json:"detail"`
+		} `json:"records"`
+	}
+	resp, err := http.Get("http://" + ctrlAddr + "/api/v1/sim/records")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	_ = json.NewDecoder(resp.Body).Decode(&payload)
+	for _, r := range payload.Records {
+		if r.Kind == "booking" && r.Subject == "status:"+taskID && strings.HasPrefix(r.Detail, "finished ") {
+			return true
+		}
+	}
+	return false
+}
