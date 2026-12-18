@@ -18,6 +18,7 @@ type DijkstraRoute struct{}
 func NewDijkstraRoute() *DijkstraRoute { return &DijkstraRoute{} }
 
 // Plan 返回至多 K 条有界备选：主路径 + 排除首段资源后的重算备选。
+// 起点即目标时返回 0 代价空路线（可完成，不进入交通资源预约）。
 func (d *DijkstraRoute) Plan(ctx context.Context, in contract.RouteInput) (contract.RouteResult, error) {
 	res := contract.RouteResult{}
 	blocked := in.Blocked
@@ -29,12 +30,13 @@ func (d *DijkstraRoute) Plan(ctx context.Context, in contract.RouteInput) (contr
 		k = 1
 	}
 	path := dijkstra(in.Snapshot, in.Vehicle.PositionNode, in.GoalNode, in.MachineType, blocked)
-	if path == nil || len(path) == 0 {
+	if path == nil {
 		res.Reason = "无可行路径（封路或目标不可达）"
 		return res, nil
 	}
 	res.Routes = append(res.Routes, routeOf(path))
-	if k < 2 {
+	// 空路线表示车辆已在目标站点，无需再生成绕行备选。
+	if len(path) == 0 || k < 2 {
 		return res, nil
 	}
 	altBlocked := make(map[string]bool, len(blocked)+1)
@@ -56,6 +58,7 @@ type AStarRoute struct{}
 func NewAStarRoute() *AStarRoute { return &AStarRoute{} }
 
 // Plan 用 A* 返回至多 K 条有界备选（主路径 + 排除首段资源后的重算备选）。
+// 起点即目标时返回 0 代价空路线（可完成，不进入交通资源预约）。
 func (a *AStarRoute) Plan(ctx context.Context, in contract.RouteInput) (contract.RouteResult, error) {
 	res := contract.RouteResult{}
 	blocked := in.Blocked
@@ -67,12 +70,13 @@ func (a *AStarRoute) Plan(ctx context.Context, in contract.RouteInput) (contract
 		k = 1
 	}
 	path := aStar(in.Snapshot, in.Vehicle.PositionNode, in.GoalNode, in.MachineType, blocked)
-	if path == nil || len(path) == 0 {
+	if path == nil {
 		res.Reason = "无可行路径（封路或目标不可达）"
 		return res, nil
 	}
 	res.Routes = append(res.Routes, routeOf(path))
-	if k < 2 {
+	// 空路线表示车辆已在目标站点，无需再生成绕行备选。
+	if len(path) == 0 || k < 2 {
 		return res, nil
 	}
 	altBlocked := make(map[string]bool, len(blocked)+1)

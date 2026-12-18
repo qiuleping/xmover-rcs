@@ -308,6 +308,9 @@ func (s *site) dispatchRound(pol *strategies, m *runMetrics) {
 	tasks := make([]*contract.TaskState, 0, len(batch))
 	candidates := make(map[string][]string, len(batch))
 	costs := make(map[string]map[string]time.Duration, len(batch))
+	params := policy.AssignmentParamsOf(map[string]any{
+		"maxCandidatesPerTask": float64(s.cfg.MaxCandidates),
+	})
 	type cand struct {
 		id   string
 		cost time.Duration
@@ -332,8 +335,8 @@ func (s *site) dispatchRound(pol *strategies, m *runMetrics) {
 		} else {
 			sort.Slice(cs, func(i, j int) bool { return cs[i].id < cs[j].id })
 		}
-		if len(cs) > s.cfg.MaxCandidates {
-			cs = cs[:s.cfg.MaxCandidates]
+		if len(cs) > int(params.MaxCandidatesPerTask) {
+			cs = cs[:params.MaxCandidatesPerTask]
 		}
 		costs[t.id] = make(map[string]time.Duration, len(cs))
 		ids := make([]string, 0, len(cs))
@@ -343,9 +346,6 @@ func (s *site) dispatchRound(pol *strategies, m *runMetrics) {
 		}
 		candidates[t.id] = ids
 	}
-	params := policy.AssignmentParamsOf(map[string]any{
-		"maxCandidatesPerTask": float64(s.cfg.MaxCandidates),
-	})
 	res, err := pol.assign(contract.AssignmentInput{
 		SiteID: "bench-site", DomainID: "dom-main", Tasks: tasks, Vehicles: eligible,
 		Candidates: candidates, Costs: costs, Params: params, Budget: policyBudget, Now: now,
@@ -373,20 +373,7 @@ func (s *site) dispatchRound(pol *strategies, m *runMetrics) {
 		if t == nil || v == nil || v.state != vehicleIdle {
 			continue
 		}
-		// 车辆已在目标工位：直接进入装卸，隔离路径策略把 start==goal 视为无解的边界。
-		if v.node == t.target {
-			v.taskID = t.id
-			if !s.reserveNode(v) {
-				v.taskID = ""
-				continue
-			}
-			assigned[t.id] = true
-			t.state = taskService
-			t.vehicleID = v.id
-			v.state = vehicleService
-			v.serviceRemain = s.cfg.ServiceTime
-			continue
-		}
+		// 路径策略对起点即目标返回 0 代价空路线；无需交通授权，直接进入装卸。
 		rr, rerr := pol.plan(contract.RouteInput{
 			SiteID: "bench-site", Snapshot: snap, Vehicle: snap.Vehicles[v.id],
 			GoalNode: t.target, MachineType: v.machineType, K: 2,
@@ -400,6 +387,19 @@ func (s *site) dispatchRound(pol *strategies, m *runMetrics) {
 			continue
 		}
 		route := rr.Routes[0]
+		if len(route.Edges) == 0 {
+			v.taskID = t.id
+			if !s.reserveNode(v) {
+				v.taskID = ""
+				continue
+			}
+			assigned[t.id] = true
+			t.state = taskService
+			t.vehicleID = v.id
+			v.state = vehicleService
+			v.serviceRemain = s.cfg.ServiceTime
+			continue
+		}
 		pairs = append(pairs, routePair{task: t, veh: v, r: route})
 		requests = append(requests, &contract.TrafficRequest{
 			TaskID: t.id, VehicleID: v.id, Route: route, Priority: int32(t.priority),

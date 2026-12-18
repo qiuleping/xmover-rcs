@@ -824,6 +824,12 @@ func (sc *Scheduler) scheduleGroup(ctx context.Context, snap *Snapshot, domainID
 			})
 			continue
 		}
+		// 起点即目标：路线为空，无需交通资源预约，仍提交一次“无移动段”分配，
+		// 以原子写入车辆唯一分配并复用既有任务放行事务边界。
+		if len(routeRes.Routes[0].Edges) == 0 {
+			sc.commitGrant(ctx, snap, domainID, a.TaskID, a.VehicleID, nil, dr)
+			continue
+		}
 		pairs = append(pairs, routePair{taskID: a.TaskID, vehicleID: a.VehicleID, route: routeRes.Routes[0]})
 		requests = append(requests, &contract.TrafficRequest{
 			TaskID: a.TaskID, VehicleID: a.VehicleID, Route: routeRes.Routes[0],
@@ -1031,12 +1037,13 @@ func (sc *Scheduler) assignRound(ctx context.Context, snap *Snapshot, cfg *polic
 		baseline, _ = sc.reg.Lookup(contract.KindAssignment, "baseline.greedy", "1.0", "v1")
 	}
 	// 候选车辆与代价矩阵（只读快照预计算，策略不发起路径搜索，13 §3.1）。
-	candidates, costs := sc.buildAssignmentMatrix(snap, domainID, tasks, forced, now)
+	params := policy.AssignmentParamsOf(kc.Parameters)
+	candidates, costs := sc.buildAssignmentMatrix(snap, domainID, tasks, forced, now, params)
 	in := contract.AssignmentInput{
 		SiteID: snap.SiteID, DomainID: domainID,
 		Tasks: tasks, Vehicles: sc.domainVehicles(snap, domainID),
 		Candidates: candidates, Costs: costs,
-		Params: policy.AssignmentParamsOf(kc.Parameters),
+		Params: params,
 		Budget: sc.policyBudget, Seed: 0, Now: now,
 	}
 	mainKey := contract.PolicyID{Kind: contract.KindAssignment, PolicyID: kc.PolicyID,
@@ -1072,9 +1079,10 @@ func (sc *Scheduler) assignRound(ctx context.Context, snap *Snapshot, cfg *polic
 }
 
 // buildAssignmentMatrix 构建每任务的候选车辆与代价矩阵（过滤归属/车型/模式/新鲜/
-// 空闲/在途/强制补电；代价 = 路径基线最短到达时间）。
+// 空闲/在途/强制补电；代价 = 路径基线最短到达时间）。候选按到达代价升序截断，
+// 同代价按车辆 ID 稳定排序；K 来自调度配置 maxCandidatesPerTask（缺省 8）。
 func (sc *Scheduler) buildAssignmentMatrix(snap *Snapshot, domainID string, tasks []*TaskState,
-	forced map[string]bool, now time.Time) (map[string][]string, map[string]map[string]time.Duration) {
+	forced map[string]bool, now time.Time, params contract.AssignmentParams) (map[string][]string, map[string]map[string]time.Duration) {
 	blocked := protectedResources(snap)
 	candidates := make(map[string][]string, len(tasks))
 	costs := make(map[string]map[string]time.Duration, len(tasks))
@@ -1101,8 +1109,19 @@ func (sc *Scheduler) buildAssignmentMatrix(snap *Snapshot, domainID string, task
 				}
 			}
 		}
-		sort.Strings(cands)
-		if k := int(policy.AssignmentParamsOf(nil).MaxCandidatesPerTask); len(cands) > k {
+		// 按到达代价升序；同代价按 ID，保证结果可重复。
+		sort.Slice(cands, func(i, j int) bool {
+			ci, cj := costs[t.TaskID][cands[i]], costs[t.TaskID][cands[j]]
+			if ci != cj {
+				return ci < cj
+			}
+			return cands[i] < cands[j]
+		})
+		k := int(params.MaxCandidatesPerTask)
+		if k < 1 {
+			k = 8
+		}
+		if len(cands) > k {
 			cands = cands[:k]
 		}
 		candidates[t.TaskID] = cands
@@ -1216,12 +1235,17 @@ func (sc *Scheduler) scheduleTraffic(ctx context.Context, snap *Snapshot, cfg *p
 }
 
 // commitGrant 提交单个首段进入许可（版本/容量竞争 → retry，13 §4.2 丢弃旧候选重算）。
+// g 为 nil 表示车辆已在目标站点，只需提交车辆唯一分配，不写资源预约。
 func (sc *Scheduler) commitGrant(ctx context.Context, snap *Snapshot, domainID, taskID, vehicleID string,
 	g *SegmentGrant, dr *DomainResult) {
 	t := snap.Tasks[taskID]
 	v := snap.Vehicles[vehicleID]
 	if t == nil || v == nil {
 		return
+	}
+	grants := []SegmentGrant{}
+	if g != nil {
+		grants = append(grants, *g)
 	}
 	intent := &CommitIntent{
 		SiteID:                   snap.SiteID,
@@ -1234,7 +1258,8 @@ func (sc *Scheduler) commitGrant(ctx context.Context, snap *Snapshot, domainID, 
 		VehicleObservedAt:        v.ObservedAt,
 		DispatchEpoch:            snap.DispatchEpoch,
 		SnapshotID:               snap.SnapshotID,
-		Grants:                   []SegmentGrant{*g},
+		Grants:                   grants,
+		NoMovement:               g == nil,
 	}
 	res, err := sc.coord.Submit(ctx, intent)
 	dec := &TaskDecision{TaskID: taskID, Status: decisionWait}
@@ -1243,6 +1268,9 @@ func (sc *Scheduler) commitGrant(ctx context.Context, snap *Snapshot, domainID, 
 		dec.Status = decisionGranted
 		dec.VehicleID = vehicleID
 		dec.ReservationIDs = res.ReservationIDs
+		if g == nil {
+			dec.Reason = "起点即目标站点，无需移动"
+		}
 		if res.AlreadyCommitted {
 			dec.Reason = "意图已提交（幂等重放）"
 		}

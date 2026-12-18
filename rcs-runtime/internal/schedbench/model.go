@@ -75,8 +75,8 @@ type Config struct {
 	InitialSOCMin           float64       // 初始电量下限
 	InitialSOCMax           float64       // 初始电量上限
 	MaxTasksPerRound        int           // 每轮最多调度任务数（对应文档 B 上限）
-	MaxCandidates           int           // 每任务候选车辆上限（对应 K）
-	CandidatePick           string        // id：按车辆 ID 截断（现状）；cost：按代价截断（调参模拟）
+	MaxCandidates           int           // 每任务候选车辆上限（对应 maxCandidatesPerTask）
+	CandidatePick           string        // cost：按代价截断（与修复后核心一致）；id：按车辆 ID（仅用于历史对照）
 	QueueLimit              int           // 等待队列上限（超出计为入口拒绝）
 	Policy                  PolicySet     // 四类策略组合
 	EnergyPerTask           float64       // 每任务预计耗电（百分点）
@@ -298,7 +298,7 @@ func (c Config) withDefaults() Config {
 		c.MaxCandidates = 8
 	}
 	if c.CandidatePick == "" {
-		c.CandidatePick = "id"
+		c.CandidatePick = "cost"
 	}
 	if c.QueueLimit <= 0 {
 		c.QueueLimit = 5000

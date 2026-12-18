@@ -32,7 +32,7 @@ func main() {
 		service     = flag.Duration("service", 12*time.Second, "到站装卸服务时间")
 		charge      = flag.Duration("charge", 5*time.Minute, "单次充电占用时长")
 		candidates  = flag.Int("candidates", 8, "每任务候选车辆上限 K")
-		pick        = flag.String("candidate-pick", "id", "候选截断规则：id=现状，cost=按代价（调参模拟）")
+		pick        = flag.String("candidate-pick", "cost", "候选截断规则：cost=按代价（与核心一致），id=按车辆 ID（仅历史对照）")
 		out         = flag.String("out", "../rcs-architecture/testdata/sched-capacity/sched-capacity-20261218.json", "JSON 结果路径")
 		markdown    = flag.String("markdown", "../rcs-architecture/testdata/sched-capacity/sched-capacity-20261218.md", "Markdown 结果路径")
 		tag         = flag.String("tag", "integration/rcs2.0-20261217", "结果标注")
