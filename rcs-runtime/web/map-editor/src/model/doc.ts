@@ -48,7 +48,13 @@ export function normalizeDocument(doc: MapDocument): MapDocument {
     ...doc,
     nodes: (doc.nodes ?? []).map((n) => ({
       ...n,
-      pose: { ...n.pose },
+      // protojson 会省略 xM=0/yM=0，绘制与命中测试需要明确数值。
+      pose: {
+        xM: Number.isFinite(n.pose?.xM) ? n.pose.xM : 0,
+        yM: Number.isFinite(n.pose?.yM) ? n.pose.yM : 0,
+        headingRad: Number.isFinite(n.pose?.headingRad) ? n.pose.headingRad : 0,
+        ...(n.pose?.frameId ? { frameId: n.pose.frameId } : {})
+      },
       allowedActions: n.allowedActions ?? []
     })),
     edges: (doc.edges ?? []).map((e) => ({

@@ -46,5 +46,6 @@ export interface MapApi {
   getDiff(draftId: string, draftRevision: number, baseReleaseId: string): Promise<DraftDiff>
   listReleases(): Promise<ReleaseHistory>
   requestRelease(req: RequestReleaseBody): Promise<ReleaseView>
-  getRelease(activationId: string): Promise<ReleaseView>
+  /** signal 用于取消发布状态轮询（取消后服务端激活仍继续，可手动刷新历史）。 */
+  getRelease(activationId: string, signal?: AbortSignal): Promise<ReleaseView>
 }

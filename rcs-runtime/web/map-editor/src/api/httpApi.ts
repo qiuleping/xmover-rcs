@@ -17,6 +17,19 @@ import type {
 } from './contracts'
 import { ApiError, HttpClient } from './client'
 import type { MapApi } from './api'
+import {
+  diffFromWire,
+  documentToWire,
+  draftDocumentFromWire,
+  importFormatToWire,
+  importPreviewFromWire,
+  parseExportNdjson,
+  releaseHistoryFromWire,
+  releaseViewFromWire,
+  routeRequestToWire,
+  routeResultFromWire,
+  validationReportFromWire
+} from './wire'
 
 /** 同一操作 ID 的重试：仅在传输超时/结果未知时重发，命中服务端幂等回执。 */
 async function retryOnTimeout<T>(fn: () => Promise<T>): Promise<T> {
@@ -49,12 +62,13 @@ export class HttpMapApi implements MapApi {
     return this.http.request<DraftView>('GET', `/map-drafts/${encodeURIComponent(draftId)}`)
   }
 
-  getDocument(draftId: string, documentId: string, revision: number): Promise<DraftDocument> {
-    return this.http.request<DraftDocument>(
+  async getDocument(draftId: string, documentId: string, revision: number): Promise<DraftDocument> {
+    const raw = await this.http.request<unknown>(
       'GET',
       `/map-drafts/${encodeURIComponent(draftId)}/documents/${encodeURIComponent(documentId)}`,
       { query: { revision } }
     )
+    return draftDocumentFromWire(raw)
   }
 
   saveDocument(
@@ -68,7 +82,14 @@ export class HttpMapApi implements MapApi {
       this.http.request<DraftView>(
         'PUT',
         `/map-drafts/${encodeURIComponent(draftId)}/documents/${encodeURIComponent(documentId)}`,
-        { body: { operationId, expectedDraftRevision, document } }
+        {
+          body: {
+            operationId,
+            expectedDraftRevision,
+            writerSchemaVersion: 'v2',
+            document: documentToWire(document)
+          }
+        }
       )
     )
   }
@@ -76,34 +97,62 @@ export class HttpMapApi implements MapApi {
   applyChanges(draftId: string, req: ApplyDraftChangesRequest): Promise<DraftView> {
     return retryOnTimeout(() =>
       this.http.request<DraftView>('PATCH', `/map-drafts/${encodeURIComponent(draftId)}/documents`, {
-        body: req
+        body: {
+          operationId: req.operationId,
+          expectedDraftRevision: req.expectedDraftRevision,
+          writerSchemaVersion: 'v2',
+          changes: req.changes.map((change) => ({
+            documentId: change.documentId,
+            ...(change.putDocument
+              ? {
+                  putDocument: {
+                    documentId: change.putDocument.documentId,
+                    ...(change.putDocument.mapDocument
+                      ? { mapDocument: documentToWire(change.putDocument.mapDocument) }
+                      : {})
+                  }
+                }
+              : {}),
+            ...(change.remove ? { remove: {} } : {})
+          }))
+        }
       })
     )
   }
 
-  validate(draftId: string, draftRevision: number): Promise<ValidationReport> {
-    return this.http.request<ValidationReport>(
+  async validate(draftId: string, draftRevision: number): Promise<ValidationReport> {
+    const raw = await this.http.request<unknown>(
       'POST',
       `/map-drafts/${encodeURIComponent(draftId)}/validate`,
       // 422 携带未通过的完整报告，前端按报告展示而不是抛错。
       { body: { draftRevision }, allowStatuses: [422] }
     )
+    return validationReportFromWire(raw)
   }
 
-  previewRoute(draftId: string, req: RoutePreviewRequest): Promise<RoutePreviewResult> {
-    return this.http.request<RoutePreviewResult>(
+  async previewRoute(draftId: string, req: RoutePreviewRequest): Promise<RoutePreviewResult> {
+    const raw = await this.http.request<unknown>(
       'POST',
       `/map-drafts/${encodeURIComponent(draftId)}/route-preview`,
-      { body: req }
+      { body: routeRequestToWire(req) }
     )
+    return routeResultFromWire(raw)
   }
 
-  previewImport(draftId: string, req: ImportPreviewRequest): Promise<ImportPreview> {
-    return this.http.request<ImportPreview>(
+  async previewImport(draftId: string, req: ImportPreviewRequest): Promise<ImportPreview> {
+    // rcs-api 的导入预览接受 multipart 或原始字节；这里用 multipart 传源文件与元数据。
+    const format = importFormatToWire(req.format, req.sourceText)
+    const form = new FormData()
+    form.append('format', format)
+    form.append('draftRevision', String(req.draftRevision))
+    form.append('sourceRef', req.fileName ?? '')
+    form.append('file', new Blob([req.sourceText], { type: 'application/json' }), req.fileName ?? 'import.json')
+    const raw = await this.http.request<unknown>(
       'POST',
       `/map-drafts/${encodeURIComponent(draftId)}/imports/preview`,
-      { body: req }
+      { form }
     )
+    return importPreviewFromWire(raw, req.format, format, req.sourceText)
   }
 
   applyImport(draftId: string, req: ApplyImportRequest): Promise<DraftView> {
@@ -116,32 +165,49 @@ export class HttpMapApi implements MapApi {
     )
   }
 
-  exportDraft(draftId: string, draftRevision: number): Promise<ExportPackage> {
-    return this.http.request<ExportPackage>(
+  async exportDraft(draftId: string, draftRevision: number): Promise<ExportPackage> {
+    // rcs-api 返回 application/x-ndjson（manifest 首帧 + base64 数据块）。
+    const text = await this.http.request<string>(
       'GET',
       `/map-drafts/${encodeURIComponent(draftId)}/export`,
-      { query: { draftRevision } }
+      { query: { draftRevision }, responseType: 'text' }
     )
+    try {
+      return parseExportNdjson(text)
+    } catch (err) {
+      throw new ApiError(err instanceof Error ? err.message : '导出流解析失败', {
+        code: 'EXPORT_FORMAT_ERROR'
+      })
+    }
   }
 
-  getDiff(draftId: string, draftRevision: number, baseReleaseId: string): Promise<DraftDiff> {
-    return this.http.request<DraftDiff>('GET', `/map-drafts/${encodeURIComponent(draftId)}/diff`, {
-      query: { draftRevision, baseReleaseId }
-    })
+  async getDiff(draftId: string, draftRevision: number, baseReleaseId: string): Promise<DraftDiff> {
+    const raw = await this.http.request<unknown>(
+      'GET',
+      `/map-drafts/${encodeURIComponent(draftId)}/diff`,
+      { query: { draftRevision, baseReleaseId } }
+    )
+    return diffFromWire(raw)
   }
 
   async listReleases(): Promise<ReleaseHistory> {
-    const raw = await this.http.request<ReleaseHistory | ReleaseHistory['releases']>('GET', '/releases')
-    // 契约返回对象；兼容直接返回数组的适配实现。
-    if (Array.isArray(raw)) return { releases: raw }
-    return { releases: raw.releases ?? [], activeActivationId: raw.activeActivationId }
+    const raw = await this.http.request<unknown>('GET', '/releases')
+    return releaseHistoryFromWire(raw)
   }
 
-  requestRelease(req: RequestReleaseBody): Promise<ReleaseView> {
-    return retryOnTimeout(() => this.http.request<ReleaseView>('POST', '/releases', { body: req }))
+  async requestRelease(req: RequestReleaseBody): Promise<ReleaseView> {
+    const raw = await retryOnTimeout(() =>
+      this.http.request<unknown>('POST', '/releases', { body: req })
+    )
+    return releaseViewFromWire(raw)
   }
 
-  getRelease(activationId: string): Promise<ReleaseView> {
-    return this.http.request<ReleaseView>('GET', `/releases/${encodeURIComponent(activationId)}`)
+  async getRelease(activationId: string, signal?: AbortSignal): Promise<ReleaseView> {
+    const raw = await this.http.request<unknown>(
+      'GET',
+      `/releases/${encodeURIComponent(activationId)}`,
+      { signal }
+    )
+    return releaseViewFromWire(raw)
   }
 }

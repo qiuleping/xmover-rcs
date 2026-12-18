@@ -2,6 +2,7 @@ import { reactive } from 'vue'
 import type {
   ApplyDraftChangesRequest,
   ConflictGroup,
+  DocumentCompatibility,
   DraftDiff,
   ExternalStationBinding,
   ImportPreview,
@@ -134,7 +135,11 @@ export const state = reactive({
 
   loading: false,
   saving: false,
+  /** 账号级只读（403 READ_ONLY）：禁用全部写操作。 */
   readonly: false,
+  /** 文档级只读（DraftDocument.compatibility=READ_ONLY）：仅禁用该文档回写。 */
+  readonlyDocuments: {} as Record<string, boolean>,
+  documentCompatibility: {} as Record<string, DocumentCompatibility>,
   dirtyDocs: [] as string[],
   status: { text: '就绪', kind: 'info' } as StatusState,
   history: {} as Record<string, HistoryState>,
@@ -178,11 +183,15 @@ export const state = reactive({
   importBusy: false,
   importText: '',
   importFormat: 'auto',
+  /** 候选过期或被服务端判定过期/修订变化时的原因，界面据此提示重新预览。 */
+  importStaleReason: '',
 
   releases: [] as ReleaseHistoryItem[],
   releasesBusy: false,
   publishBusy: false,
   releaseState: '' as ReleaseState | '',
+  releaseIssues: [] as Issue[],
+  releasePolling: false,
   lastActivationId: '',
 
   conflict: null as ConflictState | null,
@@ -192,10 +201,27 @@ export const state = reactive({
 let cachedApi: { key: string; api: MapApi } | null = null
 let routeSeq = 0
 let releaseSeq = 0
+let releasePollController: AbortController | null = null
 
 /** 当前地图文档（未加载返回 null）。 */
 export function currentDocument(): MapDocument | null {
   return state.documents[state.currentMapId] ?? null
+}
+
+/** 当前地图对应的服务端文档 ID（本地新建图先按 mapId 处理）。 */
+export function currentDocumentId(): string {
+  return state.mapDocumentIds[state.currentMapId] ?? state.currentMapId
+}
+
+/** 当前文档是否被服务端标记 READ_ONLY（含未知字段或被高版本写入）。 */
+export function currentDocumentReadOnly(): boolean {
+  const documentId = currentDocumentId()
+  return Boolean(documentId) && Boolean(state.readonlyDocuments[documentId])
+}
+
+/** 文档级只读信息（界面展示原因与重建入口）。 */
+export function currentDocumentCompatibility(): DocumentCompatibility | '' {
+  return state.documentCompatibility[currentDocumentId()] ?? ''
 }
 
 /** 当前文档的撤销/重做栈（按文档隔离，切图不丢历史）。 */
@@ -235,10 +261,9 @@ function api(): MapApi {
   return cachedApi.api
 }
 
-/** 切换接口模式（?apiMode=mock 用于后端未就绪时的交互演示）。 */
+/** 切换接口模式（仅显式操作；刷新后默认回到真实接口，mock 用 ?apiMode=mock）。 */
 export function setApiMode(mode: ApiMode): void {
   state.apiMode = mode
-  window.localStorage.setItem('rcs.mapEditor.apiMode', mode)
   cachedApi = null
 }
 
@@ -259,6 +284,21 @@ function handleError(err: unknown, rpc: string): ApiError | null {
       setStatus(`${rpc} 请求超时，请按同一操作 ID 重试或比较服务器版本`, 'err')
       return err
     }
+    if (err.code === 'ABORTED') {
+      setStatus(`${rpc} 请求已取消`, 'info')
+      return err
+    }
+    if (err.throttled) {
+      setStatus(
+        `${rpc} 触发服务端限流（429），请在 ${err.retryAfterSeconds ?? 1} 秒后按同一操作重试`,
+        'warn'
+      )
+      return err
+    }
+    if (err.invalid) {
+      setStatus(`${rpc} 请求被拒绝（400）：${err.message}`, 'err')
+      return err
+    }
     setStatus(`${rpc} 失败：${err.message}`, 'err')
     return err
   }
@@ -272,11 +312,43 @@ function guardEdit(): boolean {
     setStatus('当前为只读模式（READ_ONLY），无法修改地图', 'warn')
     return false
   }
+  if (currentDocumentReadOnly()) {
+    setStatus('当前文档为只读（含未知字段或被高版本写入），请使用“在新区块重建”后再编辑', 'warn')
+    return false
+  }
   if (!state.draftId) {
     setStatus('请先新建或加载草稿', 'warn')
     return false
   }
   return true
+}
+
+/** 记录文档级只读标记（GET 响应或 409 DOCUMENT_READ_ONLY 都会触发）。 */
+function markDocumentReadOnly(documentId: string, reason?: string): void {
+  if (!documentId) return
+  state.readonlyDocuments[documentId] = true
+  state.documentCompatibility[documentId] = 'COMPATIBILITY_READ_ONLY'
+  if (reason) setStatus(reason, 'warn')
+}
+
+/**
+ * 409 后回读草稿头获取最新修订（rcs-api 的 409 信封不带 currentDraftRevision）。
+ * 只更新草稿元数据，不覆盖本地未保存编辑；失败时退回旧修订。
+ */
+async function refreshLatestRevision(fallback?: number): Promise<number> {
+  if (fallback !== undefined) {
+    state.draftRevision = fallback
+    return fallback
+  }
+  try {
+    const view = await api().getDraft(state.draftId)
+    state.draftRevision = toRevision(view.draftRevision)
+    if (view.documentIds) state.documentIds = [...view.documentIds]
+    if (view.baseReleaseId) state.baseReleaseId = view.baseReleaseId
+    return state.draftRevision
+  } catch {
+    return state.draftRevision
+  }
 }
 
 function markDirty(docId: string): void {
@@ -310,6 +382,8 @@ export async function createDraft(baseReleaseId = ''): Promise<void> {
     state.draftId = view.draftId
     window.localStorage.setItem('rcs.mapEditor.draftId', view.draftId)
     state.readonly = false
+    state.readonlyDocuments = {}
+    state.documentCompatibility = {}
     state.dirtyDocs = []
     state.history = {}
     state.documents = {}
@@ -342,6 +416,8 @@ export async function loadDraft(draftId = state.draftId): Promise<void> {
     state.draftId = view.draftId
     window.localStorage.setItem('rcs.mapEditor.draftId', view.draftId)
     state.readonly = false
+    state.readonlyDocuments = {}
+    state.documentCompatibility = {}
     state.dirtyDocs = []
     state.history = {}
     state.documents = {}
@@ -367,6 +443,11 @@ export async function loadAllDocuments(): Promise<void> {
   for (const documentId of ids) {
     try {
       const doc = await api().getDocument(state.draftId, documentId, state.draftRevision)
+      const compatibility = doc.compatibility ?? 'COMPATIBILITY_CURRENT'
+      state.documentCompatibility[documentId] = compatibility
+      if (compatibility === 'COMPATIBILITY_READ_ONLY') {
+        state.readonlyDocuments[documentId] = true
+      }
       if (doc.mapDocument) {
         state.documents[doc.mapDocument.mapId] = normalizeDocument(doc.mapDocument)
         state.mapDocumentIds[doc.mapDocument.mapId] = documentId
@@ -671,12 +752,13 @@ export async function saveCurrentDocument(): Promise<void> {
     state.dirtyDocs = state.dirtyDocs.filter((id) => id !== doc.mapId)
     setStatus(`已保存 ${doc.mapId}，草稿修订 ${state.draftRevision}`, 'ok')
   } catch (err) {
-    if (err instanceof ApiError && err.status === 409) {
-      state.conflict = {
-        currentDraftRevision: err.currentDraftRevision ?? state.draftRevision,
-        message: err.message
-      }
-      setStatus(`保存冲突：草稿已被他人更新（当前修订 ${state.conflict.currentDraftRevision}）`, 'err')
+    if (err instanceof ApiError && err.status === 409 && /DOCUMENT_READ_ONLY/.test(err.code + err.message)) {
+      markDocumentReadOnly(documentId, '文档含未知字段，服务端拒绝回写；可在新区块重建后继续编辑')
+    } else if (err instanceof ApiError && err.status === 409) {
+      // 409 信封未带修订时自动回读草稿头，确保冲突面板展示真实最新修订。
+      const latest = await refreshLatestRevision(err.currentDraftRevision)
+      state.conflict = { currentDraftRevision: latest, message: err.message }
+      setStatus(`保存冲突：草稿已被他人更新（当前修订 ${latest}）`, 'err')
     } else {
       handleError(err, 'UpdateDraftDocument')
     }
@@ -711,12 +793,13 @@ export async function saveAllDocuments(): Promise<void> {
     state.dirtyDocs = []
     setStatus(`批量保存 ${changes.length} 个文档，草稿修订 ${state.draftRevision}`, 'ok')
   } catch (err) {
-    if (err instanceof ApiError && err.status === 409) {
-      state.conflict = {
-        currentDraftRevision: err.currentDraftRevision ?? state.draftRevision,
-        message: err.message
-      }
-      setStatus('批量保存冲突：服务端修订已变化，请比较后重新提交', 'err')
+    if (err instanceof ApiError && err.status === 409 && /DOCUMENT_READ_ONLY/.test(err.code + err.message)) {
+      const match = /文档\s+([^\s：]+)/.exec(err.message)
+      markDocumentReadOnly(match?.[1] ?? '', '批量变更包含只读文档，服务端拒绝写入')
+    } else if (err instanceof ApiError && err.status === 409) {
+      const latest = await refreshLatestRevision(err.currentDraftRevision)
+      state.conflict = { currentDraftRevision: latest, message: err.message }
+      setStatus(`批量保存冲突：服务端修订已更新至 ${latest}，请比较后重新提交`, 'err')
     } else {
       handleError(err, 'ApplyDraftChanges')
     }
@@ -872,6 +955,7 @@ export async function previewImport(text: string, format = state.importFormat): 
     })
     state.importPreview = preview
     state.importText = text
+    state.importStaleReason = ''
     setStatus(`导入预览完成：${preview.summary}`, 'ok')
   } catch (err) {
     handleError(err, 'PreviewImport')
@@ -880,11 +964,40 @@ export async function previewImport(text: string, format = state.importFormat): 
   }
 }
 
+/** 导入候选是否已过期（服务端 expiresAt 或本地修订变化）。 */
+export function importCandidateStaleReason(): string {
+  const preview = state.importPreview
+  if (!preview) return ''
+  if (preview.expiresAt) {
+    const expires = Date.parse(preview.expiresAt)
+    if (Number.isFinite(expires) && expires <= Date.now()) return '导入候选已过期，请重新预览'
+  }
+  const previewRevision = toRevision(preview.draftRevision)
+  if (previewRevision !== state.draftRevision) {
+    return `草稿修订已从 ${previewRevision} 变为 ${state.draftRevision}，请重新预览`
+  }
+  return state.importStaleReason
+}
+
+/** 手动清理导入候选（过期或不再需要时释放界面与内存）。 */
+export function clearImportPreview(): void {
+  state.importPreview = null
+  state.importText = ''
+  state.importStaleReason = ''
+  setStatus('已清理导入候选', 'info')
+}
+
 /** 确认导入并写入草稿（复用批量事务语义）。 */
 export async function applyImport(): Promise<void> {
   if (!guardEdit()) return
   const preview = state.importPreview
   if (!preview) return
+  const stale = importCandidateStaleReason()
+  if (stale) {
+    state.importStaleReason = stale
+    setStatus(stale, 'warn')
+    return
+  }
   state.importBusy = true
   try {
     const view = await api().applyImport(state.draftId, {
@@ -900,11 +1013,13 @@ export async function applyImport(): Promise<void> {
     setStatus('导入已写入草稿，请复核校验报告', 'ok')
   } catch (err) {
     if (err instanceof ApiError && err.status === 409) {
-      state.conflict = {
-        currentDraftRevision: err.currentDraftRevision ?? state.draftRevision,
-        message: err.message
-      }
-      setStatus('导入已过期或草稿被他人更新，请重新预览', 'err')
+      const latest = await refreshLatestRevision(err.currentDraftRevision)
+      state.conflict = { currentDraftRevision: latest, message: err.message }
+      state.importStaleReason =
+        /IMPORT_EXPIRED/.test(err.code + err.message)
+          ? '导入候选已过期，请重新预览'
+          : `草稿修订已变化（当前 ${latest}），请重新预览后再提交`
+      setStatus(state.importStaleReason, 'err')
     } else {
       handleError(err, 'ApplyImport')
     }
@@ -967,7 +1082,11 @@ export async function loadReleases(): Promise<void> {
   try {
     const history = await api().listReleases()
     state.releases = history.releases ?? []
-    if (history.activeActivationId) state.activeActivationId = history.activeActivationId
+    // proto 的 ListReleasesReply 不带生效指针：回退为状态为 ACTIVE 的历史记录。
+    const activeId =
+      history.activeActivationId ??
+      history.releases?.find((release) => release.state === 'ACTIVE')?.activationId
+    if (activeId) state.activeActivationId = activeId
   } catch (err) {
     handleError(err, 'ListReleases')
   } finally {
@@ -980,6 +1099,7 @@ export async function publishDraft(): Promise<void> {
   if (!guardEdit()) return
   state.publishBusy = true
   state.releaseState = ''
+  state.releaseIssues = []
   try {
     const view = await api().requestRelease({
       operationId: newOperationId('release'),
@@ -1003,6 +1123,7 @@ export async function rollbackToRelease(releaseId: string): Promise<void> {
   if (!guardEdit()) return
   state.publishBusy = true
   state.releaseState = ''
+  state.releaseIssues = []
   try {
     const view = await api().requestRelease({
       operationId: newOperationId('rollback'),
@@ -1019,46 +1140,81 @@ export async function rollbackToRelease(releaseId: string): Promise<void> {
   }
 }
 
-/** 轮询激活状态直至终态；旧轮询（用户发起新操作）结果丢弃。 */
+/** 取消发布状态轮询：中止在途查询并丢弃后续结果（服务端激活不受影响）。 */
+export function cancelReleasePolling(): void {
+  if (!state.releasePolling) return
+  releaseSeq++
+  releasePollController?.abort()
+  releasePollController = null
+  state.releasePolling = false
+  setStatus('已取消发布状态轮询；激活仍在服务端继续，可手动刷新发布历史', 'warn')
+}
+
+/** 把问题列表压缩为一行原因，供状态栏与发布面板展示。 */
+function issueReason(issues: Issue[]): string {
+  const blocking = issues.filter((item) => item.severity === 'ERROR')
+  const list = blocking.length > 0 ? blocking : issues
+  return list.map((item) => item.message).filter(Boolean).slice(0, 3).join('；')
+}
+
+/** 轮询激活状态直至终态；可取消，旧轮询（用户发起新操作）结果丢弃。 */
 export async function pollRelease(activationId: string): Promise<void> {
   const seq = ++releaseSeq
+  const controller = new AbortController()
+  releasePollController = controller
+  state.releasePolling = true
   const terminal = new Set<ReleaseState>(['ACTIVE', 'REJECTED', 'SUPERSEDED'])
-  for (let i = 0; i < 30; i++) {
-    if (seq !== releaseSeq) return
-    let view: ReleaseView
-    try {
-      view = await api().getRelease(activationId)
-    } catch (err) {
-      handleError(err, 'GetRelease')
-      return
+  try {
+    for (let i = 0; i < 30; i++) {
+      if (seq !== releaseSeq) return
+      let view: ReleaseView
+      try {
+        view = await api().getRelease(activationId, controller.signal)
+      } catch (err) {
+        if (err instanceof ApiError && err.code === 'ABORTED') return
+        handleError(err, 'GetRelease')
+        return
+      }
+      if (seq !== releaseSeq) return
+      state.releaseState = view.state
+      state.releaseIssues = view.issues ?? []
+      if (view.state === 'ACTIVE') {
+        state.activeActivationId = view.activationId
+        state.releaseIssues = []
+        setStatus(`发布生效：activationId=${view.activationId}`, 'ok')
+        await loadReleases()
+        return
+      }
+      if (terminal.has(view.state)) {
+        const reason = issueReason(view.issues ?? [])
+        setStatus(
+          view.state === 'REJECTED'
+            ? `发布被拒绝：${reason || '校验或兼容性不满足'}`
+            : `发布状态 ${view.state}${reason ? `：${reason}` : ''}`,
+          view.state === 'REJECTED' ? 'err' : 'warn'
+        )
+        await loadReleases()
+        return
+      }
+      if (view.state === 'WAITING_DRAIN') {
+        const reason = issueReason(view.issues ?? [])
+        setStatus(
+          `等待排空：仍有活跃任务占用旧版本，保留原授权${reason ? `（${reason}）` : ''}`,
+          'warn'
+        )
+      } else {
+        const reason = issueReason(view.issues ?? [])
+        setStatus(`激活处理中：${view.state}${reason ? `（${reason}）` : ''}`, 'info')
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 700))
     }
-    if (seq !== releaseSeq) return
-    state.releaseState = view.state
-    if (view.state === 'ACTIVE') {
-      state.activeActivationId = view.activationId
-      setStatus(`发布生效：activationId=${view.activationId}`, 'ok')
-      await loadReleases()
-      return
+    setStatus(`发布处理超时，请按 activationId ${activationId} 继续查询`, 'warn')
+  } finally {
+    if (seq === releaseSeq) {
+      state.releasePolling = false
+      releasePollController = null
     }
-    if (terminal.has(view.state)) {
-      const issueText = view.issues.filter((x) => x.severity === 'ERROR').map((x) => x.message).join('；')
-      setStatus(
-        view.state === 'REJECTED'
-          ? `发布被拒绝：${issueText || '校验或兼容性不满足'}`
-          : `发布状态 ${view.state}`,
-        view.state === 'REJECTED' ? 'err' : 'warn'
-      )
-      await loadReleases()
-      return
-    }
-    if (view.state === 'WAITING_DRAIN') {
-      setStatus('等待排空：仍有活跃任务占用旧版本，保留原授权', 'warn')
-    } else {
-      setStatus(`激活处理中：${view.state}`, 'info')
-    }
-    await new Promise((resolve) => window.setTimeout(resolve, 700))
   }
-  setStatus(`发布处理超时，请按 activationId ${activationId} 继续查询`, 'warn')
 }
 
 /** 表单数值兜底：避免空串/NaN 直接提交到服务端。 */
@@ -1260,6 +1416,57 @@ export function markReadonly(reason: string): void {
   setStatus(reason, 'warn')
 }
 
+/**
+ * READ_ONLY 文档的“新区块重建”入口：
+ * 旧文档含未知字段或被高版本写入，服务端禁止回写；这里以当前可识别字段
+ * 新建草稿并写入 v2 新文档，原只读文档不被修改、也不进入新草稿。
+ */
+export async function rebuildReadOnlyDocument(): Promise<void> {
+  const doc = currentDocument()
+  if (!doc) return
+  if (!currentDocumentReadOnly()) {
+    setStatus('当前文档不是只读，无需重建', 'info')
+    return
+  }
+  const mapId = doc.mapId
+  const snapshot = normalizeDocument(cloneJson(doc))
+  const confirmed = window.confirm(
+    `当前文档 ${mapId} 为 READ_ONLY（含未知字段），服务端禁止回写。\n` +
+      '将新建一个草稿，仅用可识别字段重建该地图；原草稿与只读文档保持不变。\n是否继续？'
+  )
+  if (!confirmed) return
+  state.loading = true
+  try {
+    const view = await api().createDraft(newOperationId('rebuild'))
+    state.draftId = view.draftId
+    window.localStorage.setItem('rcs.mapEditor.draftId', view.draftId)
+    state.readonly = false
+    state.readonlyDocuments = {}
+    state.documentCompatibility = {}
+    state.dirtyDocs = []
+    state.history = {}
+    state.documents = { [mapId]: snapshot }
+    state.mapDocumentIds = { [mapId]: mapId }
+    state.documentIds = [mapId]
+    state.currentMapId = mapId
+    state.skippedDocuments = []
+    state.activeActivationId = ''
+    state.conflict = null
+    state.importPreview = null
+    state.importStaleReason = ''
+    state.draftRevision = toRevision(view.draftRevision)
+    state.baseReleaseId = view.baseReleaseId ?? ''
+    markDirty(mapId)
+    await saveCurrentDocument()
+    await loadReleases()
+    setStatus(`已在新区块重建 ${mapId}（新草稿 ${view.draftId}，修订 ${state.draftRevision}）`, 'ok')
+  } catch (err) {
+    handleError(err, 'RebuildReadOnlyDocument')
+  } finally {
+    state.loading = false
+  }
+}
+
 /** 仅用于测试与场景切换：清空编辑器内存状态（不清理本地站点/草稿记忆）。 */
 export function resetEditorState(): void {
   state.documents = {}
@@ -1278,4 +1485,13 @@ export function resetEditorState(): void {
   state.missingRpcs = []
   state.releases = []
   state.activeActivationId = ''
+  state.readonly = false
+  state.readonlyDocuments = {}
+  state.documentCompatibility = {}
+  state.releaseState = ''
+  state.releaseIssues = []
+  state.releasePolling = false
+  state.importPreview = null
+  state.importText = ''
+  state.importStaleReason = ''
 }
