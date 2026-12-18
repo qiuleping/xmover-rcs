@@ -354,13 +354,10 @@ func TestWorkerResumesAfterRestart(t *testing.T) {
 	})
 	taskID := submitLoadWaitUnload(t, store, "site-a", "EXT-Q01-2")
 	waitTaskState(t, testURL, "site-a", taskID, rcsv1.TaskState_TASK_RUNNING, 3*time.Second)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if queryCount(t, testURL,
-			`SELECT count(*) FROM rcs_core.command_intents
-			 WHERE task_id=$1 AND result_state='attempted'`, taskID) >= 1 {
-			break
-		}
+	// 等待适配器实际收到下发（而非仅登记 attempted），避免许可复核耗时导致的竞态；
+	// autoReport 关闭时设备不回执，命令停在未确认状态，正好用于重启恢复场景。
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && ledger.total() < 1 {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if ledger.total() != 1 {
