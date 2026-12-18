@@ -172,8 +172,8 @@ func TestCompileContinuation(t *testing.T) {
 		t.Fatalf("续段编译失败: %v", err)
 	}
 	if second.Message.Nodes[0].NodeID != "B" || second.Message.Nodes[0].SequenceID != 2 ||
-		!second.Message.Nodes[0].Released {
-		t.Errorf("续段锚点错误: %+v", second.Message.Nodes[0])
+		second.Message.Nodes[0].Released {
+		t.Errorf("续段锚点错误（锚点不得重新释放）: %+v", second.Message.Nodes[0])
 	}
 	if second.Message.Nodes[1].NodeID != "C" || second.Message.Nodes[1].SequenceID != 4 ||
 		!second.Message.Nodes[1].Released {

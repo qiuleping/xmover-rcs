@@ -73,6 +73,7 @@ type fakeRobotAdapter struct {
 	autoReport bool
 	ledger     *actionLedger
 	commands   map[string]string // commandId -> actionType
+	lastOrder  *rcsv1.RobotOrder // 最近一次收到的类型化订单（协议字段断言）
 	mu         sync.Mutex
 	sendCalls  int
 }
@@ -112,25 +113,39 @@ func newFakeRobotAdapter(t *testing.T, store *core.Store, siteID, deviceID,
 	return f
 }
 
-// SendCommand 受理动作命令：按现场幂等记录物理动作；autoReport 时同步上报成功证据。
+// SendCommand 受理动作或类型化订单：按现场幂等记录物理动作；autoReport 时同步上报成功证据。
 func (f *fakeRobotAdapter) SendCommand(ctx context.Context, in *rcsv1.SendCommandRequest,
 	_ ...grpc.CallOption) (*rcsv1.SendCommandReply, error) {
 	f.mu.Lock()
 	f.sendCalls++
 	cmdType := in.GetRobotAction().GetActionType()
+	protocolRef := &rcsv1.ProtocolCommandRef{ProtocolVersion: "fake", ActionId: in.GetCommandId()}
+	if order := in.GetRobotOrder(); order != nil {
+		f.lastOrder = order
+		protocolRef = &rcsv1.ProtocolCommandRef{
+			ProtocolVersion: "fake", OrderId: order.GetRobotOrderKey(),
+			OrderUpdateId: uint32Ptr(order.GetUpdateIndex()),
+		}
+		for _, n := range order.GetNodes() {
+			for _, a := range n.GetActions() {
+				if a.GetActionType() != "" {
+					cmdType = a.GetActionType()
+				}
+			}
+		}
+	}
 	f.commands[in.GetCommandId()] = cmdType
 	f.mu.Unlock()
 	f.ledger.run(in.GetCommandId(), cmdType)
 	if f.autoReport {
 		time.Sleep(10 * time.Millisecond)
-		if err := f.report(ctx, in.GetCommandId(),
-			&rcsv1.ProtocolCommandRef{ProtocolVersion: "fake", ActionId: in.GetCommandId()}); err != nil {
+		if err := f.report(ctx, in.GetCommandId(), protocolRef); err != nil {
 			return nil, status.Errorf(codes.Internal, "fake report failed: %v", err)
 		}
 	}
 	return &rcsv1.SendCommandReply{
 		Disposition: rcsv1.SendCommandReply_ATTEMPTED,
-		ProtocolRef: &rcsv1.ProtocolCommandRef{ProtocolVersion: "fake", ActionId: in.GetCommandId()},
+		ProtocolRef: protocolRef,
 	}, nil
 }
 
@@ -171,10 +186,10 @@ func (f *fakeRobotAdapter) QueryExecution(ctx context.Context, in *rcsv1.QueryEx
 	}}, nil
 }
 
-// GetCapabilities 返回空能力（本用例不校验动作能力）。
+// GetCapabilities 返回类型化订单能力（R1 订单链路断言）。
 func (f *fakeRobotAdapter) GetCapabilities(context.Context, *rcsv1.DeviceRequest,
 	...grpc.CallOption) (*rcsv1.DeviceCapabilities, error) {
-	return &rcsv1.DeviceCapabilities{}, nil
+	return &rcsv1.DeviceCapabilities{SupportsTypedOrder: true}, nil
 }
 
 // GetDeviceState 返回当前自动模式快照。

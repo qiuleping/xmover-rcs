@@ -24,6 +24,7 @@ import (
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 	"rcs.local/runtime/internal/platform"
+	"rcs.local/runtime/internal/vda5050/gateway"
 )
 
 // PermitClient 是适配器面向核心 CheckCommandPermit 的最小客户端（R15）：
@@ -93,6 +94,12 @@ type Service struct {
 	logger     *slog.Logger
 	mu         sync.Mutex // 出站报文序号
 	header     int
+
+	// 协议层（D11-2）：每车绑定 profile 与编译器；订单续单跟踪按
+	// 设备+订单键保存最近一次成功编译结果，供续段锚点与更新号校验。
+	gateways   map[string]*gatewayRuntime
+	orderState map[string]*gateway.CompiledOrder
+	gatewayMu  sync.Mutex
 }
 
 // NewService 构造适配器服务；未注入核心许可客户端时发令一律失败（fail-closed）。
@@ -113,6 +120,8 @@ func NewServiceWithPermit(cfg Config, logger *slog.Logger, permit PermitClient) 
 		devices:    make(map[string]*deviceState, len(cfg.Vehicles)),
 		permit:     permit,
 		logger:     logger,
+		gateways:   make(map[string]*gatewayRuntime, len(cfg.Vehicles)),
+		orderState: make(map[string]*gateway.CompiledOrder),
 	}
 	for i := range cfg.Vehicles {
 		v := cfg.Vehicles[i]
@@ -124,6 +133,22 @@ func NewServiceWithPermit(cfg Config, logger *slog.Logger, permit PermitClient) 
 			staleAfter:   time.Duration(cfg.StaleAfter) * time.Second,
 			actionStates: make(map[string]string),
 			mode:         rcsv1.DeviceSnapshot_OPERATING_MODE_UNSPECIFIED,
+		}
+		runtime, err := buildGatewayRuntime(cfg, v)
+		if err != nil {
+			// 协议配置错误不阻断进程启动：该车退回既有报文路径并持续告警，
+			// 但许可、类型化门禁与零发布语义保持不变。
+			logger.Warn("gateway profile disabled", "deviceId", v.ID,
+				"protocol", v.Protocol, "error", err)
+			continue
+		}
+		s.gateways[v.ID] = runtime
+		if runtime.binding.Vehicle.FactsheetStatus != gateway.FactsheetConfirmed {
+			logger.Warn("vehicle profile not signed off", "deviceId", v.ID,
+				"vehicleType", runtime.binding.VehicleTypeID,
+				"profile", runtime.binding.Protocol.ID,
+				"factsheetStatus", runtime.binding.Vehicle.FactsheetStatus,
+				"gaps", runtime.binding.Vehicle.Gaps)
 		}
 	}
 	return s
@@ -141,9 +166,12 @@ func (s *Service) Start(ctx context.Context, broker string) error {
 	opts.SetOnConnectHandler(func(cl mqtt.Client) {
 		subs := make(map[string]byte)
 		for _, d := range s.devices {
-			topics := topics(s.ns, d.cfg.Protocol, d.cfg.ID)
-			subs[topics["state"]] = 1
-			subs[topics["connection"]] = 1
+			if topic, ok := s.deviceTopic(d, gateway.ChannelState); ok {
+				subs[topic] = 1
+			}
+			if topic, ok := s.deviceTopic(d, gateway.ChannelConnection); ok {
+				subs[topic] = 1
+			}
 		}
 		if tok := cl.SubscribeMultiple(subs, nil); !tok.WaitTimeout(5 * time.Second) {
 			s.logger.Warn("subscribe failed", "error", tok.Error())
@@ -168,6 +196,31 @@ func (s *Service) Stop() {
 	if s.client != nil && s.client.IsConnected() {
 		s.client.Disconnect(50)
 	}
+}
+
+// deviceTopic 返回设备在指定通道使用的主题：配置了网关 profile 时按 profile
+// （或仿真布局覆盖）渲染，未配置时回退既有仿真主题拼接。
+func (s *Service) deviceTopic(d *deviceState, ch gateway.TopicChannel) (string, bool) {
+	if runtime := s.gateways[d.cfg.ID]; runtime != nil {
+		topic, err := runtime.binding.Topic(ch)
+		if err != nil {
+			s.logger.Warn("gateway topic render failed", "deviceId", d.cfg.ID, "error", err)
+			return "", false
+		}
+		return topic, true
+	}
+	legacy := topics(s.ns, d.cfg.Protocol, d.cfg.ID)
+	switch ch {
+	case gateway.ChannelState:
+		return legacy["state"], true
+	case gateway.ChannelConnection:
+		return legacy["connection"], true
+	case gateway.ChannelOrder:
+		return legacy["order"], true
+	case gateway.ChannelInstantAction:
+		return legacy["instantActions"], true
+	}
+	return "", false
 }
 
 // handleMessage 按主题路由状态与连接报文。
@@ -263,8 +316,15 @@ func (s *Service) GetCapabilities(ctx context.Context, req *rcsv1.DeviceRequest)
 	if !cfg.SupportsTypedOrder {
 		features = nil // 能力关断时不声明类型化特性，避免调用方误判
 	}
+	// 能力结果标注所选 profile 与 Factsheet 状态：缺 Factsheet 的降级配置
+	// 在此显式可见，不把仿真可用等同现场签收（D20）。
+	profileRevision := cfg.Model
+	if runtime := s.gateways[cfg.ID]; runtime != nil {
+		profileRevision = cfg.Model + "|" + runtime.binding.Protocol.ID +
+			"|factsheet=" + string(runtime.binding.Vehicle.FactsheetStatus)
+	}
 	return &rcsv1.DeviceCapabilities{
-		DeviceId: cfg.ID, ProfileRevision: cfg.Model, ProtocolVersion: cfg.Protocol,
+		DeviceId: cfg.ID, ProfileRevision: profileRevision, ProtocolVersion: cfg.Protocol,
 		Actions: actions, MapRevisions: cfg.MapRevisions,
 		SupportsTypedOrder: cfg.SupportsTypedOrder,
 		TypedOrderFeatures: features,
@@ -369,18 +429,31 @@ func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest
 
 	switch ref.kind {
 	case "order":
-		prev, err := s.orderTrackForPublish(d, req.GetRobotOrder(), permit.LastConfirmedSequence)
-		if err != nil {
-			return nil, err
+		// 车辆状态已确认同一订单版本（重启后按原命令恢复）：跳过三值核对，
+		// 由发布路径按现场幂等跳过重复发布，不重复执行物理动作。
+		prev := orderTrack{}
+		if !s.orderAlreadyDelivered(d, req.GetRobotOrder()) {
+			var err error
+			prev, err = s.orderTrackForPublish(d, req.GetRobotOrder(), permit.LastConfirmedSequence)
+			if err != nil {
+				return nil, err
+			}
 		}
-		if err := s.publishOrder(d, req, prev); err != nil {
+		track, err := s.publishGatewayOrder(d, req, prev)
+		if err != nil {
 			if st, ok := status.FromError(err); ok && st.Code() != codes.Unknown {
 				return nil, err
 			}
 			return nil, status.Errorf(codes.Internal, "INTERNAL_ERROR: 订单下发失败: %v", err)
 		}
+		d.mu.Lock()
+		d.sentOrder = track
+		d.mu.Unlock()
 	case "action":
-		if err := s.publishAction(d, req); err != nil {
+		if err := s.publishGatewayAction(d, req); err != nil {
+			if st, ok := status.FromError(err); ok && st.Code() != codes.Unknown {
+				return nil, err
+			}
 			return nil, status.Errorf(codes.Internal, "INTERNAL_ERROR: 即时动作下发失败: %v", err)
 		}
 	case "map":

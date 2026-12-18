@@ -461,6 +461,10 @@ func (s *Store) ReportControlEvent(ctx context.Context, siteID string,
 		if err := applyExecutionEvidence(ctx, tx, siteID, deviceID, e.Execution); err != nil {
 			return nil, err
 		}
+		// 订单序号补推/回退与执行证据同事务：重复事件按（尝试，终态结果）幂等。
+		if err := applyOrderSequenceFromEvidence(ctx, tx, siteID, deviceID, e.Execution); err != nil {
+			return nil, err
+		}
 	case *rcsv1.ReportControlEventRequest_Occupancy:
 		if err := applyOccupancyEvidence(ctx, tx, siteID, deviceID, e.Occupancy); err != nil {
 			return nil, err
