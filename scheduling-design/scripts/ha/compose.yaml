@@ -1,0 +1,38 @@
+name: rcs-ha
+
+services:
+  pg:
+    image: ${RCS_PG_IMAGE:?set the approved PostgreSQL 17 image}
+    network_mode: host
+    restart: "no"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /etc/rcs-pg/init-password
+      POSTGRES_INITDB_ARGS: --data-checksums
+      PGPASSFILE: /etc/rcs-pg/pgpass
+    command: ["postgres", "-c", "config_file=/etc/rcs-pg/postgresql.conf"]
+    volumes:
+      - type: bind
+        source: ${RCS_PG_DATA:?set the PostgreSQL data directory}
+        target: /var/lib/postgresql/data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RCS_PG_CONFIG:?set the PostgreSQL configuration directory}
+        target: /etc/rcs-pg
+        read_only: true
+        bind:
+          create_host_path: false
+
+  redis:
+    image: ${RCS_REDIS_IMAGE:?set the approved Redis image}
+    network_mode: host
+    restart: "no"
+    command: ["redis-server", "/etc/rcs-redis/redis.conf"]
+    volumes:
+      - type: bind
+        source: ${RCS_REDIS_CONFIG:?set the Redis configuration directory}
+        target: /etc/rcs-redis
+        read_only: true
+        bind:
+          create_host_path: false

@@ -1,0 +1,41 @@
+# Redis 无持久化启动 systemd 单元（移动机器人调度系统）
+#
+# 部署：
+#   1) 将 redis-start-wrapper.sh 安装到 /usr/local/bin/ 并赋予执行权限
+#   2) 本单元复制到 /etc/systemd/system/redis-wrapped.service
+#   3) systemctl daemon-reload && systemctl enable --now redis-wrapped
+# 断电来电后：UPS + BIOS 来电自启 -> 本单元随系统启动 -> wrapper 自动拉起 Redis。
+# 集群节点：原主恢复后以从节点角色加入（配置 REDIS_REPLICA_OF 指向新主），
+#   由 Sentinel 完成自动故障转移，全程零人工介入。
+
+[Unit]
+Description=Redis (no-persistence wrapper) - scheduling system
+# 等待网络就绪，保证副本模式同步与 Sentinel 可达
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=redis
+Group=redis
+
+# 以副本模式加入集群时，取消注释并填写主节点地址（示例）
+#Environment=REDIS_REPLICA_OF=10.20.0.1 6379
+Environment=REDIS_LOG=/var/log/monitor-ops/redis-start.log
+Environment=REDIS_BIN=/usr/local/bin/redis-server
+Environment=REDIS_CLI=/usr/local/bin/redis-cli
+
+# 包装脚本保持前台运行；redis-server 参数可继续追加
+ExecStart=/usr/local/bin/redis-start-wrapper.sh --config /etc/redis/redis.conf --bind 0.0.0.0 --port 6379
+
+# 启动失败或异常退出自动拉起（配合 wrapper 内部重试）
+Restart=on-failure
+RestartSec=3
+
+# 基础安全加固
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
