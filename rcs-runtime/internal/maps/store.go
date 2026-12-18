@@ -64,6 +64,7 @@ type DraftChange struct {
 type DraftDocSnapshot struct {
 	DocumentID    string
 	Content       []byte
+	ContentSHA256 string // 写入时记录的内容摘要（增量编译复用键，空=未记录）
 	SchemaVersion string
 	Compatibility rcsv1.DraftDocument_Compatibility
 }
@@ -474,7 +475,7 @@ func (s *Store) LoadSnapshot(ctx context.Context, draftID string, revision uint6
 		return nil, status.Errorf(codes.NotFound, "REVISION_NOT_FOUND: 草稿当前版本 %d，请求 %d", head, rev)
 	}
 	rows, err := s.db.Query(ctx,
-		`SELECT document_id, content, schema_version, compatibility, deleted
+		`SELECT document_id, content, COALESCE(content_sha256,''), schema_version, compatibility, deleted
 		 FROM rcs_map.draft_documents
 		 WHERE draft_id=$1 AND draft_revision<=$2
 		 ORDER BY document_id, draft_revision DESC`, draftID, rev)
@@ -487,10 +488,11 @@ func (s *Store) LoadSnapshot(ctx context.Context, draftID string, revision uint6
 	for rows.Next() {
 		var docID string
 		var content []byte
+		var contentSHA string
 		var schemaVersion string
 		var compatibility int32
 		var deleted bool
-		if err := rows.Scan(&docID, &content, &schemaVersion, &compatibility, &deleted); err != nil {
+		if err := rows.Scan(&docID, &content, &contentSHA, &schemaVersion, &compatibility, &deleted); err != nil {
 			return nil, err
 		}
 		if seen[docID] {
@@ -501,7 +503,8 @@ func (s *Store) LoadSnapshot(ctx context.Context, draftID string, revision uint6
 			continue // 墓碑：该修订已删除
 		}
 		snap.Documents = append(snap.Documents, DraftDocSnapshot{
-			DocumentID: docID, Content: content, SchemaVersion: schemaVersion,
+			DocumentID: docID, Content: content, ContentSHA256: contentSHA,
+			SchemaVersion: schemaVersion,
 			Compatibility: rcsv1.DraftDocument_Compatibility(compatibility),
 		})
 	}

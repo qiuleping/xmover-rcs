@@ -2,19 +2,20 @@ package maps
 
 // 路线预览（D08/D09 地图侧，PreviewRoute）。
 //
-// 在固定 draftRevision 的快照上构建有向图：图内有向边与跨图连接都是弧，节点是
-// 弧的端点。TOPOLOGY 只按有向路网与长度试算；TRAVERSABLE 额外应用车型、载荷、
+// 在固定 draftRevision 的快照上试算：图内有向边与跨图连接都是弧，节点是弧的
+// 端点。TOPOLOGY 只按有向路网与长度试算；TRAVERSABLE 额外应用车型、载荷、
 // 车头方向、场景与设施容量条件。试算成功但不可达时 RPC 仍返回 OK 且
 // reachable=false，非法引用/参数返回 INVALID_ARGUMENT（§5 错误映射）。
 //
-// 本期简化（在响应 issues 中明示）：不做实时队列、临时禁行与资源预约；
-// 转向约束只检查「禁止原地转向」与允许车头方向，扫掠包络由编译器在发布前校验。
+// MAP-009 规模优化：文档解码、全局节点索引与跨图连接在 compiledSnapshot 中按
+// 修订复用；单图邻接表按需构建（同图预览只构建热点图），区域限速走空间网格，
+// 最短路用全局下标数组与自定义最小堆，避免全量建图与大 map 抖动。
 
 import (
-	"container/heap"
 	"context"
 	"math"
 	"sort"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -32,7 +33,7 @@ const (
 // headingToleranceRad 是允许车头方向与进入方向的比较容差（30 度）。
 const headingToleranceRad = math.Pi / 6
 
-// routeNode 是试算图节点（键为 mapId + "/" + nodeId）。
+// routeNode 是试算图节点（键为 mapId + "/" + nodeId），保留给兼容调用方与单测。
 type routeNode struct {
 	mapID    string
 	nodeID   string
@@ -43,7 +44,7 @@ type routeNode struct {
 	hasPose  bool
 }
 
-// routeArc 是试算图的一条弧（图内有向边或跨图连接）。
+// routeArc 是返回给调用方的弧（图内有向边或跨图连接）。
 type routeArc struct {
 	kind                rcsv1.RouteSegment_Kind
 	mapID               string
@@ -59,10 +60,14 @@ type routeArc struct {
 	hasHeading          bool
 }
 
-// routeGraph 是快照构建的试算图。
+// routeGraph 是编译快照上的试算视图：节点索引与邻接表来自 compiledSnapshot。
 type routeGraph struct {
-	nodes map[string]*routeNode
-	arcs  map[string][]*routeArc
+	cs          *compiledSnapshot
+	nodes       map[string]*routeNode // 兼容旧调用方（buildRouteGraph）时填充
+	traversable bool
+	vehicleType string
+	load        *rcsv1.RouteLoad
+	reply       *rcsv1.PreviewRouteReply
 }
 
 // PreviewRoute 试算起止节点之间的路线（拓扑或按车型通行），返回分段与估计耗时。
@@ -77,29 +82,29 @@ func (s *Service) PreviewRoute(ctx context.Context, req *rcsv1.PreviewRouteReque
 		req.GetFrom().GetNodeId() == "" || req.GetTo().GetNodeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少起止节点")
 	}
-	snap, err := s.store.LoadSnapshot(ctx, req.GetDraftId(), req.GetDraftRevision())
+	cs, err := s.compiledSnapshotFor(ctx, req.GetDraftId(), req.GetDraftRevision())
 	if err != nil {
 		return nil, err
 	}
-	docs, err := snapshotMapDocuments(snap)
-	if err != nil {
+	// 只读/损坏文档无法参与试算（与旧快照解析口径一致）。
+	if err := cs.routeDocumentsError(); err != nil {
 		return nil, err
 	}
 	reply := &rcsv1.PreviewRouteReply{
-		DraftId: req.GetDraftId(), DraftRevision: uint64(snap.Revision),
+		DraftId: req.GetDraftId(), DraftRevision: uint64(cs.revision),
 		SceneId: req.GetSceneId(), VehicleTypeId: req.GetVehicleTypeId(),
 	}
-	fromKey := mapIDOf(req.GetFrom(), docs) + "/" + req.GetFrom().GetNodeId()
-	toKey := mapIDOf(req.GetTo(), docs) + "/" + req.GetTo().GetNodeId()
+	fromKey := cs.mapIDOf(req.GetFrom()) + "/" + req.GetFrom().GetNodeId()
+	toKey := cs.mapIDOf(req.GetTo()) + "/" + req.GetTo().GetNodeId()
 
 	// 场景约束（R10）：场景必须存在，起止地图必须属于场景范围。
 	if sceneID := req.GetSceneId(); sceneID != "" {
-		scene, ok := findScene(docs, sceneID)
+		scene, ok := cs.scene(sceneID)
 		if !ok {
 			return nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 场景不存在: %s", sceneID)
 		}
-		if !contains(scene.GetMapIds(), mapIDOf(req.GetFrom(), docs)) ||
-			!contains(scene.GetMapIds(), mapIDOf(req.GetTo(), docs)) {
+		if !contains(scene.GetMapIds(), cs.mapIDOf(req.GetFrom())) ||
+			!contains(scene.GetMapIds(), cs.mapIDOf(req.GetTo())) {
 			return nil, status.Errorf(codes.InvalidArgument,
 				"INVALID_REQUEST: 场景 %s 不包含起止地图", sceneID)
 		}
@@ -109,17 +114,21 @@ func (s *Service) PreviewRoute(ctx context.Context, req *rcsv1.PreviewRouteReque
 	if req.HeadingRad != nil {
 		h := req.GetHeadingRad()
 		reply.HeadingRad = &h
-	} else if p := nodePose(docs, req.GetFrom()); p != nil && p.HeadingRad != nil {
+	} else if p := cs.nodePose(req.GetFrom()); p != nil && p.HeadingRad != nil {
 		h := p.GetHeadingRad()
 		reply.HeadingRad = &h
 	}
 
-	g := buildRouteGraph(docs, req.GetMode(), req.GetVehicleTypeId(), req.GetLoad(), reply)
-	if _, ok := g.nodes[fromKey]; !ok {
-		return nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 起点节点不存在: %s", fromKey)
+	g := newRouteGraph(cs, req.GetMode(), req.GetVehicleTypeId(), req.GetLoad(), reply)
+	fromMapID, fromNodeID := cs.mapIDOf(req.GetFrom()), req.GetFrom().GetNodeId()
+	toMapID, toNodeID := cs.mapIDOf(req.GetTo()), req.GetTo().GetNodeId()
+	if !cs.hasNode(fromMapID, fromNodeID) {
+		return nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 起点节点不存在: %s",
+			fromMapID+"/"+fromNodeID)
 	}
-	if _, ok := g.nodes[toKey]; !ok {
-		return nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 终点节点不存在: %s", toKey)
+	if !cs.hasNode(toMapID, toNodeID) {
+		return nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 终点节点不存在: %s",
+			toMapID+"/"+toNodeID)
 	}
 
 	// TRAVERSABLE 需要车型；缺失时按待补条件返回不可达（不静默按拓扑放行）。
@@ -130,7 +139,7 @@ func (s *Service) PreviewRoute(ctx context.Context, req *rcsv1.PreviewRouteReque
 		return reply, nil
 	}
 
-	pathArcs, ok := shortestPath(g, fromKey, toKey)
+	pathArcs, ok := shortestPathArcs(g, fromKey, toKey)
 	if !ok {
 		reply.Reachable = false
 		reply.Issues = append(reply.Issues, issue(rcsv1.Issue_SEVERITY_WARNING,
@@ -138,8 +147,17 @@ func (s *Service) PreviewRoute(ctx context.Context, req *rcsv1.PreviewRouteReque
 		return reply, nil
 	}
 	reply.Reachable = true
+	appendRouteSegments(reply, pathArcs)
+	return reply, nil
+}
+
+// appendRouteSegments 把编译弧直接写为响应的分段与汇总，避免先生成 routeArc
+// 中转对象（长路径下可省去数万次分配）。
+func appendRouteSegments(reply *rcsv1.PreviewRouteReply, pathArcs []*compiledArc) {
 	var totalDistance float64
 	var totalMs uint64
+	// 长路径一次分配足够容量，避免分段切片多次扩容复制。
+	reply.Segments = make([]*rcsv1.RouteSegment, 0, len(pathArcs))
 	for _, arc := range pathArcs {
 		reply.Segments = append(reply.Segments, &rcsv1.RouteSegment{
 			Kind: arc.kind, MapId: arc.mapID, ToMapId: arc.toMapID, ObjectId: arc.objectID,
@@ -152,43 +170,10 @@ func (s *Service) PreviewRoute(ctx context.Context, req *rcsv1.PreviewRouteReque
 	}
 	reply.DistanceM = totalDistance
 	reply.EstimatedTravelMs = totalMs
-	return reply, nil
 }
 
-// mapIDOf 解析节点引用所属地图：未声明时按快照内唯一命中补齐。
-func mapIDOf(ref *rcsv1.MapNodeRef, docs map[string]*rcsv1.MapDocument) string {
-	if ref.GetMapId() != "" {
-		return ref.GetMapId()
-	}
-	var hit string
-	for mapID, md := range docs {
-		for _, n := range md.GetNodes() {
-			if n.GetNodeId() == ref.GetNodeId() {
-				if hit != "" {
-					return ref.GetNodeId() // 多图命中时无法唯一确定，交由存在性检查拒绝
-				}
-				hit = mapID
-			}
-		}
-	}
-	return hit
-}
-
-// nodePose 返回节点位姿（跨文档查找）。
-func nodePose(docs map[string]*rcsv1.MapDocument, ref *rcsv1.MapNodeRef) *rcsv1.Pose {
-	md := docs[mapIDOf(ref, docs)]
-	if md == nil {
-		return nil
-	}
-	for _, n := range md.GetNodes() {
-		if n.GetNodeId() == ref.GetNodeId() {
-			return n.GetPose()
-		}
-	}
-	return nil
-}
-
-// snapshotMapDocuments 解析快照内的地图文档：只读文档无法参与试算，按 DATA_LOSS 拒绝。
+// snapshotMapDocuments 解析快照内的地图文档（保留给差异/导出等非预览路径）。
+// 路线预览改走 compiledSnapshot，不再每次重复解析。
 func snapshotMapDocuments(snap *DraftSnapshot) (map[string]*rcsv1.MapDocument, error) {
 	docs := make(map[string]*rcsv1.MapDocument, len(snap.Documents))
 	for _, d := range snap.Documents {
@@ -210,107 +195,61 @@ func snapshotMapDocuments(snap *DraftSnapshot) (map[string]*rcsv1.MapDocument, e
 	return docs, nil
 }
 
-// findScene 在快照内按 sceneId 查找场景声明。
-func findScene(docs map[string]*rcsv1.MapDocument, sceneID string) (*rcsv1.MapScene, bool) {
-	for _, md := range docs {
-		for _, sc := range md.GetScenes() {
-			if sc.GetSceneId() == sceneID {
-				return sc, true
-			}
-		}
-	}
-	return nil, false
-}
-
-// buildRouteGraph 构建试算图：TOPOLOGY 只按有向边与连接建弧；TRAVERSABLE 再按
-// 车型、载荷与连接容量过滤。过滤原因写入 reply.issues（不阻断其他路线）。
+// buildRouteGraph 兼容入口：从已解码文档构建试算图（单元测试与基准使用）。
+// 生产路径使用 Service.compiledSnapshotFor 复用编译结果。
 func buildRouteGraph(docs map[string]*rcsv1.MapDocument, mode rcsv1.RoutePreviewMode,
 	vehicleType string, load *rcsv1.RouteLoad, reply *rcsv1.PreviewRouteReply) *routeGraph {
-	g := &routeGraph{nodes: make(map[string]*routeNode), arcs: make(map[string][]*routeArc)}
-	traversable := mode == rcsv1.RoutePreviewMode_ROUTE_PREVIEW_MODE_TRAVERSABLE
-	for mapID, md := range docs {
-		for _, n := range md.GetNodes() {
-			key := mapID + "/" + n.GetNodeId()
-			rn := &routeNode{
-				mapID: mapID, nodeID: n.GetNodeId(), purpose: n.GetPurpose(),
-				headings: n.GetAllowedHeadingRad(), turn: n.GetTurnConstraint(),
-			}
-			if p := n.GetPose(); p != nil {
-				rn.x, rn.y, rn.hasPose = p.GetXM(), p.GetYM(), true
-			}
-			g.nodes[key] = rn
-		}
+	return newRouteGraph(compileDocuments(docs), mode, vehicleType, load, reply)
+}
+
+// newRouteGraph 在编译快照上建立试算视图；通行模式先按约束生成排除项。
+func newRouteGraph(cs *compiledSnapshot, mode rcsv1.RoutePreviewMode,
+	vehicleType string, load *rcsv1.RouteLoad, reply *rcsv1.PreviewRouteReply) *routeGraph {
+	g := &routeGraph{
+		cs: cs, traversable: mode == rcsv1.RoutePreviewMode_ROUTE_PREVIEW_MODE_TRAVERSABLE,
+		vehicleType: vehicleType, load: load, reply: reply,
 	}
-	for mapID, md := range docs {
-		for _, e := range md.GetEdges() {
-			if traversable {
-				if reason := vehicleAllowed(e.GetAllowedVehicleTypes(), vehicleType); reason != "" {
-					reply.Issues = append(reply.Issues, issue(rcsv1.Issue_SEVERITY_INFO,
-						"ROUTE_EDGE_VEHICLE_EXCLUDED", md.GetMapId(), e.GetEdgeId(), "edges.allowedVehicleTypes", reason))
-					continue
-				}
-				if e.MaxLoadKg != nil && load.GetMassKg() > e.GetMaxLoadKg() {
-					reply.Issues = append(reply.Issues, issue(rcsv1.Issue_SEVERITY_INFO,
-						"ROUTE_EDGE_LOAD_EXCEEDED", md.GetMapId(), e.GetEdgeId(), "edges.maxLoadKg",
-						"载荷超过边允许上限"))
-					continue
-				}
-			}
-			fromKey := mapID + "/" + e.GetFromNodeId()
-			toKey := mapID + "/" + e.GetToNodeId()
-			from, okFrom := g.nodes[fromKey]
-			to, okTo := g.nodes[toKey]
-			if !okFrom || !okTo {
-				continue // 端点缺失已由校验报告定位，这里不重复阻断试算
-			}
-			dist := edgeDistance(e, from, to)
-			arc := &routeArc{
-				kind: rcsv1.RouteSegment_KIND_EDGE, mapID: mapID, objectID: e.GetEdgeId(),
-				fromNodeID: e.GetFromNodeId(), toNodeID: e.GetToNodeId(), toKey: toKey,
-				distanceM: dist,
-				travelMs:  edgeTravelMs(e, dist, speedForEdge(e, docs, from, to)),
-			}
-			if from.hasPose && to.hasPose {
-				arc.headingRad = math.Atan2(to.y-from.y, to.x-from.x)
-				// 倒车通过：车头朝起点，方向取反向。
-				if e.GetTravelDirection() == rcsv1.MapEdge_TRAVEL_DIRECTION_REVERSE_ONLY {
-					arc.headingRad = math.Atan2(from.y-to.y, from.x-to.x)
-				}
-				arc.hasHeading = true
-			}
-			g.arcs[fromKey] = append(g.arcs[fromKey], arc)
-		}
-		for _, c := range md.GetConnections() {
-			if c.Capacity != nil && c.GetCapacity() == 0 {
-				continue // 容量 0 表示禁止通行（R9）
-			}
-			if traversable && !connectionAllows(c, vehicleType, load) {
-				reply.Issues = append(reply.Issues, issue(rcsv1.Issue_SEVERITY_INFO,
-					"ROUTE_CONNECTION_EXCLUDED", md.GetMapId(), c.GetConnectionId(), "connections",
-					"车型或载荷不满足连接通行条件"))
-				continue
-			}
-			fromMap := c.GetFromMapId()
-			if fromMap == "" {
-				fromMap = md.GetMapId()
-			}
-			fromKey := fromMap + "/" + c.GetFromNodeId()
-			toKey := c.GetToMapId() + "/" + c.GetToNodeId()
-			if _, ok := g.nodes[fromKey]; !ok {
-				continue
-			}
-			if _, ok := g.nodes[toKey]; !ok {
-				continue
-			}
-			g.arcs[fromKey] = append(g.arcs[fromKey], &routeArc{
-				kind: rcsv1.RouteSegment_KIND_CONNECTION, mapID: fromMap, toMapID: c.GetToMapId(),
-				objectID: c.GetConnectionId(), fromNodeID: c.GetFromNodeId(), toNodeID: c.GetToNodeId(),
-				toKey: toKey, distanceM: 0, travelMs: 0,
-				physicalResourceIDs: c.GetPhysicalResourceIds(),
-			})
-		}
+	if g.traversable {
+		cs.ensureFilterable()
+		g.emitTraversalIssues()
 	}
 	return g
+}
+
+// emitTraversalIssues 只扫描带车型/载荷约束的边与连接，生成与旧实现一致的
+// 排除原因（不阻断其他路线）。无约束对象不可能被排除，无需全量扫描。
+func (g *routeGraph) emitTraversalIssues() {
+	for _, ref := range g.cs.filterableEdges {
+		e := ref.edge
+		if reason := vehicleAllowed(e.GetAllowedVehicleTypes(), g.vehicleType); reason != "" {
+			g.reply.Issues = append(g.reply.Issues, issue(rcsv1.Issue_SEVERITY_INFO,
+				"ROUTE_EDGE_VEHICLE_EXCLUDED", ref.mapID, e.GetEdgeId(), "edges.allowedVehicleTypes", reason))
+			continue
+		}
+		if e.MaxLoadKg != nil && g.load.GetMassKg() > e.GetMaxLoadKg() {
+			g.reply.Issues = append(g.reply.Issues, issue(rcsv1.Issue_SEVERITY_INFO,
+				"ROUTE_EDGE_LOAD_EXCEEDED", ref.mapID, e.GetEdgeId(), "edges.maxLoadKg",
+				"载荷超过边允许上限"))
+		}
+	}
+	for _, ref := range g.cs.filterableConnections {
+		if !connectionAllows(ref.msg, g.vehicleType, g.load) {
+			g.reply.Issues = append(g.reply.Issues, issue(rcsv1.Issue_SEVERITY_INFO,
+				"ROUTE_CONNECTION_EXCLUDED", ref.mapID, ref.msg.GetConnectionId(), "connections",
+				"车型或载荷不满足连接通行条件"))
+		}
+	}
+}
+
+// arcAllowed 判断图内边在通行模式下是否允许当前车型与载荷。
+func (g *routeGraph) arcAllowed(arc *compiledArc) bool {
+	if vehicleAllowed(arc.allowedVehicles, g.vehicleType) != "" {
+		return false
+	}
+	if arc.maxLoadKg != nil && g.load.GetMassKg() > *arc.maxLoadKg {
+		return false
+	}
+	return true
 }
 
 // vehicleAllowed 判断车型是否可用该边；返回空串表示允许，否则返回原因。
@@ -370,6 +309,7 @@ func edgeDistance(e *rcsv1.MapEdge, from, to *routeNode) float64 {
 }
 
 // speedForEdge 按 R8 取边可行速度：显式边限速 > 区域限速 > roadClass 缺省。
+// 保留线性区域扫描版本供单测对照；生产走 compiledSpeedForEdge 的网格索引。
 func speedForEdge(e *rcsv1.MapEdge, docs map[string]*rcsv1.MapDocument, from, to *routeNode) float64 {
 	if e.SpeedLimitMps != nil && e.GetSpeedLimitMps() > 0 {
 		return e.GetSpeedLimitMps()
@@ -433,79 +373,194 @@ func edgeTravelMs(e *rcsv1.MapEdge, distanceM, speedMps float64) uint64 {
 	return uint64(distanceM / speedMps * 1000)
 }
 
-// routeHeap 是 Dijkstra 的最小堆（按累计耗时）。
-type routeHeap struct {
-	items []*routeState
+// routeQueue 是 Dijkstra 的最小堆（按累计耗时），使用值元素与手工下沉，
+// 避免 container/heap 的接口装箱与逐元素指针分配。
+type routeQueueItem struct {
+	idx  int32
+	cost float64
 }
 
-// routeState 是 Dijkstra 的队列元素。
-type routeState struct {
-	key     string
-	cost    float64
-	prevKey string
-	prevArc *routeArc
+// routeQueue 是二叉最小堆。
+type routeQueue struct {
+	items []routeQueueItem
 }
 
-func (h routeHeap) Len() int           { return len(h.items) }
-func (h routeHeap) Less(i, j int) bool { return h.items[i].cost < h.items[j].cost }
-func (h routeHeap) Swap(i, j int)      { h.items[i], h.items[j] = h.items[j], h.items[i] }
-func (h *routeHeap) Push(x any)        { h.items = append(h.items, x.(*routeState)) }
-func (h *routeHeap) Pop() any {
-	old := h.items
-	item := old[len(old)-1]
-	h.items = old[:len(old)-1]
-	return item
-}
-
-// shortestPath 用 Dijkstra 求最小累计耗时路径，返回按顺序排列的弧。
-// 转向约束按节点检查：禁止原地转向的节点不接受大于 90 度的方向变化。
-func shortestPath(g *routeGraph, fromKey, toKey string) ([]*routeArc, bool) {
-	if fromKey == toKey {
-		return nil, true
-	}
-	best := map[string]float64{fromKey: 0}
-	arrived := map[string]*routeState{}
-	h := &routeHeap{}
-	heap.Init(h)
-	heap.Push(h, &routeState{key: fromKey})
-	heading := map[string]float64{}
-	for h.Len() > 0 {
-		cur := heap.Pop(h).(*routeState)
-		if cur.cost > best[cur.key]+1e-9 {
-			continue
-		}
-		if cur.key == toKey {
+// push 入堆并上浮。
+func (q *routeQueue) push(idx int32, cost float64) {
+	q.items = append(q.items, routeQueueItem{idx: idx, cost: cost})
+	i := len(q.items) - 1
+	for i > 0 {
+		parent := (i - 1) / 2
+		if q.items[parent].cost <= q.items[i].cost {
 			break
 		}
-		curNode := g.nodes[cur.key]
-		for _, arc := range g.arcs[cur.key] {
-			next := g.nodes[arc.toKey]
-			if next == nil || !turnAllowed(curNode, arc, heading[cur.key], arc.hasHeading) {
-				continue
-			}
-			cost := cur.cost + float64(arc.travelMs)
-			if prev, ok := best[arc.toKey]; ok && cost >= prev {
-				continue
-			}
-			best[arc.toKey] = cost
-			arrived[arc.toKey] = &routeState{key: arc.toKey, cost: cost, prevKey: cur.key, prevArc: arc}
-			if arc.hasHeading {
-				heading[arc.toKey] = arc.headingRad
-			}
-			heap.Push(h, arrived[arc.toKey])
-		}
+		q.items[parent], q.items[i] = q.items[i], q.items[parent]
+		i = parent
 	}
-	if _, ok := best[toKey]; !ok {
+}
+
+// pop 弹出最小元素并下沉。
+func (q *routeQueue) pop() (int32, float64) {
+	root := q.items[0]
+	last := len(q.items) - 1
+	q.items[0] = q.items[last]
+	q.items = q.items[:last]
+	i := 0
+	for {
+		left, right := 2*i+1, 2*i+2
+		small := i
+		if left < last && q.items[left].cost < q.items[small].cost {
+			small = left
+		}
+		if right < last && q.items[right].cost < q.items[small].cost {
+			small = right
+		}
+		if small == i {
+			break
+		}
+		q.items[small], q.items[i] = q.items[i], q.items[small]
+		i = small
+	}
+	return root.idx, root.cost
+}
+
+// shortestPath 用 Dijkstra 求最小累计耗时路径，返回按顺序排列的弧（兼容入口：
+// 单测与外部调用方使用）。生产预览走 shortestPathArcs 以避免中转对象。
+func shortestPath(g *routeGraph, fromKey, toKey string) ([]*routeArc, bool) {
+	compiled, ok := shortestPathArcs(g, fromKey, toKey)
+	if !ok {
 		return nil, false
 	}
-	var arcs []*routeArc
-	for key := toKey; key != fromKey; {
-		st, ok := arrived[key]
+	arcs := make([]*routeArc, len(compiled))
+	for i, pa := range compiled {
+		arcs[i] = &routeArc{
+			kind: pa.kind, mapID: pa.mapID, toMapID: pa.toMapID, objectID: pa.objectID,
+			fromNodeID: pa.fromNodeID, toNodeID: pa.toNodeID, distanceM: pa.distanceM,
+			travelMs: pa.travelMs, physicalResourceIDs: pa.physicalResourceIDs,
+			headingRad: pa.headingRad, hasHeading: pa.hasHeading,
+		}
+	}
+	return arcs, true
+}
+
+// shortestPathArcs 用 Dijkstra 求最小累计耗时路径，返回按顺序排列的编译弧。
+// 转向约束按节点检查：禁止原地转向的节点不接受大于 90 度的方向变化。
+// 单图邻接表按需装载（跨修订复用），跨图通过连接索引继续扩展；邻接表的目标
+// 下标是图内局部下标，按所属图的全局分块起点换算。
+func shortestPathArcs(g *routeGraph, fromKey, toKey string) ([]*compiledArc, bool) {
+	cs := g.cs
+	if cs == nil {
+		return nil, false
+	}
+	fromMapID, fromNodeID := splitNodeKey(fromKey)
+	toMapID, toNodeID := splitNodeKey(toKey)
+	from, okFrom := cs.resolveNode(fromMapID, fromNodeID)
+	to, okTo := cs.resolveNode(toMapID, toNodeID)
+	if !okFrom || !okTo {
+		return nil, false
+	}
+	if from == to {
+		return nil, true
+	}
+	n := cs.total
+	const inf = math.MaxFloat64 / 4
+	dist := make([]float64, n)
+	for i := range dist {
+		dist[i] = inf
+	}
+	prev := make([]int32, n)
+	for i := range prev {
+		prev[i] = -1
+	}
+	prevArc := make([]*compiledArc, n)
+	heading := make([]float64, n)
+	headingKnown := make([]bool, n)
+	visited := make([]bool, n)
+	dist[from] = 0
+	q := routeQueue{items: make([]routeQueueItem, 0, 64)}
+	q.push(from, 0)
+
+	for len(q.items) > 0 {
+		cur, cost := q.pop()
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		if cur == to {
+			break
+		}
+		cm, local, ok := cs.nodeAt(cur)
 		if !ok {
+			continue
+		}
+		cm = cs.ensureMap(cm.mapID)
+		if cm == nil || int(local) >= len(cm.artifact.nodes) {
+			continue
+		}
+		node := &cm.artifact.nodes[local]
+		if cm != nil {
+			start, end := cm.arcOffsets[local], cm.arcOffsets[local+1]
+			arcs := cm.arcData[start:end]
+			for i := range arcs {
+				arc := &arcs[i]
+				if !turnAllowedCompiled(node, arc, heading[cur], headingKnown[cur]) {
+					continue
+				}
+				if g.traversable && !g.arcAllowed(arc) {
+					continue
+				}
+				next := cost + float64(arc.travelMs)
+				target := cm.base + arc.to
+				if next >= dist[target] {
+					continue
+				}
+				dist[target] = next
+				prev[target] = cur
+				prevArc[target] = arc
+				if arc.hasHeading {
+					heading[target] = arc.headingRad
+					headingKnown[target] = true
+				}
+				q.push(target, next)
+			}
+		}
+		for _, conn := range cs.connsByMap[node.mapID] {
+			if conn.fromNodeID != node.nodeID {
+				continue
+			}
+			if g.traversable && !connectionAllows(conn.msg, g.vehicleType, g.load) {
+				continue
+			}
+			target, ok := cs.resolveNode(conn.toMapID, conn.toNodeID)
+			if !ok || cost >= dist[target] {
+				continue
+			}
+			arc := &compiledArc{
+				to: target, kind: rcsv1.RouteSegment_KIND_CONNECTION, mapID: node.mapID,
+				toMapID: conn.toMapID, objectID: conn.msg.GetConnectionId(),
+				fromNodeID: conn.fromNodeID, toNodeID: conn.toNodeID,
+				physicalResourceIDs: conn.msg.GetPhysicalResourceIds(),
+			}
+			dist[target] = cost
+			prev[target] = cur
+			prevArc[target] = arc
+			q.push(target, cost)
+		}
+	}
+	if dist[to] == inf {
+		return nil, false
+	}
+	var arcs []*compiledArc
+	for key := to; key != from; {
+		pa := prevArc[key]
+		if pa == nil {
 			return nil, false
 		}
-		arcs = append(arcs, st.prevArc)
-		key = st.prevKey
+		arcs = append(arcs, pa)
+		key = prev[key]
+		if key < 0 {
+			return nil, false
+		}
 	}
 	for i, j := 0, len(arcs)-1; i < j; i, j = i+1, j-1 {
 		arcs[i], arcs[j] = arcs[j], arcs[i]
@@ -513,17 +568,25 @@ func shortestPath(g *routeGraph, fromKey, toKey string) ([]*routeArc, bool) {
 	return arcs, true
 }
 
-// turnAllowed 检查进入弧在节点上是否满足转向与允许车头方向约束。
-func turnAllowed(node *routeNode, arc *routeArc, prevHeading float64, prevKnown bool) bool {
+// splitNodeKey 把 "mapId/nodeId" 拆成地图与节点；无分隔符时地图为空。
+func splitNodeKey(key string) (string, string) {
+	if i := strings.IndexByte(key, '/'); i >= 0 {
+		return key[:i], key[i+1:]
+	}
+	return "", key
+}
+
+// turnAllowedCompiled 检查进入弧在节点上是否满足转向与允许车头方向约束。
+func turnAllowedCompiled(node *compiledNode, arc *compiledArc, prevHeading float64, prevKnown bool) bool {
 	if !arc.hasHeading || !prevKnown {
 		return true
 	}
-	if node != nil && node.turn == rcsv1.MapNode_TURN_CONSTRAINT_NO_IN_PLACE_TURN {
+	if node.turn == rcsv1.MapNode_TURN_CONSTRAINT_NO_IN_PLACE_TURN {
 		if math.Abs(normalizeAngle(arc.headingRad-prevHeading)) > math.Pi/2 {
 			return false
 		}
 	}
-	if node != nil && len(node.headings) > 0 {
+	if len(node.headings) > 0 {
 		for _, allowed := range node.headings {
 			if math.Abs(normalizeAngle(arc.headingRad-allowed)) <= headingToleranceRad {
 				return true

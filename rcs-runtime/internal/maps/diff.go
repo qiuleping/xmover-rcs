@@ -8,11 +8,14 @@ package maps
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
-	"fmt"
 	"sort"
 	"strconv"
+	"strings"
+	"sync"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -30,11 +33,76 @@ const (
 )
 
 // diffObject 是可比较的对象（节点/边/区域/连接/工位/冲突组/文档）。
+// digest 是确定性内容摘要，用于快速判定相等（只在摘要不同才展开字段路径）。
 type diffObject struct {
-	kind  rcsv1.MapObjectKind
-	id    string
-	docID string
-	msg   proto.Message
+	kind   rcsv1.MapObjectKind
+	id     string
+	docID  string
+	digest uint64
+	msg    proto.Message
+}
+
+// diffBaseline 是基线发布的对象集缓存（按 releaseId 复用）：内容摘要用于快速
+// 判定文档未变更，逐文档对象集只在文档变更时参与比较。
+type diffBaseline struct {
+	shas  map[string]string                // documentId → 内容摘要
+	byDoc map[string]map[string]diffObject // documentId → 对象集
+	docs  map[string]*rcsv1.MapDocument    // documentId → 解码地图
+}
+
+// releaseDiffCache 是按 releaseId 的有限容量 LRU（默认 2 个基线发布）。
+// 单条缓存保存整站对象集与解码文档，10 万节点/20 万边约 30–40 MiB。
+type releaseDiffCache struct {
+	mu      sync.Mutex
+	max     int
+	entries map[string]*diffBaseline
+	order   []string
+}
+
+// newReleaseDiffCache 创建基线缓存；max<=0 时取默认 2。
+func newReleaseDiffCache(max int) *releaseDiffCache {
+	if max <= 0 {
+		max = 2
+	}
+	return &releaseDiffCache{max: max, entries: make(map[string]*diffBaseline, max)}
+}
+
+// get 取基线并刷新最近使用顺序。
+func (c *releaseDiffCache) get(releaseID string) *diffBaseline {
+	if c == nil || releaseID == "" {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	b, ok := c.entries[releaseID]
+	if !ok {
+		return nil
+	}
+	for i, k := range c.order {
+		if k == releaseID {
+			c.order = append(append(c.order[:i], c.order[i+1:]...), releaseID)
+			break
+		}
+	}
+	return b
+}
+
+// put 写入基线并按 LRU 淘汰。
+func (c *releaseDiffCache) put(releaseID string, b *diffBaseline) {
+	if c == nil || b == nil || releaseID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.entries[releaseID]; !ok {
+		c.order = append(c.order, releaseID)
+	}
+	c.entries[releaseID] = b
+	for len(c.order) > c.max {
+		oldest := c.order[0]
+		c.order = c.order[1:]
+		delete(c.entries, oldest)
+	}
 }
 
 // GetDraftDiff 计算草稿与基线发布的差异（对象级 + 引用影响，游标分页）。
@@ -56,77 +124,27 @@ func (s *Service) GetDraftDiff(ctx context.Context, req *rcsv1.GetDraftDiffReque
 			return nil, err
 		}
 	}
+	baseline, err := s.loadDiffBaseline(ctx, baseReleaseID)
+	if err != nil {
+		return nil, err
+	}
 	reply := &rcsv1.DraftDiffReply{
 		DraftId: req.GetDraftId(), DraftRevision: uint64(snap.Revision), BaseReleaseId: baseReleaseID,
 	}
-	baseDocs, err := s.store.LoadReleaseDocuments(ctx, baseReleaseID)
+	diff, err := diffSnapshotObjects(snap, baseline)
 	if err != nil {
 		return nil, err
 	}
-	currentDocs, err := snapshotMapDocuments(snap)
-	if err != nil {
-		return nil, err
-	}
-	baseMaps, err := decodeMapDocuments(baseDocs)
-	if err != nil {
-		return nil, err
-	}
-
-	// 对象级比较：以 (kind, id) 为键，文档内对象与文档本体都参与。
-	current := collectAllObjects(currentDocs)
-	base := collectAllObjects(baseMaps)
-	keys := make([]string, 0, len(current)+len(base))
-	seen := make(map[string]bool, len(current)+len(base))
-	for k := range current {
-		seen[k] = true
-		keys = append(keys, k)
-	}
-	for k := range base {
-		if !seen[k] {
-			keys = append(keys, k)
-		}
-	}
-	sort.Strings(keys)
-	var objects []*rcsv1.ObjectDiff
-	for _, k := range keys {
-		cur, okCur := current[k]
-		old, okOld := base[k]
-		switch {
-		case okCur && okOld:
-			if proto.Equal(cur.msg, old.msg) {
-				continue
-			}
-			objects = append(objects, &rcsv1.ObjectDiff{
-				DocumentId: documentOf(cur), Kind: cur.kind, ObjectId: cur.id,
-				Change: rcsv1.DiffChange_DIFF_CHANGE_MODIFIED, FieldPaths: diffFields(old.msg, cur.msg),
-			})
-		case okCur:
-			objects = append(objects, &rcsv1.ObjectDiff{
-				DocumentId: documentOf(cur), Kind: cur.kind, ObjectId: cur.id,
-				Change: rcsv1.DiffChange_DIFF_CHANGE_ADDED,
-			})
-		default:
-			objects = append(objects, &rcsv1.ObjectDiff{
-				DocumentId: documentOf(old), Kind: old.kind, ObjectId: old.id,
-				Change: rcsv1.DiffChange_DIFF_CHANGE_REMOVED,
-			})
-		}
-	}
-
-	// 引用影响：被删除对象仍被当前对象引用（跨图删除后目标端反向引用会暴露）。
-	reply.ReferenceImpacts = referenceImpacts(current, objects)
-	changedDocs := make(map[string]bool)
-	for _, o := range objects {
-		changedDocs[o.GetDocumentId()] = true
-	}
-	reply.AffectedDomains = affectedDomains(currentDocs, changedDocs)
-	reply.PhysicalResourceIds = affectedPhysicalResources(currentDocs, changedDocs)
-	if len(objects) == 0 {
+	reply.ReferenceImpacts = diff.impacts
+	reply.AffectedDomains = diff.domains
+	reply.PhysicalResourceIds = diff.resources
+	if len(diff.objects) == 0 {
 		reply.Issues = append(reply.Issues, issue(rcsv1.Issue_SEVERITY_INFO,
 			"DIFF_EMPTY", "", "", "", "草稿与该发布版本没有对象级差异"))
 	}
 
 	// 游标分页：pageToken 为对象列表偏移量的 base64 编码。
+	objects := diff.objects
 	pageSize := int(req.GetPageSize())
 	if pageSize <= 0 {
 		pageSize = defaultDiffPageSize
@@ -159,31 +177,180 @@ func (s *Service) GetDraftDiff(ctx context.Context, req *rcsv1.GetDraftDiffReque
 	return reply, nil
 }
 
-// LoadReleaseDocuments 读取发布制品中的草稿文档内容（排除清单制品）。
-func (s *Store) LoadReleaseDocuments(ctx context.Context, releaseID string) (map[string][]byte, error) {
-	rows, err := s.db.Query(ctx,
-		`SELECT artifact_id, content FROM rcs_map.release_artifacts
-		 WHERE release_id=$1 AND artifact_id<>$2 ORDER BY artifact_id`, releaseID, manifestArtifactID)
+// loadDiffBaseline 读取基线发布并命中对象集缓存。
+func (s *Service) loadDiffBaseline(ctx context.Context, releaseID string) (*diffBaseline, error) {
+	if b := s.diff.get(releaseID); b != nil {
+		return b, nil
+	}
+	baseDocs, baseSHAs, err := s.store.LoadReleaseDocuments(ctx, releaseID)
 	if err != nil {
 		return nil, err
 	}
+	b, err := buildDiffBaseline(baseDocs, baseSHAs)
+	if err != nil {
+		return nil, err
+	}
+	s.diff.put(releaseID, b)
+	return b, nil
+}
+
+// buildDiffBaseline 解码基线发布文档并建立对象集（每个发布只执行一次）。
+func buildDiffBaseline(docs map[string][]byte, shas map[string]string) (*diffBaseline, error) {
+	b := &diffBaseline{
+		shas:  make(map[string]string, len(docs)),
+		byDoc: make(map[string]map[string]diffObject, len(docs)),
+		docs:  make(map[string]*rcsv1.MapDocument, len(docs)),
+	}
+	for id, content := range docs {
+		doc, _, err := decodeStoredDocument(content, id)
+		if err != nil {
+			return nil, status.Errorf(codes.DataLoss, "DOCUMENT_CORRUPTED: 发布文档 %s 无法解析", id)
+		}
+		sha := shas[id]
+		if sha == "" {
+			sum := sha256.Sum256(content)
+			sha = hex.EncodeToString(sum[:])
+		}
+		b.shas[id] = sha
+		md := doc.GetMapDocument()
+		if md == nil {
+			continue
+		}
+		mapID := md.GetMapId()
+		if mapID == "" {
+			mapID = id
+			md.MapId = mapID
+		}
+		b.docs[id] = md
+		set := collectAllObjects(map[string]*rcsv1.MapDocument{mapID: md})
+		fillObjectDigests(set)
+		b.byDoc[id] = set
+	}
+	return b, nil
+}
+
+// diffSummary 是一次差异计算的完整结果（RPC 与基准共用同一比较口径）。
+type diffSummary struct {
+	objects   []*rcsv1.ObjectDiff
+	impacts   []*rcsv1.ReferenceImpact
+	domains   []string
+	resources []string
+}
+
+// diffSnapshotObjects 按内容摘要快速判断文档是否变更：未变更文档直接复用基线
+// 对象集（不重复解码/收集），只对变更文档按图收集对象并展开字段路径比较。
+func diffSnapshotObjects(snap *DraftSnapshot, baseline *diffBaseline) (*diffSummary, error) {
+	changed := make(map[string]bool)
+	curSHAs := make(map[string]string, len(snap.Documents))
+	for _, d := range snap.Documents {
+		sha := d.ContentSHA256
+		if sha == "" {
+			sum := sha256.Sum256(d.Content)
+			sha = hex.EncodeToString(sum[:])
+		}
+		curSHAs[d.DocumentID] = sha
+		if baseline.shas[d.DocumentID] != sha {
+			changed[d.DocumentID] = true
+		}
+	}
+	for id := range baseline.shas {
+		if _, ok := curSHAs[id]; !ok {
+			changed[id] = true // 基线存在、当前已删除的文档
+		}
+	}
+
+	// 变更文档：解码当前内容并按图收集对象（未变更文档不解码）。
+	curDocs := make(map[string]*rcsv1.MapDocument)
+	curSets := make(map[string]map[string]diffObject, len(changed))
+	for _, d := range snap.Documents {
+		if !changed[d.DocumentID] {
+			continue
+		}
+		doc, _, err := decodeStoredDocument(d.Content, d.DocumentID)
+		if err != nil {
+			return nil, status.Errorf(codes.DataLoss, "DOCUMENT_CORRUPTED: 文档 %s 无法解析", d.DocumentID)
+		}
+		md := doc.GetMapDocument()
+		if md == nil {
+			continue
+		}
+		mapID := md.GetMapId()
+		if mapID == "" {
+			mapID = d.DocumentID
+			md.MapId = mapID
+		}
+		curDocs[mapID] = md
+		curSets[d.DocumentID] = collectAllObjects(map[string]*rcsv1.MapDocument{mapID: md})
+	}
+
+	// 逐文档比较后按稳定键归并排序（与全量比较同一顺序）。
+	var objects []*rcsv1.ObjectDiff
+	for id := range changed {
+		objects = append(objects, diffObjectSets(curSets[id], baseline.byDoc[id])...)
+	}
+	sort.Slice(objects, func(i, j int) bool {
+		return objectDiffSortKey(objects[i]) < objectDiffSortKey(objects[j])
+	})
+
+	// 引用影响：当前对象 = 变更文档对象 + 未变更文档的基线对象（内容相同）。
+	sets := make([]map[string]diffObject, 0, len(snap.Documents))
+	for _, d := range snap.Documents {
+		if changed[d.DocumentID] {
+			if set := curSets[d.DocumentID]; set != nil {
+				sets = append(sets, set)
+			}
+			continue
+		}
+		if set := baseline.byDoc[d.DocumentID]; set != nil {
+			sets = append(sets, set)
+		}
+	}
+	impacts := referenceImpacts(sets, objects)
+	changedMaps := make(map[string]bool)
+	for _, o := range objects {
+		changedMaps[o.GetDocumentId()] = true
+	}
+	return &diffSummary{
+		objects:   objects,
+		impacts:   impacts,
+		domains:   affectedDomains(curDocs, changedMaps),
+		resources: affectedPhysicalResources(curDocs, changedMaps),
+	}, nil
+}
+
+// objectDiffSortKey 是差异结果的稳定排序键（与对象键同序）。
+func objectDiffSortKey(o *rcsv1.ObjectDiff) string {
+	return diffObjectKey(o.GetKind(), o.GetDocumentId(), o.GetObjectId())
+}
+
+// LoadReleaseDocuments 读取发布制品中的草稿文档内容与摘要（排除清单制品）。
+func (s *Store) LoadReleaseDocuments(ctx context.Context, releaseID string) (map[string][]byte, map[string]string, error) {
+	rows, err := s.db.Query(ctx,
+		`SELECT artifact_id, content, sha256 FROM rcs_map.release_artifacts
+		 WHERE release_id=$1 AND artifact_id<>$2 ORDER BY artifact_id`, releaseID, manifestArtifactID)
+	if err != nil {
+		return nil, nil, err
+	}
 	defer rows.Close()
 	docs := make(map[string][]byte)
+	shas := make(map[string]string)
 	for rows.Next() {
 		var id string
 		var content []byte
-		if err := rows.Scan(&id, &content); err != nil {
-			return nil, err
+		var sha string
+		if err := rows.Scan(&id, &content, &sha); err != nil {
+			return nil, nil, err
 		}
 		docs[id] = content
+		shas[id] = sha
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(docs) == 0 {
-		return nil, status.Errorf(codes.NotFound, "RELEASE_NOT_FOUND: 发布 %s 不存在或无文档制品", releaseID)
+		return nil, nil, status.Errorf(codes.NotFound, "RELEASE_NOT_FOUND: 发布 %s 不存在或无文档制品", releaseID)
 	}
-	return docs, nil
+	return docs, shas, nil
 }
 
 // LatestReleaseForDraft 返回本草稿最近一次发布的 releaseId（差异基线兜底）。
@@ -219,7 +386,20 @@ func decodeMapDocuments(docs map[string][]byte) (map[string]*rcsv1.MapDocument, 
 	return out, nil
 }
 
+// diffObjectKey 生成对象稳定键（kind|mapId|objectId），避免逐对象 Sprintf 开销。
+func diffObjectKey(kind rcsv1.MapObjectKind, mapID, id string) string {
+	var b strings.Builder
+	b.Grow(len(mapID) + len(id) + 8)
+	b.WriteString(strconv.Itoa(int(kind)))
+	b.WriteByte('|')
+	b.WriteString(mapID)
+	b.WriteByte('|')
+	b.WriteString(id)
+	return b.String()
+}
+
 // collectAllObjects 汇总快照内全部可比对象（文档本体 + 各类地图对象）。
+// 对象摘要在基线侧预计算（fillObjectDigests），当前侧按需比较，避免重复 marshal。
 func collectAllObjects(docs map[string]*rcsv1.MapDocument) map[string]diffObject {
 	out := make(map[string]diffObject)
 	for _, mapID := range sortedMapIDs(docs) {
@@ -228,7 +408,9 @@ func collectAllObjects(docs map[string]*rcsv1.MapDocument) map[string]diffObject
 			if id == "" {
 				id = mapID + ":anonymous"
 			}
-			out[fmt.Sprintf("%d|%s|%s", kind, mapID, id)] = diffObject{kind: kind, id: id, docID: mapID, msg: msg}
+			out[diffObjectKey(kind, mapID, id)] = diffObject{
+				kind: kind, id: id, docID: mapID, msg: msg,
+			}
 		}
 		for _, n := range md.GetNodes() {
 			add(rcsv1.MapObjectKind_MAP_OBJECT_KIND_NODE, n.GetNodeId(), n)
@@ -249,10 +431,90 @@ func collectAllObjects(docs map[string]*rcsv1.MapDocument) map[string]diffObject
 			add(rcsv1.MapObjectKind_MAP_OBJECT_KIND_CONFLICT_GROUP, cg.GetConflictGroupId(), cg)
 		}
 		// 文档本体差异（mapId/floorId/domainId/场景等）。
-		out[fmt.Sprintf("%d|%s|%s", rcsv1.MapObjectKind_MAP_OBJECT_KIND_DOCUMENT, mapID, mapID)] =
-			diffObject{kind: rcsv1.MapObjectKind_MAP_OBJECT_KIND_DOCUMENT, id: mapID, docID: mapID, msg: md}
+		out[diffObjectKey(rcsv1.MapObjectKind_MAP_OBJECT_KIND_DOCUMENT, mapID, mapID)] =
+			diffObject{
+				kind: rcsv1.MapObjectKind_MAP_OBJECT_KIND_DOCUMENT, id: mapID, docID: mapID,
+				msg: md,
+			}
 	}
 	return out
+}
+
+// fillObjectDigests 预计算对象内容摘要（只在构建基线缓存时执行一次）。
+func fillObjectDigests(set map[string]diffObject) {
+	for k, v := range set {
+		v.digest = objectDigest(v.msg)
+		set[k] = v
+	}
+}
+
+// objectDigest 计算对象的确定性内容摘要（Deterministic marshal + FNV-1a 64）。
+// 摘要只用于快速判等，命中 0 时回退 proto.Equal，不承担安全语义。
+func objectDigest(msg proto.Message) uint64 {
+	if msg == nil {
+		return 0
+	}
+	raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(msg)
+	if err != nil {
+		return 0
+	}
+	const (
+		offset64 = 1469598103934665603
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for _, b := range raw {
+		h ^= uint64(b)
+		h *= prime64
+	}
+	return h
+}
+
+// diffObjectSets 比较当前与基线对象集合，返回按稳定键排序的对象级差异。
+// 提取为纯函数：差异 RPC、基准与复用缓存共用同一比较语义；内容摘要相同则跳过，
+// 只有摘要不同才展开字段路径比较。
+func diffObjectSets(current, base map[string]diffObject) []*rcsv1.ObjectDiff {
+	keys := make([]string, 0, len(current)+len(base))
+	seen := make(map[string]bool, len(current)+len(base))
+	for k := range current {
+		seen[k] = true
+		keys = append(keys, k)
+	}
+	for k := range base {
+		if !seen[k] {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	var objects []*rcsv1.ObjectDiff
+	for _, k := range keys {
+		cur, okCur := current[k]
+		old, okOld := base[k]
+		switch {
+		case okCur && okOld:
+			if cur.digest != 0 && cur.digest == old.digest {
+				continue
+			}
+			if proto.Equal(cur.msg, old.msg) {
+				continue
+			}
+			objects = append(objects, &rcsv1.ObjectDiff{
+				DocumentId: documentOf(cur), Kind: cur.kind, ObjectId: cur.id,
+				Change: rcsv1.DiffChange_DIFF_CHANGE_MODIFIED, FieldPaths: diffFields(old.msg, cur.msg),
+			})
+		case okCur:
+			objects = append(objects, &rcsv1.ObjectDiff{
+				DocumentId: documentOf(cur), Kind: cur.kind, ObjectId: cur.id,
+				Change: rcsv1.DiffChange_DIFF_CHANGE_ADDED,
+			})
+		default:
+			objects = append(objects, &rcsv1.ObjectDiff{
+				DocumentId: documentOf(old), Kind: old.kind, ObjectId: old.id,
+				Change: rcsv1.DiffChange_DIFF_CHANGE_REMOVED,
+			})
+		}
+	}
+	return objects
 }
 
 // documentOf 返回对象所属文档 ID（对象所在地图的文档 ID）。
@@ -352,7 +614,8 @@ func fieldPath(fd protoreflect.FieldDescriptor, av, bv protoreflect.Value) strin
 }
 
 // referenceImpacts 计算被删除对象仍被引用的影响清单（引用方 → 被引用对象）。
-func referenceImpacts(current map[string]diffObject, objects []*rcsv1.ObjectDiff) []*rcsv1.ReferenceImpact {
+// 当前对象可能来自多个集合（变更文档 + 未变更文档的基线对象集），按键稳定排序。
+func referenceImpacts(currentSets []map[string]diffObject, objects []*rcsv1.ObjectDiff) []*rcsv1.ReferenceImpact {
 	removed := make(map[string]bool)
 	for _, o := range objects {
 		if o.GetChange() == rcsv1.DiffChange_DIFF_CHANGE_REMOVED &&
@@ -364,9 +627,11 @@ func referenceImpacts(current map[string]diffObject, objects []*rcsv1.ObjectDiff
 		return nil
 	}
 	var impacts []*rcsv1.ReferenceImpact
-	keys := make([]string, 0, len(current))
-	for k := range current {
-		keys = append(keys, k)
+	keys := make([]string, 0)
+	for _, set := range currentSets {
+		for k := range set {
+			keys = append(keys, k)
+		}
 	}
 	sort.Strings(keys)
 	add := func(obj diffObject, kind, referencedID, referencedMapID string) {
@@ -379,7 +644,17 @@ func referenceImpacts(current map[string]diffObject, objects []*rcsv1.ObjectDiff
 		})
 	}
 	for _, k := range keys {
-		obj := current[k]
+		var obj diffObject
+		found := false
+		for _, set := range currentSets {
+			if v, ok := set[k]; ok {
+				obj, found = v, true
+				break
+			}
+		}
+		if !found {
+			continue
+		}
 		switch msg := obj.msg.(type) {
 		case *rcsv1.MapEdge:
 			add(obj, "NODE", msg.GetFromNodeId(), "")

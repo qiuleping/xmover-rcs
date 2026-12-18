@@ -33,6 +33,66 @@ type releaseFrozen struct {
 	ManifestRef  *rcsv1.ArtifactRef // 清单制品引用（提交核心激活用）
 }
 
+// releaseCompiled 是发布冻结的编译结果（文档门禁、制品摘要、版本与清单）。
+type releaseCompiled struct {
+	docs         []DraftDocument
+	refs         []*rcsv1.ArtifactRef
+	manifest     *rcsv1.ReleaseManifest
+	manifestJSON []byte
+}
+
+// artifactContentType 是地图文档发布制品的媒体类型（MAP-009 S2：protobuf 二进制）。
+// 清单与读取授权仍按 JSON 编码；存量发布制品为 application/json，读取侧两种都兼容。
+const artifactContentType = "application/x-protobuf"
+
+// compileReleaseArtifacts 执行冻结的 CPU 段：一次性解码整站文档并完成只读门禁，
+// 制品摘要、版本摘要与清单编码都复用同一份解码结果，避免逐文档二次解析。
+// 文档制品以 protobuf 二进制保存；存量 JSON 文档在冻结时重新编码为二进制。
+func compileReleaseArtifacts(releaseID string, snap *DraftSnapshot, format string) (*releaseCompiled, error) {
+	decoded := decodeSnapshotDocs(snap)
+	docs := make([]DraftDocument, 0, len(decoded))
+	refs := make([]*rcsv1.ArtifactRef, 0, len(decoded))
+	contents := make([][]byte, 0, len(decoded))
+	for _, d := range decoded {
+		// 发布门禁：只读文档只能查看或在新区块中重建，禁止冻结为发布制品。
+		if d.compat == rcsv1.DraftDocument_COMPATIBILITY_READ_ONLY {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"DOCUMENT_READ_ONLY: 文档 %s 为只读（含未知字段），不能发布", d.documentID)
+		}
+		if d.err != nil || d.doc == nil {
+			return nil, status.Errorf(codes.DataLoss, "DOCUMENT_CORRUPTED: 文档 %s 无法解析", d.documentID)
+		}
+		content := d.content
+		if !d.binary {
+			encoded, err := encodeDraftDocument(d.doc)
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "INTERNAL_ERROR: 文档 %s 编码失败", d.documentID)
+			}
+			content = encoded
+		}
+		docs = append(docs, DraftDocument{DocumentId: d.documentID, Content: content})
+		contents = append(contents, content)
+		sum := sha256.Sum256(content)
+		refs = append(refs, &rcsv1.ArtifactRef{
+			ArtifactId: d.documentID, Sha256: sum[:], SizeBytes: uint64(len(content)),
+			ContentType: artifactContentType,
+		})
+	}
+	if len(docs) == 0 {
+		return nil, status.Error(codes.FailedPrecondition, "INVALID_REQUEST: 草稿没有可发布的文档")
+	}
+	manifest := &rcsv1.ReleaseManifest{
+		Artifacts:     refs,
+		Versions:      releaseVersionsFromContents(releaseID, decoded, contents),
+		FormatVersion: normalizeSchemaVersion(format),
+	}
+	manifestJSON, err := protojson.Marshal(manifest)
+	if err != nil {
+		return nil, status.Error(codes.Internal, "INTERNAL_ERROR: 发布清单编码失败")
+	}
+	return &releaseCompiled{docs: docs, refs: refs, manifest: manifest, manifestJSON: manifestJSON}, nil
+}
+
 // FreezeRelease 冻结验证通过的草稿：生成不可变 releaseId，保存清单与制品（事务）。
 // 制品摘要针对发布时保存的原始字节计算（08契约 §5），发布后不可变。
 // 发布门禁（N4）：草稿含只读（未知字段）或无法解析的文档时拒绝发布，不生成制品。
@@ -52,42 +112,15 @@ func (s *Store) FreezeRelease(ctx context.Context, draftID string, revision uint
 		return nil, status.Errorf(codes.FailedPrecondition,
 			"REVISION_CONFLICT: 当前草稿版本 %d，期望 %d", snap.Revision, revision)
 	}
-	docs := make([]DraftDocument, 0, len(snap.Documents))
-	for _, d := range snap.Documents {
-		doc, decodedCompat, err := decodeStoredDocument(d.Content, d.DocumentID)
-		// 发布门禁：只读文档只能查看或在新区块中重建，禁止冻结为发布制品。
-		if mergeCompatibility(int32(d.Compatibility), decodedCompat) == rcsv1.DraftDocument_COMPATIBILITY_READ_ONLY {
-			return nil, status.Errorf(codes.FailedPrecondition,
-				"DOCUMENT_READ_ONLY: 文档 %s 为只读（含未知字段），不能发布", d.DocumentID)
-		}
-		if err != nil || doc == nil {
-			return nil, status.Errorf(codes.DataLoss, "DOCUMENT_CORRUPTED: 文档 %s 无法解析", d.DocumentID)
-		}
-		docs = append(docs, DraftDocument{DocumentId: d.DocumentID, Content: d.Content})
-	}
-	if len(docs) == 0 {
-		return nil, status.Error(codes.FailedPrecondition, "INVALID_REQUEST: 草稿没有可发布的文档")
-	}
 
 	releaseID := newReleaseID("rel")
 	activationID := newReleaseID("act")
-	// 文档制品清单（摘要为原始字节 SHA-256）。
-	refs := make([]*rcsv1.ArtifactRef, 0, len(docs))
-	for _, d := range docs {
-		sum := sha256.Sum256(d.Content)
-		refs = append(refs, &rcsv1.ArtifactRef{
-			ArtifactId:  d.DocumentId,
-			Sha256:      sum[:],
-			SizeBytes:   uint64(len(d.Content)),
-			ContentType: "application/json",
-		})
+	compiled, err := compileReleaseArtifacts(releaseID, snap, format)
+	if err != nil {
+		return nil, err
 	}
-	manifest := &rcsv1.ReleaseManifest{
-		Artifacts:     refs,
-		Versions:      releaseVersions(releaseID, snap),
-		FormatVersion: normalizeSchemaVersion(format),
-	}
-	manifestJSON, _ := protojson.Marshal(manifest)
+	manifest := compiled.manifest
+	manifestJSON := compiled.manifestJSON
 	manifestSum := sha256.Sum256(manifestJSON)
 	manifestRef := &rcsv1.ArtifactRef{
 		ArtifactId:  manifestArtifactID,
@@ -120,13 +153,14 @@ func (s *Store) FreezeRelease(ctx context.Context, draftID string, revision uint
 		releaseID, manifestArtifactID, len(manifestJSON), hex.EncodeToString(manifestSum[:]), manifestJSON); err != nil {
 		return nil, err
 	}
-	for _, d := range docs {
-		sum := sha256.Sum256(d.Content)
+	for i, d := range compiled.docs {
+		ref := compiled.refs[i]
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO rcs_map.release_artifacts
 			 (release_id, artifact_id, content_type, size_bytes, sha256, content)
-			 VALUES ($1,$2,'application/json',$3,$4,$5)`,
-			releaseID, d.DocumentId, len(d.Content), hex.EncodeToString(sum[:]), d.Content); err != nil {
+			 VALUES ($1,$2,$3,$4,$5,$6)`,
+			releaseID, d.DocumentId, ref.GetContentType(), len(d.Content),
+			hex.EncodeToString(ref.GetSha256()), d.Content); err != nil {
 			return nil, err
 		}
 	}
@@ -136,32 +170,32 @@ func (s *Store) FreezeRelease(ctx context.Context, draftID string, revision uint
 	return &releaseFrozen{ReleaseId: releaseID, ActivationId: activationID, ManifestRef: manifestRef}, nil
 }
 
-// releaseVersions 生成发布清单的版本集合（v2 清单要求四项非空）。
-// mapRevision 取地图文档内容摘要，domainRevision 取域与冲突组摘要，
-// deviceProfileRevision 取外设配置文档摘要；均按内容确定性计算，可复现。
-func releaseVersions(releaseID string, snap *DraftSnapshot) *rcsv1.VersionSet {
+// releaseVersionsFromContents 从已解码文档与最终制品内容生成版本集合
+// （不重复 protojson 解析；摘要取发布时保存的二进制字节）。
+func releaseVersionsFromContents(releaseID string, decoded []decodedDoc, contents [][]byte) *rcsv1.VersionSet {
 	mapHash := sha256.New()
 	domainHash := sha256.New()
 	profileHash := sha256.New()
 	domains := make(map[string]bool)
-	for _, d := range snap.Documents { // 快照已按 documentId 排序，摘要可复现
-		doc, _, err := decodeStoredDocument(d.Content, d.DocumentID)
-		if err != nil {
+	// decoded 已按快照 documentId 排序，摘要可复现。
+	for i, d := range decoded {
+		if d.err != nil || d.doc == nil || i >= len(contents) {
 			continue
 		}
+		content := contents[i]
 		switch {
-		case doc.GetMapDocument() != nil:
-			mapHash.Write([]byte(d.DocumentID))
-			mapHash.Write(d.Content)
-			for _, cg := range doc.GetMapDocument().GetConflictGroups() {
+		case d.doc.GetMapDocument() != nil:
+			mapHash.Write([]byte(d.documentID))
+			mapHash.Write(content)
+			for _, cg := range d.doc.GetMapDocument().GetConflictGroups() {
 				domains[cg.GetOwnerDomainId()] = true
 			}
-			if dm := doc.GetMapDocument().GetDomainId(); dm != "" {
+			if dm := d.doc.GetMapDocument().GetDomainId(); dm != "" {
 				domains[dm] = true
 			}
-		case doc.GetDeviceProfile() != nil:
-			profileHash.Write([]byte(d.DocumentID))
-			profileHash.Write(d.Content)
+		case d.doc.GetDeviceProfile() != nil:
+			profileHash.Write([]byte(d.documentID))
+			profileHash.Write(content)
 		}
 	}
 	domainIDs := make([]string, 0, len(domains))

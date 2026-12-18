@@ -24,6 +24,13 @@ type MapConfig struct {
 	ImportTTL             time.Duration // 导入候选有效期（R5：默认 30 分钟，站点可配）
 	ExportFormatVersion   string        // 草稿导出默认格式版本（R12）
 	ManifestFormatVersion string        // 发布清单格式版本（R13：空按 v1；v2 需版本四项）
+	// SnapshotCacheEntries 是按草稿修订缓存编译快照的条数（MAP-009 规模优化）：
+	// 每个条目保存整站文档引用、节点表与连接索引，二进制制品下 10 万节点/20 万边
+	// 常驻约 60 MiB，默认 2。
+	SnapshotCacheEntries int
+	// CompileCacheEntries 是按文档内容摘要复用单图解码结果与邻接表的条数
+	// （MAP-009 S2 增量编译）：10 图站点约 10 条，默认 24（2–3 个修订的余量）。
+	CompileCacheEntries int
 }
 
 // LoadConfig 从环境变量加载 rcs-map 配置，缺失必填项时报告字段名。
@@ -41,6 +48,22 @@ func LoadConfig(getenv func(string) string) (MapConfig, error) {
 	if !isSupportedSchemaVersion(manifestFormat) {
 		return MapConfig{}, errors.New("RCS_MAP_MANIFEST_FORMAT_VERSION 仅支持 v1/v2")
 	}
+	snapshotCacheEntries := 2
+	if raw := strings.TrimSpace(getenv("RCS_MAP_SNAPSHOT_CACHE_ENTRIES")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 || n > 8 {
+			return MapConfig{}, errors.New("RCS_MAP_SNAPSHOT_CACHE_ENTRIES 必须是 1–8 的整数")
+		}
+		snapshotCacheEntries = n
+	}
+	compileCacheEntries := 24
+	if raw := strings.TrimSpace(getenv("RCS_MAP_COMPILE_CACHE_ENTRIES")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 8 || n > 64 {
+			return MapConfig{}, errors.New("RCS_MAP_COMPILE_CACHE_ENTRIES 必须是 8–64 的整数")
+		}
+		compileCacheEntries = n
+	}
 	cfg := MapConfig{
 		SiteID:                strings.TrimSpace(getenv("RCS_SITE_ID")),
 		PGURL:                 strings.TrimSpace(getenv("RCS_PG_URL")),
@@ -52,6 +75,8 @@ func LoadConfig(getenv func(string) string) (MapConfig, error) {
 		ImportTTL:             importTTL,
 		ExportFormatVersion:   envOr(getenv, "RCS_MAP_EXPORT_FORMAT_VERSION", defaultExportFormatVersion),
 		ManifestFormatVersion: normalizeSchemaVersion(manifestFormat),
+		SnapshotCacheEntries:  snapshotCacheEntries,
+		CompileCacheEntries:   compileCacheEntries,
 	}
 	var problems []error
 	if cfg.SiteID == "" {

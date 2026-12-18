@@ -101,6 +101,8 @@ func main() {
 			ImportTTL:             cfg.ImportTTL,
 			ExportFormatVersion:   cfg.ExportFormatVersion,
 			ManifestFormatVersion: cfg.ManifestFormatVersion,
+			SnapshotCacheEntries:  cfg.SnapshotCacheEntries,
+			CompileCacheEntries:   cfg.CompileCacheEntries,
 		}))
 	grpcListener, err := net.Listen("tcp", cfg.GRPCAddr)
 	if err != nil {

@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
@@ -157,23 +158,20 @@ func loadVerifiedArtifact(ctx context.Context, tx store.Tx, releaseID string,
 
 // addDocument 把单个文档制品归入投影：支持编辑器 DraftDocument 包装（地图/设备配置/
 // 流程/策略）、裸 MapDocument 与布局接收的原始 JSON（points/lines）。
+// 制品格式按首字节区分：'{' 为存量 JSON，其余为 MAP-009 S2 的 protobuf 二进制。
 // 流程与策略文档不属于执行域调度表，本阶段不投影。
 func (p *releaseProjection) addDocument(documentID string, content []byte) error {
+	if !isJSONArtifact(content) {
+		var wrapped rcsv1.DraftDocument
+		if err := proto.Unmarshal(content, &wrapped); err != nil {
+			return status.Errorf(codes.FailedPrecondition,
+				"INVALID_ARTIFACT: 文档 %s 无法解析", documentID)
+		}
+		return p.addWrappedDocument(&wrapped)
+	}
 	var wrapped rcsv1.DraftDocument
 	if err := protojson.Unmarshal(content, &wrapped); err == nil {
-		switch c := wrapped.GetContent().(type) {
-		case *rcsv1.DraftDocument_MapDocument:
-			p.addMapDocument(c.MapDocument)
-			return nil
-		case *rcsv1.DraftDocument_DeviceProfile:
-			p.addDeviceProfile(c.DeviceProfile)
-			return nil
-		case *rcsv1.DraftDocument_Workflow, *rcsv1.DraftDocument_Strategy:
-			return nil
-		case nil:
-			// 仅含 documentId 的空文档：不产生执行域数据。
-			return nil
-		}
+		return p.addWrappedDocument(&wrapped)
 	}
 	var md rcsv1.MapDocument
 	if err := protojson.Unmarshal(content, &md); err == nil && md.GetMapId() != "" {
@@ -186,6 +184,39 @@ func (p *releaseProjection) addDocument(documentID string, content []byte) error
 	}
 	return status.Errorf(codes.FailedPrecondition,
 		"INVALID_ARTIFACT: 文档 %s 无法解析为地图或设备配置", documentID)
+}
+
+// isJSONArtifact 判断制品内容是否为 JSON 对象（首字节 '{'）；其余按二进制解析。
+func isJSONArtifact(content []byte) bool {
+	for _, b := range content {
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '{':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// addWrappedDocument 按 DraftDocument 内容类型归入投影。
+func (p *releaseProjection) addWrappedDocument(wrapped *rcsv1.DraftDocument) error {
+	switch c := wrapped.GetContent().(type) {
+	case *rcsv1.DraftDocument_MapDocument:
+		p.addMapDocument(c.MapDocument)
+		return nil
+	case *rcsv1.DraftDocument_DeviceProfile:
+		p.addDeviceProfile(c.DeviceProfile)
+		return nil
+	case *rcsv1.DraftDocument_Workflow, *rcsv1.DraftDocument_Strategy:
+		return nil
+	case nil:
+		// 仅含 documentId 的空文档：不产生执行域数据。
+		return nil
+	}
+	return nil
 }
 
 // layoutDocument 是布局接收原始 JSON 的投影视图（00布局结果接收接口）。
