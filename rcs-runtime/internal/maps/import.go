@@ -263,7 +263,7 @@ func (s *Service) ApplyImport(ctx context.Context, req *rcsv1.ApplyImportRequest
 			}
 		}
 		doc.DocumentId = targetID
-		content, err := protojson.Marshal(doc)
+		content, err := encodeDraftDocument(doc)
 		if err != nil {
 			return nil, status.Error(codes.Internal, "INTERNAL_ERROR: 文档编码失败")
 		}

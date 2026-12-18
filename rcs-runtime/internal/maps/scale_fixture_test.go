@@ -13,6 +13,8 @@ package maps
 //     不提交产物。
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"os"
@@ -58,9 +60,10 @@ type scaleMapSpec struct {
 	Edges int
 }
 
-// scaleFixture 是生成结果：快照（待解析 JSON）与场景用的起止节点引用。
+// scaleFixture 是生成结果：快照（protobuf 二进制制品，与生产存储一致）与场景用的起止节点引用。
 type scaleFixture struct {
 	Snap   *DraftSnapshot
+	Legacy *DraftSnapshot                // 同内容的存量 JSON 制品（兼容/迁移基准）
 	Docs   map[string]*rcsv1.MapDocument // 生成时的原始文档（未序列化），便于断言
 	Specs  []scaleMapSpec
 	Scenes map[string]string // 场景名 → sceneId
@@ -141,24 +144,42 @@ func buildScaleFixture(tb testing.TB, p scaleParams) *scaleFixture {
 		tb.Fatalf("夹具缺少跨图/跨层目标节点")
 	}
 
-	// 序列化为 DraftDocument JSON（与存储层同格式），按 documentId 排序。
+	// 序列化为制品内容：二进制（生产格式）与存量 JSON 两份，按 documentId 排序。
+	fx.Snap = scaleSnapshot(tb, ordered, "scale-draft", 1, false)
+	fx.Legacy = scaleSnapshot(tb, ordered, "scale-draft", 1, true)
+	return fx
+}
+
+// scaleSnapshot 把地图文档编码为草稿快照：binary=true 时写 protobuf 二进制
+// （MAP-009 S2 生产格式），false 时写存量 protojson 制品。
+func scaleSnapshot(tb testing.TB, docs []*rcsv1.MapDocument, draftID string, revision int64,
+	legacyJSON bool) *DraftSnapshot {
+	tb.Helper()
 	var snapDocs []DraftDocSnapshot
-	for _, md := range ordered {
-		raw, err := protojson.Marshal(&rcsv1.DraftDocument{
+	for _, md := range docs {
+		doc := &rcsv1.DraftDocument{
 			DocumentId: md.GetMapId(),
 			Content:    &rcsv1.DraftDocument_MapDocument{MapDocument: md},
-		})
+		}
+		var raw []byte
+		var err error
+		if legacyJSON {
+			raw, err = protojson.Marshal(doc)
+		} else {
+			raw, err = (proto.MarshalOptions{Deterministic: true}).Marshal(doc)
+		}
 		if err != nil {
 			tb.Fatalf("序列化地图文档 %s 失败: %v", md.GetMapId(), err)
 		}
+		sum := sha256.Sum256(raw)
 		snapDocs = append(snapDocs, DraftDocSnapshot{
-			DocumentID: md.GetMapId(), Content: raw, SchemaVersion: schemaVersionV2,
+			DocumentID: md.GetMapId(), Content: raw, ContentSHA256: hex.EncodeToString(sum[:]),
+			SchemaVersion: schemaVersionV2,
 			Compatibility: rcsv1.DraftDocument_COMPATIBILITY_CURRENT,
 		})
 	}
 	sort.Slice(snapDocs, func(i, j int) bool { return snapDocs[i].DocumentID < snapDocs[j].DocumentID })
-	fx.Snap = &DraftSnapshot{DraftID: "scale-draft", Revision: 1, Documents: snapDocs}
-	return fx
+	return &DraftSnapshot{DraftID: draftID, Revision: revision, Documents: snapDocs}
 }
 
 // buildScaleMap 生成单张图：蛇形网格布点，主干路径保证连通，再补网格边到目标边数。
@@ -479,10 +500,14 @@ func TestWriteScaleFixture(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("创建夹具目录失败: %v", err)
 	}
-	for _, d := range fx.Snap.Documents {
-		if err := os.WriteFile(filepath.Join(dir, d.DocumentID+".json"), d.Content, 0o644); err != nil {
-			t.Fatalf("写入夹具 %s 失败: %v", d.DocumentID, err)
+	for id, md := range fx.Docs {
+		raw, err := protojson.Marshal(md)
+		if err != nil {
+			t.Fatalf("序列化夹具 %s 失败: %v", id, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, id+".json"), raw, 0o644); err != nil {
+			t.Fatalf("写入夹具 %s 失败: %v", id, err)
 		}
 	}
-	t.Logf("已写入 %d 份地图文档到 %s", len(fx.Snap.Documents), dir)
+	t.Logf("已写入 %d 份地图文档到 %s", len(fx.Docs), dir)
 }

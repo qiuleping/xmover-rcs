@@ -15,6 +15,7 @@ import (
 	"context"
 	"math"
 	"sort"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -119,11 +120,15 @@ func (s *Service) PreviewRoute(ctx context.Context, req *rcsv1.PreviewRouteReque
 	}
 
 	g := newRouteGraph(cs, req.GetMode(), req.GetVehicleTypeId(), req.GetLoad(), reply)
-	if _, ok := cs.nodeIndex[fromKey]; !ok {
-		return nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 起点节点不存在: %s", fromKey)
+	fromMapID, fromNodeID := cs.mapIDOf(req.GetFrom()), req.GetFrom().GetNodeId()
+	toMapID, toNodeID := cs.mapIDOf(req.GetTo()), req.GetTo().GetNodeId()
+	if !cs.hasNode(fromMapID, fromNodeID) {
+		return nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 起点节点不存在: %s",
+			fromMapID+"/"+fromNodeID)
 	}
-	if _, ok := cs.nodeIndex[toKey]; !ok {
-		return nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 终点节点不存在: %s", toKey)
+	if !cs.hasNode(toMapID, toNodeID) {
+		return nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 终点节点不存在: %s",
+			toMapID+"/"+toNodeID)
 	}
 
 	// TRAVERSABLE 需要车型；缺失时按待补条件返回不可达（不静默按拓扑放行）。
@@ -194,16 +199,7 @@ func snapshotMapDocuments(snap *DraftSnapshot) (map[string]*rcsv1.MapDocument, e
 // 生产路径使用 Service.compiledSnapshotFor 复用编译结果。
 func buildRouteGraph(docs map[string]*rcsv1.MapDocument, mode rcsv1.RoutePreviewMode,
 	vehicleType string, load *rcsv1.RouteLoad, reply *rcsv1.PreviewRouteReply) *routeGraph {
-	g := newRouteGraph(compileDocuments(docs), mode, vehicleType, load, reply)
-	g.nodes = make(map[string]*routeNode, len(g.cs.nodes))
-	for i := range g.cs.nodes {
-		n := &g.cs.nodes[i]
-		g.nodes[n.key] = &routeNode{
-			mapID: n.mapID, nodeID: n.nodeID, purpose: n.purpose,
-			headings: n.headings, turn: n.turn, x: n.x, y: n.y, hasPose: n.hasPose,
-		}
-	}
-	return g
+	return newRouteGraph(compileDocuments(docs), mode, vehicleType, load, reply)
 }
 
 // newRouteGraph 在编译快照上建立试算视图；通行模式先按约束生成排除项。
@@ -214,6 +210,7 @@ func newRouteGraph(cs *compiledSnapshot, mode rcsv1.RoutePreviewMode,
 		vehicleType: vehicleType, load: load, reply: reply,
 	}
 	if g.traversable {
+		cs.ensureFilterable()
 		g.emitTraversalIssues()
 	}
 	return g
@@ -448,21 +445,24 @@ func shortestPath(g *routeGraph, fromKey, toKey string) ([]*routeArc, bool) {
 
 // shortestPathArcs 用 Dijkstra 求最小累计耗时路径，返回按顺序排列的编译弧。
 // 转向约束按节点检查：禁止原地转向的节点不接受大于 90 度的方向变化。
-// 单图邻接表按需构建，跨图通过连接索引继续扩展。
+// 单图邻接表按需装载（跨修订复用），跨图通过连接索引继续扩展；邻接表的目标
+// 下标是图内局部下标，按所属图的全局分块起点换算。
 func shortestPathArcs(g *routeGraph, fromKey, toKey string) ([]*compiledArc, bool) {
 	cs := g.cs
 	if cs == nil {
 		return nil, false
 	}
-	from, okFrom := cs.nodeIndex[fromKey]
-	to, okTo := cs.nodeIndex[toKey]
+	fromMapID, fromNodeID := splitNodeKey(fromKey)
+	toMapID, toNodeID := splitNodeKey(toKey)
+	from, okFrom := cs.resolveNode(fromMapID, fromNodeID)
+	to, okTo := cs.resolveNode(toMapID, toNodeID)
 	if !okFrom || !okTo {
 		return nil, false
 	}
 	if from == to {
 		return nil, true
 	}
-	n := len(cs.nodes)
+	n := cs.total
 	const inf = math.MaxFloat64 / 4
 	dist := make([]float64, n)
 	for i := range dist {
@@ -489,10 +489,18 @@ func shortestPathArcs(g *routeGraph, fromKey, toKey string) ([]*compiledArc, boo
 		if cur == to {
 			break
 		}
-		node := &cs.nodes[cur]
-		cm := cs.ensureMap(node.mapID)
+		cm, local, ok := cs.nodeAt(cur)
+		if !ok {
+			continue
+		}
+		cm = cs.ensureMap(cm.mapID)
+		if cm == nil || int(local) >= len(cm.artifact.nodes) {
+			continue
+		}
+		node := &cm.artifact.nodes[local]
 		if cm != nil {
-			arcs := cm.arcs[node.local]
+			start, end := cm.arcOffsets[local], cm.arcOffsets[local+1]
+			arcs := cm.arcData[start:end]
 			for i := range arcs {
 				arc := &arcs[i]
 				if !turnAllowedCompiled(node, arc, heading[cur], headingKnown[cur]) {
@@ -502,30 +510,41 @@ func shortestPathArcs(g *routeGraph, fromKey, toKey string) ([]*compiledArc, boo
 					continue
 				}
 				next := cost + float64(arc.travelMs)
-				if next >= dist[arc.to] {
+				target := cm.base + arc.to
+				if next >= dist[target] {
 					continue
 				}
-				dist[arc.to] = next
-				prev[arc.to] = cur
-				prevArc[arc.to] = arc
+				dist[target] = next
+				prev[target] = cur
+				prevArc[target] = arc
 				if arc.hasHeading {
-					heading[arc.to] = arc.headingRad
-					headingKnown[arc.to] = true
+					heading[target] = arc.headingRad
+					headingKnown[target] = true
 				}
-				q.push(arc.to, next)
+				q.push(target, next)
 			}
 		}
-		for _, conn := range cs.connectionsByFrom[cur] {
+		for _, conn := range cs.connsByMap[node.mapID] {
+			if conn.fromNodeID != node.nodeID {
+				continue
+			}
 			if g.traversable && !connectionAllows(conn.msg, g.vehicleType, g.load) {
 				continue
 			}
-			if cost >= dist[conn.to] {
+			target, ok := cs.resolveNode(conn.toMapID, conn.toNodeID)
+			if !ok || cost >= dist[target] {
 				continue
 			}
-			dist[conn.to] = cost
-			prev[conn.to] = cur
-			prevArc[conn.to] = &conn.arc
-			q.push(conn.to, cost)
+			arc := &compiledArc{
+				to: target, kind: rcsv1.RouteSegment_KIND_CONNECTION, mapID: node.mapID,
+				toMapID: conn.toMapID, objectID: conn.msg.GetConnectionId(),
+				fromNodeID: conn.fromNodeID, toNodeID: conn.toNodeID,
+				physicalResourceIDs: conn.msg.GetPhysicalResourceIds(),
+			}
+			dist[target] = cost
+			prev[target] = cur
+			prevArc[target] = arc
+			q.push(target, cost)
 		}
 	}
 	if dist[to] == inf {
@@ -547,6 +566,14 @@ func shortestPathArcs(g *routeGraph, fromKey, toKey string) ([]*compiledArc, boo
 		arcs[i], arcs[j] = arcs[j], arcs[i]
 	}
 	return arcs, true
+}
+
+// splitNodeKey 把 "mapId/nodeId" 拆成地图与节点；无分隔符时地图为空。
+func splitNodeKey(key string) (string, string) {
+	if i := strings.IndexByte(key, '/'); i >= 0 {
+		return key[:i], key[i+1:]
+	}
+	return "", key
 }
 
 // turnAllowedCompiled 检查进入弧在节点上是否满足转向与允许车头方向约束。

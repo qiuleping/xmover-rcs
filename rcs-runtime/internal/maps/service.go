@@ -11,7 +11,6 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
@@ -30,6 +29,8 @@ type ServiceOptions struct {
 	ExportFormatVersion   string        // 导出默认格式版本，空=v1
 	ManifestFormatVersion string        // 发布清单格式版本，空=v1；v2 时清单 versions 四项必填
 	SnapshotCacheEntries  int           // 编译快照缓存条数，0=2；单条含整站解码文档
+	CompileCacheEntries   int           // 单图编译制品缓存条数，0=24；按内容摘要复用
+	DiffBaselineEntries   int           // 差异基线发布对象集缓存条数，0=2
 	Now                   func() time.Time
 }
 
@@ -45,6 +46,10 @@ type Service struct {
 	opts        ServiceOptions
 	// cache 按 (draftId, draftRevision) 复用解码与编译结果（MAP-009）。
 	cache *compiledCache
+	// compile 按文档内容摘要复用未变更图的解码结果与邻接表（MAP-009 S2 增量编译）。
+	compile *compileCache
+	// diff 按 releaseId 缓存基线发布的对象集（MAP-009 S2 差异基线缓存）。
+	diff *releaseDiffCache
 }
 
 // NewService 构造 MapRelease 服务；core 为 rcs-core 激活客户端（可为空，发布时校验），
@@ -71,7 +76,9 @@ func NewServiceWithOptions(store *Store, siteID string, core rcsv1.ReleaseActiva
 		opts.Now = time.Now
 	}
 	return &Service{store: store, siteID: siteID, core: core, grantSecret: grantSecret, opts: opts,
-		cache: newCompiledCache(opts.SnapshotCacheEntries)}
+		cache:   newCompiledCache(opts.SnapshotCacheEntries),
+		compile: newCompileCache(opts.CompileCacheEntries),
+		diff:    newReleaseDiffCache(opts.DiffBaselineEntries)}
 }
 
 // checkSite 校验请求站点归属与调用方角色（Q04 方法级角色矩阵 + Q06 车端制品
@@ -113,8 +120,9 @@ func (s *Service) GetDraftDocument(ctx context.Context, req *rcsv1.GetDraftDocum
 	if err != nil {
 		return nil, err
 	}
-	// 布局接收的原始报文（content.points/lines）按 v1 语义转换为地图文档返回。
-	if isLayoutDocument(content) && !looksLikeDraftDocument(content) {
+	// 布局接收的原始报文（content.points/lines）按 v1 语义转换为地图文档返回；
+	// 二进制制品不做文本探测（转换只在存量 JSON 报文上发生）。
+	if isJSONDocument(content) && isLayoutDocument(content) && !looksLikeDraftDocument(content) {
 		md, err := convertMapDocument(content)
 		if err != nil {
 			return nil, status.Errorf(codes.DataLoss, "DOCUMENT_CORRUPTED: 文档 %s 无法解析", req.GetDocumentId())
@@ -203,7 +211,7 @@ func (s *Service) UpdateDraftDocument(ctx context.Context, req *rcsv1.UpdateDraf
 		if c.PutDocument.GetDocumentId() == "" {
 			return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: putDocument.documentId 不能为空")
 		}
-		content, err := protojson.Marshal(c.PutDocument)
+		content, err := encodeDraftDocument(c.PutDocument)
 		if err != nil {
 			return nil, status.Error(codes.Internal, "INTERNAL_ERROR: 文档编码失败")
 		}
@@ -271,7 +279,7 @@ func (s *Service) ApplyDraftChanges(ctx context.Context, req *rcsv1.ApplyDraftCh
 					"INVALID_REQUEST: changes[%d] 的 documentId 与 putDocument.documentId 不一致", i)
 			}
 			put.DocumentId = docID
-			content, err := protojson.Marshal(put)
+			content, err := encodeDraftDocument(put)
 			if err != nil {
 				return nil, status.Error(codes.Internal, "INTERNAL_ERROR: 文档编码失败")
 			}
@@ -395,7 +403,7 @@ func (s *Service) compiledSnapshotFor(ctx context.Context, draftID string, revis
 	if err != nil {
 		return nil, err
 	}
-	cs := compileSnapshot(snap)
+	cs := compileSnapshot(snap, s.compile)
 	if s.cache != nil {
 		s.cache.put(cacheKey(draftID, uint64(snap.Revision)), cs)
 	}

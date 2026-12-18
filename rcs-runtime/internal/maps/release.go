@@ -41,12 +41,18 @@ type releaseCompiled struct {
 	manifestJSON []byte
 }
 
+// artifactContentType 是地图文档发布制品的媒体类型（MAP-009 S2：protobuf 二进制）。
+// 清单与读取授权仍按 JSON 编码；存量发布制品为 application/json，读取侧两种都兼容。
+const artifactContentType = "application/x-protobuf"
+
 // compileReleaseArtifacts 执行冻结的 CPU 段：一次性解码整站文档并完成只读门禁，
 // 制品摘要、版本摘要与清单编码都复用同一份解码结果，避免逐文档二次解析。
+// 文档制品以 protobuf 二进制保存；存量 JSON 文档在冻结时重新编码为二进制。
 func compileReleaseArtifacts(releaseID string, snap *DraftSnapshot, format string) (*releaseCompiled, error) {
 	decoded := decodeSnapshotDocs(snap)
 	docs := make([]DraftDocument, 0, len(decoded))
 	refs := make([]*rcsv1.ArtifactRef, 0, len(decoded))
+	contents := make([][]byte, 0, len(decoded))
 	for _, d := range decoded {
 		// 发布门禁：只读文档只能查看或在新区块中重建，禁止冻结为发布制品。
 		if d.compat == rcsv1.DraftDocument_COMPATIBILITY_READ_ONLY {
@@ -57,11 +63,19 @@ func compileReleaseArtifacts(releaseID string, snap *DraftSnapshot, format strin
 			return nil, status.Errorf(codes.DataLoss, "DOCUMENT_CORRUPTED: 文档 %s 无法解析", d.documentID)
 		}
 		content := d.content
+		if !d.binary {
+			encoded, err := encodeDraftDocument(d.doc)
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "INTERNAL_ERROR: 文档 %s 编码失败", d.documentID)
+			}
+			content = encoded
+		}
 		docs = append(docs, DraftDocument{DocumentId: d.documentID, Content: content})
+		contents = append(contents, content)
 		sum := sha256.Sum256(content)
 		refs = append(refs, &rcsv1.ArtifactRef{
 			ArtifactId: d.documentID, Sha256: sum[:], SizeBytes: uint64(len(content)),
-			ContentType: "application/json",
+			ContentType: artifactContentType,
 		})
 	}
 	if len(docs) == 0 {
@@ -69,7 +83,7 @@ func compileReleaseArtifacts(releaseID string, snap *DraftSnapshot, format strin
 	}
 	manifest := &rcsv1.ReleaseManifest{
 		Artifacts:     refs,
-		Versions:      releaseVersionsFromDecoded(releaseID, decoded),
+		Versions:      releaseVersionsFromContents(releaseID, decoded, contents),
 		FormatVersion: normalizeSchemaVersion(format),
 	}
 	manifestJSON, err := protojson.Marshal(manifest)
@@ -79,13 +93,7 @@ func compileReleaseArtifacts(releaseID string, snap *DraftSnapshot, format strin
 	return &releaseCompiled{docs: docs, refs: refs, manifest: manifest, manifestJSON: manifestJSON}, nil
 }
 
-// storedContent 返回快照内指定文档的原始字节。
-func storedContent(snap *DraftSnapshot, documentID string) ([]byte, error) {
-	if d, ok := snap.Document(documentID); ok {
-		return d.Content, nil
-	}
-	return nil, status.Errorf(codes.DataLoss, "DOCUMENT_CORRUPTED: 文档 %s 不在快照中", documentID)
-} // FreezeRelease 冻结验证通过的草稿：生成不可变 releaseId，保存清单与制品（事务）。
+// FreezeRelease 冻结验证通过的草稿：生成不可变 releaseId，保存清单与制品（事务）。
 // 制品摘要针对发布时保存的原始字节计算（08契约 §5），发布后不可变。
 // 发布门禁（N4）：草稿含只读（未知字段）或无法解析的文档时拒绝发布，不生成制品。
 // formatVersion 为清单格式版本（可选，缺省 v1）：v2 时清单必填版本四项
@@ -150,8 +158,9 @@ func (s *Store) FreezeRelease(ctx context.Context, draftID string, revision uint
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO rcs_map.release_artifacts
 			 (release_id, artifact_id, content_type, size_bytes, sha256, content)
-			 VALUES ($1,$2,'application/json',$3,$4,$5)`,
-			releaseID, d.DocumentId, len(d.Content), hex.EncodeToString(ref.GetSha256()), d.Content); err != nil {
+			 VALUES ($1,$2,$3,$4,$5,$6)`,
+			releaseID, d.DocumentId, ref.GetContentType(), len(d.Content),
+			hex.EncodeToString(ref.GetSha256()), d.Content); err != nil {
 			return nil, err
 		}
 	}
@@ -161,29 +170,23 @@ func (s *Store) FreezeRelease(ctx context.Context, draftID string, revision uint
 	return &releaseFrozen{ReleaseId: releaseID, ActivationId: activationID, ManifestRef: manifestRef}, nil
 }
 
-// releaseVersions 生成发布清单的版本集合（v2 清单要求四项非空）。
-// mapRevision 取地图文档内容摘要，domainRevision 取域与冲突组摘要，
-// deviceProfileRevision 取外设配置文档摘要；均按内容确定性计算，可复现。
-// 保留该入口用于按快照独立计算；冻结流程改用 releaseVersionsFromDecoded 复用解码。
-func releaseVersions(releaseID string, snap *DraftSnapshot) *rcsv1.VersionSet {
-	return releaseVersionsFromDecoded(releaseID, decodeSnapshotDocs(snap))
-}
-
-// releaseVersionsFromDecoded 从已解码文档生成版本集合（不重复 protojson 解析）。
-func releaseVersionsFromDecoded(releaseID string, decoded []decodedDoc) *rcsv1.VersionSet {
+// releaseVersionsFromContents 从已解码文档与最终制品内容生成版本集合
+// （不重复 protojson 解析；摘要取发布时保存的二进制字节）。
+func releaseVersionsFromContents(releaseID string, decoded []decodedDoc, contents [][]byte) *rcsv1.VersionSet {
 	mapHash := sha256.New()
 	domainHash := sha256.New()
 	profileHash := sha256.New()
 	domains := make(map[string]bool)
 	// decoded 已按快照 documentId 排序，摘要可复现。
-	for _, d := range decoded {
-		if d.err != nil || d.doc == nil {
+	for i, d := range decoded {
+		if d.err != nil || d.doc == nil || i >= len(contents) {
 			continue
 		}
+		content := contents[i]
 		switch {
 		case d.doc.GetMapDocument() != nil:
 			mapHash.Write([]byte(d.documentID))
-			mapHash.Write(d.content)
+			mapHash.Write(content)
 			for _, cg := range d.doc.GetMapDocument().GetConflictGroups() {
 				domains[cg.GetOwnerDomainId()] = true
 			}
@@ -192,7 +195,7 @@ func releaseVersionsFromDecoded(releaseID string, decoded []decodedDoc) *rcsv1.V
 			}
 		case d.doc.GetDeviceProfile() != nil:
 			profileHash.Write([]byte(d.documentID))
-			profileHash.Write(d.content)
+			profileHash.Write(content)
 		}
 	}
 	domainIDs := make([]string, 0, len(domains))

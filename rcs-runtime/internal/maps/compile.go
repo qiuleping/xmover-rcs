@@ -4,16 +4,19 @@ package maps
 //
 // 同一草稿修订的文档内容不可变（store 按修订追加），因此解码结果、节点索引、
 // 按图路网与区域空间索引都可以按 (draftId, draftRevision) 复用。本文件提供：
-//   - decodeSnapshotDocs：一次性解码整站文档（替代每次 RPC 重复 protojson 解析）；
-//   - compiledSnapshot：只读编译快照，含全局节点表、按图懒构建的邻接表、
+//   - compileSnapshot：按文档内容摘要复用未变更图的编译制品（incremental）；
+//   - compiledSnapshot：只读编译快照，含全局节点分块、按图懒构建的邻接表、
 //     跨图连接索引与限速区域网格索引；
 //   - compiledCache：按修订的有限容量 LRU，避免无限增长。
 //
+// S2 起文档以 protobuf 二进制保存：快照编译只做轻量元数据扫描，节点/边在首次
+// 访问该图时解码（详见 lazydoc.go），校验与发布才做全量解析。
 // 约束：不改变 proto 契约与 HTTP/gRPC 行为；只读快照可被并发请求复用，懒构建
 // 通过互斥锁串行一次，构建完成后只读。
 
 import (
 	"math"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -30,18 +33,21 @@ type decodedDoc struct {
 	documentID string
 	doc        *rcsv1.DraftDocument
 	content    []byte // 原始存储字节（发布制品摘要与版本摘要使用）
+	binary     bool   // true=protobuf 二进制，false=存量 JSON
 	compat     rcsv1.DraftDocument_Compatibility
 	err        error
 }
 
-// decodeSnapshotDocs 按快照顺序解码全部文档（只解析一次，供校验、预览、
-// 发布与差异共享）。解析失败不在此处返回错误，由调用方按语义处理：
-// 校验记为阻断问题，路线预览按 DATA_LOSS 拒绝。
+// decodeSnapshotDocs 按快照顺序解码全部文档（校验/发布/差异共享，只解析一次）。
+// 解析失败不在此处返回错误，由调用方按语义处理：校验记为阻断问题，
+// 路线预览按 DATA_LOSS 拒绝。
 func decodeSnapshotDocs(snap *DraftSnapshot) []decodedDoc {
 	out := make([]decodedDoc, 0, len(snap.Documents))
 	for _, d := range snap.Documents {
 		doc, decodedCompat, err := decodeStoredDocument(d.Content, d.DocumentID)
-		dd := decodedDoc{documentID: d.DocumentID, content: d.Content, err: err}
+		dd := decodedDoc{
+			documentID: d.DocumentID, content: d.Content, binary: !isJSONDocument(d.Content), err: err,
+		}
 		if err == nil {
 			dd.doc = doc
 			dd.compat = mergeCompatibility(int32(d.Compatibility), decodedCompat)
@@ -55,19 +61,20 @@ func decodeSnapshotDocs(snap *DraftSnapshot) []decodedDoc {
 
 // compiledNode 是编译后的节点（全局下标 + 所属图局部下标）。
 type compiledNode struct {
-	key      string
-	mapID    string
-	nodeID   string
-	global   int32
-	local    int32
-	purpose  rcsv1.MapNode_NodePurpose
-	headings []float64
-	turn     rcsv1.MapNode_TurnConstraint
-	x, y     float64
-	hasPose  bool
+	mapID         string
+	nodeID        string
+	local         int32
+	purpose       rcsv1.MapNode_NodePurpose
+	headings      []float64
+	turn          rcsv1.MapNode_TurnConstraint
+	x, y          float64
+	hasPose       bool
+	headingRad    float64
+	hasHeadingRad bool
 }
 
-// compiledArc 是编译后的有向弧（图内边或跨图连接），含通行过滤属性。
+// compiledArc 是编译后的有向弧（图内边），to 为目标节点在图内的局部下标；
+// 试算时按所属图的全局起点换算，保证跨修订复用邻接表。
 type compiledArc struct {
 	to                  int32
 	kind                rcsv1.RouteSegment_Kind
@@ -85,23 +92,17 @@ type compiledArc struct {
 	maxLoadKg           *float64
 }
 
-// compiledConnection 是跨图连接弧：保留原消息以复用车型/载荷判定。
-type compiledConnection struct {
-	from int32
-	to   int32
-	arc  compiledArc
-	msg  *rcsv1.MapConnection
-}
-
-// compiledMap 是单张图的编译结果：邻接表在首次访问时构建（按图分区）。
+// compiledMap 是单张图的编译结果：邻接表来自跨修订复用的文档制品。
+// 邻接表按 CSR 布局（arcOffsets 前缀和 + arcData 连续数组），避免逐节点切片扩容。
 type compiledMap struct {
-	mapID   string
-	doc     *rcsv1.MapDocument
-	start   int32 // 全局节点范围起点
-	count   int32
-	built   atomic.Bool
-	arcs    [][]compiledArc
-	regions *regionIndex
+	mapID      string
+	artifact   *docArtifact
+	base       int32 // 全局节点分块起点
+	count      int32
+	built      atomic.Bool
+	arcOffsets []int32
+	arcData    []compiledArc
+	regions    *regionIndex
 }
 
 // filterEdgeRef 记录带通行约束的边，通行预览只扫描这些边生成问题项。
@@ -121,170 +122,139 @@ type filterConnectionRef struct {
 type compiledSnapshot struct {
 	draftID  string
 	revision int64
-	decoded  []decodedDoc
+	reuse    *compileCache
+	arts     []*docArtifact // 与快照文档同序，供校验/发布全量解析
 
-	docs     map[string]*rcsv1.MapDocument
 	mapOrder []string
-	nodes    []compiledNode
-	// nodeIndex：mapId/nodeId → 全局下标；nodeIDIndex：nodeId → 唯一所属 mapId
-	// （多图命中时置空，复刻旧实现「无法唯一确定则按不存在处理」的语义）。
-	nodeIndex   map[string]int32
-	nodeIDIndex map[string]string
-	maps        map[string]*compiledMap
+	maps     map[string]*compiledMap
+	mapList  []*compiledMap // 与 mapOrder 同序，按 base 二分定位全局下标
+	total    int            // 全站节点总数（下标空间大小）
 
-	connectionsByFrom     map[int32][]*compiledConnection
-	connections           []*compiledConnection
-	filterableEdges       []filterEdgeRef
+	connsByMap            map[string][]connRecord
 	filterableConnections []filterConnectionRef
 	scenes                map[string]*rcsv1.MapScene
 
-	mapMu sync.Mutex // 保护按图懒构建（构建完成后只读）
+	loadMu     sync.Mutex
+	filterOnce sync.Once
+	// filterableEdges 在首次通行预览时装配（需要解码边属性）。
+	filterableEdges []filterEdgeRef
 
+	decodedOnce     sync.Once
+	decoded         []decodedDoc
+	nodeIDOnce      sync.Once
+	nodeIDIndex     map[string]string
 	validationOnce  sync.Once
 	validationCache *rcsv1.ValidationReport
 }
 
-// compileSnapshot 解码并编译整站快照（首次请求/修订变更时执行）。
-func compileSnapshot(snap *DraftSnapshot) *compiledSnapshot {
-	return compileDecoded(snap.DraftID, snap.Revision, decodeSnapshotDocs(snap))
+// compileSnapshot 编译指定草稿修订的快照：未变更图按内容摘要复用制品。
+func compileSnapshot(snap *DraftSnapshot, cache *compileCache) *compiledSnapshot {
+	inputs := make([]docInput, len(snap.Documents))
+	for i, d := range snap.Documents {
+		inputs[i] = newDocInput(d.DocumentID, d.Content, d.ContentSHA256, d.Compatibility)
+	}
+	return compileInputs(snap.DraftID, snap.Revision, inputs, cache)
 }
 
-// compileDocuments 直接从已解码的地图文档编译（单元测试与基准使用）。
+// compileDocuments 直接从已解码的地图文档编译（单元测试与基准使用，不启用复用）。
 func compileDocuments(docs map[string]*rcsv1.MapDocument) *compiledSnapshot {
 	ids := make([]string, 0, len(docs))
 	for id := range docs {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	decoded := make([]decodedDoc, 0, len(ids))
+	inputs := make([]docInput, 0, len(ids))
 	for _, id := range ids {
-		decoded = append(decoded, decodedDoc{
-			documentID: id, compat: rcsv1.DraftDocument_COMPATIBILITY_CURRENT,
-			doc: &rcsv1.DraftDocument{DocumentId: id,
-				Content: &rcsv1.DraftDocument_MapDocument{MapDocument: docs[id]}},
+		raw, err := encodeDraftDocument(&rcsv1.DraftDocument{
+			DocumentId: id,
+			Content:    &rcsv1.DraftDocument_MapDocument{MapDocument: docs[id]},
 		})
+		if err != nil {
+			continue
+		}
+		inputs = append(inputs, newDocInput(id, raw, "", rcsv1.DraftDocument_COMPATIBILITY_CURRENT))
 	}
-	return compileDecoded("", 0, decoded)
+	return compileInputs("", 0, inputs, nil)
 }
 
-// compileDecoded 从解码结果构建编译快照：节点表、连接索引与过滤边清单。
-func compileDecoded(draftID string, revision int64, decoded []decodedDoc) *compiledSnapshot {
+// compileInputs 构建快照：按内容摘要取/建文档制品，划分全局节点分块，
+// 建立连接与场景索引（都不依赖节点解码，连接节点在访问时解析）。
+func compileInputs(draftID string, revision int64, inputs []docInput, cache *compileCache) *compiledSnapshot {
 	cs := &compiledSnapshot{
-		draftID: draftID, revision: revision, decoded: decoded,
-		docs:              make(map[string]*rcsv1.MapDocument, len(decoded)),
-		nodeIndex:         make(map[string]int32, 64),
-		nodeIDIndex:       make(map[string]string, 64),
-		maps:              make(map[string]*compiledMap, len(decoded)),
-		connectionsByFrom: make(map[int32][]*compiledConnection, 16),
-		scenes:            make(map[string]*rcsv1.MapScene, 8),
+		draftID: draftID, revision: revision, reuse: cache,
+		maps:       make(map[string]*compiledMap, len(inputs)),
+		connsByMap: make(map[string][]connRecord, len(inputs)),
+		scenes:     make(map[string]*rcsv1.MapScene, 8),
+		arts:       make([]*docArtifact, len(inputs)),
 	}
+	for i, in := range inputs {
+		art := cache.get(in.sha256)
+		if art == nil {
+			art = newDocArtifact(in)
+			cache.put(in.sha256, art)
+		}
+		cs.arts[i] = art
+	}
+
 	// 文档以 documentId 顺序折叠：同 mapId 多文档时后者覆盖，保持旧行为。
-	for _, d := range decoded {
-		if d.err != nil || d.doc == nil {
-			continue
+	byID := make(map[string]*docArtifact, len(cs.arts))
+	for _, a := range cs.arts {
+		if a.mapID != "" {
+			byID[a.mapID] = a
 		}
-		md := d.doc.GetMapDocument()
-		if md == nil {
-			continue
-		}
-		if md.GetMapId() == "" {
-			md.MapId = d.documentID
-		}
-		cs.docs[md.GetMapId()] = md
 	}
-	cs.mapOrder = make([]string, 0, len(cs.docs))
-	for id := range cs.docs {
+	cs.mapOrder = make([]string, 0, len(byID))
+	for id := range byID {
 		cs.mapOrder = append(cs.mapOrder, id)
 	}
 	sort.Strings(cs.mapOrder)
 
-	// 全局节点表：按地图 ID 稳定排序，保证跨请求下标一致。
-	for _, mapID := range cs.mapOrder {
-		md := cs.docs[mapID]
-		cm := &compiledMap{mapID: mapID, doc: md, start: int32(len(cs.nodes))}
-		for _, n := range md.GetNodes() {
-			idx := int32(len(cs.nodes))
-			key := mapID + "/" + n.GetNodeId()
-			cn := compiledNode{
-				key: key, mapID: mapID, nodeID: n.GetNodeId(),
-				global: idx, local: idx - cm.start,
-				purpose: n.GetPurpose(), headings: n.GetAllowedHeadingRad(),
-				turn: n.GetTurnConstraint(),
-			}
-			if p := n.GetPose(); p != nil {
-				cn.x, cn.y, cn.hasPose = p.GetXM(), p.GetYM(), true
-			}
-			cs.nodes = append(cs.nodes, cn)
-			cs.nodeIndex[key] = idx
-			if prev, ok := cs.nodeIDIndex[n.GetNodeId()]; ok {
-				if prev != "" {
-					cs.nodeIDIndex[n.GetNodeId()] = "" // 多图命中：无法唯一确定
-				}
-			} else {
-				cs.nodeIDIndex[n.GetNodeId()] = mapID
-			}
-		}
-		cm.count = int32(len(cs.nodes)) - cm.start
-		cs.maps[mapID] = cm
+	// 全局节点分块：按地图 ID 稳定排序，分块起点只在本修订内有效。
+	// 不复制节点表：全局下标 = base + 图内局部下标，访问时直接读制品节点表。
+	base := int32(0)
+	for _, id := range cs.mapOrder {
+		a := byID[id]
+		cm := &compiledMap{mapID: id, artifact: a, base: base, count: int32(a.nodeCount)}
+		cs.maps[id] = cm
+		cs.mapList = append(cs.mapList, cm)
+		base += int32(a.nodeCount)
+	}
+	cs.total = int(base)
 
-		for _, sc := range md.GetScenes() {
+	// 连接与场景索引：来自元数据扫描，端点下标在试算时按图解析。
+	for _, id := range cs.mapOrder {
+		a := byID[id]
+		for _, sc := range a.scenes {
 			if _, ok := cs.scenes[sc.GetSceneId()]; !ok {
 				cs.scenes[sc.GetSceneId()] = sc
 			}
 		}
-	}
-
-	// 连接与过滤边清单：连接按源节点分组，跨图搜索时直接按全局下标取用。
-	for _, mapID := range cs.mapOrder {
-		md := cs.docs[mapID]
-		for _, c := range md.GetConnections() {
-			if c.Capacity != nil && c.GetCapacity() == 0 {
+		for _, rec := range a.conns {
+			if rec.msg.Capacity != nil && rec.msg.GetCapacity() == 0 {
 				continue // 容量 0 表示禁止通行（R9）
 			}
 			// 带通行约束的连接先登记问题项来源，端点缺失也保留（与旧实现一致）。
-			if len(c.GetAllowedVehicleTypes()) > 0 || len(c.GetVehicleTypeLimits()) > 0 {
+			if len(rec.msg.GetAllowedVehicleTypes()) > 0 || len(rec.msg.GetVehicleTypeLimits()) > 0 {
 				cs.filterableConnections = append(cs.filterableConnections,
-					filterConnectionRef{mapID: md.GetMapId(), msg: c})
+					filterConnectionRef{mapID: rec.fromMapID, msg: rec.msg})
 			}
-			fromMap := c.GetFromMapId()
-			if fromMap == "" {
-				fromMap = md.GetMapId()
-			}
-			from, okFrom := cs.nodeIndex[fromMap+"/"+c.GetFromNodeId()]
-			to, okTo := cs.nodeIndex[c.GetToMapId()+"/"+c.GetToNodeId()]
-			if !okFrom || !okTo {
-				continue
-			}
-			conn := &compiledConnection{
-				from: from, to: to, msg: c,
-				arc: compiledArc{
-					to: to, kind: rcsv1.RouteSegment_KIND_CONNECTION, mapID: fromMap,
-					toMapID: c.GetToMapId(), objectID: c.GetConnectionId(),
-					fromNodeID: c.GetFromNodeId(), toNodeID: c.GetToNodeId(),
-					physicalResourceIDs: c.GetPhysicalResourceIds(),
-				},
-			}
-			cs.connections = append(cs.connections, conn)
-			cs.connectionsByFrom[from] = append(cs.connectionsByFrom[from], conn)
-		}
-		for _, e := range md.GetEdges() {
-			if len(e.GetAllowedVehicleTypes()) > 0 || e.MaxLoadKg != nil {
-				cs.filterableEdges = append(cs.filterableEdges, filterEdgeRef{mapID: mapID, edge: e})
-			}
+			cs.connsByMap[rec.fromMapID] = append(cs.connsByMap[rec.fromMapID], rec)
 		}
 	}
 	return cs
 }
 
 // routeDocumentsError 复刻路线预览的文档门禁：只读文档与损坏文档拒绝试算。
+// 只读构造期扫描/解码结果，不触发节点/边载荷解码。
 func (cs *compiledSnapshot) routeDocumentsError() error {
-	for _, d := range cs.decoded {
-		if d.err != nil {
-			return status.Errorf(codes.DataLoss, "DOCUMENT_CORRUPTED: %v", d.err)
+	for _, a := range cs.arts {
+		err, compat := a.gate()
+		if err != nil {
+			return status.Errorf(codes.DataLoss, "DOCUMENT_CORRUPTED: %v", err)
 		}
-		if d.compat == rcsv1.DraftDocument_COMPATIBILITY_READ_ONLY {
+		if compat == rcsv1.DraftDocument_COMPATIBILITY_READ_ONLY {
 			return status.Errorf(codes.FailedPrecondition,
-				"DOCUMENT_READ_ONLY: 文档 %s 为只读，无法参与试算", d.documentID)
+				"DOCUMENT_READ_ONLY: 文档 %s 为只读，无法参与试算", a.documentID)
 		}
 	}
 	return nil
@@ -295,117 +265,245 @@ func (cs *compiledSnapshot) mapIDOf(ref *rcsv1.MapNodeRef) string {
 	if ref.GetMapId() != "" {
 		return ref.GetMapId()
 	}
-	if mapID := cs.nodeIDIndex[ref.GetNodeId()]; mapID != "" {
+	if mapID := cs.uniqueMapOfNodeID(ref.GetNodeId()); mapID != "" {
 		return mapID
 	}
 	// 多图命中或不存在：返回 nodeId 复刻旧实现的不可达判定。
 	return ref.GetNodeId()
 }
 
-// nodePose 返回节点位姿（全局索引查找，替代逐图线性扫描）。
-func (cs *compiledSnapshot) nodePose(ref *rcsv1.MapNodeRef) *rcsv1.Pose {
-	key := cs.mapIDOf(ref) + "/" + ref.GetNodeId()
-	idx, ok := cs.nodeIndex[key]
-	if !ok {
-		return nil
-	}
-	md := cs.docs[cs.nodes[idx].mapID]
-	if md == nil {
-		return nil
-	}
-	// 位姿体积小，仍从文档读取以保持指针语义与旧实现一致。
-	mdNodes := md.GetNodes()
-	local := int(cs.nodes[idx].local)
-	if local < 0 || local >= len(mdNodes) {
-		return nil
-	}
-	return mdNodes[local].GetPose()
+// uniqueMapOfNodeID 建立 nodeId → 唯一所属地图索引（按需构建，仅当引用未带
+// mapId 时触发；多图命中置空，复刻旧实现语义）。
+func (cs *compiledSnapshot) uniqueMapOfNodeID(nodeID string) string {
+	cs.nodeIDOnce.Do(func() {
+		index := make(map[string]string, 64)
+		for _, mapID := range cs.mapOrder {
+			a := cs.maps[mapID].artifact
+			a.ensureNodes()
+			for id := range a.index {
+				if prev, ok := index[id]; ok {
+					if prev != "" {
+						index[id] = ""
+					}
+					continue
+				}
+				index[id] = mapID
+			}
+		}
+		cs.nodeIDIndex = index
+	})
+	return cs.nodeIDIndex[nodeID]
 }
 
-// scene 按 sceneId 返回场景声明（编译期建立索引）。
+// hasNode 判断节点是否存在于指定地图（只建节点索引，不建邻接表）。
+func (cs *compiledSnapshot) hasNode(mapID, nodeID string) bool {
+	cm := cs.maps[mapID]
+	if cm == nil {
+		return false
+	}
+	art := cm.artifact
+	art.ensureNodes()
+	_, ok := art.index[nodeID]
+	return ok
+}
+
+// resolveNode 把 mapID/nodeID 解析为全局节点下标（按需装载该图的节点表）。
+func (cs *compiledSnapshot) resolveNode(mapID, nodeID string) (int32, bool) {
+	cm := cs.ensureMap(mapID)
+	if cm == nil {
+		return 0, false
+	}
+	art := cm.artifact
+	art.ensureNodes()
+	local, ok := art.index[nodeID]
+	if !ok || local < 0 || local >= cm.count {
+		return 0, false
+	}
+	return cm.base + local, true
+}
+
+// nodePose 返回节点位姿（按编译节点合成，避免为取位姿保留解码文档）。
+func (cs *compiledSnapshot) nodePose(ref *rcsv1.MapNodeRef) *rcsv1.Pose {
+	cm := cs.maps[cs.mapIDOf(ref)]
+	if cm == nil {
+		return nil
+	}
+	art := cm.artifact
+	art.ensureNodes()
+	local, ok := art.index[ref.GetNodeId()]
+	if !ok || int(local) < 0 || int(local) >= len(art.nodes) {
+		return nil
+	}
+	n := &art.nodes[local]
+	pose := &rcsv1.Pose{XM: n.x, YM: n.y}
+	if n.hasHeadingRad {
+		h := n.headingRad
+		pose.HeadingRad = &h
+	}
+	return pose
+}
+
+// scene 按 sceneId 返回场景声明（扫描期建立索引）。
 func (cs *compiledSnapshot) scene(sceneID string) (*rcsv1.MapScene, bool) {
 	sc, ok := cs.scenes[sceneID]
 	return sc, ok
 }
 
-// ensureMap 构建指定地图的邻接表（首次访问时执行，之后只读复用）。
+// ensureFilterable 装配通行预览的问题项来源：只扫描带车型/载荷约束的边与连接，
+// 需要边的通行属性，因此首次通行预览时解码全部文档（内容摘要命中时不重复解码）。
+func (cs *compiledSnapshot) ensureFilterable() {
+	cs.filterOnce.Do(func() {
+		var edges []filterEdgeRef
+		for _, mapID := range cs.mapOrder {
+			art := cs.maps[mapID].artifact
+			art.ensureFilterEdges()
+			edges = append(edges, art.filterEdges...)
+		}
+		cs.filterableEdges = edges
+	})
+}
+
+// ensureMap 装载指定地图：拷贝节点分块并发布邻接表（首次访问时执行）。
 func (cs *compiledSnapshot) ensureMap(mapID string) *compiledMap {
 	cm := cs.maps[mapID]
 	if cm == nil || cm.built.Load() {
 		return cm
 	}
-	cs.mapMu.Lock()
-	defer cs.mapMu.Unlock()
+	cs.loadMu.Lock()
+	defer cs.loadMu.Unlock()
 	if cm.built.Load() {
 		return cm
 	}
-	// 先完成全部写入，最后以原子置位发布，读者看到 built=true 时数据已就绪。
-	n := int(cm.count)
-	cm.arcs = make([][]compiledArc, n)
-	cm.regions = buildRegionIndex(cm.doc, cs.nodes[cm.start:cm.start+cm.count])
-	for _, e := range cm.doc.GetEdges() {
-		from, okFrom := cs.nodeIndex[mapID+"/"+e.GetFromNodeId()]
-		to, okTo := cs.nodeIndex[mapID+"/"+e.GetToNodeId()]
-		if !okFrom || !okTo {
-			continue // 端点缺失已由校验报告定位
-		}
-		fromNode, toNode := &cs.nodes[from], &cs.nodes[to]
-		dist := compiledEdgeDistance(e, fromNode, toNode)
-		arc := compiledArc{
-			to: to, kind: rcsv1.RouteSegment_KIND_EDGE, mapID: mapID, objectID: e.GetEdgeId(),
-			fromNodeID: e.GetFromNodeId(), toNodeID: e.GetToNodeId(),
-			distanceM: dist,
-			travelMs:  edgeTravelMs(e, dist, compiledSpeedForEdge(e, cm.doc, cm.regions, fromNode, toNode)),
-			// 通行过滤属性（仅在 TRAVERSABLE 使用）。
-			allowedVehicles: e.GetAllowedVehicleTypes(), maxLoadKg: e.MaxLoadKg,
-		}
-		if fromNode.hasPose && toNode.hasPose {
-			arc.headingRad = math.Atan2(toNode.y-fromNode.y, toNode.x-fromNode.x)
-			if e.GetTravelDirection() == rcsv1.MapEdge_TRAVEL_DIRECTION_REVERSE_ONLY {
-				arc.headingRad = math.Atan2(fromNode.y-toNode.y, fromNode.x-toNode.x)
-			}
-			arc.hasHeading = true
-		}
-		cm.arcs[fromNode.local] = append(cm.arcs[fromNode.local], arc)
-	}
+	art := cm.artifact
+	art.ensureArcs()
+	cm.arcOffsets = art.arcOffsets
+	cm.arcData = art.arcData
+	cm.regions = art.regions
 	cm.built.Store(true)
 	return cm
 }
 
-// compiledEdgeDistance 与 edgeDistance 同口径，直接读编译节点避免临时对象。
-func compiledEdgeDistance(e *rcsv1.MapEdge, from, to *compiledNode) float64 {
-	if e.GetLengthM() > 0 {
-		return e.GetLengthM()
-	}
-	if pts := e.GetGeometryPoints(); len(pts) == 4 {
-		d := 0.0
-		for i := 1; i < len(pts); i++ {
-			d += math.Hypot(pts[i].GetXM()-pts[i-1].GetXM(), pts[i].GetYM()-pts[i-1].GetYM())
+// nodeAt 按全局下标定位所属图与图内局部下标（地图按 ID 排序，可二分）。
+func (cs *compiledSnapshot) nodeAt(global int32) (*compiledMap, int32, bool) {
+	lo, hi := 0, len(cs.mapList)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		cm := cs.mapList[mid]
+		switch {
+		case global < cm.base:
+			hi = mid
+		case global >= cm.base+cm.count:
+			lo = mid + 1
+		default:
+			return cm, global - cm.base, true
 		}
-		return d
 	}
-	if from.hasPose && to.hasPose {
-		return math.Hypot(to.x-from.x, to.y-from.y)
-	}
-	return 0
+	return nil, 0, false
 }
 
-// compiledSpeedForEdge 按 R8 取边可行速度：显式边限速 > 区域限速（网格索引）>
-// roadClass 缺省。与 speedForEdge 结果一致，区别只在区域查询复杂度。
-func compiledSpeedForEdge(e *rcsv1.MapEdge, md *rcsv1.MapDocument,
-	ri *regionIndex, from, to *compiledNode) float64 {
-	if e.SpeedLimitMps != nil && e.GetSpeedLimitMps() > 0 {
-		return e.GetSpeedLimitMps()
+// ensureDecoded 返回全部文档的解码结果：校验/发布/差异需要整站视图时才全量
+// 解析（并行解码），不走节点表复用；解码结果只在本次调用内使用，不长期保留。
+func (cs *compiledSnapshot) ensureDecoded() []decodedDoc {
+	cs.decodedOnce.Do(func() {
+		out := make([]decodedDoc, len(cs.arts))
+		workers := runtime.GOMAXPROCS(0)
+		if workers > len(cs.arts) {
+			workers = len(cs.arts)
+		}
+		if workers < 1 {
+			workers = 1
+		}
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(start int) {
+				defer wg.Done()
+				for i := start; i < len(out); i += workers {
+					out[i] = cs.arts[i].decodedDoc()
+				}
+			}(w)
+		}
+		wg.Wait()
+		cs.decoded = out
+	})
+	return cs.decoded
+}
+
+// compileCache 是按文档内容摘要索引的有限容量 LRU：复用解码结果、节点表、
+// 邻接表与限速区域索引。默认保存 24 条（10 图站点约 2 个修订的余量）。
+type compileCache struct {
+	mu      sync.Mutex
+	max     int
+	entries map[string]*docArtifact
+	order   []string
+}
+
+// defaultCompileCacheEntries 是单图制品缓存默认条数。
+const defaultCompileCacheEntries = 24
+
+// newCompileCache 创建按内容摘要的制品缓存；max<=0 时取默认 24。
+func newCompileCache(max int) *compileCache {
+	if max <= 0 {
+		max = defaultCompileCacheEntries
 	}
-	if md != nil && ri != nil && from.hasPose && to.hasPose {
-		if limit := ri.speedLimitAt((from.x+to.x)/2, (from.y+to.y)/2); limit > 0 {
-			return limit
+	return &compileCache{max: max, entries: make(map[string]*docArtifact, max)}
+}
+
+// get 取制品并刷新最近使用顺序（nil 缓存直接返回未命中）。
+func (c *compileCache) get(sha string) *docArtifact {
+	if c == nil || sha == "" {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	art, ok := c.entries[sha]
+	if !ok {
+		return nil
+	}
+	for i, k := range c.order {
+		if k == sha {
+			c.order = append(append(c.order[:i], c.order[i+1:]...), sha)
+			break
 		}
 	}
-	if e.GetRoadClass() == rcsv1.MapEdge_BRANCH {
-		return defaultBranchSpeedMps
+	return art
+}
+
+// put 写入制品并按 LRU 淘汰。
+func (c *compileCache) put(sha string, art *docArtifact) {
+	if c == nil || art == nil || sha == "" {
+		return
 	}
-	return defaultMainSpeedMps
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.entries[sha]; !ok {
+		c.order = append(c.order, sha)
+	}
+	c.entries[sha] = art
+	for len(c.order) > c.max {
+		oldest := c.order[0]
+		c.order = c.order[1:]
+		delete(c.entries, oldest)
+	}
+}
+
+// clone 复制缓存索引（共享只读制品）：用于模拟「上一个修订已预热、本次修订尚未
+// 编译」的冷路径，避免基准在同一制品上重复命中。
+func (c *compileCache) clone() *compileCache {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clone := &compileCache{
+		max:     c.max,
+		entries: make(map[string]*docArtifact, len(c.entries)),
+		order:   append([]string(nil), c.order...),
+	}
+	for k, v := range c.entries {
+		clone.entries[k] = v
+	}
+	return clone
 }
 
 // regionIndex 是限速区域的空间网格索引：按包围盒分桶，查询边中点所在网格，
@@ -539,11 +637,47 @@ func (ri *regionIndex) speedLimitAt(x, y float64) float64 {
 	return limit
 }
 
+// compiledEdgeDistance 与 edgeDistance 同口径，直接读编译节点避免临时对象。
+func compiledEdgeDistance(e *rcsv1.MapEdge, from, to *compiledNode) float64 {
+	if e.GetLengthM() > 0 {
+		return e.GetLengthM()
+	}
+	if pts := e.GetGeometryPoints(); len(pts) == 4 {
+		d := 0.0
+		for i := 1; i < len(pts); i++ {
+			d += math.Hypot(pts[i].GetXM()-pts[i-1].GetXM(), pts[i].GetYM()-pts[i-1].GetYM())
+		}
+		return d
+	}
+	if from.hasPose && to.hasPose {
+		return math.Hypot(to.x-from.x, to.y-from.y)
+	}
+	return 0
+}
+
+// compiledSpeedForEdge 按 R8 取边可行速度：显式边限速 > 区域限速（网格索引）>
+// roadClass 缺省。与 speedForEdge 结果一致，区别只在区域查询复杂度。
+func compiledSpeedForEdge(e *rcsv1.MapEdge, md *rcsv1.MapDocument,
+	ri *regionIndex, from, to *compiledNode) float64 {
+	if e.SpeedLimitMps != nil && e.GetSpeedLimitMps() > 0 {
+		return e.GetSpeedLimitMps()
+	}
+	if md != nil && ri != nil && from.hasPose && to.hasPose {
+		if limit := ri.speedLimitAt((from.x+to.x)/2, (from.y+to.y)/2); limit > 0 {
+			return limit
+		}
+	}
+	if e.GetRoadClass() == rcsv1.MapEdge_BRANCH {
+		return defaultBranchSpeedMps
+	}
+	return defaultMainSpeedMps
+}
+
 // validationReport 返回缓存的整站校验结果；每次调用刷新校验时间，
 // 其余字段对同一修订不可变（快照只读）。
 func (cs *compiledSnapshot) validationReport() *rcsv1.ValidationReport {
 	cs.validationOnce.Do(func() {
-		cs.validationCache = validateDecodedDocs(cs.draftID, cs.revision, cs.decoded)
+		cs.validationCache = validateDecodedDocs(cs.draftID, cs.revision, cs.ensureDecoded())
 	})
 	cached := cs.validationCache
 	// 不复制 protobuf 消息（含内部锁），按字段重建并刷新校验时间。
@@ -558,7 +692,7 @@ func (cs *compiledSnapshot) validationReport() *rcsv1.ValidationReport {
 }
 
 // compiledCache 是按 (draftId, revision) 索引的有限容量 LRU。
-// 单条编译快照包含整站解码文档与节点表，容量按条数限制，避免多修订堆积。
+// 单条编译快照包含文档引用、节点分块与连接索引，容量按条数限制，避免多修订堆积。
 type compiledCache struct {
 	mu      sync.Mutex
 	max     int
