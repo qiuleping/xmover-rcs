@@ -306,11 +306,28 @@ func (s *Service) GetCapabilities(ctx context.Context, req *rcsv1.DeviceRequest)
 	cfg := d.cfg
 	d.mu.Unlock()
 	actions := make([]*rcsv1.SupportedAction, 0, len(cfg.Actions))
+	seen := make(map[string]struct{}, len(cfg.Actions))
 	for _, a := range cfg.Actions {
+		seen[a.ActionType] = struct{}{}
 		actions = append(actions, &rcsv1.SupportedAction{
 			ActionType: a.ActionType, ParameterSchemaId: a.ParameterSchema,
 			CanQueryResult: a.CanQueryResult, CanDeduplicate: a.CanDeduplicate,
 		})
+	}
+	// 车型能力矩阵（pick/drop/startCharging/cancelOrder/finishResponse）必须
+	// 进入能力结果，核心据此编排业务动作，而不只看到 robotOrder 等通道能力。
+	if runtime := s.gateways[cfg.ID]; runtime != nil {
+		for _, a := range runtime.binding.Vehicle.Actions {
+			if _, ok := seen[a.ActionType]; ok {
+				continue
+			}
+			seen[a.ActionType] = struct{}{}
+			schema := "vda5050." + a.ActionType + ".v1"
+			actions = append(actions, &rcsv1.SupportedAction{
+				ActionType: a.ActionType, ParameterSchemaId: schema,
+				CanQueryResult: true, CanDeduplicate: a.CanDeduplicate,
+			})
+		}
 	}
 	features := cfg.TypedOrderFeatures
 	if !cfg.SupportsTypedOrder {

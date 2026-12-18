@@ -55,19 +55,19 @@ type modelProfile struct {
 }
 
 // fourVehicleProfiles 是 D13-1 四车型回归矩阵的车型定义。
-// 线协议按夹具声明为 XMover EP 2.0.0；rcs-simulator 当前只支持 2.1.0/3.0.1，
-// 因此仿真执行统一走 2.1.0 通道（见回归报告“仿真垫片”说明）。
+// 线协议与仿真协议均走 XMover EP 2.0.0：仿真器支持车型家族主题与单数
+// instantAction，可直接回放夹具原始版本（D13-1-08/09）。
 var fourVehicleProfiles = []modelProfile{
 	{
 		Model: "XQE201", DeviceID: "LAB-XQE201-01", Family: "XQE",
-		WireVersion: "2.0.0", SimVersion: "2.1.0", SimNamespace: "rcs/sim/d13/xqe201",
+		WireVersion: "2.0.0", SimVersion: "2.0.0", SimNamespace: "rcs/sim/d13/xqe201",
 		SerialKey: "serialNumber", OrderFixture: "xqe201-order.json",
 		ActionParamStyle: "array", EdgesHaveEndpoints: true, InstantSegment: "instantAction",
 		BusinessAction: "pick", BusinessScenario: scenarioPick,
 	},
 	{
 		Model: "XQE201CE", DeviceID: "LAB-XQE201CE-01", Family: "XQE",
-		WireVersion: "2.0.0", SimVersion: "2.1.0", SimNamespace: "rcs/sim/d13/xqe201ce",
+		WireVersion: "2.0.0", SimVersion: "2.0.0", SimNamespace: "rcs/sim/d13/xqe201ce",
 		SerialKey: "serialNumber", SerialAlias: "serialNum",
 		OrderFixture: "xqe201ce-order.json", FinishFixture: "xmover-xqe201ce-finish-response.json",
 		ActionParamStyle: "array", EdgesHaveEndpoints: true, InstantSegment: "instantAction",
@@ -75,7 +75,7 @@ var fourVehicleProfiles = []modelProfile{
 	},
 	{
 		Model: "XNA151-16", DeviceID: "LAB-XNA151-01", Family: "XNA",
-		WireVersion: "2.0.0", SimVersion: "2.1.0", SimNamespace: "rcs/sim/d13/xna151",
+		WireVersion: "2.0.0", SimVersion: "2.0.0", SimNamespace: "rcs/sim/d13/xna151",
 		SerialKey: "serialNumber", OrderFixture: "xna151-order.json",
 		CancelFixture:    "xmover-xna151-cancel.json",
 		ActionParamStyle: "array", EdgesHaveEndpoints: true, InstantSegment: "instantAction",
@@ -83,7 +83,7 @@ var fourVehicleProfiles = []modelProfile{
 	},
 	{
 		Model: "XS1", DeviceID: "LAB-XS1-01", Family: "XS1",
-		WireVersion: "2.0.0", SimVersion: "2.1.0", SimNamespace: "rcs/sim/d13/xs1",
+		WireVersion: "2.0.0", SimVersion: "2.0.0", SimNamespace: "rcs/sim/d13/xs1",
 		SerialKey: "serialNumber", OrderFixture: "xs1-order.json",
 		ActionParamStyle: "array", EdgesHaveEndpoints: true, InstantSegment: "instantAction",
 		BusinessAction: "startCharging", BusinessScenario: scenarioCharge,
@@ -96,9 +96,15 @@ func (p modelProfile) wireTopic(channel string) string {
 	return fmt.Sprintf("%s/v2/EP/%s/%s", p.Family, p.DeviceID, channel)
 }
 
-// simTopic 返回 rcs-simulator 实际使用的主题；仿真器当前只支持
-// {namespace}/{channel}/{deviceId} 与 3.0.1 的 /v3 前缀。
+// simTopic 返回 rcs-simulator 实际使用的主题：EP 2.0.0 使用车型家族模板与
+// 单数 instantAction；标准版本仍使用 {namespace}[/v3]/{channel}/{deviceId}。
 func (p modelProfile) simTopic(channel string) string {
+	if p.SimVersion == "2.0.0" {
+		if channel == "instantActions" {
+			channel = "instantAction"
+		}
+		return p.Family + "/v2/EP/" + p.DeviceID + "/" + channel
+	}
 	prefix := p.SimNamespace
 	if p.SimVersion == "3.0.1" {
 		prefix += "/v3"

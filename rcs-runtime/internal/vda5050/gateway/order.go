@@ -273,6 +273,17 @@ func (c *Compiler) CompileOrder(in OrderInput, prev *CompiledOrder) (*CompiledOr
 	if err := validateGraph(nodes, edges); err != nil {
 		return nil, err
 	}
+	// 车型能力门禁：点/边动作必须已登记且参数键在白名单，非法动作整体拒绝。
+	for _, node := range nodes {
+		if err := c.device.Vehicle.ValidateActions(node.Actions, ScopeNode); err != nil {
+			return nil, fmt.Errorf("节点 %q 动作校验失败: %w", node.NodeID, err)
+		}
+	}
+	for _, edge := range edges {
+		if err := c.device.Vehicle.ValidateActions(edge.Actions, ScopeEdge); err != nil {
+			return nil, fmt.Errorf("边 %q 动作校验失败: %w", edge.EdgeID, err)
+		}
+	}
 
 	// 首单/续单更新号规则。
 	if prev == nil {

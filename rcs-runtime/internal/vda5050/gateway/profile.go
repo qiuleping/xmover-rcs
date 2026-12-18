@@ -2,9 +2,8 @@
 // （VDA 5050 2.1.0、3.0.1、XMover EP 2.0.0）的站点/车型隔离配置、主题渲染、
 // XMover EP 订单编译、即时动作与状态归一化。
 //
-// 本包不接 SendCommand 主链路，也不依赖 internal/gen/rcsv1 生成物，避免与
-// 执行闭环任务冲突；现有 internal/vda5050 的 config.go/adapter.go 保持不变，
-// 后续接线点见 adapter.go 中 SendCommand 上方注释。
+// 本包不依赖 internal/gen/rcsv1 生成物；主链路接线在 internal/vda5050
+// 的 gateway_wire.go（SendCommand 选 profile、编译并发布）。
 package gateway
 
 import (
@@ -345,6 +344,43 @@ func (v *VehicleProfile) SupportsAction(actionType string, scope ActionScope) bo
 		}
 	}
 	return false
+}
+
+// ValidateActions 按车型能力表校验点/边动作：动作必须登记且参数键落在
+// ParameterKeys 白名单内（空白名单表示不限制参数）。任何非法动作整体拒绝，
+// 避免未签收动作被编译下发。
+func (v *VehicleProfile) ValidateActions(actions []Action, scope ActionScope) error {
+	if v == nil || len(actions) == 0 {
+		return nil
+	}
+	for _, action := range actions {
+		var spec *VehicleAction
+		for i := range v.Actions {
+			if v.Actions[i].ActionType == action.ActionType && v.Actions[i].Scope == scope {
+				spec = &v.Actions[i]
+				break
+			}
+		}
+		if spec == nil {
+			return fmt.Errorf("车型 %s 未登记动作 %q（作用域 %s）",
+				v.VehicleTypeID, action.ActionType, scope)
+		}
+		if len(spec.ParameterKeys) == 0 {
+			continue
+		}
+		allowed := make(map[string]struct{}, len(spec.ParameterKeys))
+		for _, key := range spec.ParameterKeys {
+			allowed[key] = struct{}{}
+		}
+		for _, param := range action.Parameters {
+			if _, ok := allowed[param.Key]; !ok {
+				return fmt.Errorf("车型 %s 动作 %q 参数 %q 未在白名单（允许 %s）",
+					v.VehicleTypeID, action.ActionType, param.Key,
+					strings.Join(spec.ParameterKeys, ","))
+			}
+		}
+	}
+	return nil
 }
 
 // Validate 校验车型配置。

@@ -83,4 +83,21 @@ func TestBusinessPhaseAndOrderKey(t *testing.T) {
 	if robotOrderKey("T1", "load-1") == robotOrderKey("T1", "unload-1") {
 		t.Errorf("不同步骤订单键冲突")
 	}
+	// 业务动作映射车型能力表动作，并过滤车辆移动参数（避免 ParameterKeys 拒绝）。
+	if nodeActionTypeFor("load") != "pick" || nodeActionTypeFor("unload") != "drop" ||
+		nodeActionTypeFor("charge") != "startCharging" {
+		t.Errorf("业务动作到车型动作映射错误")
+	}
+	params := vehicleActionParams("load", map[string]any{
+		"station": "P-01", "container": "C-1", "layer": float64(2), "vehicle": "V-1",
+	})
+	if params["station"] != "P-01" || params["container"] != "C-1" {
+		t.Errorf("动作白名单参数丢失: %+v", params)
+	}
+	if _, ok := params["layer"]; ok {
+		t.Errorf("车辆移动参数 layer 不应进入动作参数")
+	}
+	if _, ok := params["vehicle"]; ok {
+		t.Errorf("车辆 ID 不应进入动作参数")
+	}
 }

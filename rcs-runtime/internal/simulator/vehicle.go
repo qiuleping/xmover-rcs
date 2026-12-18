@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+
+	"rcs.local/runtime/internal/vda5050/gateway"
 )
 
 // 车辆可注入的故障模式（通过控制 API 或场景设置）。
@@ -129,14 +132,18 @@ func (s stateMsg) Finished() bool {
 }
 
 // VehicleSim 模拟一台 VDA 5050 车辆：订阅订单/即时动作主题，发布状态/连接报文。
-// 2.1.0 与 3.0.1 的差异在于主题命名空间（3.0.1 增加 /v3 前缀）与版本号字段。
+// 2.1.0/3.0.1 使用仿真命名空间（3.0.1 加 /v3）；XMover EP 2.0.0 使用车型家族
+// 主题 {family}/v2/EP/{serial}/...，即时动作主题为单数 instantAction。
 type VehicleSim struct {
-	id      string
-	version string
-	ns      string
-	broker  string
-	rec     *Recorder
-	logger  *slog.Logger
+	id       string
+	version  string
+	ns       string
+	family   string
+	serial   string
+	stateQoS byte
+	broker   string
+	rec      *Recorder
+	logger   *slog.Logger
 
 	mu          sync.Mutex
 	client      mqtt.Client
@@ -151,16 +158,84 @@ type VehicleSim struct {
 }
 
 // NewVehicle 构造仿真车辆；初始位置与图节点与仿真器内置默认图一致（N1 起点）。
+// 该入口保留 2.1.0/3.0.1 既有签名，EP 车型请使用 NewVehicleWithSpec。
 func NewVehicle(id, version, ns, broker string, rec *Recorder, logger *slog.Logger) *VehicleSim {
+	return NewVehicleWithSpec(VehicleSpec{ID: id, Version: version, StateQoS: -1},
+		ns, broker, rec, logger)
+}
+
+// NewVehicleWithSpec 按完整车型规格构造仿真车辆（EP 家族主题、序列号与状态 QoS）。
+func NewVehicleWithSpec(spec VehicleSpec, ns, broker string, rec *Recorder, logger *slog.Logger) *VehicleSim {
+	family := spec.Family
+	if family == "" {
+		family = familyFromDeviceID(spec.ID)
+	}
+	serial := spec.SerialNumber
+	if serial == "" {
+		serial = spec.ID
+	}
+	stateQoS := spec.StateQoS
+	if stateQoS < 0 {
+		stateQoS = int(defaultStateQoS(spec.Version))
+	}
 	return &VehicleSim{
-		id: id, version: version, ns: ns, broker: broker, rec: rec, logger: logger,
+		id: spec.ID, version: spec.Version, ns: ns, broker: broker,
+		family: family, serial: serial, stateQoS: byte(stateQoS),
+		rec: rec, logger: logger,
 		lastPos:     posMessage{X: 1, Y: 1, Theta: 0, MapId: "map-sim"},
 		lastNodeID:  "N1",
 		seenActions: make(map[string]bool),
 	}
 }
 
-// prefix 返回主题命名空间：3.0.1 增加 /v3。
+// familyFromDeviceID 从设备 ID 推导 EP 车型族：取第二段（LAB-XQE201-01 → XQE，
+// LAB-XS1-01 → XS1），即以字母开头、至多带一个更短的型号尾数；无法推导回退 LAB。
+func familyFromDeviceID(id string) string {
+	segments := strings.Split(id, "-")
+	target := id
+	if len(segments) >= 2 {
+		target = segments[1]
+	}
+	// 前导字母。
+	letters := 0
+	for letters < len(target) && target[letters] >= 'A' && target[letters] <= 'Z' {
+		letters++
+	}
+	if letters == 0 {
+		return "LAB"
+	}
+	// XS1 这类“字母+单个型号数字”即为车族；XQE201/XNA151 的长数字是型号，不并入。
+	if letters < len(target) && letters+1 == len(target) &&
+		target[letters] >= '0' && target[letters] <= '9' {
+		return target
+	}
+	return target[:letters]
+}
+
+// defaultStateQoS 返回协议 profile 的 state 投递 QoS：仿真器按 profile 发布，
+// 不再固定 QoS 1。未知版本回退 0（标准 profile）。
+func defaultStateQoS(version string) byte {
+	profileID := ""
+	switch version {
+	case VersionVDA210:
+		profileID = "vda-2.1.0"
+	case VersionVDA301:
+		profileID = "vda-3.0.1"
+	case VersionVDAEP200:
+		profileID = "xmover-ep20-candidate"
+	}
+	catalog, err := gateway.DefaultCatalog()
+	if err != nil {
+		return 0
+	}
+	profile, err := catalog.Protocol(profileID)
+	if err != nil {
+		return 0
+	}
+	return profile.Delivery.State.QoS
+}
+
+// prefix 返回标准版本主题命名空间：3.0.1 增加 /v3。
 func (v *VehicleSim) prefix() string {
 	if v.version == VersionVDA301 {
 		return v.ns + "/v3"
@@ -168,14 +243,13 @@ func (v *VehicleSim) prefix() string {
 	return v.ns
 }
 
-// Topics 返回车辆使用的主题。
+// Topics 返回车辆使用的主题；EP 使用车型家族主题与单数即时动作主题。
 func (v *VehicleSim) Topics() map[string]string {
-	p := v.prefix()
+	order, state, connection, instant := v.topicOrder(), v.topicState(),
+		v.topicConnection(), v.topicInstantActions()
 	return map[string]string{
-		"order":          p + "/order/" + v.id,
-		"state":          p + "/state/" + v.id,
-		"connection":     p + "/connection/" + v.id,
-		"instantActions": p + "/instantActions/" + v.id,
+		"order": order, "state": state, "connection": connection,
+		"instantActions": instant, "instantAction": instant,
 	}
 }
 
@@ -308,15 +382,16 @@ func (v *VehicleSim) handleOrder(payload []byte) {
 	v.rec.Record("order", v.id, fmt.Sprintf("%s@%d", om.OrderId, om.OrderUpdateId))
 	v.mu.Lock()
 	switch {
-	case om.OrderId == v.lastOrderID && om.OrderUpdateId <= v.lastUpdate:
+	case om.OrderId == v.lastOrderID && om.OrderUpdateId < v.lastUpdate:
+		// 旧更新号先于等值判断：乱序旧帧只记 stale_order，不得计为 duplicate。
+		v.mu.Unlock()
+		v.rec.Record("stale_order", v.id, fmt.Sprintf("%s@%d", om.OrderId, om.OrderUpdateId))
+		return
+	case om.OrderId == v.lastOrderID && om.OrderUpdateId == v.lastUpdate:
 		// 重复消息：同订单同更新号，不重复执行。
 		v.mu.Unlock()
 		v.rec.Bump("duplicate", v.id)
 		v.rec.Record("duplicate", v.id, fmt.Sprintf("%s@%d", om.OrderId, om.OrderUpdateId))
-		return
-	case om.OrderId == v.lastOrderID && om.OrderUpdateId < v.lastUpdate:
-		v.mu.Unlock()
-		v.rec.Record("stale_order", v.id, fmt.Sprintf("%s@%d", om.OrderId, om.OrderUpdateId))
 		return
 	}
 	v.lastOrderID = om.OrderId
@@ -326,15 +401,79 @@ func (v *VehicleSim) handleOrder(payload []byte) {
 	go v.execute(om, fault)
 }
 
-// instantActionMessage 是 VDA 5050 即时动作报文（适配器出站结构与协议字段）。
+// actionParameters 兼容标准对象参数与 EP 数组 [{key,value}] 参数。
+type actionParameters map[string]any
+
+// UnmarshalJSON 解析两种参数形态：对象直接展开，数组按 key/value 归并。
+func (p *actionParameters) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*p = actionParameters{}
+		return nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(data, &obj); err == nil {
+		*p = actionParameters(obj)
+		return nil
+	}
+	var items []struct {
+		Key   string `json:"key"`
+		Value any    `json:"value"`
+	}
+	if err := json.Unmarshal(data, &items); err != nil {
+		return fmt.Errorf("动作参数必须是对象或 [{key,value}] 数组: %w", err)
+	}
+	out := make(actionParameters, len(items))
+	for _, item := range items {
+		if item.Key == "" {
+			return fmt.Errorf("动作参数数组项缺少 key")
+		}
+		out[item.Key] = item.Value
+	}
+	*p = out
+	return nil
+}
+
+// instantActionFrame 是即时动作报文中的单个动作（标准 actions[] 或旧扁平字段）。
+type instantActionFrame struct {
+	ActionId         string           `json:"actionId"`
+	ActionType       string           `json:"actionType"`
+	BlockingType     string           `json:"blockingType"`
+	ActionParameters actionParameters `json:"actionParameters"`
+}
+
+// instantActionMessage 是 VDA 5050 即时动作报文：同时兼容网关标准 actions[]
+// 与既有仿真器扁平字段（actionId/actionType 位于根）。
 type instantActionMessage struct {
-	HeaderId         int64          `json:"headerId"`
-	Timestamp        string         `json:"timestamp"`
-	Version          string         `json:"version"`
-	ActionId         string         `json:"actionId"`
-	ActionType       string         `json:"actionType"`
-	BlockingType     string         `json:"blockingType"`
-	ActionParameters map[string]any `json:"actionParameters"`
+	HeaderId         int64                `json:"headerId"`
+	Timestamp        string               `json:"timestamp"`
+	Version          string               `json:"version"`
+	RelatedOrderId   string               `json:"relatedOrderId"`
+	Actions          []instantActionFrame `json:"actions"`
+	ActionId         string               `json:"actionId"`
+	ActionType       string               `json:"actionType"`
+	BlockingType     string               `json:"blockingType"`
+	ActionParameters actionParameters     `json:"actionParameters"`
+}
+
+// frames 返回待执行动作列表：优先标准 actions[]，缺失时回退扁平字段。
+func (m instantActionMessage) frames() []instantActionFrame {
+	if len(m.Actions) > 0 {
+		return m.Actions
+	}
+	return []instantActionFrame{{
+		ActionId: m.ActionId, ActionType: m.ActionType,
+		BlockingType: m.BlockingType, ActionParameters: m.ActionParameters,
+	}}
+}
+
+// instantVersionCompatible 判断入站版本是否可被本仿真版本接受：空版本放行，
+// 同主版本兼容（2.0.0 帧可进 2.1.0 仿真），跨主版本拒绝，不做强等值。
+func instantVersionCompatible(inbound, sim string) bool {
+	if inbound == "" || sim == "" || inbound == sim {
+		return true
+	}
+	return strings.SplitN(inbound, ".", 2)[0] == strings.SplitN(sim, ".", 2)[0]
 }
 
 // handleInstantAction 执行即时动作：同 actionId 去重（重复下发不重复计数），
@@ -345,49 +484,70 @@ func (v *VehicleSim) handleInstantAction(payload []byte) {
 		v.rec.Record("instant_bad", v.id, err.Error())
 		return
 	}
-	if im.Version != "" && im.Version != v.version {
+	if !instantVersionCompatible(im.Version, v.version) {
 		v.rec.Record("instant_bad", v.id, "protocol version mismatch: "+im.Version)
 		return
 	}
-	if im.ActionId == "" || im.ActionType == "" {
-		v.rec.Record("instant_bad", v.id, "缺少 actionId 或 actionType")
+	frames := im.frames()
+	if len(frames) == 0 {
+		v.rec.Record("instant_bad", v.id, "缺少动作")
 		return
+	}
+	for _, frame := range frames {
+		if frame.ActionId == "" || frame.ActionType == "" {
+			v.rec.Record("instant_bad", v.id, "缺少 actionId 或 actionType")
+			return
+		}
 	}
 	v.mu.Lock()
-	if v.seenActions[im.ActionId] {
-		v.mu.Unlock()
-		v.rec.Bump("duplicate", v.id)
-		v.rec.Record("duplicate", v.id, "action:"+im.ActionId)
-		return
+	fresh := make([]instantActionFrame, 0, len(frames))
+	for _, frame := range frames {
+		if v.seenActions[frame.ActionId] {
+			v.rec.Bump("duplicate", v.id)
+			v.rec.Record("duplicate", v.id, "action:"+frame.ActionId)
+			continue
+		}
+		v.seenActions[frame.ActionId] = true
+		fresh = append(fresh, frame)
 	}
-	v.seenActions[im.ActionId] = true
 	pos := v.lastPos
 	fault := v.fault
 	v.mu.Unlock()
-	go v.executeInstantAction(im, pos, fault)
+	if len(fresh) == 0 {
+		return
+	}
+	go v.executeInstantActions(fresh, pos, fault)
 }
 
-// executeInstantAction 执行即时动作并回执状态；drop_receipt 故障不回执终态。
-func (v *VehicleSim) executeInstantAction(im instantActionMessage, pos posMessage, fault string) {
+// executeInstantActions 执行一批即时动作并回执状态；drop_receipt 故障不回执终态。
+func (v *VehicleSim) executeInstantActions(frames []instantActionFrame, pos posMessage, fault string) {
 	v.delayStep()
+	running := make([]actionStateMsg, 0, len(frames))
+	for _, frame := range frames {
+		running = append(running, actionStateMsg{
+			ActionId: frame.ActionId, ActionType: frame.ActionType, ActionStatus: "RUNNING",
+		})
+	}
 	v.publishState(stateMsg{
 		Driving: false, OrderId: "", OrderUpdateId: 0, AgvPosition: pos, LastNodeId: v.currentNode(),
-		ActionStates: []actionStateMsg{
-			{ActionId: im.ActionId, ActionType: im.ActionType, ActionStatus: "RUNNING"},
-		},
+		ActionStates: running,
 	})
 	v.delayStep()
-	v.rec.Bump("action", v.id)
-	v.rec.Record("action", v.id, im.ActionType)
+	finished := make([]actionStateMsg, 0, len(frames))
 	finalStatus := "FINISHED"
 	if fault == faultDropReceipt {
 		finalStatus = "RUNNING"
 	}
+	for _, frame := range frames {
+		v.rec.Bump("action", v.id)
+		v.rec.Record("action", v.id, frame.ActionType)
+		finished = append(finished, actionStateMsg{
+			ActionId: frame.ActionId, ActionType: frame.ActionType, ActionStatus: finalStatus,
+		})
+	}
 	v.publishState(stateMsg{
 		Driving: false, OrderId: "", OrderUpdateId: 0, AgvPosition: pos, LastNodeId: v.currentNode(),
-		ActionStates: []actionStateMsg{
-			{ActionId: im.ActionId, ActionType: im.ActionType, ActionStatus: finalStatus},
-		},
+		ActionStates: finished,
 	})
 }
 
@@ -528,13 +688,18 @@ func (v *VehicleSim) publishConnection(state string) {
 	raw, _ := json.Marshal(connectionMsg{
 		HeaderId: header, Timestamp: nowString(), Version: v.version, ConnectionState: state,
 	})
-	v.publishRaw(v.topicConnection(), raw)
+	v.publishRawQoS(v.topicConnection(), raw, 1)
 	v.rec.Bump("connection", v.id)
 	v.rec.Record("connection", v.id, state)
 }
 
-// publishRaw 发布报文并记录消息（duplicate_state 故障重复发布一次）。
+// publishRaw 按 profile 状态 QoS 发布报文（duplicate_state 故障重复发布一次）。
 func (v *VehicleSim) publishRaw(topic string, payload []byte) {
+	v.publishRawQoS(topic, payload, v.stateQoS)
+}
+
+// publishRawQoS 按指定 QoS 发布报文并记录消息。
+func (v *VehicleSim) publishRawQoS(topic string, payload []byte, qos byte) {
 	v.mu.Lock()
 	fault := v.fault
 	cl := v.client
@@ -542,11 +707,11 @@ func (v *VehicleSim) publishRaw(topic string, payload []byte) {
 	if cl == nil || !cl.IsConnected() {
 		return
 	}
-	cl.Publish(topic, 1, false, payload)
+	cl.Publish(topic, qos, false, payload)
 	v.rec.Bump("msg_pub", topic)
 	v.rec.Record("msg_pub", topic, string(payload))
 	if fault == faultDuplicateState {
-		cl.Publish(topic, 1, false, payload)
+		cl.Publish(topic, qos, false, payload)
 		v.rec.Bump("msg_pub", topic)
 		v.rec.Record("msg_pub", topic, string(payload))
 		v.rec.Bump("duplicate", v.id)
@@ -560,10 +725,34 @@ func nowString() string {
 }
 
 // 主题便捷方法。
-func (v *VehicleSim) topicOrder() string          { return v.prefix() + "/order/" + v.id }
-func (v *VehicleSim) topicState() string          { return v.prefix() + "/state/" + v.id }
-func (v *VehicleSim) topicConnection() string     { return v.prefix() + "/connection/" + v.id }
-func (v *VehicleSim) topicInstantActions() string { return v.prefix() + "/instantActions/" + v.id }
+// topicOrder/topicState/... 返回各通道主题：EP 使用车型家族主题与单数即时动作。
+func (v *VehicleSim) topicOrder() string {
+	if v.version == VersionVDAEP200 {
+		return v.family + "/v2/EP/" + v.serial + "/order"
+	}
+	return v.prefix() + "/order/" + v.id
+}
+
+func (v *VehicleSim) topicState() string {
+	if v.version == VersionVDAEP200 {
+		return v.family + "/v2/EP/" + v.serial + "/state"
+	}
+	return v.prefix() + "/state/" + v.id
+}
+
+func (v *VehicleSim) topicConnection() string {
+	if v.version == VersionVDAEP200 {
+		return v.family + "/v2/EP/" + v.serial + "/connection"
+	}
+	return v.prefix() + "/connection/" + v.id
+}
+
+func (v *VehicleSim) topicInstantActions() string {
+	if v.version == VersionVDAEP200 {
+		return v.family + "/v2/EP/" + v.serial + "/instantAction"
+	}
+	return v.prefix() + "/instantActions/" + v.id
+}
 
 // validateOrderShapes 按 VDA 5050 订单规则校验报文形状：节点序号从起始序号
 // 每步 +2，边序号为其间隔 +1；边必须连接相邻节点（3.0.1 省略端点时按序号关联）。
