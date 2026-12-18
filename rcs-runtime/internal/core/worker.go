@@ -86,6 +86,16 @@ type Worker struct {
 	workflow       *rcsv1.WorkflowRef
 	workflowDigest []byte
 	workflowLoaded bool
+
+	// typedOrderCache 缓存每台车是否接受类型化订单（30 秒），避免每个调度
+	// 周期都调用探测；无法确认能力时退回基础动作，保持旧车型可用。
+	typedOrderCache map[string]typedOrderCapability
+}
+
+// typedOrderCapability 是类型化订单能力探测结果与时间。
+type typedOrderCapability struct {
+	supported bool
+	at        time.Time
 }
 
 // NewWorker 构造站点工作者并校验必填依赖（站点、存储、调度器与 Lua 客户端）。
@@ -118,8 +128,32 @@ func NewWorker(st *Store, sched *Scheduler, cfg WorkerConfig) (*Worker, error) {
 	sum := sha256.Sum256(cfg.WorkflowSource)
 	return &Worker{
 		cfg: cfg, st: st, sched: sched,
-		workflowDigest: sum[:],
+		workflowDigest:  sum[:],
+		typedOrderCache: make(map[string]typedOrderCapability),
 	}, nil
+}
+
+// supportsTypedOrder 探测机器人适配器的类型化订单能力（30 秒缓存）。
+// 探测失败按不支持处理并退回基础设备动作，避免老车型被适配器门禁拒绝。
+func (w *Worker) supportsTypedOrder(ctx context.Context, deviceID string) bool {
+	if w.cfg.Robot == nil {
+		return false
+	}
+	if cap, ok := w.typedOrderCache[deviceID]; ok && time.Since(cap.at) < 30*time.Second {
+		return cap.supported
+	}
+	callCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	caps, err := w.cfg.Robot.GetCapabilities(callCtx, &rcsv1.DeviceRequest{
+		Context: &rcsv1.RequestContext{SiteId: w.cfg.SiteID}, DeviceId: deviceID,
+	})
+	supported := err == nil && caps.GetSupportsTypedOrder()
+	if err != nil {
+		w.cfg.Logger.Warn("typed order capability probe failed", "deviceId", deviceID,
+			"error", err.Error(), "fallback", "robotAction")
+	}
+	w.typedOrderCache[deviceID] = typedOrderCapability{supported: supported, at: time.Now()}
+	return supported
 }
 
 // Run 循环执行调度与任务推进，直到上下文取消（可停止、可恢复）。
@@ -438,15 +472,33 @@ func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *
 	if err := w.st.MarkTaskRunning(ctx, w.cfg.SiteID, taskID, wmsState); err != nil {
 		return err
 	}
-	if it.commandID == "" {
-		return w.dispatchNewIntent(ctx, taskID, vehicleID, deviceID, deviceAction, isRobot, it)
+	// 机器人步骤生成类型化订单（序号、释放边界与业务阶段），外设步骤沿用设备动作。
+	var order *rcsv1.RobotOrder
+	var planned int
+	if isRobot && w.supportsTypedOrder(ctx, deviceID) {
+		params, err := decodeParams(it.parameters)
+		if err != nil {
+			return err
+		}
+		order, planned, err = w.robotOrderForIntent(ctx, taskID, vehicleID, it,
+			deviceAction, params.AsMap())
+		if err != nil {
+			return err
+		}
 	}
-	return w.reconcilePendingIntent(ctx, taskID, deviceID, deviceAction, isRobot, it)
+	if it.commandID == "" {
+		return w.dispatchNewIntent(ctx, taskID, vehicleID, deviceID, deviceAction,
+			isRobot, it, order, planned)
+	}
+	return w.reconcilePendingIntent(ctx, taskID, deviceID, deviceAction,
+		isRobot, it, order, planned)
 }
 
 // dispatchNewIntent 首次下发命令意图：读取会话代次、登记发送尝试、复核许可后外发。
+// 机器人订单携带订单键/更新号/计划尾序号，协议引用与发送尝试同事务持久化。
 func (w *Worker) dispatchNewIntent(ctx context.Context, taskID, vehicleID, deviceID,
-	deviceAction string, isRobot bool, it *workerIntent) error {
+	deviceAction string, isRobot bool, it *workerIntent, order *rcsv1.RobotOrder,
+	planned int) error {
 	if isRobot && w.cfg.Robot == nil {
 		return status.Error(codes.FailedPrecondition, "ROBOT_ADAPTER_UNAVAILABLE: 未配置机器人适配器")
 	}
@@ -469,13 +521,7 @@ func (w *Worker) dispatchNewIntent(ctx context.Context, taskID, vehicleID, devic
 	if err != nil {
 		return err
 	}
-	protocolRef := &rcsv1.ProtocolCommandRef{}
-	if isRobot {
-		protocolRef.ActionId = commandID
-	} else {
-		protocolRef.ProtocolVersion = "periph.sim"
-		protocolRef.PeripheralRequestId = commandID
-	}
+	protocolRef := protocolRefFor(it, commandID, isRobot, order, planned)
 	expiresAt := time.Now().UTC().Add(w.cfg.CommandTTL)
 	if _, err := w.st.RegisterSendAttempt(ctx, &SendAttemptInput{
 		SiteID: w.cfg.SiteID, DeviceID: deviceID,
@@ -497,13 +543,40 @@ func (w *Worker) dispatchNewIntent(ctx context.Context, taskID, vehicleID, devic
 		return err
 	}
 	return w.sendDeviceCommand(ctx, deviceID, commandID, attemptNo, controlVer,
-		session.GetSessionGeneration(), taskID, it, deviceAction, isRobot, expiresAt)
+		session.GetSessionGeneration(), taskID, it, deviceAction, isRobot, expiresAt,
+		order, planned)
 }
 
-// reconcilePendingIntent 恢复已有命令的意图：查询适配器证据，仍未知且超过重发
-// 宽限期则复用同一 commandId 递增尝试号重发（现场按协议去重不重复动作）。
-func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID,
-	deviceAction string, isRobot bool, it *workerIntent) error {
+// protocolRefFor 构造本尝试的协议引用：机器人订单记录订单键、更新号与计划尾
+// 序号（R1，仅审计与接管，不参与核心许可比对），外设记录请求 ID。
+func protocolRefFor(it *workerIntent, commandID string, isRobot bool,
+	order *rcsv1.RobotOrder, planned int) *rcsv1.ProtocolCommandRef {
+	ref := &rcsv1.ProtocolCommandRef{}
+	if isRobot && order != nil {
+		ref.OrderId = order.GetRobotOrderKey()
+		updateIndex := order.GetUpdateIndex()
+		ref.OrderUpdateId = &updateIndex
+		if order.StartSequence != nil {
+			seq := uint32(planned)
+			ref.LastSequenceId = &seq
+		}
+		return ref
+	}
+	if isRobot {
+		ref.ActionId = commandID
+		return ref
+	}
+	ref.ProtocolVersion = "periph.sim"
+	ref.PeripheralRequestId = commandID
+	return ref
+}
+
+// reconcilePendingIntent 恢复已有命令的意图：查询适配器证据，终态证据按
+// （尝试，终态结果）幂等落库；结果不明且超过重发宽限期时复用同一 commandId
+// 递增尝试号重发（现场按协议去重不重复动作）。
+func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID string,
+	deviceAction string, isRobot bool, it *workerIntent, order *rcsv1.RobotOrder,
+	planned int) error {
 	if isRobot && w.cfg.Robot == nil || !isRobot && w.cfg.Periph == nil {
 		return nil
 	}
@@ -514,16 +587,38 @@ func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID,
 	if session.GetSessionGeneration() == 0 {
 		return nil
 	}
-	// 查询适配器执行证据：终态由适配器上报核心推进，本处只判是否仍未受理。
+	// 查询适配器执行证据：终态在本函数落库（序号补推/回退），运行中等待可靠事件。
+	adapterUnknown := false
 	evidence, err := w.queryExecution(ctx, isRobot, deviceID, session.GetSessionGeneration(), it.commandID)
 	if err != nil {
 		if status.Code(err) != codes.NotFound && status.Code(err) != codes.FailedPrecondition {
 			return err
 		}
+		// 适配器不认识该命令（重启/换实例）：结果未知，保持原关联但在宽限期后
+		// 按原命令恢复；适配器侧以车辆状态做现场幂等，不重复执行物理动作。
+		adapterUnknown = status.Code(err) == codes.NotFound
 		evidence = nil
+	} else if evidence != nil && (isExecutedState(evidence.GetState()) ||
+		isNotExecutedState(evidence.GetState())) {
+		// 补推一次：执行证据确认已执行推进序号，确认未执行回退 planned。
+		return w.st.ApplyQueryEvidence(ctx, w.cfg.SiteID, deviceID, evidence)
 	} else if evidence != nil && evidence.GetState() != rcsv1.ExecutionState_EXECUTION_UNKNOWN &&
 		evidence.GetState() != rcsv1.ExecutionState_EXECUTION_STATE_UNSPECIFIED {
-		// 适配器已受理或已终态：等待可靠控制事件上报推进命令结果。
+		// 适配器已受理或执行中：保持原关联，等待可靠控制事件推进结果。
+		return nil
+	}
+	// 已回 ATTEMPTED 的命令已被车端受理，不再重发（避免消耗未确认序号）；
+	// 适配器明确不认识命令时例外，按原命令恢复。
+	disposition, err := w.st.LatestAttemptDisposition(ctx, w.cfg.SiteID, deviceID, it.commandID)
+	if err != nil {
+		return err
+	}
+	switch trimDisposition(disposition) {
+	case attemptAttempted:
+		if !adapterUnknown {
+			return nil
+		}
+	case attemptSucceeded, attemptFailed, attemptCanceled, attemptNotExecuted:
 		return nil
 	}
 	lastAt, attemptNo, err := w.lastAttempt(ctx, deviceID, it.commandID)
@@ -538,13 +633,7 @@ func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID,
 		return err
 	}
 	expiresAt := time.Now().UTC().Add(w.cfg.CommandTTL)
-	protocolRef := &rcsv1.ProtocolCommandRef{}
-	if isRobot {
-		protocolRef.ActionId = it.commandID
-	} else {
-		protocolRef.ProtocolVersion = "periph.sim"
-		protocolRef.PeripheralRequestId = it.commandID
-	}
+	protocolRef := protocolRefFor(it, it.commandID, isRobot, order, planned)
 	if attemptNo == 0 {
 		attemptNo = 1
 	}
@@ -568,7 +657,8 @@ func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID,
 		return err
 	}
 	return w.sendDeviceCommand(ctx, deviceID, it.commandID, attemptNo+1, controlVer,
-		session.GetSessionGeneration(), taskID, it, deviceAction, isRobot, expiresAt)
+		session.GetSessionGeneration(), taskID, it, deviceAction, isRobot, expiresAt,
+		order, planned)
 }
 
 // handlePermitRejection 对永久性许可拒绝记录命令结果拒绝，避免持续空转重试；
@@ -589,10 +679,11 @@ func (w *Worker) handlePermitRejection(ctx context.Context, taskID string, it *w
 	_ = w.st.setIntentResultLocal(ctx, w.cfg.SiteID, taskID, it.intentID, cmdRejected)
 }
 
-// sendDeviceCommand 构造设备载荷并调用适配器 SendCommand。
+// sendDeviceCommand 构造设备载荷并调用适配器 SendCommand：机器人步骤下发
+// 类型化订单，外设步骤下发设备动作；回执处置同事务写发送尝试与订单序号状态。
 func (w *Worker) sendDeviceCommand(ctx context.Context, deviceID, commandID string, attemptNo uint32,
 	controlVer, sessionGen uint64, taskID string, it *workerIntent, deviceAction string,
-	isRobot bool, expiresAt time.Time) error {
+	isRobot bool, expiresAt time.Time, order *rcsv1.RobotOrder, planned int) error {
 	params, err := decodeParams(it.parameters)
 	if err != nil {
 		return err
@@ -613,9 +704,12 @@ func (w *Worker) sendDeviceCommand(ctx context.Context, deviceID, commandID stri
 		DeviceControlVersion: controlVer,
 		ExpiresAt:            timestamppb.New(expiresAt),
 	}
-	if isRobot {
+	switch {
+	case isRobot && order != nil:
+		req.Payload = &rcsv1.SendCommandRequest_RobotOrder{RobotOrder: order}
+	case isRobot:
 		req.Payload = &rcsv1.SendCommandRequest_RobotAction{RobotAction: payload}
-	} else {
+	default:
 		req.Payload = &rcsv1.SendCommandRequest_PeripheralAction{PeripheralAction: payload}
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -627,6 +721,16 @@ func (w *Worker) sendDeviceCommand(ctx context.Context, deviceID, commandID stri
 		reply, err = w.cfg.Periph.SendCommand(callCtx, req)
 	}
 	if err != nil {
+		return err
+	}
+	// 回执处置与序号状态同事务落库：ATTEMPTED 推进 confirmed，RESULT_UNKNOWN
+	// 只写 planned，REJECTED_BEFORE_SEND 不消耗序号（R1）。
+	if err := w.st.RecordSendOutcome(ctx, &SendOutcomeInput{
+		SiteID: w.cfg.SiteID, DeviceID: deviceID, CommandID: commandID,
+		AttemptNo: attemptNo, Disposition: reply.GetDisposition(),
+		RobotOrderKey: order.GetRobotOrderKey(), PlannedSeq: planned,
+		UpdateIndex: int(order.GetUpdateIndex()),
+	}); err != nil {
 		return err
 	}
 	switch reply.GetDisposition() {

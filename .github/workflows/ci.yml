@@ -8,6 +8,7 @@ name: rcs-runtime-ci
 
 on:
   push:
+    branches: [master]
   pull_request:
 
 jobs:
@@ -23,13 +24,24 @@ jobs:
         with:
           go-version-file: rcs-runtime/go.mod
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: rcs-runtime/web/map-editor/package-lock.json
+
+      # D16-2：先构建 Vue 产物（dist 不入库），go:embed 与 check-generated.sh 依赖它。
+      - name: 前端构建（Vue 3 + TypeScript + Vite）
+        run: bash ./scripts/build-web.sh
+
       - name: 安装 protoc 25.1 与 Go 生成插件
         run: |
           curl -sL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-x86_64.zip
+          mkdir -p "$HOME/tools"
           unzip -q /tmp/protoc.zip -d "$HOME/tools/protoc-25.1"
           echo "$HOME/tools/protoc-25.1/bin" >> "$GITHUB_PATH"
           go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.34.2
-          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@1.6.1
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.1
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: 契约可复现性检查

@@ -8,6 +8,7 @@ package integration
 import (
 	"context"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -181,6 +182,44 @@ func TestCommandPermitAndReceipt(t *testing.T) {
 	})
 	if err != nil || permit.GetPermittedUntil() == nil {
 		t.Fatalf("许可检查失败: %v %+v", err, permit)
+	}
+	// R15/S3：携带计划 protocolRef 时核心按五字段比对（lastSequenceId 不参与）。
+	if _, err := store.CheckCommandPermit(ctx, "site-a", &rcsv1.CheckCommandPermitRequest{
+		Context:   devCtx("site-a"),
+		Target:    &rcsv1.DeviceSession{DeviceId: "AGV-1", SessionGeneration: 1},
+		CommandId: "CMD-1", AttemptNo: 1,
+		ProtocolRef: &rcsv1.ProtocolCommandRef{
+			ProtocolVersion: "2.1.0", OrderId: "RO-1", OrderUpdateId: protoU32(0),
+			LastSequenceId: protoU32(99), // 不参与比对
+		},
+	}); err != nil {
+		t.Fatalf("匹配协议引用应许可: %v", err)
+	}
+	if _, err := store.CheckCommandPermit(ctx, "site-a", &rcsv1.CheckCommandPermitRequest{
+		Context:   devCtx("site-a"),
+		Target:    &rcsv1.DeviceSession{DeviceId: "AGV-1", SessionGeneration: 1},
+		CommandId: "CMD-1", AttemptNo: 1,
+		ProtocolRef: &rcsv1.ProtocolCommandRef{ProtocolVersion: "2.1.0", OrderId: "RO-X"},
+	}); status.Code(err) != codes.FailedPrecondition ||
+		!strings.Contains(err.Error(), "PROTOCOL_REF_CONFLICT") {
+		t.Fatalf("协议引用不一致应 PROTOCOL_REF_CONFLICT: %v", err)
+	}
+	// R1/M5：存在订单序号状态行时返回上一单已确认尾序号（供重启接管）。
+	conn := pgxMustConn(t, testURL)
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO rcs_core.order_sequence_state
+		 (site_id, device_id, robot_order_key, last_planned_seq, last_confirmed_seq, confirmed_update_index)
+		 VALUES ('site-a','AGV-1','RO-1',4,4,0)`); err != nil {
+		t.Fatalf("写入订单序号状态失败: %v", err)
+	}
+	seqPermit, err := store.CheckCommandPermit(ctx, "site-a", &rcsv1.CheckCommandPermitRequest{
+		Context:   devCtx("site-a"),
+		Target:    &rcsv1.DeviceSession{DeviceId: "AGV-1", SessionGeneration: 1},
+		CommandId: "CMD-1", AttemptNo: 1,
+		ProtocolRef: &rcsv1.ProtocolCommandRef{ProtocolVersion: "2.1.0", OrderId: "RO-1"},
+	})
+	if err != nil || seqPermit.LastConfirmedSequence == nil || *seqPermit.LastConfirmedSequence != 4 {
+		t.Fatalf("已确认尾序号应返回 4: %v %+v", err, seqPermit)
 	}
 	// 未登记命令拒绝。
 	if _, err := store.CheckCommandPermit(ctx, "site-a", &rcsv1.CheckCommandPermitRequest{

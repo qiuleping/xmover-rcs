@@ -28,3 +28,7 @@ monitor-ops/monitor/beszel-source/
 rcs-runtime/bin/
 *.test
 *.out
+
+# D16-2 地图编辑器前端：依赖与构建产物随构建生成，不入库
+rcs-runtime/web/map-editor/node_modules/
+rcs-runtime/web/map-editor/dist/

@@ -63,6 +63,8 @@ message DeviceCapabilities {
   string protocolVersion = 3;
   repeated SupportedAction actions = 4;
   repeated string mapRevisions = 5;
+  bool supportsTypedOrder = 6; // false=只接受基础订单；能力查询失败按 false + 告警（S4）
+  repeated string typedOrderFeatures = 7; // 例：edge_actions、reverse_travel、order_actions
 }
 
 enum OccupancyState {
@@ -106,15 +108,34 @@ message ResourceAuthorization {
   uint64 authorizationVersion = 3;
 }
 
+// BusinessPhase 是订单级业务阶段，一单一个阶段；未声明时适配器按动作推导。
+enum BusinessPhase {
+  BUSINESS_PHASE_UNSPECIFIED = 0; // 未声明：适配器按动作推导
+  BUSINESS_PHASE_TRAVEL = 1;
+  BUSINESS_PHASE_PICK = 2;
+  BUSINESS_PHASE_DROP = 3;
+  BUSINESS_PHASE_CHARGE = 4;
+  BUSINESS_PHASE_PARK = 5;
+  BUSINESS_PHASE_RAIL_ENTRY = 6;
+}
+
 message RouteNode {
   string nodeId = 1;
   Pose pose = 2;
+  repeated DeviceAction actions = 3; // 点动作；actionId 必填且全单唯一
 }
 
 message RouteEdge {
+  enum TravelDirection {
+    TRAVEL_DIRECTION_UNSPECIFIED = 0; // 未声明：按正向
+    TRAVEL_DIRECTION_FORWARD = 1;
+    TRAVEL_DIRECTION_REVERSE = 2;
+  }
   string edgeId = 1;
   string startNodeId = 2;
   string endNodeId = 3;
+  repeated DeviceAction actions = 4; // 边动作；actionId 必填且全单唯一
+  TravelDirection travelDirection = 5;
 }
 
 message RobotOrder {
@@ -122,14 +143,25 @@ message RobotOrder {
   uint32 updateIndex = 2;
   repeated RouteNode nodes = 3;
   repeated RouteEdge edges = 4;
+  optional uint32 startSequence = 5;           // nodes[0] 序号；缺省=旧推导
+  optional uint32 releasedThroughSequence = 6; // 释放上界（含）；缺省=旧行为
+  BusinessPhase businessPhase = 7;             // 订单级，一单一个阶段
 }
 
 message DeviceAction {
+  enum BlockingType {
+    BLOCKING_TYPE_UNSPECIFIED = 0; // 按协议版本/动作模板决定
+    BLOCKING_TYPE_NONE = 1;
+    BLOCKING_TYPE_SOFT = 2;
+    BLOCKING_TYPE_HARD = 3;
+  }
   string actionType = 1;
   string parameterSchemaId = 2;
   google.protobuf.Struct parameters = 3;
   // Used by actions such as cancel, which target an existing order or command.
   string relatedCommandId = 4;
+  string actionId = 5;                   // 点边动作必填；即时动作空=沿用 commandId
+  BlockingType blockingType = 6;
 }
 
 message PrepareRobotMap {
@@ -166,10 +198,12 @@ message CheckCommandPermitRequest {
   string commandId = 3;
   uint32 attemptNo = 4;
   uint64 deviceControlVersion = 5;
+  ProtocolCommandRef protocolRef = 6; // 计划外发的协议引用；nil=仅校验命令身份
 }
 
 message CheckCommandPermitReply {
-  google.protobuf.Timestamp permittedUntil = 1;
+  google.protobuf.Timestamp permittedUntil = 1; // 语义不变
+  optional uint32 lastConfirmedSequence = 2;    // 该订单上一单已确认尾序号；基础单/无订单语义时为空
 }
 
 message ProtocolCommandRef {
@@ -178,6 +212,7 @@ message ProtocolCommandRef {
   optional uint32 orderUpdateId = 3;
   string actionId = 4;
   string peripheralRequestId = 5;
+  optional uint32 lastSequenceId = 6; // 本订单最后已发出序号，核心持久化
 }
 
 message SendCommandReply {

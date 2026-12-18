@@ -73,6 +73,7 @@ type fakeRobotAdapter struct {
 	autoReport bool
 	ledger     *actionLedger
 	commands   map[string]string // commandId -> actionType
+	lastOrder  *rcsv1.RobotOrder // 最近一次收到的类型化订单（协议字段断言）
 	mu         sync.Mutex
 	sendCalls  int
 }
@@ -112,25 +113,39 @@ func newFakeRobotAdapter(t *testing.T, store *core.Store, siteID, deviceID,
 	return f
 }
 
-// SendCommand 受理动作命令：按现场幂等记录物理动作；autoReport 时同步上报成功证据。
+// SendCommand 受理动作或类型化订单：按现场幂等记录物理动作；autoReport 时同步上报成功证据。
 func (f *fakeRobotAdapter) SendCommand(ctx context.Context, in *rcsv1.SendCommandRequest,
 	_ ...grpc.CallOption) (*rcsv1.SendCommandReply, error) {
 	f.mu.Lock()
 	f.sendCalls++
 	cmdType := in.GetRobotAction().GetActionType()
+	protocolRef := &rcsv1.ProtocolCommandRef{ProtocolVersion: "fake", ActionId: in.GetCommandId()}
+	if order := in.GetRobotOrder(); order != nil {
+		f.lastOrder = order
+		protocolRef = &rcsv1.ProtocolCommandRef{
+			ProtocolVersion: "fake", OrderId: order.GetRobotOrderKey(),
+			OrderUpdateId: uint32Ptr(order.GetUpdateIndex()),
+		}
+		for _, n := range order.GetNodes() {
+			for _, a := range n.GetActions() {
+				if a.GetActionType() != "" {
+					cmdType = a.GetActionType()
+				}
+			}
+		}
+	}
 	f.commands[in.GetCommandId()] = cmdType
 	f.mu.Unlock()
 	f.ledger.run(in.GetCommandId(), cmdType)
 	if f.autoReport {
 		time.Sleep(10 * time.Millisecond)
-		if err := f.report(ctx, in.GetCommandId(),
-			&rcsv1.ProtocolCommandRef{ProtocolVersion: "fake", ActionId: in.GetCommandId()}); err != nil {
+		if err := f.report(ctx, in.GetCommandId(), protocolRef); err != nil {
 			return nil, status.Errorf(codes.Internal, "fake report failed: %v", err)
 		}
 	}
 	return &rcsv1.SendCommandReply{
 		Disposition: rcsv1.SendCommandReply_ATTEMPTED,
-		ProtocolRef: &rcsv1.ProtocolCommandRef{ProtocolVersion: "fake", ActionId: in.GetCommandId()},
+		ProtocolRef: protocolRef,
 	}, nil
 }
 
@@ -171,10 +186,10 @@ func (f *fakeRobotAdapter) QueryExecution(ctx context.Context, in *rcsv1.QueryEx
 	}}, nil
 }
 
-// GetCapabilities 返回空能力（本用例不校验动作能力）。
+// GetCapabilities 返回类型化订单能力（R1 订单链路断言）。
 func (f *fakeRobotAdapter) GetCapabilities(context.Context, *rcsv1.DeviceRequest,
 	...grpc.CallOption) (*rcsv1.DeviceCapabilities, error) {
-	return &rcsv1.DeviceCapabilities{}, nil
+	return &rcsv1.DeviceCapabilities{SupportsTypedOrder: true}, nil
 }
 
 // GetDeviceState 返回当前自动模式快照。
@@ -300,8 +315,8 @@ func TestWorkerClosesLoadWaitUnloadLoop(t *testing.T) {
 	if got := ledger.total(); got != 2 {
 		t.Errorf("物理动作总数=%d，期望 2（load + unload）", got)
 	}
-	if ledger.count("load") != 1 || ledger.count("unload") != 1 {
-		t.Errorf("物理动作计数 load=%d unload=%d，期望各 1", ledger.count("load"), ledger.count("unload"))
+	if ledger.count("pick") != 1 || ledger.count("drop") != 1 {
+		t.Errorf("物理动作计数 pick=%d drop=%d，期望各 1", ledger.count("pick"), ledger.count("drop"))
 	}
 	if n := queryCount(t, testURL,
 		`SELECT count(*) FROM rcs_core.command_intents WHERE task_id=$1 AND result_state='succeeded'`,
@@ -354,13 +369,10 @@ func TestWorkerResumesAfterRestart(t *testing.T) {
 	})
 	taskID := submitLoadWaitUnload(t, store, "site-a", "EXT-Q01-2")
 	waitTaskState(t, testURL, "site-a", taskID, rcsv1.TaskState_TASK_RUNNING, 3*time.Second)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if queryCount(t, testURL,
-			`SELECT count(*) FROM rcs_core.command_intents
-			 WHERE task_id=$1 AND result_state='attempted'`, taskID) >= 1 {
-			break
-		}
+	// 等待适配器实际收到下发（而非仅登记 attempted），避免许可复核耗时导致的竞态；
+	// autoReport 关闭时设备不回执，命令停在未确认状态，正好用于重启恢复场景。
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && ledger.total() < 1 {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if ledger.total() != 1 {
@@ -384,8 +396,8 @@ func TestWorkerResumesAfterRestart(t *testing.T) {
 	if ledger.total() != 2 {
 		t.Errorf("恢复后物理动作总数=%d，期望 2（重发不重复 load）", ledger.total())
 	}
-	if ledger.count("load") != 1 || ledger.count("unload") != 1 {
-		t.Errorf("恢复后物理动作计数 load=%d unload=%d，期望各 1", ledger.count("load"), ledger.count("unload"))
+	if ledger.count("pick") != 1 || ledger.count("drop") != 1 {
+		t.Errorf("恢复后物理动作计数 pick=%d drop=%d，期望各 1", ledger.count("pick"), ledger.count("drop"))
 	}
 	if n := queryCount(t, testURL,
 		`SELECT count(*) FROM rcs_core.send_attempts

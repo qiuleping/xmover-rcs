@@ -16,6 +16,10 @@ const (
 	defaultNamespace  = "rcs/sim"
 	defaultVehicles   = "AGV-21:2.1.0:sim-agv,AGV-30:3.0.1:sim-agv"
 	defaultStaleAfter = 30 // 秒：超过无状态反馈视为离线
+	// 类型化订单能力默认开启：新适配器签发点边动作与序号字段；旧车型在
+	// RCS_VDA_TYPED_ORDER=0 时降级为只接受基础订单（fail-closed）。
+	defaultTypedOrder         = true
+	defaultTypedOrderFeatures = "edge_actions,reverse_travel,order_actions"
 )
 
 // ActionCapability 是设备支持的动作能力（动作类型 → 参数 Schema）。
@@ -29,10 +33,23 @@ type ActionCapability struct {
 // VehicleConfig 描述一台接入车辆。
 type VehicleConfig struct {
 	ID           string // 内部设备 ID（RCS 侧稳定标识）
-	Protocol     string // 2.1.0 / 3.0.1
+	Protocol     string // 2.1.0 / 3.0.1 / 2.0.0（XMover EP）
 	Model        string // 品牌/车型/固件组合标识
 	Actions      []ActionCapability
 	MapRevisions []string // 已核验的地图版本
+	// SupportsTypedOrder 是类型化订单能力位（S4）：false 时只接受基础订单，
+	// 含点边动作/起始序号/释放边界/业务阶段的订单必须拒绝（fail-closed）。
+	SupportsTypedOrder bool
+	// TypedOrderFeatures 声明已签收的类型化能力（edge_actions/reverse_travel/order_actions）。
+	TypedOrderFeatures []string
+	// VehicleType 是网关车型配置键（空时回退 Model）；对应 Factsheet 能力配置。
+	VehicleType string
+	// SerialNumber 是车端序列号（空时回退设备 ID）。
+	SerialNumber string
+	// Manufacturer 是标准主题与报文头厂商标识（空时取 profile 默认）。
+	Manufacturer string
+	// VehicleFamily 是 EP 主题车型族（空时取车型配置 TopicFamily）。
+	VehicleFamily string
 }
 
 // Config 是 rcs-vda5050 进程配置。
@@ -43,6 +60,8 @@ type Config struct {
 	Namespace  string
 	StaleAfter int // 秒：超过无状态反馈视为离线
 	Vehicles   []VehicleConfig
+	// TopicLayout 是主题布局：sim（开发/仿真命名空间）或 profile（现场模板）。
+	TopicLayout string
 }
 
 // LoadConfig 从环境变量加载：RCS_VDA_SITE_ID 与 RCS_VDA_GRPC_ADDR 必填。
@@ -60,6 +79,15 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("缺少必填配置 RCS_VDA_GRPC_ADDR")
 	}
 	cfg.Namespace = envOr(getenv, "RCS_VDA_NS", defaultNamespace)
+	cfg.TopicLayout = strings.ToLower(envOr(getenv, "RCS_VDA_TOPIC_LAYOUT", topicLayoutSim))
+	if cfg.TopicLayout != topicLayoutSim && cfg.TopicLayout != topicLayoutProfile {
+		return Config{}, fmt.Errorf("RCS_VDA_TOPIC_LAYOUT=%q 非法，取值 sim 或 profile", cfg.TopicLayout)
+	}
+	typedOrder := envBool(getenv, "RCS_VDA_TYPED_ORDER", defaultTypedOrder)
+	typedFeatures := splitFeatures(envOr(getenv, "RCS_VDA_TYPED_FEATURES", defaultTypedOrderFeatures))
+	vehicleTypes := envMap(getenv, "RCS_VDA_VEHICLE_TYPES")
+	serials := envMap(getenv, "RCS_VDA_VEHICLE_SERIALS")
+	families := envMap(getenv, "RCS_VDA_VEHICLE_FAMILIES")
 
 	vehicles := envOr(getenv, "RCS_VDA_VEHICLES", defaultVehicles)
 	for _, v := range strings.Split(vehicles, ",") {
@@ -71,7 +99,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		if id == "" {
 			return Config{}, fmt.Errorf("车辆配置缺少设备 ID")
 		}
-		if ver != VersionVDA210 && ver != VersionVDA301 {
+		if ver != VersionVDA210 && ver != VersionVDA301 && ver != VersionVDAEP200 {
 			return Config{}, fmt.Errorf("车辆 %s 协议版本 %s 不支持", id, ver)
 		}
 		model := ""
@@ -79,11 +107,16 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 			model = strings.TrimSpace(parts[2])
 		}
 		cfg.Vehicles = append(cfg.Vehicles, VehicleConfig{
-			ID:           id,
-			Protocol:     ver,
-			Model:        model,
-			Actions:      defaultActions(ver),
-			MapRevisions: []string{"map-sim"},
+			ID:                 id,
+			Protocol:           ver,
+			Model:              model,
+			VehicleType:        vehicleTypes[id],
+			SerialNumber:       serials[id],
+			VehicleFamily:      families[id],
+			Actions:            defaultActions(ver),
+			MapRevisions:       []string{"map-sim"},
+			SupportsTypedOrder: typedOrder,
+			TypedOrderFeatures: typedFeatures,
 		})
 	}
 	return cfg, nil
@@ -112,4 +145,50 @@ func envInt(getenv func(string) string, key string, def int) int {
 		return v
 	}
 	return def
+}
+
+// envBool 读取布尔能力开关；未配置返回默认，显式 "0"/"false"/"off" 关闭。
+func envBool(getenv func(string) string, key string, def bool) bool {
+	switch strings.ToLower(strings.TrimSpace(getenv(key))) {
+	case "":
+		return def
+	case "0", "false", "off", "no":
+		return false
+	case "1", "true", "on", "yes":
+		return true
+	default:
+		return def
+	}
+}
+
+// splitFeatures 解析逗号分隔的类型化能力清单（空项忽略）。
+func splitFeatures(raw string) []string {
+	var out []string
+	for _, f := range strings.Split(raw, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// envMap 解析 id=value,... 形式的设备属性映射（空项忽略）。
+func envMap(getenv func(string) string, key string) map[string]string {
+	raw := strings.TrimSpace(getenv(key))
+	out := make(map[string]string)
+	if raw == "" {
+		return out
+	}
+	for _, item := range strings.Split(raw, ",") {
+		parts := strings.SplitN(item, "=", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		id := strings.TrimSpace(parts[0])
+		value := strings.TrimSpace(parts[1])
+		if id != "" && value != "" {
+			out[id] = value
+		}
+	}
+	return out
 }

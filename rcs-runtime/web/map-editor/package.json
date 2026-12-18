@@ -1,0 +1,27 @@
+{
+  "name": "rcs-map-editor",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "RCS 地图编辑器工作台（D16-1/D16-2，Vue 3 + TypeScript + Vite）",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "build:only": "vite build",
+    "preview": "vite preview",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "vue": "3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "5.2.1",
+    "typescript": "5.6.3",
+    "vite": "5.4.11",
+    "vitest": "2.1.8",
+    "vue-tsc": "2.1.10"
+  }
+}

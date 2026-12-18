@@ -38,6 +38,8 @@ service CallbackOutbox {
 service ReleaseActivation {
   rpc ActivateRelease(ActivateReleaseRequest) returns (ReleaseView);
   rpc GetActivationStatus(GetActivationStatusRequest) returns (ReleaseView);
+  // D01-1 新增：能力探测。rcs-map 写 v2 清单前必须调用；旧核心返回 UNIMPLEMENTED。
+  rpc GetActivationCapabilities(GetActivationCapabilitiesRequest) returns (ActivationCapabilities);
 }
 
 // D17 运维与审计接口（rcs-core 实现）：向运维界面提供只读业务健康、
@@ -431,4 +433,15 @@ message RecordDeliveryReply {
   }
   State state = 1;
   google.protobuf.Timestamp nextAttemptAt = 2;
+}
+
+// D01-1 契约落地：ReleaseActivation 能力探测（N5/U1）。
+// rcs-map 写 v2 清单前必须探测：返回不含 "v2" 或 UNIMPLEMENTED 时只允许写 v1。
+message GetActivationCapabilitiesRequest {
+  RequestContext context = 1;
+}
+
+message ActivationCapabilities {
+  repeated string manifestFormats = 1;    // 例 ["v1","v2"]
+  string maxDocumentSchemaVersion = 2;    // 例 "v2"
 }

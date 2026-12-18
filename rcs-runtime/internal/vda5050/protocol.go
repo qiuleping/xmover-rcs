@@ -13,6 +13,8 @@ import (
 const (
 	VersionVDA210 = "2.1.0"
 	VersionVDA301 = "3.0.1"
+	// VersionVDAEP200 是存量 XMover 车端网关实测线协议版本（D11-1）。
+	VersionVDAEP200 = "2.0.0"
 )
 
 // 协议主题后缀；3.0.1 在命名空间下增加 /v3 前缀（与 D07 仿真器约定一致）。
@@ -35,10 +37,11 @@ type pos struct {
 
 // orderNode 是订单节点。
 type orderNode struct {
-	NodeId     string `json:"nodeId"`
-	SequenceId int    `json:"sequenceId"`
-	Released   bool   `json:"released"`
-	Position   pos    `json:"position"`
+	NodeId     string      `json:"nodeId"`
+	SequenceId int         `json:"sequenceId"`
+	Released   bool        `json:"released"`
+	Position   pos         `json:"position"`
+	Actions    []actionMsg `json:"actions,omitempty"`
 }
 
 // orderEdge 是订单边。

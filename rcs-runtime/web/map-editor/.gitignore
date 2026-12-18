@@ -1,0 +1,5 @@
+# 依赖与构建产物（可重新生成，不纳入仓库）
+node_modules/
+dist/
+.vite/
+*.local

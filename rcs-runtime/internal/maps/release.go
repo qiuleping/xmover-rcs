@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -32,42 +33,94 @@ type releaseFrozen struct {
 	ManifestRef  *rcsv1.ArtifactRef // 清单制品引用（提交核心激活用）
 }
 
-// FreezeRelease 冻结验证通过的草稿：生成不可变 releaseId，保存清单与制品（事务）。
-// 制品摘要针对发布时保存的原始字节计算（08契约 §5），发布后不可变。
-func (s *Store) FreezeRelease(ctx context.Context, draftID string, revision uint64,
-	operationID, requestedBy, rollbackReleaseID string) (*releaseFrozen, error) {
-	view, err := s.GetDraft(ctx, draftID)
-	if err != nil {
-		return nil, err
-	}
-	if view.GetDraftRevision() != revision {
-		return nil, status.Errorf(codes.FailedPrecondition,
-			"REVISION_CONFLICT: 当前草稿版本 %d，期望 %d", view.GetDraftRevision(), revision)
-	}
-	docs := make([]DraftDocument, 0, len(view.GetDocumentIds()))
-	for _, docID := range view.GetDocumentIds() {
-		content, err := s.GetDraftDocument(ctx, draftID, revision, docID)
-		if err != nil {
-			return nil, err
+// releaseCompiled 是发布冻结的编译结果（文档门禁、制品摘要、版本与清单）。
+type releaseCompiled struct {
+	docs         []DraftDocument
+	refs         []*rcsv1.ArtifactRef
+	manifest     *rcsv1.ReleaseManifest
+	manifestJSON []byte
+}
+
+// artifactContentType 是地图文档发布制品的媒体类型（MAP-009 S2：protobuf 二进制）。
+// 清单与读取授权仍按 JSON 编码；存量发布制品为 application/json，读取侧两种都兼容。
+const artifactContentType = "application/x-protobuf"
+
+// compileReleaseArtifacts 执行冻结的 CPU 段：一次性解码整站文档并完成只读门禁，
+// 制品摘要、版本摘要与清单编码都复用同一份解码结果，避免逐文档二次解析。
+// 文档制品以 protobuf 二进制保存；存量 JSON 文档在冻结时重新编码为二进制。
+func compileReleaseArtifacts(releaseID string, snap *DraftSnapshot, format string) (*releaseCompiled, error) {
+	decoded := decodeSnapshotDocs(snap)
+	docs := make([]DraftDocument, 0, len(decoded))
+	refs := make([]*rcsv1.ArtifactRef, 0, len(decoded))
+	contents := make([][]byte, 0, len(decoded))
+	for _, d := range decoded {
+		// 发布门禁：只读文档只能查看或在新区块中重建，禁止冻结为发布制品。
+		if d.compat == rcsv1.DraftDocument_COMPATIBILITY_READ_ONLY {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"DOCUMENT_READ_ONLY: 文档 %s 为只读（含未知字段），不能发布", d.documentID)
 		}
-		docs = append(docs, DraftDocument{DocumentId: docID, Content: content})
+		if d.err != nil || d.doc == nil {
+			return nil, status.Errorf(codes.DataLoss, "DOCUMENT_CORRUPTED: 文档 %s 无法解析", d.documentID)
+		}
+		content := d.content
+		if !d.binary {
+			encoded, err := encodeDraftDocument(d.doc)
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "INTERNAL_ERROR: 文档 %s 编码失败", d.documentID)
+			}
+			content = encoded
+		}
+		docs = append(docs, DraftDocument{DocumentId: d.documentID, Content: content})
+		contents = append(contents, content)
+		sum := sha256.Sum256(content)
+		refs = append(refs, &rcsv1.ArtifactRef{
+			ArtifactId: d.documentID, Sha256: sum[:], SizeBytes: uint64(len(content)),
+			ContentType: artifactContentType,
+		})
 	}
 	if len(docs) == 0 {
 		return nil, status.Error(codes.FailedPrecondition, "INVALID_REQUEST: 草稿没有可发布的文档")
 	}
-
-	// 文档制品清单（摘要为原始字节 SHA-256）。
-	refs := make([]*rcsv1.ArtifactRef, 0, len(docs))
-	for _, d := range docs {
-		sum := sha256.Sum256(d.Content)
-		refs = append(refs, &rcsv1.ArtifactRef{
-			ArtifactId:  d.DocumentId,
-			Sha256:      sum[:],
-			SizeBytes:   uint64(len(d.Content)),
-			ContentType: "application/json",
-		})
+	manifest := &rcsv1.ReleaseManifest{
+		Artifacts:     refs,
+		Versions:      releaseVersionsFromContents(releaseID, decoded, contents),
+		FormatVersion: normalizeSchemaVersion(format),
 	}
-	manifestJSON, _ := protojson.Marshal(&rcsv1.ReleaseManifest{Artifacts: refs})
+	manifestJSON, err := protojson.Marshal(manifest)
+	if err != nil {
+		return nil, status.Error(codes.Internal, "INTERNAL_ERROR: 发布清单编码失败")
+	}
+	return &releaseCompiled{docs: docs, refs: refs, manifest: manifest, manifestJSON: manifestJSON}, nil
+}
+
+// FreezeRelease 冻结验证通过的草稿：生成不可变 releaseId，保存清单与制品（事务）。
+// 制品摘要针对发布时保存的原始字节计算（08契约 §5），发布后不可变。
+// 发布门禁（N4）：草稿含只读（未知字段）或无法解析的文档时拒绝发布，不生成制品。
+// formatVersion 为清单格式版本（可选，缺省 v1）：v2 时清单必填版本四项
+// （releaseId/mapRevision/domainRevision/deviceProfileRevision），空值写为 "v1"。
+func (s *Store) FreezeRelease(ctx context.Context, draftID string, revision uint64,
+	operationID, requestedBy, rollbackReleaseID string, formatVersion ...string) (*releaseFrozen, error) {
+	snap, err := s.LoadSnapshot(ctx, draftID, revision)
+	if err != nil {
+		return nil, err
+	}
+	format := ""
+	if len(formatVersion) > 0 {
+		format = formatVersion[0]
+	}
+	if snap.Revision != int64(revision) {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"REVISION_CONFLICT: 当前草稿版本 %d，期望 %d", snap.Revision, revision)
+	}
+
+	releaseID := newReleaseID("rel")
+	activationID := newReleaseID("act")
+	compiled, err := compileReleaseArtifacts(releaseID, snap, format)
+	if err != nil {
+		return nil, err
+	}
+	manifest := compiled.manifest
+	manifestJSON := compiled.manifestJSON
 	manifestSum := sha256.Sum256(manifestJSON)
 	manifestRef := &rcsv1.ArtifactRef{
 		ArtifactId:  manifestArtifactID,
@@ -75,9 +128,6 @@ func (s *Store) FreezeRelease(ctx context.Context, draftID string, revision uint
 		SizeBytes:   uint64(len(manifestJSON)),
 		ContentType: "application/json",
 	}
-
-	releaseID := newReleaseID("rel")
-	activationID := newReleaseID("act")
 	refJSON, _ := protojson.Marshal(manifestRef)
 
 	tx, err := s.db.Begin(ctx)
@@ -87,10 +137,12 @@ func (s *Store) FreezeRelease(ctx context.Context, draftID string, revision uint
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO rcs_map.release_requests
-		 (release_id, activation_id, draft_id, draft_revision, rollback_release_id, manifest, requested_by, operation_id)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+		 (release_id, activation_id, draft_id, draft_revision, rollback_release_id, manifest,
+		  requested_by, operation_id, base_release_id, format_version)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
 		releaseID, activationID, draftID, revision,
-		nullableString(rollbackReleaseID), refJSON, requestedBy, operationID); err != nil {
+		nullableString(rollbackReleaseID), refJSON, requestedBy, operationID,
+		nullableString(snap.BaseReleaseID), manifest.GetFormatVersion()); err != nil {
 		return nil, err
 	}
 	// 清单制品 + 文档制品整组保存。
@@ -101,13 +153,14 @@ func (s *Store) FreezeRelease(ctx context.Context, draftID string, revision uint
 		releaseID, manifestArtifactID, len(manifestJSON), hex.EncodeToString(manifestSum[:]), manifestJSON); err != nil {
 		return nil, err
 	}
-	for _, d := range docs {
-		sum := sha256.Sum256(d.Content)
+	for i, d := range compiled.docs {
+		ref := compiled.refs[i]
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO rcs_map.release_artifacts
 			 (release_id, artifact_id, content_type, size_bytes, sha256, content)
-			 VALUES ($1,$2,'application/json',$3,$4,$5)`,
-			releaseID, d.DocumentId, len(d.Content), hex.EncodeToString(sum[:]), d.Content); err != nil {
+			 VALUES ($1,$2,$3,$4,$5,$6)`,
+			releaseID, d.DocumentId, ref.GetContentType(), len(d.Content),
+			hex.EncodeToString(ref.GetSha256()), d.Content); err != nil {
 			return nil, err
 		}
 	}
@@ -115,6 +168,55 @@ func (s *Store) FreezeRelease(ctx context.Context, draftID string, revision uint
 		return nil, err
 	}
 	return &releaseFrozen{ReleaseId: releaseID, ActivationId: activationID, ManifestRef: manifestRef}, nil
+}
+
+// releaseVersionsFromContents 从已解码文档与最终制品内容生成版本集合
+// （不重复 protojson 解析；摘要取发布时保存的二进制字节）。
+func releaseVersionsFromContents(releaseID string, decoded []decodedDoc, contents [][]byte) *rcsv1.VersionSet {
+	mapHash := sha256.New()
+	domainHash := sha256.New()
+	profileHash := sha256.New()
+	domains := make(map[string]bool)
+	// decoded 已按快照 documentId 排序，摘要可复现。
+	for i, d := range decoded {
+		if d.err != nil || d.doc == nil || i >= len(contents) {
+			continue
+		}
+		content := contents[i]
+		switch {
+		case d.doc.GetMapDocument() != nil:
+			mapHash.Write([]byte(d.documentID))
+			mapHash.Write(content)
+			for _, cg := range d.doc.GetMapDocument().GetConflictGroups() {
+				domains[cg.GetOwnerDomainId()] = true
+			}
+			if dm := d.doc.GetMapDocument().GetDomainId(); dm != "" {
+				domains[dm] = true
+			}
+		case d.doc.GetDeviceProfile() != nil:
+			profileHash.Write([]byte(d.documentID))
+			profileHash.Write(content)
+		}
+	}
+	domainIDs := make([]string, 0, len(domains))
+	for dm := range domains {
+		domainIDs = append(domainIDs, dm)
+	}
+	sort.Strings(domainIDs)
+	for _, dm := range domainIDs {
+		domainHash.Write([]byte(dm))
+	}
+	return &rcsv1.VersionSet{
+		ReleaseId:             releaseID,
+		MapRevision:           shortHash(mapHash.Sum(nil)),
+		DomainRevision:        shortHash(domainHash.Sum(nil)),
+		DeviceProfileRevision: shortHash(profileHash.Sum(nil)),
+	}
+}
+
+// shortHash 截取摘要前 16 个 hex 字符作为可读版本号。
+func shortHash(sum []byte) string {
+	return hex.EncodeToString(sum)[:16]
 }
 
 // ReleaseForRollback 读取已发布版本的清单引用（回退目标）。
@@ -257,7 +359,7 @@ func (s *Service) RequestRelease(ctx context.Context, req *rcsv1.RequestReleaseR
 	switch target := req.GetTarget().(type) {
 	case *rcsv1.RequestReleaseRequest_Draft:
 		frozen, err = s.store.FreezeRelease(ctx, target.Draft.GetDraftId(), target.Draft.GetDraftRevision(),
-			req.GetOperationId(), req.GetActor().GetPrincipalId(), "")
+			req.GetOperationId(), req.GetActor().GetPrincipalId(), "", s.opts.ManifestFormatVersion)
 	case *rcsv1.RequestReleaseRequest_RollbackReleaseId:
 		// 回退：引用已发布的 releaseId，重新提交激活请求切换指针（原发布记录保留）。
 		manifestRef, mErr := s.store.ReleaseForRollback(ctx, target.RollbackReleaseId)
@@ -280,7 +382,7 @@ func (s *Service) RequestRelease(ctx context.Context, req *rcsv1.RequestReleaseR
 	if err := s.store.VerifyReleaseArtifacts(ctx, frozen.ReleaseId, frozen.ManifestRef); err != nil {
 		return nil, err
 	}
-	// 提交核心激活：传入清单制品引用与预期当前激活 ID（比较切换由核心事务复核）。
+	// 提交核心激活：传入清单制品引用、清单格式版本与预期当前激活 ID（比较切换由核心事务复核）。
 	view, err := s.core.ActivateRelease(ctx, &rcsv1.ActivateReleaseRequest{
 		Context:                    req.GetContext(),
 		ActivationId:               frozen.ActivationId,
@@ -288,6 +390,7 @@ func (s *Service) RequestRelease(ctx context.Context, req *rcsv1.RequestReleaseR
 		Manifest:                   frozen.ManifestRef,
 		ExpectedActiveActivationId: optString(req.GetExpectedActiveActivationId()),
 		RequestedBy:                req.GetActor(),
+		FormatVersion:              normalizeSchemaVersion(s.opts.ManifestFormatVersion),
 	})
 	if err != nil {
 		return nil, err

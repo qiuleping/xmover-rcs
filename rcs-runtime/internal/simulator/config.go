@@ -21,10 +21,11 @@ const (
 	defaultFacilities  = "door-01:door,elev-01:elevator,roll-01:roller,charge-01:charger"
 )
 
-// 支持的 VDA 5050 协议版本。
+// 支持的 VDA 5050 协议版本（2.0.0 为 XMover 车端网关 EP 线协议）。
 const (
-	VersionVDA210 = "2.1.0"
-	VersionVDA301 = "3.0.1"
+	VersionVDA210   = "2.1.0"
+	VersionVDA301   = "3.0.1"
+	VersionVDAEP200 = "2.0.0"
 )
 
 // 支持的设施类型。
@@ -35,10 +36,15 @@ const (
 	KindCharger  = "charger"
 )
 
-// VehicleSpec 描述一台仿真车辆：设备 ID 与 VDA 5050 协议版本。
+// VehicleSpec 描述一台仿真车辆：设备 ID、VDA 5050 协议版本，以及 EP 车型
+// 家族/序列号与状态 QoS 覆盖。Family 为空时按设备 ID 推导，StateQoS<0 表示
+// 使用 profile 默认投递策略。
 type VehicleSpec struct {
-	ID      string
-	Version string
+	ID           string
+	Version      string
+	Family       string
+	SerialNumber string
+	StateQoS     int
 }
 
 // SimConfig 是独立仿真器配置：站点与 WMS 身份、各监听地址、MQTT 与固定种子。
@@ -110,22 +116,38 @@ func LoadConfig(getenv func(string) string) (SimConfig, error) {
 	return cfg, nil
 }
 
-// parseVehicles 解析 "id:version,id:version" 车辆清单。
+// parseVehicles 解析车辆清单：id:version[:family[:serial[:stateQoS]]]。
+// family/serial 为空时按设备 ID 推导，stateQoS 缺省按 profile 投递策略。
 func parseVehicles(s string) ([]VehicleSpec, error) {
 	if strings.TrimSpace(s) == "" {
 		return nil, nil
 	}
 	var out []VehicleSpec
 	for _, item := range strings.Split(s, ",") {
-		parts := strings.SplitN(strings.TrimSpace(item), ":", 2)
-		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" {
-			return nil, fmt.Errorf("车辆配置 %q 应为 id:version", item)
+		parts := strings.SplitN(strings.TrimSpace(item), ":", 5)
+		if len(parts) < 2 || strings.TrimSpace(parts[0]) == "" {
+			return nil, fmt.Errorf("车辆配置 %q 应为 id:version[:family[:serial[:stateQoS]]]", item)
 		}
+		id := strings.TrimSpace(parts[0])
 		version := strings.TrimSpace(parts[1])
-		if version != VersionVDA210 && version != VersionVDA301 {
-			return nil, fmt.Errorf("车辆 %s 协议版本 %q 不支持（仅 2.1.0/3.0.1）", parts[0], version)
+		if version != VersionVDA210 && version != VersionVDA301 && version != VersionVDAEP200 {
+			return nil, fmt.Errorf("车辆 %s 协议版本 %q 不支持（仅 2.1.0/3.0.1/2.0.0）", id, version)
 		}
-		out = append(out, VehicleSpec{ID: strings.TrimSpace(parts[0]), Version: version})
+		spec := VehicleSpec{ID: id, Version: version, StateQoS: -1}
+		if len(parts) >= 3 {
+			spec.Family = strings.TrimSpace(parts[2])
+		}
+		if len(parts) >= 4 {
+			spec.SerialNumber = strings.TrimSpace(parts[3])
+		}
+		if len(parts) >= 5 && strings.TrimSpace(parts[4]) != "" {
+			qos, err := strconv.Atoi(strings.TrimSpace(parts[4]))
+			if err != nil || qos < 0 || qos > 2 {
+				return nil, fmt.Errorf("车辆 %s stateQoS %q 非法（0/1/2）", id, parts[4])
+			}
+			spec.StateQoS = qos
+		}
+		out = append(out, spec)
 	}
 	return out, nil
 }

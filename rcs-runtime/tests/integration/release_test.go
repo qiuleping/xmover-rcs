@@ -5,9 +5,11 @@ package integration
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"io"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -96,9 +98,19 @@ func putDraftDoc(t *testing.T, mapClient rcsv1.MapReleaseClient, ctx context.Con
 	}); err != nil {
 		t.Fatalf("创建草稿失败: %v", err)
 	}
+	// 含一条可调度边的合法地图：D09-1 起激活会物化执行域并拒绝空执行图的发布。
 	doc := &rcsv1.DraftDocument{
 		DocumentId: "map-1",
-		Content:    &rcsv1.DraftDocument_MapDocument{MapDocument: &rcsv1.MapDocument{MapId: "map-1"}},
+		Content: &rcsv1.DraftDocument_MapDocument{MapDocument: &rcsv1.MapDocument{
+			MapId: "map-1", DomainId: "D1",
+			Nodes: []*rcsv1.MapNode{
+				{NodeId: "N1", WaitingCapacity: 1},
+				{NodeId: "N2", WaitingCapacity: 1},
+			},
+			Edges: []*rcsv1.MapEdge{
+				{EdgeId: "E1", FromNodeId: "N1", ToNodeId: "N2", NominalTravelMs: 1000},
+			},
+		}},
 	}
 	if _, err := mapClient.UpdateDraftDocument(ctx, &rcsv1.UpdateDraftDocumentRequest{
 		Context: reqCtx, OperationId: "op-put", DraftId: draftID,
@@ -133,6 +145,16 @@ func ptrStr(s string) *string {
 		return nil
 	}
 	return &s
+}
+
+// hasIssue 判断 Issue 列表是否包含指定 code 的条目；subject 非空时还需匹配对象。
+func hasIssue(issues []*rcsv1.Issue, code, subject string) bool {
+	for _, issue := range issues {
+		if issue.GetCode() == code && (subject == "" || issue.GetSubject() == subject) {
+			return true
+		}
+	}
+	return false
 }
 
 // artifactSha 读取制品存储摘要（hex → bytes）。
@@ -178,10 +200,13 @@ func fetchArtifact(t *testing.T, mapClient rcsv1.MapReleaseClient, ctx context.C
 	return out
 }
 
-// activate 直接提交核心激活（配置服务停机/并发场景用）。
+// activate 直接提交核心激活（配置服务停机/并发/幂等场景用）：先按 releaseId 写入
+// 制品域的清单与最小可调度地图文档，再以真实清单引用提交，确保走 D09-1 的制品核验
+// 与执行域投影路径，而不是绕过制品直接切换指针。
 func activate(t *testing.T, coreRel rcsv1.ReleaseActivationClient, ctx context.Context,
-	siteID, activationID, releaseID string, manifest *rcsv1.ArtifactRef, expected string) (*rcsv1.ReleaseView, error) {
+	siteID, testURL, activationID, releaseID, expected string) (*rcsv1.ReleaseView, error) {
 	t.Helper()
+	manifest := seedReleaseArtifacts(t, pgxMustConn(t, testURL), releaseID)
 	return coreRel.ActivateRelease(ctx, &rcsv1.ActivateReleaseRequest{
 		Context:                    &rcsv1.RequestContext{SiteId: siteID},
 		ActivationId:               activationID,
@@ -192,9 +217,70 @@ func activate(t *testing.T, coreRel rcsv1.ReleaseActivationClient, ctx context.C
 	})
 }
 
-// manifestRef 构造合法清单引用。
+// manifestRef 构造合法清单引用（仅用于在核验前即被拒绝的负向用例）。
 func manifestRef() *rcsv1.ArtifactRef {
 	return &rcsv1.ArtifactRef{ArtifactId: "manifest", Sha256: make([]byte, 32), SizeBytes: 10}
+}
+
+// seedReleaseArtifacts 在制品域写入一份最小可调度地图文档与清单，返回清单引用。
+func seedReleaseArtifacts(t *testing.T, conn *pgx.Conn, releaseID string) *rcsv1.ArtifactRef {
+	t.Helper()
+	doc := &rcsv1.DraftDocument{
+		DocumentId: "map-1",
+		Content: &rcsv1.DraftDocument_MapDocument{MapDocument: &rcsv1.MapDocument{
+			MapId: "map-1", DomainId: "D1",
+			Nodes: []*rcsv1.MapNode{
+				{NodeId: "N1", WaitingCapacity: 1},
+				{NodeId: "N2", WaitingCapacity: 1},
+			},
+			Edges: []*rcsv1.MapEdge{
+				{EdgeId: "E1", FromNodeId: "N1", ToNodeId: "N2", NominalTravelMs: 1000},
+			},
+		}},
+	}
+	content, err := protojson.Marshal(doc)
+	if err != nil {
+		t.Fatalf("编码地图文档失败: %v", err)
+	}
+	return seedReleaseDocuments(t, conn, releaseID, map[string][]byte{"map-1": content})
+}
+
+// seedReleaseDocuments 写入发布制品（文档 + 清单）并返回清单引用；已存在时覆盖
+// 内容与摘要，保证同一 releaseId 重复播种幂等。
+func seedReleaseDocuments(t *testing.T, conn *pgx.Conn, releaseID string,
+	docs map[string][]byte) *rcsv1.ArtifactRef {
+	t.Helper()
+	ctx := context.Background()
+	write := func(artifactID string, content []byte) *rcsv1.ArtifactRef {
+		sum := sha256.Sum256(content)
+		if _, err := conn.Exec(ctx,
+			`INSERT INTO rcs_map.release_artifacts
+			 (release_id, artifact_id, content_type, size_bytes, sha256, content)
+			 VALUES ($1,$2,'application/json',$3,$4,$5)
+			 ON CONFLICT (release_id, artifact_id) DO UPDATE
+			 SET size_bytes=EXCLUDED.size_bytes, sha256=EXCLUDED.sha256, content=EXCLUDED.content`,
+			releaseID, artifactID, len(content), hex.EncodeToString(sum[:]), content); err != nil {
+			t.Fatalf("写入制品 %s 失败: %v", artifactID, err)
+		}
+		return &rcsv1.ArtifactRef{
+			ArtifactId: artifactID, Sha256: sum[:], SizeBytes: uint64(len(content)),
+			ContentType: "application/json",
+		}
+	}
+	ids := make([]string, 0, len(docs))
+	for id := range docs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	refs := make([]*rcsv1.ArtifactRef, 0, len(ids))
+	for _, id := range ids {
+		refs = append(refs, write(id, docs[id]))
+	}
+	manifestJSON, err := protojson.Marshal(&rcsv1.ReleaseManifest{Artifacts: refs})
+	if err != nil {
+		t.Fatalf("编码发布清单失败: %v", err)
+	}
+	return write("manifest", manifestJSON)
 }
 
 // TestReleaseActivateAndFetch 验证发布闭环：草稿冻结 → 核心激活 → 任务版本绑定 → 制品流式读取。
@@ -314,19 +400,19 @@ func TestReleaseBadDigestAndGrant(t *testing.T) {
 // TestReleaseDuplicateAndConflicting 验证重复激活原参幂等、异参冲突。
 func TestReleaseDuplicateAndConflicting(t *testing.T) {
 	ctx := context.Background()
-	_, _, coreRel, _ := startCoreRelease(t, "site-a")
+	_, _, coreRel, testURL := startCoreRelease(t, "site-a")
 
-	first, err := activate(t, coreRel, ctx, "site-a", "act-dup", "rel-1", manifestRef(), "")
+	first, err := activate(t, coreRel, ctx, "site-a", testURL, "act-dup", "rel-1", "")
 	if err != nil || first.GetState() != rcsv1.ReleaseView_ACTIVE {
 		t.Fatalf("首次激活失败: %v %v", err, first)
 	}
 	// 原参幂等：同 activationId 同参返回已有结果。
-	again, err := activate(t, coreRel, ctx, "site-a", "act-dup", "rel-1", manifestRef(), "")
+	again, err := activate(t, coreRel, ctx, "site-a", testURL, "act-dup", "rel-1", "")
 	if err != nil || again.GetState() != rcsv1.ReleaseView_ACTIVE {
 		t.Fatalf("原参重复激活应幂等成功: %v %v", err, again)
 	}
 	// 异参冲突：同 activationId 不同 releaseId。
-	_, err = activate(t, coreRel, ctx, "site-a", "act-dup", "rel-other", manifestRef(), "")
+	_, err = activate(t, coreRel, ctx, "site-a", testURL, "act-dup", "rel-other", "")
 	if status.Code(err) != codes.AlreadyExists {
 		t.Errorf("异参激活应 ALREADY_EXISTS，实际 %v", err)
 	}
@@ -335,12 +421,18 @@ func TestReleaseDuplicateAndConflicting(t *testing.T) {
 // TestReleaseConcurrentPublish 验证并发发布仅一个成功（生效指针比较切换串行化）。
 func TestReleaseConcurrentPublish(t *testing.T) {
 	ctx := context.Background()
-	_, _, coreRel, _ := startCoreRelease(t, "site-a")
+	_, _, coreRel, testURL := startCoreRelease(t, "site-a")
 	// 先建立生效指针 v1。
-	if _, err := activate(t, coreRel, ctx, "site-a", "act-v1", "rel-v1", manifestRef(), ""); err != nil {
+	if _, err := activate(t, coreRel, ctx, "site-a", testURL, "act-v1", "rel-v1", ""); err != nil {
 		t.Fatalf("建立 v1 失败: %v", err)
 	}
-	// 并发两个激活（均预期 v1）→ 仅一个成功。
+	// 并发两个激活（均预期 v1）→ 仅一个成功。制品在并发前播种，避免在
+	// 子协程内创建测试连接与注册清理。
+	conn := pgxMustConn(t, testURL)
+	manifests := map[string]*rcsv1.ArtifactRef{
+		"act-c1": seedReleaseArtifacts(t, conn, "rel-act-c1"),
+		"act-c2": seedReleaseArtifacts(t, conn, "rel-act-c2"),
+	}
 	start := make(chan struct{})
 	results := map[string]error{}
 	var mu sync.Mutex
@@ -350,7 +442,14 @@ func TestReleaseConcurrentPublish(t *testing.T) {
 		go func(id string) {
 			defer wg.Done()
 			<-start
-			_, err := activate(t, coreRel, ctx, "site-a", id, "rel-"+id, manifestRef(), "act-v1")
+			_, err := coreRel.ActivateRelease(ctx, &rcsv1.ActivateReleaseRequest{
+				Context:                    &rcsv1.RequestContext{SiteId: "site-a"},
+				ActivationId:               id,
+				ReleaseId:                  "rel-" + id,
+				Manifest:                   manifests[id],
+				ExpectedActiveActivationId: ptrStr("act-v1"),
+				RequestedBy:                &rcsv1.BusinessActor{PrincipalId: "test-operator"},
+			})
 			mu.Lock()
 			results[id] = err
 			mu.Unlock()
@@ -397,6 +496,22 @@ func TestReleaseWaitingDrainAndRollback(t *testing.T) {
 	v2 := publishDraft(t, mapClient, ctx, reqCtx, "draft-v2", v1.GetActivationId())
 	if v2.GetState() != rcsv1.ReleaseView_WAITING_DRAIN {
 		t.Fatalf("v2 应 WAITING_DRAIN，实际 %s", v2.GetState())
+	}
+	// WAITING_DRAIN 必须返回可读原因：受影响调度域 + 仍绑定旧激活的在途任务。
+	if !hasIssue(v2.GetIssues(), "WAITING_DRAIN", "D1") {
+		t.Errorf("WAITING_DRAIN 应返回受影响调度域 D1: %+v", v2.GetIssues())
+	}
+	if !hasIssue(v2.GetIssues(), "DRAIN_TASK_ACTIVE", "") {
+		t.Errorf("WAITING_DRAIN 应返回在途任务明细: %+v", v2.GetIssues())
+	}
+	// 排空原因与状态同事务持久化：按激活 ID 重新查询仍可读到。
+	drainStatus, err := coreRel.GetActivationStatus(ctx, &rcsv1.GetActivationStatusRequest{
+		Context: &rcsv1.RequestContext{SiteId: "site-a"}, ActivationId: v2.GetActivationId(),
+	})
+	if err != nil || drainStatus.GetState() != rcsv1.ReleaseView_WAITING_DRAIN ||
+		!hasIssue(drainStatus.GetIssues(), "WAITING_DRAIN", "D1") ||
+		!hasIssue(drainStatus.GetIssues(), "DRAIN_TASK_ACTIVE", "") {
+		t.Fatalf("排空原因未持久化: view=%+v err=%v", drainStatus, err)
 	}
 	var pointer string
 	_ = conn.QueryRow(ctx,
@@ -457,8 +572,8 @@ func releaseManifestRef(t *testing.T, conn *pgx.Conn, releaseID string) *rcsv1.A
 // TestReleaseConfigServiceDown 验证配置服务停机：核心仍持久登记激活并返回唯一状态。
 func TestReleaseConfigServiceDown(t *testing.T) {
 	ctx := context.Background()
-	_, _, coreRel, _ := startCoreRelease(t, "site-a")
-	view, err := activate(t, coreRel, ctx, "site-a", "act-standalone", "rel-standalone", manifestRef(), "")
+	_, _, coreRel, testURL := startCoreRelease(t, "site-a")
+	view, err := activate(t, coreRel, ctx, "site-a", testURL, "act-standalone", "rel-standalone", "")
 	if err != nil || view.GetState() != rcsv1.ReleaseView_ACTIVE {
 		t.Fatalf("核心独立激活失败: %v %v", err, view)
 	}
@@ -499,4 +614,167 @@ func TestReleaseCrossSiteDenied(t *testing.T) {
 	if status.Code(err) != codes.PermissionDenied {
 		t.Errorf("跨站点读取应 PERMISSION_DENIED，实际 %v", err)
 	}
+}
+
+// insertReleaseArtifact 向制品域写入一条发布制品并返回清单引用（摘要按原始字节计算）。
+func insertReleaseArtifact(t *testing.T, testURL, releaseID, artifactID string,
+	content []byte) *rcsv1.ArtifactRef {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, testURL)
+	if err != nil {
+		t.Fatalf("连接测试库失败: %v", err)
+	}
+	defer conn.Close(ctx)
+	sum := sha256.Sum256(content)
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO rcs_map.release_artifacts
+		 (release_id, artifact_id, content_type, size_bytes, sha256, content)
+		 VALUES ($1,$2,'application/json',$3,$4,$5)`,
+		releaseID, artifactID, len(content), hex.EncodeToString(sum[:]), content); err != nil {
+		t.Fatalf("写入制品 %s/%s 失败: %v", releaseID, artifactID, err)
+	}
+	return &rcsv1.ArtifactRef{
+		ArtifactId: artifactID, Sha256: sum[:], SizeBytes: uint64(len(content)),
+		ContentType: "application/json",
+	}
+}
+
+// activationFixture 写入一份可投影的最小地图文档与清单，返回清单引用。
+// versions 为 nil 时模拟 v1 清单（不写版本四项）。
+func activationFixture(t *testing.T, testURL, releaseID string,
+	versions *rcsv1.VersionSet) *rcsv1.ArtifactRef {
+	t.Helper()
+	doc := &rcsv1.DraftDocument{
+		DocumentId: "map-1",
+		Content: &rcsv1.DraftDocument_MapDocument{MapDocument: &rcsv1.MapDocument{
+			MapId: "map-1", DomainId: "D1",
+			Nodes: []*rcsv1.MapNode{
+				{NodeId: "N1", WaitingCapacity: 1},
+				{NodeId: "N2", WaitingCapacity: 1},
+			},
+			Edges: []*rcsv1.MapEdge{
+				{EdgeId: "E1", FromNodeId: "N1", ToNodeId: "N2", NominalTravelMs: 1000},
+			},
+		}},
+	}
+	content, err := protojson.Marshal(doc)
+	if err != nil {
+		t.Fatalf("编码地图文档失败: %v", err)
+	}
+	docRef := insertReleaseArtifact(t, testURL, releaseID, "map-1", content)
+	manifest := &rcsv1.ReleaseManifest{
+		Artifacts: []*rcsv1.ArtifactRef{docRef}, Versions: versions,
+	}
+	if versions != nil {
+		manifest.FormatVersion = "v2"
+	}
+	manifestJSON, err := protojson.Marshal(manifest)
+	if err != nil {
+		t.Fatalf("编码发布清单失败: %v", err)
+	}
+	return insertReleaseArtifact(t, testURL, releaseID, "manifest", manifestJSON)
+}
+
+// TestActivationCapabilitiesAndManifestFormat 验证能力探测（A6/N5）与激活格式校验
+// （A1/A3/R13）：空值按 v1 放行且不读清单、v2 缺版本拒绝、不支持格式 REJECTED。
+func TestActivationCapabilitiesAndManifestFormat(t *testing.T) {
+	ctx := context.Background()
+	_, _, coreRelease, testURL := startCoreRelease(t, "site-a")
+	reqCtx := &rcsv1.RequestContext{SiteId: "site-a", RequestId: "R-format"}
+
+	// 能力探测：manifestFormats 含 v1/v2，文档 schema 上限 v2。
+	caps, err := coreRelease.GetActivationCapabilities(ctx,
+		&rcsv1.GetActivationCapabilitiesRequest{Context: reqCtx})
+	if err != nil {
+		t.Fatalf("GetActivationCapabilities 失败: %v", err)
+	}
+	if len(caps.GetManifestFormats()) != 2 || caps.GetManifestFormats()[0] != "v1" ||
+		caps.GetManifestFormats()[1] != "v2" || caps.GetMaxDocumentSchemaVersion() != "v2" {
+		t.Fatalf("能力探测结果错误: %+v", caps)
+	}
+
+	// 不支持格式：OK + state=REJECTED + UNSUPPORTED_MANIFEST_FORMAT，不切换指针。
+	badRef := &rcsv1.ArtifactRef{
+		ArtifactId: "manifest", Sha256: sha256Sum("bad"), SizeBytes: 3,
+	}
+	rejected, err := coreRelease.ActivateRelease(ctx, &rcsv1.ActivateReleaseRequest{
+		Context: reqCtx, ActivationId: "act-unsupported", ReleaseId: "rel-unsupported",
+		Manifest: badRef, FormatVersion: "v3",
+		RequestedBy: &rcsv1.BusinessActor{PrincipalId: "test-operator"},
+	})
+	if err != nil {
+		t.Fatalf("不支持格式不应返回 gRPC 错误: %v", err)
+	}
+	if rejected.GetState() != rcsv1.ReleaseView_REJECTED ||
+		rejected.GetIssues()[0].GetCode() != "UNSUPPORTED_MANIFEST_FORMAT" ||
+		rejected.GetActiveActivationId() != "" {
+		t.Fatalf("不支持格式拒绝结果错误: %+v", rejected)
+	}
+	statusView, err := coreRelease.GetActivationStatus(ctx, &rcsv1.GetActivationStatusRequest{
+		Context: reqCtx, ActivationId: "act-unsupported",
+	})
+	if err != nil || statusView.GetState() != rcsv1.ReleaseView_REJECTED {
+		t.Fatalf("拒绝终态未持久化: view=%+v err=%v", statusView, err)
+	}
+	// 拒绝原因必须随状态持久化，GetActivationStatus 可回读（前端展示具体原因）。
+	if !hasIssue(statusView.GetIssues(), "UNSUPPORTED_MANIFEST_FORMAT", "") {
+		t.Fatalf("拒绝原因未持久化: %+v", statusView.GetIssues())
+	}
+
+	// v2 缺版本四项：REJECTED + MANIFEST_VERSIONS_MISSING。
+	v2Manifest := activationFixture(t, testURL, "rel-v2-missing", nil)
+	missing, err := coreRelease.ActivateRelease(ctx, &rcsv1.ActivateReleaseRequest{
+		Context: reqCtx, ActivationId: "act-v2-missing", ReleaseId: "rel-v2-missing",
+		Manifest: v2Manifest, FormatVersion: "v2",
+		RequestedBy: &rcsv1.BusinessActor{PrincipalId: "test-operator"},
+	})
+	if err != nil {
+		t.Fatalf("v2 缺版本不应返回 gRPC 错误: %v", err)
+	}
+	if missing.GetState() != rcsv1.ReleaseView_REJECTED ||
+		missing.GetIssues()[0].GetCode() != "MANIFEST_VERSIONS_MISSING" {
+		t.Fatalf("v2 缺版本拒绝结果错误: %+v", missing)
+	}
+
+	// v2 版本齐备：激活生效。
+	versions := &rcsv1.VersionSet{
+		ReleaseId: "rel-v2-ok", MapRevision: "m1", DomainRevision: "d1",
+		DeviceProfileRevision: "p1",
+	}
+	okManifest := activationFixture(t, testURL, "rel-v2-ok", versions)
+	active, err := coreRelease.ActivateRelease(ctx, &rcsv1.ActivateReleaseRequest{
+		Context: reqCtx, ActivationId: "act-v2-ok", ReleaseId: "rel-v2-ok",
+		Manifest: okManifest, FormatVersion: "v2",
+		RequestedBy: &rcsv1.BusinessActor{PrincipalId: "test-operator"},
+	})
+	if err != nil || active.GetState() != rcsv1.ReleaseView_ACTIVE {
+		t.Fatalf("v2 齐备应激活: view=%+v err=%v", active, err)
+	}
+
+	// 空格式：按 v1 放行且不读取清单（清单无版本四项仍应激活），附 Issue。
+	legacyManifest := activationFixture(t, testURL, "rel-empty", nil)
+	assumed, err := coreRelease.ActivateRelease(ctx, &rcsv1.ActivateReleaseRequest{
+		Context: reqCtx, ActivationId: "act-empty", ReleaseId: "rel-empty",
+		Manifest:    legacyManifest,
+		RequestedBy: &rcsv1.BusinessActor{PrincipalId: "test-operator"},
+	})
+	if err != nil || assumed.GetState() != rcsv1.ReleaseView_ACTIVE {
+		t.Fatalf("空格式应按 v1 激活: view=%+v err=%v", assumed, err)
+	}
+	found := false
+	for _, issue := range assumed.GetIssues() {
+		if issue.GetCode() == "MANIFEST_FORMAT_ASSUMED_V1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("空格式应记录 MANIFEST_FORMAT_ASSUMED_V1: %+v", assumed.GetIssues())
+	}
+}
+
+// sha256Sum 返回字符串内容的 32 字节摘要。
+func sha256Sum(s string) []byte {
+	sum := sha256.Sum256([]byte(s))
+	return sum[:]
 }
