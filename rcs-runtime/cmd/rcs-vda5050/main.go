@@ -56,8 +56,22 @@ func main() {
 		logger.Error("listen", "addr", cfg.GRPCAddr, "error", err)
 		os.Exit(1)
 	}
+	// 核心设备闭环（Q01/R15）：配置 RCS_CORE_ADDR 时建立 DeviceEvents 客户端；
+	// 同一客户端用于会话登记、状态上报与发令许可。未配置时许可客户端为空，
+	// 适配器按 fail-closed 拒绝一切 MQTT 发布并记录告警（R15）。
+	var coreClient rcsv1.DeviceEventsClient
+	if coreAddr := strings.TrimSpace(os.Getenv("RCS_CORE_ADDR")); coreAddr != "" {
+		coreConn, err := grpc.NewClient(coreAddr, clientTLS)
+		if err != nil {
+			logger.Error("connect core", "error", err)
+			os.Exit(1)
+		}
+		defer coreConn.Close()
+		coreClient = rcsv1.NewDeviceEventsClient(coreConn)
+	}
+
 	grpcServer := grpc.NewServer(serverOpts...)
-	svc := vda5050.NewService(cfg, logger)
+	svc := vda5050.NewServiceWithPermit(cfg, logger, coreClient)
 	rcsv1.RegisterRobotAdapterServer(grpcServer, svc)
 
 	// MQTT 连接失败时进程报错退出；连接建立后由 Start 保持订阅。
@@ -67,23 +81,18 @@ func main() {
 	}
 	defer svc.Stop()
 
-	// 核心设备闭环（Q01）：配置 RCS_CORE_ADDR 时登记设备会话并周期上报状态
-	// 与执行证据，调度器据此获得车辆可信位姿与命令结果。
-	if coreAddr := strings.TrimSpace(os.Getenv("RCS_CORE_ADDR")); coreAddr != "" {
-		coreConn, err := grpc.NewClient(coreAddr, clientTLS)
-		if err != nil {
-			logger.Error("connect core", "error", err)
-			os.Exit(1)
-		}
-		defer coreConn.Close()
-		client := rcsv1.NewDeviceEventsClient(coreConn)
+	// 核心设备闭环（Q01）：登记设备会话并周期上报状态与执行证据，
+	// 调度器据此获得车辆可信位姿与命令结果。
+	if coreClient != nil {
 		base := fmt.Sprintf("rcs-vda5050-%s-%d", cfg.SiteID, os.Getpid())
 		reporters := make(map[string]*devicecore.Reporter, len(cfg.Vehicles))
 		for _, v := range cfg.Vehicles {
-			reporters[v.ID] = devicecore.NewReporter(client, cfg.SiteID, v.ID, base, "vda5050:"+v.Protocol)
+			reporters[v.ID] = devicecore.NewReporter(coreClient, cfg.SiteID, v.ID, base, "vda5050:"+v.Protocol)
 		}
 		go runDeviceReporter(ctx, svc, reporters, cfg.SiteID, logger)
-		logger.Info("core device reporter started", "coreAddr", coreAddr, "devices", len(reporters))
+		logger.Info("core device reporter started", "devices", len(reporters))
+	} else {
+		logger.Warn("core permit client disabled: 未配置 RCS_CORE_ADDR，发令将按 fail-closed 拒绝")
 	}
 
 	go func() {

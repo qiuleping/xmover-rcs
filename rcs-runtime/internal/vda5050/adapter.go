@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"sort"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -23,6 +25,13 @@ import (
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 	"rcs.local/runtime/internal/platform"
 )
+
+// PermitClient 是适配器面向核心 CheckCommandPermit 的最小客户端（R15）：
+// 发令前复核命令身份、会话与计划协议引用；核心不可达时不得发布（fail-closed）。
+type PermitClient interface {
+	CheckCommandPermit(ctx context.Context, in *rcsv1.CheckCommandPermitRequest,
+		opts ...grpc.CallOption) (*rcsv1.CheckCommandPermitReply, error)
+}
 
 // orderTrack 记录适配器最近一次成功下发的订单图尾段，用于续单校验
 // （VDA 5050 3.0.1 订单规则：续单首节点衔接前一已释放段末节点、序号连续）。
@@ -80,18 +89,29 @@ type Service struct {
 	devices    map[string]*deviceState
 	commands   sync.Map // commandId → *commandRef
 	client     mqtt.Client
+	permit     PermitClient // 核心发令许可客户端；nil=未配置（拒绝发布，R15）
 	logger     *slog.Logger
 	mu         sync.Mutex // 出站报文序号
 	header     int
 }
 
-// NewService 构造适配器服务；MQTT 连接由 Start 建立。
+// NewService 构造适配器服务；未注入核心许可客户端时发令一律失败（fail-closed）。
 func NewService(cfg Config, logger *slog.Logger) *Service {
+	return NewServiceWithPermit(cfg, logger, nil)
+}
+
+// NewServiceWithPermit 构造适配器服务并注入核心 CheckCommandPermit 客户端
+// （R15：适配器→核心的新依赖，配置错误表现为车辆停止接单）。
+func NewServiceWithPermit(cfg Config, logger *slog.Logger, permit PermitClient) *Service {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	s := &Service{
 		siteID:     cfg.SiteID,
 		ns:         cfg.Namespace,
 		staleAfter: time.Duration(cfg.StaleAfter) * time.Second,
 		devices:    make(map[string]*deviceState, len(cfg.Vehicles)),
+		permit:     permit,
 		logger:     logger,
 	}
 	for i := range cfg.Vehicles {
@@ -239,9 +259,15 @@ func (s *Service) GetCapabilities(ctx context.Context, req *rcsv1.DeviceRequest)
 			CanQueryResult: a.CanQueryResult, CanDeduplicate: a.CanDeduplicate,
 		})
 	}
+	features := cfg.TypedOrderFeatures
+	if !cfg.SupportsTypedOrder {
+		features = nil // 能力关断时不声明类型化特性，避免调用方误判
+	}
 	return &rcsv1.DeviceCapabilities{
 		DeviceId: cfg.ID, ProfileRevision: cfg.Model, ProtocolVersion: cfg.Protocol,
 		Actions: actions, MapRevisions: cfg.MapRevisions,
+		SupportsTypedOrder: cfg.SupportsTypedOrder,
+		TypedOrderFeatures: features,
 	}, nil
 }
 
@@ -307,9 +333,40 @@ func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest
 		ref.expiresAt = &t
 	}
 
+	// 能力门禁（S4）：supportsTypedOrder=false 时只接受基础订单；含点边动作、
+	// 起始序号、释放边界或业务阶段的订单必须拒绝，禁止丢动作后误释放 horizon。
+	if order := req.GetRobotOrder(); order != nil && !d.cfg.SupportsTypedOrder && orderHasTypedFields(order) {
+		return rejectedReply(req, ref, "TYPED_ORDER_UNSUPPORTED",
+			"设备能力 supportsTypedOrder=false，拒绝类型化订单与点边动作"), nil
+	}
+
+	// 发令许可（R15）：MQTT 发布前调用核心复核命令身份、会话与计划协议引用；
+	// 核心不可达或许可被拒时零发布（fail-closed），返回 REJECTED_BEFORE_SEND。
+	if s.permit == nil {
+		return rejectedReply(req, ref, "CORE_UNREACHABLE",
+			"未配置核心 CheckCommandPermit 客户端，拒绝发布"), nil
+	}
+	permit, err := s.permit.CheckCommandPermit(ctx, &rcsv1.CheckCommandPermitRequest{
+		Context:              req.GetContext(),
+		Target:               req.GetTarget(),
+		CommandId:            req.GetCommandId(),
+		AttemptNo:            req.GetAttemptNo(),
+		DeviceControlVersion: req.GetDeviceControlVersion(),
+		ProtocolRef:          ref.protocol,
+	})
+	if err != nil {
+		s.logger.Warn("command permit denied", "device", d.cfg.ID,
+			"commandId", req.GetCommandId(), "error", err)
+		return rejectedReply(req, ref, permitRejectCode(err), err.Error()), nil
+	}
+
 	switch ref.kind {
 	case "order":
-		if err := s.publishOrder(d, req); err != nil {
+		prev, err := s.orderTrackForPublish(d, req.GetRobotOrder(), permit.LastConfirmedSequence)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.publishOrder(d, req, prev); err != nil {
 			if st, ok := status.FromError(err); ok && st.Code() != codes.Unknown {
 				return nil, err
 			}
@@ -333,6 +390,128 @@ func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest
 	}, nil
 }
 
+// rejectedReply 构造未外发的拒绝回复：disposition=REJECTED_BEFORE_SEND，
+// 表示适配器可证明本次零 MQTT 发布（08契约 §4）。
+func rejectedReply(req *rcsv1.SendCommandRequest, ref *commandRef, code, message string) *rcsv1.SendCommandReply {
+	return &rcsv1.SendCommandReply{
+		CommandId:   req.GetCommandId(),
+		AttemptNo:   req.GetAttemptNo(),
+		Disposition: rcsv1.SendCommandReply_REJECTED_BEFORE_SEND,
+		ProtocolRef: ref.protocol,
+		Reason: &rcsv1.Issue{
+			Code: code, Message: message, Severity: rcsv1.Issue_SEVERITY_BLOCKING,
+		},
+	}
+}
+
+// permitRejectCode 从核心许可错误提取业务码（形如 "STALE_SESSION: ..."）。
+func permitRejectCode(err error) string {
+	st, ok := status.FromError(err)
+	if !ok {
+		return "COMMAND_PERMIT_DENIED"
+	}
+	if idx := strings.Index(st.Message(), ":"); idx > 0 {
+		if code := strings.TrimSpace(st.Message()[:idx]); code != "" {
+			return code
+		}
+	}
+	return "COMMAND_PERMIT_DENIED"
+}
+
+// orderHasTypedFields 判断订单是否携带类型化字段（起始序号、释放边界、
+// 业务阶段、点边动作或边通行方向）；supportsTypedOrder=false 时必须整体拒绝。
+func orderHasTypedFields(order *rcsv1.RobotOrder) bool {
+	if order == nil {
+		return false
+	}
+	if order.StartSequence != nil || order.ReleasedThroughSequence != nil ||
+		order.GetBusinessPhase() != rcsv1.BusinessPhase_BUSINESS_PHASE_UNSPECIFIED {
+		return true
+	}
+	for _, n := range order.GetNodes() {
+		if len(n.GetActions()) > 0 {
+			return true
+		}
+	}
+	for _, e := range order.GetEdges() {
+		if len(e.GetActions()) > 0 ||
+			e.GetTravelDirection() != rcsv1.RouteEdge_TRAVEL_DIRECTION_UNSPECIFIED {
+			return true
+		}
+	}
+	return false
+}
+
+// orderTrackForPublish 复核续单序号三值一致（R1/M5）：订单 startSequence、
+// 核心 lastConfirmedSequence 与本地跟踪尾序号。本地无状态（重启/换实例）时以核心
+// 值为权威一次性接管；任一不一致返回 SEQUENCE_STATE_CONFLICT，零发布。
+func (s *Service) orderTrackForPublish(d *deviceState, order *rcsv1.RobotOrder,
+	lastConfirmed *uint32) (orderTrack, error) {
+	d.mu.Lock()
+	prev := d.sentOrder
+	d.mu.Unlock()
+	update := int(order.GetUpdateIndex())
+	startSet := order.StartSequence != nil
+	var start int
+	if startSet {
+		start = int(*order.StartSequence)
+	}
+	var confirmed *int
+	if lastConfirmed != nil {
+		v := int(*lastConfirmed)
+		confirmed = &v
+	}
+	if update == 0 {
+		// 基础单序号从 0 开始（R1）；核心已确认值非 0 说明订单键被复用，拒绝。
+		if startSet && start != 0 {
+			return prev, status.Errorf(codes.InvalidArgument,
+				"SEQUENCE_STATE_CONFLICT: 基础单 startSequence 必须为 0，实际 %d", start)
+		}
+		if confirmed != nil && *confirmed != 0 {
+			return prev, status.Errorf(codes.InvalidArgument,
+				"SEQUENCE_STATE_CONFLICT: 基础单核心已确认尾序号为 %d", *confirmed)
+		}
+		return prev, nil
+	}
+	var localTail *int
+	if prev.has {
+		v := prev.tailSeq
+		localTail = &v
+	}
+	switch {
+	case startSet && confirmed != nil && start != *confirmed:
+		return prev, status.Errorf(codes.InvalidArgument,
+			"SEQUENCE_STATE_CONFLICT: 续单 startSequence %d 与核心已确认尾序号 %d 不一致", start, *confirmed)
+	case startSet && localTail != nil && start != *localTail:
+		return prev, status.Errorf(codes.InvalidArgument,
+			"SEQUENCE_STATE_CONFLICT: 续单 startSequence %d 与本地尾序号 %d 不一致", start, *localTail)
+	case !startSet && confirmed != nil && localTail != nil && *confirmed != *localTail:
+		return prev, status.Errorf(codes.InvalidArgument,
+			"SEQUENCE_STATE_CONFLICT: 本地尾序号 %d 与核心已确认 %d 不一致", *localTail, *confirmed)
+	case !startSet && confirmed != nil && localTail == nil:
+		return prev, status.Error(codes.InvalidArgument,
+			"SEQUENCE_STATE_CONFLICT: 核心已确认尾序号但订单未声明 startSequence")
+	}
+	if !prev.has && confirmed != nil {
+		// 本地无尾序号：以核心值为权威一次性接管（审计事件 ADOPTED_FROM_CORE）。
+		anchor := ""
+		if len(order.GetNodes()) > 0 {
+			anchor = order.GetNodes()[0].GetNodeId()
+		}
+		s.logger.Info("ADOPTED_FROM_CORE", "device", d.cfg.ID,
+			"order", order.GetRobotOrderKey(), "lastConfirmedSequence", *confirmed)
+		prev = orderTrack{
+			has: true, orderID: order.GetRobotOrderKey(), update: update - 1,
+			tailSeq: *confirmed, lastNodeID: anchor,
+		}
+	}
+	if prev.has && confirmed != nil && prev.tailSeq != *confirmed {
+		return prev, status.Errorf(codes.InvalidArgument,
+			"SEQUENCE_STATE_CONFLICT: 本地尾序号 %d 与核心已确认 %d 不一致", prev.tailSeq, *confirmed)
+	}
+	return prev, nil
+}
+
 // commandKind 识别命令载荷类型。
 func commandKind(req *rcsv1.SendCommandRequest) string {
 	switch {
@@ -353,8 +532,18 @@ func (s *Service) buildProtocolRef(d *deviceState, kind string, req *rcsv1.SendC
 	ref := &rcsv1.ProtocolCommandRef{ProtocolVersion: d.cfg.Protocol}
 	switch kind {
 	case "order":
-		ref.OrderId = req.GetRobotOrder().GetRobotOrderKey()
-		ref.OrderUpdateId = protoUint32(req.GetRobotOrder().GetUpdateIndex())
+		order := req.GetRobotOrder()
+		ref.OrderId = order.GetRobotOrderKey()
+		ref.OrderUpdateId = protoUint32(order.GetUpdateIndex())
+		// 计划尾序号（ProtocolCommandRef.lastSequenceId=6）：start+2(n-1)，
+		// 仅记录本尝试计划值，不参与核心 permit 比对（R1/S3）。
+		if order.StartSequence != nil && len(order.GetNodes()) > 0 {
+			planned := int(*order.StartSequence) + 2*(len(order.GetNodes())-1)
+			if planned >= 0 {
+				seq := uint32(planned)
+				ref.LastSequenceId = &seq
+			}
+		}
 	case "action":
 		ref.ActionId = req.GetCommandId() // 即时动作以命令 ID 为稳定 actionId
 	case "map":
@@ -364,11 +553,11 @@ func (s *Service) buildProtocolRef(d *deviceState, kind string, req *rcsv1.SendC
 }
 
 // publishOrder 构造并发布 VDA 订单报文（2.1.0/3.0.1 共用结构）。
-// 发布前严格校验订单图与序号：节点/边序号交错连续（node 0 → edge 1 → node 2）；
+// 发布前严格校验订单图、序号与释放边界：节点/边序号交错连续（node 0 → edge 1 → node 2）；
 // 续单（updateIndex > 0）必须衔接前一已发布订单的末节点且序号连续。
-func (s *Service) publishOrder(d *deviceState, req *rcsv1.SendCommandRequest) error {
+// prev 由核心许可接管结果决定（本地有状态时为核心与本地一致后的跟踪）。
+func (s *Service) publishOrder(d *deviceState, req *rcsv1.SendCommandRequest, prev orderTrack) error {
 	d.mu.Lock()
-	prev := d.sentOrder
 	protocol := d.cfg.Protocol
 	d.mu.Unlock()
 	om, track, err := buildOrderMessage(req.GetRobotOrder(), prev, s.nextHeader(), nowString(), protocol)
@@ -387,10 +576,10 @@ func (s *Service) publishOrder(d *deviceState, req *rcsv1.SendCommandRequest) er
 // buildOrderMessage 按 VDA 5050 订单规则生成报文并返回新的尾段跟踪。
 //
 // 订单图校验：至少一个节点、节点/边标识唯一非空、边数 = 节点数 - 1 且
-// 边 i 连接节点 i 与节点 i+1（未授权/跨节点边拒绝）；基础订单（updateIndex=0）
-// 序号 node 0 → edge 1 → node 2 ... 全部已释放；续单（updateIndex>0）必须与
-// 上一订单同 ID、更新号连续、首节点为上一末节点（锚点未释放），新增节点/边
-// 序号从原尾段连续递增并标记已释放。
+// 边 i 连接节点 i 与节点 i+1（未授权/跨节点边拒绝）；点边动作 actionId 必填且
+// 全单唯一。序号按 R1 编码（nodes[i]=start+2i、edges[i]=start+2i+1）；释放边界
+// 按 R2 编码（只接受节点序号，奇数/越界/低于起点一律拒绝；续单锚点恒不释放，
+// edges[i].released=(i+1<=k)）。
 func buildOrderMessage(order *rcsv1.RobotOrder, prev orderTrack, header int, ts, version string) (*orderMessage, orderTrack, error) {
 	key := order.GetRobotOrderKey()
 	if key == "" {
@@ -432,9 +621,27 @@ func buildOrderMessage(order *rcsv1.RobotOrder, prev orderTrack, header int, ts,
 		}
 	}
 
+	// 点边动作：actionId 必填且全单唯一，参数保持 JSON 类型（禁止二次字符串化）。
+	seenActions := make(map[string]bool)
+	nodeActions := make([][]actionMsg, len(nodes))
+	for i, n := range nodes {
+		actions, err := orderActionMessages(n.GetActions(), seenActions)
+		if err != nil {
+			return nil, orderTrack{}, err
+		}
+		nodeActions[i] = actions
+	}
+	edgeActions := make([][]actionMsg, len(edges))
+	for i, e := range edges {
+		actions, err := orderActionMessages(e.GetActions(), seenActions)
+		if err != nil {
+			return nil, orderTrack{}, err
+		}
+		edgeActions[i] = actions
+	}
+
 	update := int(order.GetUpdateIndex())
-	baseSeq := 0
-	releaseFrom := 0
+	start := 0
 	if update > 0 {
 		// 续单：必须同订单 ID、更新号连续，首节点衔接上一已释放段末节点。
 		if !prev.has || prev.orderID != key {
@@ -447,9 +654,60 @@ func buildOrderMessage(order *rcsv1.RobotOrder, prev orderTrack, header int, ts,
 			return nil, orderTrack{}, fmt.Errorf("续单首节点 %q 必须衔接上一末节点 %q",
 				nodes[0].GetNodeId(), prev.lastNodeID)
 		}
-		// 锚点沿用原序号且不重复标记释放，后续新增边/节点序号连续递增。
-		baseSeq = prev.tailSeq
-		releaseFrom = 1
+		// startSequence 是续单序号起点，必须与已确认尾序号一致（R1）。
+		start = prev.tailSeq
+		if order.StartSequence != nil {
+			start = int(*order.StartSequence)
+			if start != prev.tailSeq {
+				return nil, orderTrack{}, fmt.Errorf(
+					"SEQUENCE_STATE_CONFLICT: 续单 startSequence %d 与已确认尾序号 %d 不一致",
+					start, prev.tailSeq)
+			}
+		}
+	} else if order.StartSequence != nil && *order.StartSequence != 0 {
+		return nil, orderTrack{}, fmt.Errorf(
+			"SEQUENCE_STATE_CONFLICT: 基础单 startSequence 必须为 0，实际 %d", *order.StartSequence)
+	}
+
+	// 释放边界（R2）：字段设置时必须与 startSequence 成对出现。
+	maxSeq := start + 2*(len(nodes)-1)
+	k := maxSeq // 未设置边界时按旧行为全部释放（续单锚点除外）
+	releaseAll := order.ReleasedThroughSequence == nil
+	if !releaseAll {
+		if order.StartSequence == nil {
+			return nil, orderTrack{}, fmt.Errorf(
+				"RELEASE_BOUNDARY_REQUIRES_START: 设置 releasedThroughSequence 时必须同时设置 startSequence")
+		}
+		released := int(*order.ReleasedThroughSequence)
+		switch {
+		case released < start:
+			return nil, orderTrack{}, fmt.Errorf(
+				"RELEASE_BOUNDARY_BELOW_START: 释放边界 %d 低于起始序号 %d", released, start)
+		case (released-start)%2 != 0:
+			return nil, orderTrack{}, fmt.Errorf(
+				"RELEASE_BOUNDARY_NOT_NODE: 释放边界 %d 不是节点序号（落在边序号）", released)
+		case released > maxSeq:
+			return nil, orderTrack{}, fmt.Errorf(
+				"RELEASE_BOUNDARY_ABOVE_MAX: 释放边界 %d 超过订单最大序号 %d", released, maxSeq)
+		}
+		k = (released - start) / 2
+	}
+	nodeReleased := func(i int) bool {
+		if !releaseAll {
+			// 续单锚点恒不释放；基础单释放 nodes[0..k]，续单释放 nodes[1..k]。
+			if update > 0 {
+				return i >= 1 && i <= k
+			}
+			return i <= k
+		}
+		return update == 0 || i >= 1
+	}
+	edgeReleased := func(i int) bool {
+		if releaseAll {
+			return true // 缺省语义=旧行为（边恒释放）
+		}
+		// edges[i].released=(i+1<=k)：已释放边的终点必须是已释放节点或锚点。
+		return i+1 <= k
 	}
 
 	om := &orderMessage{
@@ -457,40 +715,60 @@ func buildOrderMessage(order *rcsv1.RobotOrder, prev orderTrack, header int, ts,
 		OrderId: key, OrderUpdateId: update,
 		Actions: []actionMsg{},
 	}
-	nextSeq := baseSeq
 	for i, n := range nodes {
-		seq := nextSeq
-		if i == 0 && update > 0 {
-			seq = prev.tailSeq // 锚点：沿用上一末节点序号
-		} else if i > 0 {
-			nextSeq += 2 // 节点前有一条边（占 +1），故节点间步进 2
-			seq = nextSeq
-		}
-		released := i >= releaseFrom
 		om.Nodes = append(om.Nodes, orderNode{
-			NodeId: n.GetNodeId(), SequenceId: seq, Released: released,
+			NodeId: n.GetNodeId(), SequenceId: start + 2*i, Released: nodeReleased(i),
 			Position: pos{X: n.GetPose().GetXM(), Y: n.GetPose().GetYM(),
 				Theta: n.GetPose().GetHeadingRad(), MapId: n.GetPose().GetMapId()},
+			Actions: nodeActions[i],
 		})
 	}
-	edgeSeq := baseSeq
 	for i, e := range edges {
-		if update > 0 {
-			edgeSeq = prev.tailSeq + 1 + 2*i
-		} else {
-			edgeSeq = 1 + 2*i
-		}
 		om.Edges = append(om.Edges, orderEdge{
-			EdgeId: e.GetEdgeId(), SequenceId: edgeSeq, Released: true,
+			EdgeId: e.GetEdgeId(), SequenceId: start + 1 + 2*i, Released: edgeReleased(i),
 			StartNodeId: e.GetStartNodeId(), EndNodeId: e.GetEndNodeId(),
+			Actions: edgeActions[i],
 		})
 	}
-	// 尾段序号：基础订单为 2(n-1)；续单自原尾段连续递增 2(n-1)（锚点不计新元素）。
-	tailSeq := nextSeq
 	return om, orderTrack{
 		has: true, orderID: key, update: update,
-		tailSeq: tailSeq, lastNodeID: nodes[len(nodes)-1].GetNodeId(),
+		tailSeq: maxSeq, lastNodeID: nodes[len(nodes)-1].GetNodeId(),
 	}, nil
+}
+
+// orderActionMessages 把契约点边动作编码为 VDA 动作：actionId 必填且全单唯一，
+// blockingType 未声明按 HARD；对象/数组参数保持 JSON 类型直传。
+func orderActionMessages(actions []*rcsv1.DeviceAction, seen map[string]bool) ([]actionMsg, error) {
+	if len(actions) == 0 {
+		return nil, nil
+	}
+	out := make([]actionMsg, 0, len(actions))
+	for _, a := range actions {
+		id := a.GetActionId()
+		if id == "" {
+			return nil, fmt.Errorf("点边动作缺少 actionId（actionType=%s）", a.GetActionType())
+		}
+		if seen[id] {
+			return nil, fmt.Errorf("点边动作 actionId %q 在全单内重复", id)
+		}
+		if a.GetActionType() == "" {
+			return nil, fmt.Errorf("点边动作 %q 缺少 actionType", id)
+		}
+		seen[id] = true
+		blocking := "HARD"
+		switch a.GetBlockingType() {
+		case rcsv1.DeviceAction_BLOCKING_TYPE_NONE:
+			blocking = "NONE"
+		case rcsv1.DeviceAction_BLOCKING_TYPE_SOFT:
+			blocking = "SOFT"
+		}
+		msg := actionMsg{ActionId: id, ActionType: a.GetActionType(), BlockingType: blocking}
+		if a.GetParameters() != nil {
+			msg.ActionParameters = a.GetParameters().AsMap()
+		}
+		out = append(out, msg)
+	}
+	return out, nil
 }
 
 // publishAction 构造并发布即时动作报文（actionId=commandId 稳定）。

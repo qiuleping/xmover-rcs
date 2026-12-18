@@ -209,11 +209,13 @@ func (s *Store) CheckCommandPermit(ctx context.Context, siteID string,
 	var disposition, attemptSite string
 	var attemptGen int64
 	var expiresAt *time.Time
+	var attemptRef []byte
 	err = tx.QueryRow(ctx,
-		`SELECT disposition, site_id, session_generation, expires_at FROM rcs_core.send_attempts
+		`SELECT disposition, site_id, session_generation, expires_at, protocol_ref
+		 FROM rcs_core.send_attempts
 		 WHERE device_id=$1 AND command_id=$2 AND attempt_no=$3 FOR UPDATE`,
 		deviceID, commandID, req.GetAttemptNo()).
-		Scan(&disposition, &attemptSite, &attemptGen, &expiresAt)
+		Scan(&disposition, &attemptSite, &attemptGen, &expiresAt, &attemptRef)
 	if err == store.ErrNoRows {
 		return nil, status.Error(codes.NotFound, "COMMAND_NOT_FOUND: 发送尝试未登记")
 	}
@@ -234,6 +236,17 @@ func (s *Store) CheckCommandPermit(ctx context.Context, siteID string,
 	if expiresAt != nil && expiresAt.Before(time.Now()) {
 		return nil, status.Error(codes.FailedPrecondition,
 			"COMMAND_EXPIRED: 命令已过到期时间，拒绝外发")
+	}
+	// 协议引用核对（R15/S3）：适配器携带计划 protocolRef 时，核心比对
+	// protocolVersion/orderId/orderUpdateId/actionId/peripheralRequestId；
+	// lastSequenceId 不参与比对（只用于序号审计与接管）。
+	if req.GetProtocolRef() != nil && len(attemptRef) > 0 {
+		var stored rcsv1.ProtocolCommandRef
+		if uerr := protojson.Unmarshal(attemptRef, &stored); uerr == nil &&
+			protocolRefConflict(&stored, req.GetProtocolRef()) {
+			return nil, status.Error(codes.FailedPrecondition,
+				"PROTOCOL_REF_CONFLICT: 计划外发的协议引用与已登记发送尝试不一致")
+		}
 	}
 
 	// 3. 命令意图：必须绑定当前设备，且未进入终态（命令已结束时拒绝外发）。
@@ -328,11 +341,31 @@ func (s *Store) CheckCommandPermit(ctx context.Context, siteID string,
 	if expiresAt != nil {
 		until = timestamppb.New(*expiresAt)
 	}
+	// 订单上一单已确认尾序号（R1/M5）：协议引用携带 orderId 且存在序号状态行时
+	// 返回 last_confirmed_seq，供适配器重启/换实例后一次性接管（空=无订单语义）。
+	var lastConfirmed *uint32
+	if orderID := req.GetProtocolRef().GetOrderId(); orderID != "" {
+		var seq int64
+		err := tx.QueryRow(ctx,
+			`SELECT last_confirmed_seq FROM rcs_core.order_sequence_state
+			 WHERE site_id=$1 AND device_id=$2 AND robot_order_key=$3`,
+			siteID, deviceID, orderID).Scan(&seq)
+		switch {
+		case err == nil:
+			v := uint32(seq)
+			lastConfirmed = &v
+		case err != store.ErrNoRows:
+			return nil, err
+		}
+	}
 	// 只读事务提交释放锁；许可结论与事务内观察到的会话/命令/资源状态一致。
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return &rcsv1.CheckCommandPermitReply{PermittedUntil: until}, nil
+	return &rcsv1.CheckCommandPermitReply{
+		PermittedUntil:        until,
+		LastConfirmedSequence: lastConfirmed,
+	}, nil
 }
 
 // commandTerminal 判断命令结果状态是否为终态（终态不再允许外发或被新证据覆盖）。
@@ -558,6 +591,11 @@ func applyExecutionEvidence(ctx context.Context, tx store.Tx, siteID, deviceID s
 func protocolRefConflict(stored, ev *rcsv1.ProtocolCommandRef) bool {
 	if stored == nil || ev == nil {
 		return false
+	}
+	// 协议版本只要求两侧都声明时一致（旧尝试可能未记录版本）。
+	if stored.GetProtocolVersion() != "" && ev.GetProtocolVersion() != "" &&
+		stored.GetProtocolVersion() != ev.GetProtocolVersion() {
+		return true
 	}
 	if stored.GetOrderId() != "" || ev.GetOrderId() != "" {
 		if stored.GetOrderId() != ev.GetOrderId() {

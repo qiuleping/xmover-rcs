@@ -35,10 +35,11 @@ type pos struct {
 
 // orderNode 是订单节点。
 type orderNode struct {
-	NodeId     string `json:"nodeId"`
-	SequenceId int    `json:"sequenceId"`
-	Released   bool   `json:"released"`
-	Position   pos    `json:"position"`
+	NodeId     string      `json:"nodeId"`
+	SequenceId int         `json:"sequenceId"`
+	Released   bool        `json:"released"`
+	Position   pos         `json:"position"`
+	Actions    []actionMsg `json:"actions,omitempty"`
 }
 
 // orderEdge 是订单边。

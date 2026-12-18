@@ -589,3 +589,162 @@ func TestReleaseCrossSiteDenied(t *testing.T) {
 		t.Errorf("跨站点读取应 PERMISSION_DENIED，实际 %v", err)
 	}
 }
+
+// insertReleaseArtifact 向制品域写入一条发布制品并返回清单引用（摘要按原始字节计算）。
+func insertReleaseArtifact(t *testing.T, testURL, releaseID, artifactID string,
+	content []byte) *rcsv1.ArtifactRef {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, testURL)
+	if err != nil {
+		t.Fatalf("连接测试库失败: %v", err)
+	}
+	defer conn.Close(ctx)
+	sum := sha256.Sum256(content)
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO rcs_map.release_artifacts
+		 (release_id, artifact_id, content_type, size_bytes, sha256, content)
+		 VALUES ($1,$2,'application/json',$3,$4,$5)`,
+		releaseID, artifactID, len(content), hex.EncodeToString(sum[:]), content); err != nil {
+		t.Fatalf("写入制品 %s/%s 失败: %v", releaseID, artifactID, err)
+	}
+	return &rcsv1.ArtifactRef{
+		ArtifactId: artifactID, Sha256: sum[:], SizeBytes: uint64(len(content)),
+		ContentType: "application/json",
+	}
+}
+
+// activationFixture 写入一份可投影的最小地图文档与清单，返回清单引用。
+// versions 为 nil 时模拟 v1 清单（不写版本四项）。
+func activationFixture(t *testing.T, testURL, releaseID string,
+	versions *rcsv1.VersionSet) *rcsv1.ArtifactRef {
+	t.Helper()
+	doc := &rcsv1.DraftDocument{
+		DocumentId: "map-1",
+		Content: &rcsv1.DraftDocument_MapDocument{MapDocument: &rcsv1.MapDocument{
+			MapId: "map-1", DomainId: "D1",
+			Nodes: []*rcsv1.MapNode{
+				{NodeId: "N1", WaitingCapacity: 1},
+				{NodeId: "N2", WaitingCapacity: 1},
+			},
+			Edges: []*rcsv1.MapEdge{
+				{EdgeId: "E1", FromNodeId: "N1", ToNodeId: "N2", NominalTravelMs: 1000},
+			},
+		}},
+	}
+	content, err := protojson.Marshal(doc)
+	if err != nil {
+		t.Fatalf("编码地图文档失败: %v", err)
+	}
+	docRef := insertReleaseArtifact(t, testURL, releaseID, "map-1", content)
+	manifest := &rcsv1.ReleaseManifest{
+		Artifacts: []*rcsv1.ArtifactRef{docRef}, Versions: versions,
+	}
+	if versions != nil {
+		manifest.FormatVersion = "v2"
+	}
+	manifestJSON, err := protojson.Marshal(manifest)
+	if err != nil {
+		t.Fatalf("编码发布清单失败: %v", err)
+	}
+	return insertReleaseArtifact(t, testURL, releaseID, "manifest", manifestJSON)
+}
+
+// TestActivationCapabilitiesAndManifestFormat 验证能力探测（A6/N5）与激活格式校验
+// （A1/A3/R13）：空值按 v1 放行且不读清单、v2 缺版本拒绝、不支持格式 REJECTED。
+func TestActivationCapabilitiesAndManifestFormat(t *testing.T) {
+	ctx := context.Background()
+	_, _, coreRelease, testURL := startCoreRelease(t, "site-a")
+	reqCtx := &rcsv1.RequestContext{SiteId: "site-a", RequestId: "R-format"}
+
+	// 能力探测：manifestFormats 含 v1/v2，文档 schema 上限 v2。
+	caps, err := coreRelease.GetActivationCapabilities(ctx,
+		&rcsv1.GetActivationCapabilitiesRequest{Context: reqCtx})
+	if err != nil {
+		t.Fatalf("GetActivationCapabilities 失败: %v", err)
+	}
+	if len(caps.GetManifestFormats()) != 2 || caps.GetManifestFormats()[0] != "v1" ||
+		caps.GetManifestFormats()[1] != "v2" || caps.GetMaxDocumentSchemaVersion() != "v2" {
+		t.Fatalf("能力探测结果错误: %+v", caps)
+	}
+
+	// 不支持格式：OK + state=REJECTED + UNSUPPORTED_MANIFEST_FORMAT，不切换指针。
+	badRef := &rcsv1.ArtifactRef{
+		ArtifactId: "manifest", Sha256: sha256Sum("bad"), SizeBytes: 3,
+	}
+	rejected, err := coreRelease.ActivateRelease(ctx, &rcsv1.ActivateReleaseRequest{
+		Context: reqCtx, ActivationId: "act-unsupported", ReleaseId: "rel-unsupported",
+		Manifest: badRef, FormatVersion: "v3",
+		RequestedBy: &rcsv1.BusinessActor{PrincipalId: "test-operator"},
+	})
+	if err != nil {
+		t.Fatalf("不支持格式不应返回 gRPC 错误: %v", err)
+	}
+	if rejected.GetState() != rcsv1.ReleaseView_REJECTED ||
+		rejected.GetIssues()[0].GetCode() != "UNSUPPORTED_MANIFEST_FORMAT" ||
+		rejected.GetActiveActivationId() != "" {
+		t.Fatalf("不支持格式拒绝结果错误: %+v", rejected)
+	}
+	statusView, err := coreRelease.GetActivationStatus(ctx, &rcsv1.GetActivationStatusRequest{
+		Context: reqCtx, ActivationId: "act-unsupported",
+	})
+	if err != nil || statusView.GetState() != rcsv1.ReleaseView_REJECTED {
+		t.Fatalf("拒绝终态未持久化: view=%+v err=%v", statusView, err)
+	}
+
+	// v2 缺版本四项：REJECTED + MANIFEST_VERSIONS_MISSING。
+	v2Manifest := activationFixture(t, testURL, "rel-v2-missing", nil)
+	missing, err := coreRelease.ActivateRelease(ctx, &rcsv1.ActivateReleaseRequest{
+		Context: reqCtx, ActivationId: "act-v2-missing", ReleaseId: "rel-v2-missing",
+		Manifest: v2Manifest, FormatVersion: "v2",
+		RequestedBy: &rcsv1.BusinessActor{PrincipalId: "test-operator"},
+	})
+	if err != nil {
+		t.Fatalf("v2 缺版本不应返回 gRPC 错误: %v", err)
+	}
+	if missing.GetState() != rcsv1.ReleaseView_REJECTED ||
+		missing.GetIssues()[0].GetCode() != "MANIFEST_VERSIONS_MISSING" {
+		t.Fatalf("v2 缺版本拒绝结果错误: %+v", missing)
+	}
+
+	// v2 版本齐备：激活生效。
+	versions := &rcsv1.VersionSet{
+		ReleaseId: "rel-v2-ok", MapRevision: "m1", DomainRevision: "d1",
+		DeviceProfileRevision: "p1",
+	}
+	okManifest := activationFixture(t, testURL, "rel-v2-ok", versions)
+	active, err := coreRelease.ActivateRelease(ctx, &rcsv1.ActivateReleaseRequest{
+		Context: reqCtx, ActivationId: "act-v2-ok", ReleaseId: "rel-v2-ok",
+		Manifest: okManifest, FormatVersion: "v2",
+		RequestedBy: &rcsv1.BusinessActor{PrincipalId: "test-operator"},
+	})
+	if err != nil || active.GetState() != rcsv1.ReleaseView_ACTIVE {
+		t.Fatalf("v2 齐备应激活: view=%+v err=%v", active, err)
+	}
+
+	// 空格式：按 v1 放行且不读取清单（清单无版本四项仍应激活），附 Issue。
+	legacyManifest := activationFixture(t, testURL, "rel-empty", nil)
+	assumed, err := coreRelease.ActivateRelease(ctx, &rcsv1.ActivateReleaseRequest{
+		Context: reqCtx, ActivationId: "act-empty", ReleaseId: "rel-empty",
+		Manifest:    legacyManifest,
+		RequestedBy: &rcsv1.BusinessActor{PrincipalId: "test-operator"},
+	})
+	if err != nil || assumed.GetState() != rcsv1.ReleaseView_ACTIVE {
+		t.Fatalf("空格式应按 v1 激活: view=%+v err=%v", assumed, err)
+	}
+	found := false
+	for _, issue := range assumed.GetIssues() {
+		if issue.GetCode() == "MANIFEST_FORMAT_ASSUMED_V1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("空格式应记录 MANIFEST_FORMAT_ASSUMED_V1: %+v", assumed.GetIssues())
+	}
+}
+
+// sha256Sum 返回字符串内容的 32 字节摘要。
+func sha256Sum(s string) []byte {
+	sum := sha256.Sum256([]byte(s))
+	return sum[:]
+}

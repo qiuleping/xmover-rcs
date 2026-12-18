@@ -51,6 +51,13 @@ type releaseActivationCapabilityClient interface {
 
 var _ releaseActivationCapabilityClient = rcsv1.ReleaseActivationClient(nil)
 
+// releaseActivationCapabilityServer 断言服务端同样具备能力探测方法（P4 注册点）。
+type releaseActivationCapabilityServer interface {
+	GetActivationCapabilities(context.Context, *rcsv1.GetActivationCapabilitiesRequest) (*rcsv1.ActivationCapabilities, error)
+}
+
+var _ releaseActivationCapabilityServer = rcsv1.ReleaseActivationServer(nil)
+
 // TestMapReleaseNewMethodNames 验证 MapRelease 7 个新增方法的全名常量。
 func TestMapReleaseNewMethodNames(t *testing.T) {
 	cases := []struct{ got, want string }{
@@ -199,6 +206,13 @@ func TestKeyFieldNumbers(t *testing.T) {
 	// CheckCommandPermitRequest.protocolRef=6、Reply.lastConfirmedSequence=2。
 	assertFieldNumber(t, &rcsv1.CheckCommandPermitRequest{}, "protocolRef", 6)
 	assertFieldNumber(t, &rcsv1.CheckCommandPermitReply{}, "lastConfirmedSequence", 2)
+	assertFieldNumber(t, &rcsv1.ProtocolCommandRef{}, "lastSequenceId", 6)
+
+	// 激活格式与能力探测（M1/P4）。
+	assertFieldNumber(t, &rcsv1.ActivateReleaseRequest{}, "formatVersion", 7)
+	assertFieldNumber(t, &rcsv1.GetActivationCapabilitiesRequest{}, "context", 1)
+	assertFieldNumber(t, &rcsv1.ActivationCapabilities{}, "manifestFormats", 1)
+	assertFieldNumber(t, &rcsv1.ActivationCapabilities{}, "maxDocumentSchemaVersion", 2)
 
 	// ReleaseManifest.formatVersion=3。
 	assertFieldNumber(t, &rcsv1.ReleaseManifest{}, "formatVersion", 3)
