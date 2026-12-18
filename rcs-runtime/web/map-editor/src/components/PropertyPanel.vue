@@ -12,6 +12,7 @@ import {
   addScene,
   addStation,
   currentDocument,
+  currentDocumentReadOnly,
   deleteSelection,
   focusObject,
   saveConflictGroup,
@@ -42,6 +43,8 @@ import { degToRad, radToDeg } from '../model/geometry'
 
 const doc = computed<MapDocument | null>(() => currentDocument())
 const focus = computed(() => state.selection.focus)
+/** 账号级只读或当前文档 READ_ONLY 时禁用对象写操作。 */
+const readOnly = computed(() => state.readonly || currentDocumentReadOnly())
 
 /**
  * 关注对象表单：以服务器/文档对象为基准复制一份编辑副本，
@@ -700,13 +703,15 @@ function focusStation(station: ExternalStationBinding): void {
       <div class="empty">在画布或下方清单中选择节点、边、区域、工位、场景或连接。</div>
     </section>
 
-    <div class="status-line" v-if="state.readonly">只读：所有表单已禁用保存（服务端拒绝写操作）。</div>
+    <div class="status-line" v-if="readOnly">
+      只读：当前账号或文档被服务端限制写操作；文档级只读可使用“在新区块重建”。
+    </div>
 
     <!-- 对象清单：无论是否选中都可用于浏览与新增 -->
     <details class="section" open>
       <summary>冲突组（{{ doc.conflictGroups.length }}）</summary>
       <div class="btn-row">
-        <button class="btn small" :disabled="state.readonly" @click="addConflictGroup">新增冲突组</button>
+        <button class="btn small" :disabled="readOnly" @click="addConflictGroup">新增冲突组</button>
       </div>
       <table class="grid">
         <thead><tr><th>ID</th><th>物理资源</th><th>容量</th><th></th></tr></thead>
@@ -715,7 +720,7 @@ function focusStation(station: ExternalStationBinding): void {
             <td class="mono" @click="focusObject('group', group.conflictGroupId)">{{ group.conflictGroupId }}</td>
             <td>{{ group.physicalResourceId }}</td>
             <td>{{ group.capacity }}</td>
-            <td><button class="btn small danger" :disabled="state.readonly" @click="deleteFocused('group', group.conflictGroupId)">删</button></td>
+            <td><button class="btn small danger" :disabled="readOnly" @click="deleteFocused('group', group.conflictGroupId)">删</button></td>
           </tr>
         </tbody>
       </table>
@@ -724,7 +729,7 @@ function focusStation(station: ExternalStationBinding): void {
     <details class="section">
       <summary>工位映射（{{ doc.externalStations.length }}）</summary>
       <div class="btn-row">
-        <button class="btn small" :disabled="state.readonly" @click="addStation">新增工位</button>
+        <button class="btn small" :disabled="readOnly" @click="addStation">新增工位</button>
       </div>
       <table class="grid">
         <thead><tr><th>站码</th><th>层</th><th>节点</th><th></th></tr></thead>
@@ -734,7 +739,7 @@ function focusStation(station: ExternalStationBinding): void {
             <td>{{ station.layer }}</td>
             <td>{{ station.stationPointId || '—' }}</td>
             <td>
-              <button class="btn small danger" :disabled="state.readonly" @click="deleteFocused('station', stationFocusId(doc.mapId, station))">删</button>
+              <button class="btn small danger" :disabled="readOnly" @click="deleteFocused('station', stationFocusId(doc.mapId, station))">删</button>
             </td>
           </tr>
         </tbody>
@@ -744,7 +749,7 @@ function focusStation(station: ExternalStationBinding): void {
     <details class="section">
       <summary>区域（{{ (doc.regions ?? []).length }}）</summary>
       <div class="btn-row">
-        <button class="btn small" :disabled="state.readonly" @click="addRegion()">新增区域</button>
+        <button class="btn small" :disabled="readOnly" @click="addRegion()">新增区域</button>
         <span class="small muted">画布区域工具可绘制多边形。</span>
       </div>
       <table class="grid">
@@ -754,7 +759,7 @@ function focusStation(station: ExternalStationBinding): void {
             <td class="mono" @click="focusObject('region', region.regionId)">{{ region.regionId }}</td>
             <td>{{ region.regionType }}</td>
             <td>{{ region.polygon.length }}</td>
-            <td><button class="btn small danger" :disabled="state.readonly" @click="deleteFocused('region', region.regionId)">删</button></td>
+            <td><button class="btn small danger" :disabled="readOnly" @click="deleteFocused('region', region.regionId)">删</button></td>
           </tr>
         </tbody>
       </table>
@@ -763,7 +768,7 @@ function focusStation(station: ExternalStationBinding): void {
     <details class="section">
       <summary>场景（{{ (doc.scenes ?? []).length }}）</summary>
       <div class="btn-row">
-        <button class="btn small" :disabled="state.readonly" @click="addScene">新增场景</button>
+        <button class="btn small" :disabled="readOnly" @click="addScene">新增场景</button>
       </div>
       <table class="grid">
         <thead><tr><th>ID</th><th>名称</th><th>入口</th><th></th></tr></thead>
@@ -772,7 +777,7 @@ function focusStation(station: ExternalStationBinding): void {
             <td class="mono" @click="focusObject('scene', scene.sceneId)">{{ scene.sceneId }}</td>
             <td>{{ scene.name }}</td>
             <td>{{ scene.entryPoints.length }}</td>
-            <td><button class="btn small danger" :disabled="state.readonly" @click="deleteFocused('scene', scene.sceneId)">删</button></td>
+            <td><button class="btn small danger" :disabled="readOnly" @click="deleteFocused('scene', scene.sceneId)">删</button></td>
           </tr>
         </tbody>
       </table>
@@ -781,7 +786,7 @@ function focusStation(station: ExternalStationBinding): void {
     <details class="section">
       <summary>跨图／跨层连接（{{ doc.connections.length }}）</summary>
       <div class="btn-row">
-        <button class="btn small" :disabled="state.readonly" @click="addConnection">新增连接</button>
+        <button class="btn small" :disabled="readOnly" @click="addConnection">新增连接</button>
       </div>
       <table class="grid">
         <thead><tr><th>ID</th><th>路径</th><th>类型</th><th></th></tr></thead>
@@ -791,7 +796,7 @@ function focusStation(station: ExternalStationBinding): void {
             <td>{{ conn.fromMapId }}/{{ conn.fromNodeId }} → {{ conn.toMapId }}/{{ conn.toNodeId }}</td>
             <td>{{ conn.connectionType ?? '—' }}</td>
             <td>
-              <button class="btn small danger" :disabled="state.readonly" @click="deleteFocused('connection', conn.connectionId)">删</button>
+              <button class="btn small danger" :disabled="readOnly" @click="deleteFocused('connection', conn.connectionId)">删</button>
             </td>
           </tr>
         </tbody>

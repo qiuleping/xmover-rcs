@@ -11,8 +11,11 @@ import ReleasePanel from './components/ReleasePanel.vue'
 import {
   createDraft,
   currentDocument,
+  currentDocumentId,
+  currentDocumentReadOnly,
   isDirty,
   loadDraft,
+  rebuildReadOnlyDocument,
   reloadAfterConflict,
   retrySaveOnServerRevision,
   state
@@ -50,6 +53,13 @@ onMounted(async () => {
     <AppHeader />
     <div v-if="state.readonly" class="readonly-bar">
       当前账号仅有 map.read 权限：可查看、校验与预览，保存/导入/发布已禁用（READ_ONLY）。
+    </div>
+    <div v-else-if="currentDocumentReadOnly()" class="readonly-bar doc-readonly">
+      当前文档 <span class="mono">{{ currentDocumentId() }}</span> 为 READ_ONLY（含未知字段或被高版本写入），
+      服务端禁止回写；可在新区块重建后再编辑。
+      <button class="btn small" :disabled="state.loading" @click="rebuildReadOnlyDocument">
+        在新区块重建
+      </button>
     </div>
     <main class="workbench">
       <MapTreePanel class="panel left" />
@@ -123,6 +133,17 @@ onMounted(async () => {
 
 .app-footer .spacer {
   flex: 1;
+}
+
+.doc-readonly {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.doc-readonly .mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 .mode-select {

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import {
+  cancelReleasePolling,
   loadReleases,
   publishDraft,
   rollbackToRelease,
@@ -53,6 +54,16 @@ function formatTime(value?: string): string {
   const date = new Date(value)
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
 }
+
+/** 历史/最近发布的原因摘要（REJECTED 与 WAITING_DRAIN 必须可见）。 */
+function reasonText(issues?: Array<{ severity?: string; message: string }>): string {
+  const list = (issues ?? []).filter((item) => item.message)
+  const blocking = list.filter((item) => item.severity === 'ERROR')
+  return (blocking.length > 0 ? blocking : list)
+    .slice(0, 3)
+    .map((item) => item.message)
+    .join('；')
+}
 </script>
 
 <template>
@@ -78,6 +89,9 @@ function formatTime(value?: string): string {
           {{ state.publishBusy ? '处理中…' : '发布当前草稿修订' }}
         </button>
         <button class="btn ghost" :disabled="state.releasesBusy" @click="loadReleases">刷新历史</button>
+        <button v-if="state.releasePolling" class="btn ghost" @click="cancelReleasePolling">
+          取消轮询
+        </button>
       </div>
       <div v-if="state.lastActivationId" class="small" style="margin-top: 6px">
         本次 activationId：<span class="mono">{{ state.lastActivationId }}</span>
@@ -98,8 +112,23 @@ function formatTime(value?: string): string {
         <span class="badge" :class="stateClass[state.releaseState]">
           {{ stateLabel[state.releaseState] ?? state.releaseState }}
         </span>
+        <span v-if="state.releasePolling" class="muted"> · 轮询中（可取消）</span>
       </div>
       <div v-else class="small muted">尚未发起发布或回退。</div>
+      <div v-if="state.releaseState === 'WAITING_DRAIN'" class="reason-box warn">
+        仍有活跃任务占用旧版本，服务端保留原授权并等待排空。
+        <span v-if="reasonText(state.releaseIssues)">原因：{{ reasonText(state.releaseIssues) }}</span>
+      </div>
+      <div v-else-if="state.releaseState === 'REJECTED'" class="reason-box err">
+        发布被拒绝。原因：{{ reasonText(state.releaseIssues) || '校验或兼容性不满足' }}
+      </div>
+      <ul v-if="state.releaseIssues.length > 0 && state.releaseState !== 'WAITING_DRAIN'" class="issue-list" style="margin-top: 6px">
+        <li v-for="(issue, index) in state.releaseIssues" :key="index" :class="`sev-${issue.severity ?? 'INFO'}`">
+          <div class="code">{{ issue.code }}</div>
+          <div class="msg">{{ issue.message }}</div>
+          <div class="loc">{{ issue.documentId }} {{ issue.objectId }} {{ issue.fieldPath }}</div>
+        </li>
+      </ul>
     </section>
 
     <section class="section">
@@ -109,7 +138,7 @@ function formatTime(value?: string): string {
       </div>
       <table v-else class="grid">
         <thead>
-          <tr><th>激活 ID</th><th>releaseId</th><th>状态</th><th>发起</th><th></th></tr>
+          <tr><th>激活 ID</th><th>releaseId</th><th>状态</th><th>原因</th><th>发起</th><th></th></tr>
         </thead>
         <tbody>
           <tr v-for="release in state.releases" :key="release.activationId">
@@ -119,6 +148,9 @@ function formatTime(value?: string): string {
               <span class="badge" :class="stateClass[release.state]">
                 {{ stateLabel[release.state] ?? release.state }}
               </span>
+            </td>
+            <td class="small">
+              {{ reasonText(release.issues) || (release.state === 'WAITING_DRAIN' ? '等待旧版本任务排空' : '—') }}
             </td>
             <td class="small">{{ formatTime(release.requestedAt) }}<br />{{ release.requestedBy || '' }}</td>
             <td>
@@ -150,5 +182,25 @@ function formatTime(value?: string): string {
 
 .kv > span:nth-child(odd) {
   color: var(--muted);
+}
+
+.reason-box {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.reason-box.warn {
+  border: 1px solid #f59e0b;
+  background: #fffbeb;
+  color: #92400e;
+}
+
+.reason-box.err {
+  border: 1px solid #dc2626;
+  background: #fef2f2;
+  color: #991b1b;
 }
 </style>

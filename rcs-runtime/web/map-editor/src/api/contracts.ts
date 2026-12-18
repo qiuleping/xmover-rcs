@@ -188,12 +188,20 @@ export interface MapDocument {
   scenes?: MapScene[]
 }
 
+/** 读取侧兼容标记：READ_ONLY 表示含未知字段或被高版本写入，禁止回写。 */
+export type DocumentCompatibility =
+  | 'COMPATIBILITY_UNSPECIFIED'
+  | 'COMPATIBILITY_CURRENT'
+  | 'COMPATIBILITY_READ_ONLY'
+
 export interface DraftDocument {
   documentId: string
   mapDocument?: MapDocument
   deviceProfile?: unknown
   workflow?: unknown
   strategy?: unknown
+  /** 真实接口返回的兼容标记；READ_ONLY 文档只能查看或在新区块重建。 */
+  compatibility?: DocumentCompatibility
 }
 
 export interface DraftView {
@@ -256,7 +264,7 @@ export interface RoutePreviewResult {
 export interface ImportMapping {
   sourceId: string
   targetId: string
-  kind: 'NODE' | 'EDGE' | 'STATION' | 'REGION'
+  kind: 'NODE' | 'EDGE' | 'STATION' | 'REGION' | 'CONNECTION' | 'CONFLICT_GROUP' | 'DOCUMENT'
 }
 
 export interface ImportCandidate {
@@ -277,6 +285,8 @@ export interface ImportPreview {
   summary: string
   candidates: ImportCandidate[]
   issues: Issue[]
+  /** 服务端签发的候选有效期；过期后必须重新预览。 */
+  expiresAt?: string
 }
 
 export interface ImportPreviewRequest {
@@ -371,6 +381,11 @@ export interface ReleaseHistoryItem {
   requestedAt?: string
   requestedBy?: string
   note?: string
+  baseReleaseId?: string
+  draftId?: string
+  draftRevision?: number
+  /** 发布被拒绝或等待排空时的原因（服务端问题明细）。 */
+  issues?: Issue[]
 }
 
 export interface ReleaseHistory {

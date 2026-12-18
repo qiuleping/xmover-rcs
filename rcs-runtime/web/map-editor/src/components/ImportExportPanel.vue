@@ -2,8 +2,10 @@
 import { computed, ref } from 'vue'
 import {
   applyImport,
+  clearImportPreview,
   exportCurrentMapLocal,
   exportDraftPackage,
+  importCandidateStaleReason,
   loadDiff,
   previewImport,
   state
@@ -27,6 +29,14 @@ const preview = computed(() => state.importPreview)
 const totalMappings = computed(() =>
   (preview.value?.candidates ?? []).reduce((sum, candidate) => sum + candidate.mappings.length, 0)
 )
+/** 候选过期或草稿修订变化时禁止提交，并给出重新预览提示。 */
+const staleReason = computed(() => importCandidateStaleReason())
+
+function formatExpiry(value?: string): string {
+  if (!value) return '未声明'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
+}
 
 /** 读取用户选择的 JSON 文件并立即预览（不写草稿）。 */
 async function onFileChange(ev: Event): Promise<void> {
@@ -84,6 +94,12 @@ function formatBytes(value: string): string {
           <b>{{ preview.sourceFormat }}</b> · 修订 {{ preview.draftRevision }} · {{ preview.summary }} ·
           映射 {{ totalMappings }} 条
         </div>
+        <div class="small muted" style="margin-top: 3px">
+          候选有效期至：{{ formatExpiry(preview.expiresAt) }}
+        </div>
+        <div v-if="staleReason" class="stale-hint">
+          {{ staleReason }}。请重新预览，或使用“清理候选”释放本次候选。
+        </div>
         <table class="grid" style="margin-top: 5px">
           <thead><tr><th>候选文档</th><th>节点</th><th>边</th><th>工位</th></tr></thead>
           <tbody>
@@ -111,9 +127,18 @@ function formatBytes(value: string): string {
             <div class="loc">{{ issue.objectId }} {{ issue.fieldPath }}</div>
           </li>
         </ul>
-        <button class="btn primary" style="margin-top: 6px" :disabled="state.importBusy || state.readonly" @click="applyImport">
-          确认写入草稿
-        </button>
+        <div class="btn-row" style="margin-top: 6px">
+          <button
+            class="btn primary"
+            :disabled="state.importBusy || state.readonly || Boolean(staleReason)"
+            @click="applyImport"
+          >
+            确认写入草稿
+          </button>
+          <button class="btn ghost" :disabled="state.importBusy" @click="clearImportPreview">
+            清理候选
+          </button>
+        </div>
       </div>
     </section>
 
@@ -187,6 +212,16 @@ function formatBytes(value: string): string {
 
 .preview {
   margin-top: 8px;
+}
+
+.stale-hint {
+  margin-top: 5px;
+  padding: 5px 7px;
+  border: 1px solid #f59e0b;
+  border-radius: 5px;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 11px;
 }
 
 .mappings {
