@@ -1,8 +1,9 @@
 package core
 
 // 双机接管启动与租约续约（D18）：启动时读取 PG 晋升/时间线证据幂等分配站点
-// 代次，取得唯一生产租约，按门禁文件进入 ACTIVE_SYNC / WRITE_PAUSED / STANDBY；
-// 运行期按租约周期续约，丢失租约立即退出生产状态（06 §2、07 §5）。
+// 代次，取得唯一生产租约，按门禁文件进入 RECONCILING(data/ingress)、STANDBY
+// 或 WRITE_PAUSED；生产开放由运维在对账与探针通过后显式调用
+// （20双机接管设计.md §4.1 状态机、§9.1 计划切换、§11.1 启动顺序）。
 
 import (
 	"context"
@@ -16,17 +17,20 @@ import (
 type BootstrapResult struct {
 	Epoch          uint64
 	Mode           string
+	ReconcilePhase string
 	LeaseToken     string
+	IngressGate    bool
 	DispatchGate   bool
 	AllocatedEpoch bool
 	Warning        string
 }
 
 // Bootstrap 执行启动接管：
-//  1. 读取 PG 证据；备库不推进代次，进入 STANDBY；
-//  2. 幂等分配站点代次（普通重启不推进）；
-//  3. 取得生产租约（其他节点持有时进入 STANDBY）；
-//  4. 复核 dispatch 门禁：通过进入 ACTIVE_SYNC，否则 WRITE_PAUSED（仍可投递已提交结果）。
+//  1. RCS_HA_MODE=standby 或 PG 备库：保持 STANDBY，不分配代次、不取租约；
+//  2. 分配（script 模式仅读取）站点代次，普通重启命中同一 timeline 不推进；
+//  3. 取得生产租约（其他节点持有时保持 STANDBY）；
+//  4. 进入 RECONCILING(data)；ingress 门禁通过后进入 RECONCILING(ingress)；
+//     仅当显式开启 AutoActivate（开发/演练）才直接进入 ACTIVE_SYNC。
 //
 // 返回错误仅供入口记录告警，不阻断进程启动：核心在没有生产授权时保持
 // 只读/停写，由接管流程修正门禁或租约后重新判定。
@@ -35,35 +39,73 @@ func (g *HAGuard) Bootstrap(ctx context.Context, promotionKey string) (Bootstrap
 	if !g.Enabled() {
 		return result, nil
 	}
+	if g.cfg.Mode == "standby" {
+		result.Warning = "RCS_HA_MODE=standby，本节点保持待命"
+		g.setState(ctx, ha.ModeStandby, "", ha.ProtectionPaused,
+			"待命节点不取得生产租约", "")
+		return result, nil
+	}
 	if g.bootID == "" {
 		result.Warning = "未取得 boot_id，门禁无法复核"
 	}
 	evidence, err := g.store.ReadPGEpochEvidence(ctx, promotionKey)
 	if err != nil {
 		result.Warning = err.Error()
-		g.setState(ctx, ha.ModeWritePaused, ha.ProtectionWriteStop,
+		g.setState(ctx, ha.ModeWritePaused, "", ha.ProtectionPaused,
 			"PG 代次证据不可用，关键写入暂停", "")
+		result.Mode = ha.ModeWritePaused
 		return result, err
 	}
 	if evidence.InRecovery {
 		// 备库不分配代次、不接受写入；晋升后由接管流程重新执行 Bootstrap。
-		g.setState(ctx, ha.ModeStandby, ha.ProtectionWriteStop,
+		g.setState(ctx, ha.ModeStandby, "", ha.ProtectionPaused,
 			"当前节点为 PG 备库，保持待命", "")
 		return result, nil
 	}
-	alloc, err := g.store.EnsureSiteEpoch(ctx, g.cfg.SiteID, evidence)
-	if err != nil {
-		result.Warning = err.Error()
-		g.setState(ctx, ha.ModeWritePaused, ha.ProtectionWriteStop,
-			"站点代次分配失败，关键写入暂停", "")
-		return result, err
+
+	// 站点代次：接管脚本优先（script 只读），核心兜底分配（core）。
+	if g.cfg.Allocator == EpochAllocatorCore {
+		alloc, aerr := g.store.EnsureSiteEpoch(ctx, g.cfg.SiteID, evidence)
+		if aerr != nil {
+			result.Warning = aerr.Error()
+			g.setState(ctx, ha.ModeWritePaused, "", ha.ProtectionPaused,
+				"站点代次分配失败，关键写入暂停", "")
+			result.Mode = ha.ModeWritePaused
+			return result, aerr
+		}
+		result.Epoch = alloc.Epoch
+		result.AllocatedEpoch = alloc.Allocated
+	} else {
+		current, currentTimeline, has, cerr := g.store.CurrentSiteEpochInfo(ctx, g.cfg.SiteID)
+		if cerr != nil {
+			result.Warning = cerr.Error()
+			g.setState(ctx, ha.ModeWritePaused, "", ha.ProtectionPaused,
+				"读取站点代次失败，关键写入暂停", "")
+			result.Mode = ha.ModeWritePaused
+			return result, cerr
+		}
+		if !has {
+			// 20 §3.2：接管脚本尚未分配代次时不得开放业务。
+			result.Warning = "接管脚本尚未分配站点代次，保持 WRITE_PAUSED"
+			g.setState(ctx, ha.ModeWritePaused, "", ha.ProtectionPaused,
+				"等待接管脚本分配站点代次", "")
+			result.Mode = ha.ModeWritePaused
+			return result, nil
+		}
+		if currentTimeline != evidence.TimelineID {
+			// 晋升后 timeline 已变化但脚本未分配新代次：核心不得沿用旧代次开放。
+			result.Warning = "接管脚本未按当前 timeline 分配站点代次，保持 WRITE_PAUSED"
+			g.setState(ctx, ha.ModeWritePaused, "", ha.ProtectionPaused,
+				"站点代次与当前 PG 时间线不一致", "")
+			result.Mode = ha.ModeWritePaused
+			return result, nil
+		}
+		result.Epoch = current
 	}
-	result.Epoch = alloc.Epoch
-	result.AllocatedEpoch = alloc.Allocated
 
 	lease, err := g.store.AcquireProductionLease(ctx, LeaseAcquireInput{
 		SiteID: g.cfg.SiteID, BootID: g.bootID, NodeID: g.cfg.NodeID,
-		TTL: g.cfg.LeaseTTL,
+		TTL: g.cfg.LeaseTTL, ProtectionTier: ha.ProtectionAsyncWAL,
 	})
 	if err != nil {
 		result.Warning = err.Error()
@@ -73,54 +115,83 @@ func (g *HAGuard) Bootstrap(ctx context.Context, promotionKey string) (Bootstrap
 			mode = ha.ModeWritePaused
 			reason = "生产租约取得失败，关键写入暂停"
 		}
-		g.setState(ctx, mode, ha.ProtectionWriteStop, reason, "")
+		g.setState(ctx, mode, "", ha.ProtectionPaused, reason, "")
 		result.Mode = mode
 		return result, err
 	}
 	result.LeaseToken = lease.LeaseToken
 
-	// 门禁运行时复核：dispatch 未批准时进入 WRITE_PAUSED，保留已提交结果投递。
-	if _, err := g.gates.Check(ha.GateDispatch, alloc.Epoch); err != nil {
-		result.Warning = err.Error()
-		g.setState(ctx, ha.ModeWritePaused, ha.ProtectionWriteStop,
-			"dispatch 门禁未批准："+err.Error(), lease.LeaseToken)
-		result.Mode = ha.ModeWritePaused
-		return result, err
+	// 数据恢复子阶段：租约与代次就绪，但尚未接入对账。
+	g.setState(ctx, ha.ModeReconciling, ha.ReconcilePhaseData, ha.ProtectionPaused,
+		"取得租约与站点代次，等待数据恢复与接入对账", lease.LeaseToken)
+	result.Mode = ha.ModeReconciling
+	result.ReconcilePhase = ha.ReconcilePhaseData
+
+	// 门禁文件可读性：解析失败属于异常，直接停写；文件缺失只是尚未批准。
+	for _, name := range []string{ha.GateIngress, ha.GateDispatch} {
+		if reading := g.gates.Read(name); reading.Err != nil {
+			result.Warning = reading.Err.Error()
+			g.setState(ctx, ha.ModeWritePaused, "", ha.ProtectionPaused,
+				"门禁文件异常，关键写入暂停："+reading.Err.Error(), lease.LeaseToken)
+			result.Mode = ha.ModeWritePaused
+			return result, reading.Err
+		}
 	}
-	result.DispatchGate = true
-	if _, err := g.store.SetProductionState(ctx, ProductionStateInput{
-		SiteID: g.cfg.SiteID, Mode: ha.ModeActiveSync,
-		ProtectionLevel: ha.ProtectionSyncCritical,
-		Reason:          "启动接管通过：代次、租约与 dispatch 门禁一致",
-		Actor:           "rcs-core", LeaseToken: lease.LeaseToken,
-	}); err != nil {
+
+	ingressOK := g.gates.CheckOK(ha.GateIngress, g.cfg.SiteID, &result.Epoch)
+	dispatchOK := g.gates.CheckOK(ha.GateDispatch, g.cfg.SiteID, &result.Epoch)
+	result.IngressGate = ingressOK
+	result.DispatchGate = dispatchOK
+	switch {
+	case ingressOK:
+		// 入口授权已建：进入接入对账子阶段（仍禁止新任务与新派发）。
+		g.setState(ctx, ha.ModeReconciling, ha.ReconcilePhaseIngress, ha.ProtectionPaused,
+			"入口授权通过，进入接入对账", lease.LeaseToken)
+		result.Mode = ha.ModeReconciling
+		result.ReconcilePhase = ha.ReconcilePhaseIngress
+		if dispatchOK && g.cfg.AutoActivate {
+			if aerr := g.ActivateProduction(ctx, "rcs-core", ha.ProtectionAsyncWAL); aerr != nil {
+				result.Warning = aerr.Error()
+				return result, aerr
+			}
+			result.Mode = ha.ModeActiveSync
+			result.ReconcilePhase = ""
+		}
+	case dispatchOK:
+		// 门禁状态不一致（有派发无入口）：按门禁撤销处理，进入停写。
+		result.Warning = "dispatch 门禁存在但 ingress 门禁缺失，进入 WRITE_PAUSED"
+		g.setState(ctx, ha.ModeWritePaused, "", ha.ProtectionPaused,
+			result.Warning, lease.LeaseToken)
 		result.Mode = ha.ModeWritePaused
-		result.Warning = err.Error()
-		return result, err
+		result.ReconcilePhase = ""
+	default:
+		// 双门禁均未建：停留在数据恢复子阶段。
+		g.setState(ctx, ha.ModeReconciling, ha.ReconcilePhaseData, ha.ProtectionPaused,
+			"门禁尚未批准，等待数据恢复", lease.LeaseToken)
 	}
-	result.Mode = ha.ModeActiveSync
 	return result, nil
 }
 
-// setState 是启动路径的状态写入（失败仅记录，不阻断进程）。
-func (g *HAGuard) setState(ctx context.Context, mode, protection, reason, leaseToken string) {
+// setState 是启动/续约路径的状态写入（失败仅记录，不阻断进程）。
+func (g *HAGuard) setState(ctx context.Context, mode, phase, protection, reason, leaseToken string) {
 	if _, err := g.store.SetProductionState(ctx, ProductionStateInput{
-		SiteID: g.cfg.SiteID, Mode: mode, ProtectionLevel: protection,
-		Reason: reason, Actor: "rcs-core", LeaseToken: leaseToken,
+		SiteID: g.cfg.SiteID, Mode: mode, ReconcilePhase: phase,
+		ProtectionLevel: protection, Reason: reason,
+		Actor: "rcs-core", LeaseToken: leaseToken,
 	}); err != nil {
 		g.logger.Warn("set production state failed", "mode", mode, "error", err)
 	}
 }
 
-// RunLeaseRenewal 周期续约生产租约；丢失租约后写入 STANDBY 并退出循环，
-// 防止旧主复电后继续写入或发令。
+// RunLeaseRenewal 周期续约生产租约（缺省 2s/6s）；丢失租约后写入 STANDBY
+// 并退出循环，防止旧主复电后继续写入或发令。
 func (g *HAGuard) RunLeaseRenewal(ctx context.Context) {
-	if !g.Enabled() || g.bootID == "" {
+	if !g.Enabled() || g.bootID == "" || g.cfg.Mode == "standby" {
 		return
 	}
-	interval := normalizeLeaseTTL(g.cfg.LeaseTTL) / 3
-	if interval < time.Second {
-		interval = time.Second
+	interval := g.cfg.Heartbeat
+	if interval <= 0 {
+		interval = DefaultLeaseHeartbeat
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -137,14 +208,14 @@ func (g *HAGuard) RunLeaseRenewal(ctx context.Context) {
 		}
 		if !found || lease.BootID != g.bootID {
 			g.logger.Warn("production lease held by other boot", "bootId", g.bootID)
-			g.setState(ctx, ha.ModeStandby, ha.ProtectionWriteStop,
+			g.setState(ctx, ha.ModeStandby, "", ha.ProtectionPaused,
 				"生产租约已由其他节点持有，退出生产", "")
 			return
 		}
 		if _, err := g.store.RenewProductionLease(ctx, g.cfg.SiteID, g.bootID,
 			lease.LeaseToken, g.cfg.LeaseTTL); err != nil {
 			g.logger.Warn("production lease renewal failed", "error", err)
-			g.setState(ctx, ha.ModeStandby, ha.ProtectionWriteStop,
+			g.setState(ctx, ha.ModeStandby, "", ha.ProtectionPaused,
 				"生产租约续约失败，退出生产", "")
 			return
 		}

@@ -171,17 +171,18 @@ func main() {
 	logger.Info("rcs-core stopped")
 }
 
-// buildHAGuard 按环境变量装配 D18 门禁运行时：RCS_HA_ENABLED 显式开关，
-// 未设置时以是否配置 RCS_HA_GATE_DIR 判定；未启用返回 nil（保留单机开发兼容）。
-// RCS_HA_LEASE_TTL_MS 控制生产租约时长，RCS_HA_NODE_ID 用于台账展示，
-// RCS_HA_BOOT_ID 供容器内显式注入宿主机启动标识。
+// buildHAGuard 按环境变量装配 D18 门禁运行时（20 §11.2）：
+// RCS_HA_MODE=active/standby、RCS_HA_GATE_DIR、RCS_LEASE_HEARTBEAT_MS、
+// RCS_LEASE_TTL_MS、RCS_HA_NODE_ID、RCS_HA_BOOT_ID、RCS_HA_EPOCH_ALLOCATOR、
+// RCS_EPOCH_MODE/RCS_EPOCH_ENFORCE_SITES。未显式启用时返回 nil（单机开发兼容）。
 func buildHAGuard(st *core.Store, siteID string, logger *slog.Logger) *core.HAGuard {
 	gateDir := strings.TrimSpace(os.Getenv("RCS_HA_GATE_DIR"))
 	enabled := strings.TrimSpace(os.Getenv("RCS_HA_ENABLED"))
-	on := gateDir != ""
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("RCS_HA_MODE")))
+	on := gateDir != "" || (mode != "" && mode != "off") || strings.TrimSpace(os.Getenv("RCS_INGRESS_APPROVED")) != ""
 	switch strings.ToLower(enabled) {
 	case "", "auto":
-		on = gateDir != ""
+		// 保持上面的推断：未配置任何 HA 变量时单机运行。
 	case "1", "true", "yes", "on":
 		on = true
 	default:
@@ -191,24 +192,58 @@ func buildHAGuard(st *core.Store, siteID string, logger *slog.Logger) *core.HAGu
 		logger.Info("ha gate disabled: standalone mode")
 		return nil
 	}
-	ttl := core.DefaultLeaseTTL
-	if v := strings.TrimSpace(os.Getenv("RCS_HA_LEASE_TTL_MS")); v != "" {
-		if ms, err := strconv.Atoi(v); err == nil && ms > 0 {
-			ttl = time.Duration(ms) * time.Millisecond
-		} else {
-			logger.Warn("invalid RCS_HA_LEASE_TTL_MS", "value", v)
-		}
+	if mode != "standby" {
+		mode = "active"
 	}
 	if gateDir == "" {
 		gateDir = "/run/rcs-ha"
+	}
+	// 代次强制策略缺省（数据库站点策略优先）。
+	epochMode := strings.TrimSpace(os.Getenv("RCS_EPOCH_MODE"))
+	if epochMode == "" {
+		epochMode = core.EpochEnforcementObserve
+	}
+	var enforceSites []string
+	for _, v := range strings.Split(os.Getenv("RCS_EPOCH_ENFORCE_SITES"), ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			enforceSites = append(enforceSites, v)
+		}
+	}
+	st.ConfigureEpochPolicy(epochMode, enforceSites)
+
+	ttl := core.DefaultLeaseTTL
+	if v := strings.TrimSpace(os.Getenv("RCS_LEASE_TTL_MS")); v != "" {
+		if ms, err := strconv.Atoi(v); err == nil && ms > 0 {
+			ttl = time.Duration(ms) * time.Millisecond
+		} else {
+			logger.Warn("invalid RCS_LEASE_TTL_MS", "value", v)
+		}
+	}
+	heartbeat := core.DefaultLeaseHeartbeat
+	if v := strings.TrimSpace(os.Getenv("RCS_LEASE_HEARTBEAT_MS")); v != "" {
+		if ms, err := strconv.Atoi(v); err == nil && ms > 0 {
+			heartbeat = time.Duration(ms) * time.Millisecond
+		} else {
+			logger.Warn("invalid RCS_LEASE_HEARTBEAT_MS", "value", v)
+		}
+	}
+	allocator := strings.ToLower(strings.TrimSpace(os.Getenv("RCS_HA_EPOCH_ALLOCATOR")))
+	if allocator != core.EpochAllocatorCore {
+		allocator = core.EpochAllocatorScript
+	}
+	autoActivate := false
+	if v := strings.TrimSpace(os.Getenv("RCS_HA_AUTO_ACTIVATE")); v != "" {
+		autoActivate = v == "1" || strings.EqualFold(v, "true")
 	}
 	nodeID := strings.TrimSpace(os.Getenv("RCS_HA_NODE_ID"))
 	if nodeID == "" {
 		nodeID, _ = os.Hostname()
 	}
 	return core.NewHAGuard(st, core.HAConfig{
-		Enabled: true, SiteID: siteID, GateDir: gateDir,
-		BootID: os.Getenv("RCS_HA_BOOT_ID"), NodeID: nodeID, LeaseTTL: ttl,
+		Enabled: true, Mode: mode, SiteID: siteID, GateDir: gateDir,
+		BootID: os.Getenv("RCS_HA_BOOT_ID"), NodeID: nodeID,
+		LeaseTTL: ttl, Heartbeat: heartbeat, Allocator: allocator,
+		AutoActivate: autoActivate,
 	}, logger)
 }
 

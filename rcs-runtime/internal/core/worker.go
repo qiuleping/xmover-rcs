@@ -546,6 +546,7 @@ func (w *Worker) dispatchNewIntent(ctx context.Context, taskID, vehicleID, devic
 		CommandID:         commandID, AttemptNo: attemptNo,
 		TaskID: taskID, StepKey: it.stepKey, StepIteration: it.iteration,
 		ProtocolRef: protocolRef, ExpiresAt: &expiresAt,
+		DispatchEpoch: w.permitContext(ctx, "attempt-"+commandID).DispatchEpoch,
 	}); err != nil {
 		return err
 	}
@@ -660,6 +661,7 @@ func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID st
 		CommandID:         it.commandID, AttemptNo: attemptNo + 1,
 		TaskID: taskID, StepKey: it.stepKey, StepIteration: it.iteration,
 		ProtocolRef: protocolRef, ExpiresAt: &expiresAt,
+		DispatchEpoch: w.permitContext(ctx, "attempt-"+it.commandID).DispatchEpoch,
 	}); err != nil {
 		return err
 	}

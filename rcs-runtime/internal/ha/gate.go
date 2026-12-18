@@ -10,12 +10,12 @@ import (
 	"time"
 )
 
-// HA 门禁文件名（06 §1：统一使用 /run/rcs-ha 管理运行状态）：
-//   - ingress.approved 放行 WMS 入口的新受理与控制写；
-//   - dispatch.approved 放行设备发令、调度提交与 Outbox 投递。
+// HA 门禁文件名（20 §4.3、§14.3）：/run/rcs-ha 下两个独立授权文件。
+//   - ingress.approved 放行入口（VIP/Nginx/MQTT）与设备接入；
+//   - dispatch.approved 放行设备发令、调度提交、Outbox 投递与激活切换。
 //
-// 门禁由站点接管流程在隔离旧主、晋升 PG、推进站点代次后写入；文件必须携带
-// 当前节点的 boot_id，核心在每次判定时重新读取并与本进程启动的 boot_id 比对，
+// 文件由接管流程在隔离旧主、晋升 PG、分配站点代次后写入，必须携带当前节点
+// boot_id 与站点/代次/审批/到期信息；核心在每次判定时重新读取并复核，
 // 防止「启动时通过、之后被撤销」或旧主复电后继续写入。
 const (
 	GateIngress  = "ingress"
@@ -29,20 +29,35 @@ const BootIDEnv = "RCS_HA_BOOT_ID"
 type GateReading struct {
 	Name       string
 	Approved   bool
+	SiteID     string
 	BootID     string
 	Epoch      *uint64
+	Actor      string
+	Ticket     string
+	Approvers  []string
+	Scope      string
 	ApprovedAt time.Time
+	ExpiresAt  *time.Time
 	Reason     string
 	Err        error // 读取或解析失败（按未通过处理）
 }
 
-// gateDocument 是门禁文件 JSON 结构；未携带 approved 字段时以文件存在视为批准。
+// gateDocument 是门禁文件 JSON 结构（20 §4.3/§14.3）；字段均为可选项，
+// 未携带 approved 时以文件存在视为批准，但 boot_id 必须存在且匹配。
 type gateDocument struct {
-	Approved      *bool   `json:"approved"`
-	BootID        string  `json:"bootId"`
-	DispatchEpoch *uint64 `json:"dispatchEpoch"`
-	ApprovedAt    string  `json:"approvedAt"`
-	Reason        string  `json:"reason"`
+	Approved      *bool    `json:"approved"`
+	SiteID        string   `json:"siteId"`
+	BootID        string   `json:"bootId"`
+	DispatchEpoch *uint64  `json:"dispatchEpoch"`
+	SiteEpoch     *uint64  `json:"siteEpoch"`
+	Actor         string   `json:"actor"`
+	Operator      string   `json:"operator"`
+	Ticket        string   `json:"ticket"`
+	Approvers     []string `json:"approvers"`
+	Scope         string   `json:"scope"`
+	ApprovedAt    string   `json:"approvedAt"`
+	ExpiresAt     string   `json:"expiresAt"`
+	Reason        string   `json:"reason"`
 }
 
 // Checker 读取指定目录下的 HA 门禁文件，并在每次调用时复核 boot_id。
@@ -101,20 +116,37 @@ func (c *Checker) Read(name string) GateReading {
 	if doc.Approved != nil && !*doc.Approved {
 		reading.Approved = false
 	}
+	reading.SiteID = strings.TrimSpace(doc.SiteID)
 	reading.BootID = strings.TrimSpace(doc.BootID)
 	reading.Epoch = doc.DispatchEpoch
+	if reading.Epoch == nil {
+		reading.Epoch = doc.SiteEpoch
+	}
+	reading.Actor = strings.TrimSpace(doc.Actor)
+	if reading.Actor == "" {
+		reading.Actor = strings.TrimSpace(doc.Operator)
+	}
+	reading.Ticket = strings.TrimSpace(doc.Ticket)
+	reading.Approvers = normalizeList(doc.Approvers)
+	reading.Scope = strings.TrimSpace(doc.Scope)
 	reading.Reason = doc.Reason
 	if doc.ApprovedAt != "" {
 		if ts, err := time.Parse(time.RFC3339, doc.ApprovedAt); err == nil {
 			reading.ApprovedAt = ts
 		}
 	}
+	if doc.ExpiresAt != "" {
+		if ts, err := time.Parse(time.RFC3339, doc.ExpiresAt); err == nil {
+			reading.ExpiresAt = &ts
+		}
+	}
 	return reading
 }
 
-// Check 复核门禁：文件存在、显式批准、boot_id 与当前进程一致、代次（若声明）
-// 与站点当前代次一致。expectedEpoch 为 0 表示调用方尚未解析代次，跳过代次比对。
-func (c *Checker) Check(name string, expectedEpoch uint64) (GateReading, error) {
+// Check 复核门禁（20 §4.3 规则 2/4）：文件存在、显式批准、站点一致、
+// boot_id 与当前进程一致、未过授权到期时间、代次（若声明）与站点当前代次一致。
+// siteID 为空表示不核对站点；expectedEpoch 为 nil 表示调用方尚未解析代次，跳过比对。
+func (c *Checker) Check(name, siteID string, expectedEpoch *uint64) (GateReading, error) {
 	reading := c.Read(name)
 	if reading.Err != nil {
 		return reading, Deny(CodeGateUnavailable, "%v", reading.Err)
@@ -125,6 +157,20 @@ func (c *Checker) Check(name string, expectedEpoch uint64) (GateReading, error) 
 			detail = "门禁未批准：" + reading.Reason
 		}
 		return reading, Deny(CodeGateDenied, "%s", detail)
+	}
+	// 20 §4.3：门禁文件权限仅 root 与核心运行用户可读写，过宽视为不可信。
+	if info, statErr := os.Stat(filepath.Join(c.dir, name+".approved")); statErr == nil &&
+		info.Mode().Perm()&0o077 != 0 {
+		return reading, Deny(CodeGatePermission,
+			"门禁文件权限 %04o 过宽，应为 0600", info.Mode().Perm())
+	}
+	if siteID != "" && reading.SiteID != "" && reading.SiteID != siteID {
+		return reading, Deny(CodeGateSiteMismatch,
+			"门禁站点 %s 与当前站点 %s 不符", reading.SiteID, siteID)
+	}
+	if reading.ExpiresAt != nil && !reading.ExpiresAt.After(time.Now().UTC()) {
+		return reading, Deny(CodeGateExpired,
+			"门禁已于 %s 到期", reading.ExpiresAt.Format(time.RFC3339))
 	}
 	current, err := c.bootID()
 	if err != nil {
@@ -140,11 +186,17 @@ func (c *Checker) Check(name string, expectedEpoch uint64) (GateReading, error) 
 		return reading, Deny(CodeGateBootMismatch,
 			"门禁 boot_id %s 与当前 %s 不符", reading.BootID, strings.TrimSpace(current))
 	}
-	if reading.Epoch != nil && expectedEpoch != 0 && *reading.Epoch != expectedEpoch {
+	if reading.Epoch != nil && expectedEpoch != nil && *reading.Epoch != *expectedEpoch {
 		return reading, Deny(CodeGateEpochMismatch,
-			"门禁代次 %d 与站点当前代次 %d 不符", *reading.Epoch, expectedEpoch)
+			"门禁代次 %d 与站点当前代次 %d 不符", *reading.Epoch, *expectedEpoch)
 	}
 	return reading, nil
+}
+
+// CheckOK 是 Check 的布尔封装，供启动阶段判断门禁是否就绪。
+func (c *Checker) CheckOK(name, siteID string, expectedEpoch *uint64) bool {
+	_, err := c.Check(name, siteID, expectedEpoch)
+	return err == nil
 }
 
 // EpochOf 返回门禁声明的站点代次；未声明返回 nil。供接入进程在请求上下文
@@ -161,9 +213,16 @@ func (c *Checker) EpochOf(name string) *uint64 {
 	return &v
 }
 
+// Status 返回两个门禁的读取快照（运维状态展示用，不做放行判定）。
+func (c *Checker) Status() map[string]GateReading {
+	return map[string]GateReading{
+		GateIngress:  c.Read(GateIngress),
+		GateDispatch: c.Read(GateDispatch),
+	}
+}
+
 // CurrentBootID 读取本机启动标识：优先环境变量（容器显式注入），其次内核
-// /proc/sys/kernel/random/boot_id。普通重启不会改变 boot_id 之外的代次语义，
-// 代次只在 PG 晋升或时间线变化时分配（见 core.EnsureSiteEpoch）。
+// /proc/sys/kernel/random/boot_id。普通重启不改变站点代次。
 func CurrentBootID() (string, error) {
 	if v := strings.TrimSpace(os.Getenv(BootIDEnv)); v != "" {
 		return v, nil

@@ -32,13 +32,24 @@ func (s *Store) ClaimEvents(ctx context.Context, siteID string, reqEpoch *uint64
 	if limit == 0 || limit > 100 {
 		limit = 20
 	}
-	if err := s.checkRequest(ctx, siteID, reqEpoch, ha.OpOutboxClaim, workerID); err != nil {
+	var err error
+	if ctx, err = s.checkRequest(ctx, siteID, reqEpoch, ha.OpOutboxClaim, workerID); err != nil {
 		return nil, err
 	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
+	// D18：写入事务内复核站点代次与生产租约。
+	if err := s.recheckEpochTx(ctx, tx, siteID); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+	if err := s.requireLeaseTx(ctx, tx, siteID); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// 同一 claimId 重放：租约仍有效时返回当前已分配租约，不重复领取、不递增尝试号。
@@ -181,13 +192,24 @@ func (s *Store) RecordDelivery(ctx context.Context, siteID string, reqEpoch *uin
 	workerID, eventID, leaseToken string,
 	outcome rcsv1.RecordDeliveryRequest_Outcome, httpStatus uint32, reason string,
 	retryAfterMs uint32) (*rcsv1.RecordDeliveryReply, error) {
-	if err := s.checkRequest(ctx, siteID, reqEpoch, ha.OpOutboxConfirm, workerID); err != nil {
+	var err error
+	if ctx, err = s.checkRequest(ctx, siteID, reqEpoch, ha.OpOutboxConfirm, workerID); err != nil {
 		return nil, err
 	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
+	// D18：写入事务内复核站点代次与生产租约。
+	if err := s.recheckEpochTx(ctx, tx, siteID); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+	if err := s.requireLeaseTx(ctx, tx, siteID); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// 可空字段用 COALESCE 扫描：已送达事件租约为 NULL，重复确认不得因扫描失败报 Unknown。

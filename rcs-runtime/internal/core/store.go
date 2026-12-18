@@ -32,6 +32,10 @@ type Store struct {
 	policyReg *policy.Registry
 	// ha 是 D18 双机接管门禁运行时（未启用 HA 的兼容部署为 nil）。
 	ha *HAGuard
+	// 代次强制策略缺省（RCS_EPOCH_MODE / RCS_EPOCH_ENFORCE_SITES）；
+	// 数据库中的站点策略优先于这里的缺省值。
+	epochPolicyMode   string
+	epochEnforceSites map[string]bool
 }
 
 // NewStore 建立 PostgreSQL 连接池并返回存储（兼容既有调用，D03-1 前行为不变）。
@@ -92,6 +96,15 @@ func (s *Store) SubmitTask(ctx context.Context, siteID, sourceID, requestID stri
 	for attempt := 0; attempt < 2; attempt++ {
 		tx, err := s.db.Begin(ctx)
 		if err != nil {
+			return nil, err
+		}
+		// D18：关键写入前在同一事务内复核站点代次与生产租约。
+		if err := s.recheckEpochTx(ctx, tx, siteID); err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
+		}
+		if err := s.requireLeaseTx(ctx, tx, siteID); err != nil {
+			_ = tx.Rollback(ctx)
 			return nil, err
 		}
 
@@ -232,6 +245,15 @@ func (s *Store) SubmitBatch(ctx context.Context, siteID, sourceID, externalBatch
 	for attempt := 0; attempt < 2; attempt++ {
 		tx, err := s.db.Begin(ctx)
 		if err != nil {
+			return nil, err
+		}
+		// D18：关键写入前在同一事务内复核站点代次与生产租约。
+		if err := s.recheckEpochTx(ctx, tx, siteID); err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
+		}
+		if err := s.requireLeaseTx(ctx, tx, siteID); err != nil {
+			_ = tx.Rollback(ctx)
 			return nil, err
 		}
 
@@ -641,6 +663,15 @@ func (s *Store) ControlTask(ctx context.Context, req *rcsv1.ControlTaskRequest,
 
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
+		return nil, err
+	}
+	// D18：控制写前在同一事务内复核站点代次与生产租约。
+	if err := s.recheckEpochTx(ctx, tx, siteID); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+	if err := s.requireLeaseTx(ctx, tx, siteID); err != nil {
+		_ = tx.Rollback(ctx)
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()

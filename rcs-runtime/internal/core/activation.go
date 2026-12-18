@@ -83,7 +83,7 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 	var storedEpoch int64
 	proceed := false
 	err = tx.QueryRow(ctx,
-		`SELECT release_id, manifest, state, issues, dispatch_epoch FROM rcs_core.activations
+		`SELECT release_id, manifest, state, issues, site_epoch FROM rcs_core.activations
 		 WHERE activation_id=$1 AND site_id=$2 FOR UPDATE`, activationID, siteID).
 		Scan(&storedRelease, &storedManifest, &storedState, &storedIssues, &storedEpoch)
 	switch {
@@ -94,6 +94,17 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 		}
 		if storedState == actStateActive || storedState == actStateRejected || storedState == actStateSuperseded {
 			// 终态原参幂等：返回已有结果（含持久化的校验 Issue 与当前生效指针）。
+			// U11：已 active 且制品校验通过的激活跨代次保持有效，只刷新代次戳；
+			// 不重放发布、不切换指针。
+			if storedState == actStateActive {
+				if _, uerr := tx.Exec(ctx,
+					`UPDATE rcs_core.activations SET site_epoch=
+					     COALESCE((SELECT epoch FROM rcs_core.current_site_epoch WHERE site_id=$2),1),
+					     updated_at=now()
+					 WHERE activation_id=$1`, activationID, siteID); uerr != nil {
+					return nil, uerr
+				}
+			}
 			activeID, _ := s.repo.CurrentActivation(ctx, tx, siteID)
 			if err := tx.Commit(ctx); err != nil {
 				return nil, err
@@ -109,34 +120,54 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 	if !proceed {
 		// D18/U11：新激活必须携带当前站点代次并通过 ingress 门禁；代次缺失按
 		// 站点策略 observe/enforce 处理，旧或更大代次返回 STALE_EPOCH。
-		if err := s.checkRequest(ctx, siteID, req.GetContext().DispatchEpoch,
+		var err error
+		if ctx, err = s.checkRequest(ctx, siteID, req.GetContext().DispatchEpoch,
 			ha.OpActivate, req.GetRequestedBy().GetPrincipalId()); err != nil {
+			return nil, err
+		}
+		if err := s.recheckEpochTx(ctx, tx, siteID); err != nil {
+			return nil, err
+		}
+		if err := s.requireLeaseTx(ctx, tx, siteID); err != nil {
 			return nil, err
 		}
 		// 登记激活请求。
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO rcs_core.activations
 			 (activation_id, site_id, release_id, manifest, state, expected_active, requested_by,
-			  dispatch_epoch)
+			  site_epoch)
 			 VALUES ($1,$2,$3,$4,'pending',$5,$6,
-			         COALESCE((SELECT dispatch_epoch FROM rcs_core.site_epochs WHERE site_id=$2),1))`,
+			         COALESCE((SELECT epoch FROM rcs_core.current_site_epoch WHERE site_id=$2),1))`,
 			activationID, siteID, releaseID, manifestJSON,
 			nullableString(req.GetExpectedActiveActivationId()), req.GetRequestedBy().GetPrincipalId()); err != nil {
 			return nil, err
 		}
 	} else {
-		// 既有未终态激活重试：绑定代次必须仍是当前代次（跨代次的未完成业务
-		// 迁移作废，需按新代次重新提交）；门禁仍按发布激活判定。
-		currentEpoch, _, err := s.CurrentSiteEpoch(ctx, siteID)
+		// U11：pending/waiting_drain 激活用同一 activationId 在新代次重提，
+		// 核心按 expectedActiveActivationId 重新校验，不新造 ID 规避幂等。
+		var err error
+		if ctx, err = s.checkRequest(ctx, siteID, req.GetContext().DispatchEpoch,
+			ha.OpActivate, req.GetRequestedBy().GetPrincipalId()); err != nil {
+			return nil, err
+		}
+		if err := s.recheckEpochTx(ctx, tx, siteID); err != nil {
+			return nil, err
+		}
+		if err := s.requireLeaseTx(ctx, tx, siteID); err != nil {
+			return nil, err
+		}
+		currentEpoch, _, err := currentSiteEpochQ(ctx, tx, siteID)
 		if err != nil {
 			return nil, err
 		}
 		if uint64(storedEpoch) != currentEpoch {
-			return nil, staleEpochError("激活 %s 绑定代次 %d 与当前 %d 不一致",
-				activationID, storedEpoch, currentEpoch)
-		}
-		if err := s.authorize(ctx, ha.OpActivate, req.GetRequestedBy().GetPrincipalId()); err != nil {
-			return nil, err
+			// 跨代次重提：同一激活 ID 绑定到新代次，继续后续校验与切换。
+			if _, err := tx.Exec(ctx,
+				`UPDATE rcs_core.activations SET site_epoch=$3, updated_at=now()
+				 WHERE activation_id=$1 AND site_id=$2`,
+				activationID, siteID, currentEpoch); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -595,6 +626,11 @@ func (s *Service) GetActivationStatus(ctx context.Context, req *rcsv1.GetActivat
 		return nil, err
 	}
 	if err := s.checkPeerRole(ctx, "map"); err != nil {
+		return nil, err
+	}
+	// D18：只读状态查询也校验站点代次，旧代次视图只作诊断（20 §3.3）。
+	if err := s.store.checkDispatchEpoch(ctx, s.siteID,
+		req.GetContext().DispatchEpoch, ha.OpQuery, "map"); err != nil {
 		return nil, err
 	}
 	return s.store.GetActivationStatus(ctx, s.siteID, req.GetActivationId())

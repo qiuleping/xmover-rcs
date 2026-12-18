@@ -1,9 +1,9 @@
 package core
 
-// 站点代次与生产租约（D18）：代次只在 PG 晋升或时间线变化时分配，普通重启
-// 命中同一「系统标识 + 时间线 + 晋升标识」证据时幂等返回，不推进代次；
-// 生产租约绑定 boot_id，保证同一站点只有一个写入与派发者
-// （06部署恢复监控与验收.md §2、07服务化架构与接口.md §5）。
+// 站点代次与生产租约（D18）：站点代次由 PG 新主库在晋升后按 timeline 唯一分配，
+// 普通重启命中同一 timeline 时幂等返回，不推进代次；生产租约绑定 boot_id，
+// 保证同一站点只有一个写入与派发者
+// （20双机接管设计.md §3 站点代次、§4.2 生产租约、§14.1 迁移与表）。
 
 import (
 	"context"
@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -21,12 +22,19 @@ import (
 	"rcs.local/runtime/internal/store"
 )
 
-// 代次策略与租约缺省值。
+// 代次强制模式与租约缺省值（20 §3.4、§11.2）。
 const (
 	EpochEnforcementObserve = "observe" // 缺失代次放行并观察（迁移期默认）
-	EpochEnforcementEnforce = "enforce" // 缺失代次按 STALE_EPOCH 拒绝
-	DefaultLeaseTTL         = 30 * time.Second
+	EpochEnforcementEnforce = "enforce" // 缺失代次按 INVALID_ARGUMENT 拒绝
+	DefaultLeaseTTL         = 6 * time.Second
+	DefaultLeaseHeartbeat   = 2 * time.Second
 	MaxLeaseTTL             = 5 * time.Minute
+)
+
+// 代次分配者（20 §11.2 RCS_HA_EPOCH_ALLOCATOR）：接管脚本优先，核心兜底。
+const (
+	EpochAllocatorScript = "script"
+	EpochAllocatorCore   = "core"
 )
 
 // ErrEpochEvidenceUnavailable 表示当前无法取得 PG 晋升/时间线证据（不分配代次）。
@@ -35,10 +43,11 @@ var ErrEpochEvidenceUnavailable = errors.New("EPOCH_EVIDENCE_UNAVAILABLE")
 // ErrLeaseHeld 表示站点生产租约被其他启动实例持有。
 var ErrLeaseHeld = errors.New("PRODUCTION_LEASE_HELD")
 
-// ErrLeaseLost 表示本实例已不持有有效租约（被接管、过期或释放）。
+// ErrLeaseLost 表示本实例已不持有有效租约（被接管或过期）。
 var ErrLeaseLost = errors.New("PRODUCTION_LEASE_LOST")
 
-// EpochEvidence 是代次分配依据：由 PG 系统标识、时间线号与可选晋升标识组成。
+// EpochEvidence 是代次分配依据：PG 时间线号为主键的一部分，系统标识与晋升
+// 标识作为证据写入（20 §3.1：同一 site + timeline 幂等）。
 // InRecovery 为 true（备库）时不分配代次，由接管流程在晋升后再调用。
 type EpochEvidence struct {
 	SystemIdentifier string
@@ -57,30 +66,28 @@ type EpochAllocation struct {
 	PromotionKey     string
 }
 
-// ProductionLease 是站点生产租约当前持有信息。
+// ProductionLease 是站点生产租约当前持有信息（20 §4.2）。
 type ProductionLease struct {
-	SiteID        string
-	BootID        string
-	NodeID        string
-	LeaseToken    string
-	DispatchEpoch uint64
-	AcquiredAt    time.Time
-	RenewedAt     time.Time
-	ExpiresAt     time.Time
-	ReleasedAt    *time.Time
+	SiteID         string
+	BootID         string // 对应 holder_instance
+	NodeID         string
+	LeaseToken     string
+	Mode           string // ACTIVE/PAUSED/DEGRADED（与生产状态联动）
+	ProtectionTier string
+	GrantID        string
+	Epoch          uint64
+	HeartbeatAt    time.Time
+	ExpiresAt      time.Time
 }
 
-// Active 判断租约在给定时点是否仍由持有者有效使用（未释放且未到期）。
+// Active 判断租约在给定时点是否仍有效。
 func (l *ProductionLease) Active(now time.Time) bool {
-	if l == nil || l.ReleasedAt != nil {
-		return false
-	}
-	return l.ExpiresAt.After(now)
+	return l != nil && l.ExpiresAt.After(now)
 }
 
 // ReadPGEpochEvidence 读取当前 PG 实例的代次证据：系统标识、时间线号与恢复状态。
-// 系统标识/时间线读取受权限限制时按可用信息降级；全部不可用时返回
-// ErrEpochEvidenceUnavailable，调用方不得推进代次。
+// 系统标识受权限限制时降级为空；时间线优先 pg_control_checkpoint，无权限时从
+// 当前 WAL 文件名解析。无法取得时间线时返回 ErrEpochEvidenceUnavailable。
 func (s *Store) ReadPGEpochEvidence(ctx context.Context, promotionKey string) (EpochEvidence, error) {
 	ev := EpochEvidence{PromotionKey: strings.TrimSpace(promotionKey)}
 
@@ -109,7 +116,7 @@ func (s *Store) ReadPGEpochEvidence(ctx context.Context, promotionKey string) (E
 	}
 	ev.InRecovery = inRecovery
 
-	if ev.SystemIdentifier == "" && ev.TimelineID == 0 && ev.PromotionKey == "" {
+	if ev.TimelineID == 0 {
 		return EpochEvidence{}, ErrEpochEvidenceUnavailable
 	}
 	return ev, nil
@@ -136,13 +143,11 @@ func timelineFromWALName(name string) uint64 {
 	return v
 }
 
-// EnsureSiteEpoch 幂等分配站点代次：
-//   - 无记录时初始化为 1；
-//   - 相同系统标识 + 时间线 + 晋升标识重复调用返回当前代次，普通重启不推进；
-//   - 晋升或时间线变化产生新分配记录并推进代次；
-//   - 备库（InRecovery）不分配，返回当前代次（无记录时返回 1 且 Allocated=false）。
-//
-// 事务内按站点 advisory lock 串行化，并发/重试分配只生效一次。
+// EnsureSiteEpoch 调用主库分配函数幂等分配站点代次（20 §3.1）：
+//   - 同一 site + timeline 重复调用返回原代次，普通重启不推进；
+//   - 晋升或灾难恢复产生新 timeline 时在最大代次上 +1；
+//   - 备库（InRecovery）不分配，返回当前代次；
+//   - 分配、门禁台账与审计同事务落库。
 func (s *Store) EnsureSiteEpoch(ctx context.Context, siteID string, ev EpochEvidence) (EpochAllocation, error) {
 	if siteID == "" {
 		return EpochAllocation{}, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少站点")
@@ -150,20 +155,23 @@ func (s *Store) EnsureSiteEpoch(ctx context.Context, siteID string, ev EpochEvid
 	promotionKey := strings.TrimSpace(ev.PromotionKey)
 	if ev.InRecovery {
 		// 备库不得推进代次：返回当前可见代次供状态展示，是否待命由调用方判定。
-		current, has, err := s.CurrentSiteEpoch(ctx, siteID)
+		current, _, err := s.CurrentSiteEpoch(ctx, siteID)
 		if err != nil {
 			return EpochAllocation{}, err
-		}
-		if !has {
-			current = 1
 		}
 		return EpochAllocation{SiteID: siteID, Epoch: current,
 			TimelineID: ev.TimelineID, SystemIdentifier: ev.SystemIdentifier,
 			PromotionKey: promotionKey}, nil
 	}
-	if ev.SystemIdentifier == "" && ev.TimelineID == 0 && promotionKey == "" {
+	if ev.TimelineID == 0 {
 		return EpochAllocation{}, ErrEpochEvidenceUnavailable
 	}
+	evidenceJSON, _ := json.Marshal(map[string]any{
+		"systemIdentifier": ev.SystemIdentifier,
+		"timelineId":       ev.TimelineID,
+		"promotionKey":     promotionKey,
+		"allocatedBy":      "rcs-core",
+	})
 
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -171,111 +179,88 @@ func (s *Store) EnsureSiteEpoch(ctx context.Context, siteID string, ev EpochEvid
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// 站点级稳定锁：并发晋升/重启只允许一个事务计算下一 代次。
-	if _, err := tx.Exec(ctx,
-		`SELECT pg_advisory_xact_lock(hashtext('rcs-site-epoch:'||$1))`, siteID); err != nil {
+	var previous int64
+	if err := tx.QueryRow(ctx,
+		`SELECT COALESCE(MAX(epoch),0) FROM rcs_core.site_epoch WHERE site_id=$1`, siteID).
+		Scan(&previous); err != nil {
 		return EpochAllocation{}, err
 	}
-
-	var current int64
-	hasRow := true
-	err = tx.QueryRow(ctx,
-		`SELECT dispatch_epoch FROM rcs_core.site_epochs WHERE site_id=$1 FOR UPDATE`,
-		siteID).Scan(&current)
-	if err == store.ErrNoRows {
-		hasRow = false
-		current = 0
-	} else if err != nil {
+	var epoch, timeline int64
+	var promotedAt time.Time
+	// 分配函数内部使用 advisory lock，并对 (site, timeline) 幂等。
+	if err := tx.QueryRow(ctx,
+		`SELECT epoch, timeline_id, promoted_at
+		 FROM rcs_core.allocate_site_epoch($1,$2,'rcs-core','promote',$3::jsonb)`,
+		siteID, int64(ev.TimelineID), evidenceJSON).
+		Scan(&epoch, &timeline, &promotedAt); err != nil {
 		return EpochAllocation{}, err
 	}
-
-	// 幂等命中：同一证据已分配过，直接返回当前代次（普通重启走这里）。
-	var allocatedEpoch int64
-	err = tx.QueryRow(ctx,
-		`SELECT dispatch_epoch FROM rcs_core.site_epoch_allocations
-		 WHERE site_id=$1 AND cluster_system_identifier=$2 AND timeline_id=$3 AND promotion_key=$4`,
-		siteID, ev.SystemIdentifier, int64(ev.TimelineID), promotionKey).Scan(&allocatedEpoch)
-	if err == nil {
-		epoch := uint64(current)
-		if epoch == 0 {
-			epoch = uint64(allocatedEpoch)
+	_ = promotedAt
+	allocated := uint64(epoch) > uint64(previous)
+	current := uint64(epoch)
+	if !allocated {
+		// 同一 timeline 幂等命中：返回站点当前代次（可能是更高代次）。
+		if v, _, err := s.CurrentSiteEpoch(ctx, siteID); err == nil {
+			current = v
 		}
-		if err := tx.Commit(ctx); err != nil {
-			return EpochAllocation{}, err
-		}
-		return EpochAllocation{SiteID: siteID, Epoch: epoch, Allocated: false,
-			TimelineID: ev.TimelineID, SystemIdentifier: ev.SystemIdentifier,
-			PromotionKey: promotionKey}, nil
 	}
-	if err != store.ErrNoRows {
-		return EpochAllocation{}, err
-	}
-
-	// 新证据：初始 1，之后在当前代次上推进 1。
-	next := uint64(1)
-	if hasRow && current > 0 {
-		next = uint64(current) + 1
-	}
-	evidenceJSON, _ := json.Marshal(map[string]any{
-		"systemIdentifier": ev.SystemIdentifier,
-		"timelineId":       ev.TimelineID,
-		"promotionKey":     promotionKey,
-		"inRecovery":       ev.InRecovery,
-	})
-	if _, err := tx.Exec(ctx,
-		`INSERT INTO rcs_core.site_epochs
-		 (site_id, dispatch_epoch, cluster_system_identifier, timeline_id, promotion_key,
-		  evidence, allocated_at, updated_at)
-		 VALUES ($1,$2,$3,$4,$5,$6,now(),now())
-		 ON CONFLICT (site_id) DO UPDATE
-		 SET dispatch_epoch=$2, cluster_system_identifier=$3, timeline_id=$4,
-		     promotion_key=$5, evidence=$6, allocated_at=now(), updated_at=now()`,
-		siteID, next, ev.SystemIdentifier, int64(ev.TimelineID), promotionKey,
-		evidenceJSON); err != nil {
-		return EpochAllocation{}, err
-	}
-	if _, err := tx.Exec(ctx,
-		`INSERT INTO rcs_core.site_epoch_allocations
-		 (site_id, cluster_system_identifier, timeline_id, promotion_key,
-		  dispatch_epoch, evidence, allocated_at)
-		 VALUES ($1,$2,$3,$4,$5,$6,now())
-		 ON CONFLICT (site_id, cluster_system_identifier, timeline_id, promotion_key) DO NOTHING`,
-		siteID, ev.SystemIdentifier, int64(ev.TimelineID), promotionKey, next,
-		evidenceJSON); err != nil {
-		return EpochAllocation{}, err
-	}
-	// 代次推进是接管关键事实：门禁事件与审计同事务落库（可按代次追查）。
+	epochValue := current
 	if err := recordGateEventTx(ctx, tx, &GateEventInput{
-		SiteID: siteID, Gate: "site-epoch", Operation: "epoch.allocate",
-		Decision: "transition", Reason: fmt.Sprintf("站点代次 %d → %d", current, next),
-		Epoch: &next,
+		SiteID: siteID, Gate: "site-epoch", Operation: "ha.epoch.allocate",
+		Decision: gateDecisionTransition,
+		Reason:   fmt.Sprintf("站点代次 %d（timeline %d）", epochValue, ev.TimelineID),
+		Epoch:    &epochValue,
 		Detail: map[string]any{
-			"previousEpoch": current, "systemIdentifier": ev.SystemIdentifier,
-			"timelineId": ev.TimelineID, "promotionKey": promotionKey,
+			"previousEpoch": previous, "epoch": epochValue,
+			"timelineId": ev.TimelineID, "systemIdentifier": ev.SystemIdentifier,
+			"promotionKey": promotionKey, "allocated": allocated,
 		},
 	}); err != nil {
 		return EpochAllocation{}, err
 	}
-	if err := recordAuditTx(ctx, tx, siteID, &rcsv1.AuditRecord{
-		PrincipalId: "rcs-core", Action: "ha.epoch.allocate",
-		ObjectKey: fmt.Sprintf("site:%s/epoch:%d", siteID, next), Result: auditResultOK,
-		Detail: string(evidenceJSON),
-	}); err != nil {
-		return EpochAllocation{}, err
+	if allocated {
+		if err := recordAuditTx(ctx, tx, siteID, &rcsv1.AuditRecord{
+			PrincipalId: "rcs-core", Action: "ha.epoch.allocate",
+			ObjectKey: fmt.Sprintf("site:%s/epoch:%d", siteID, epochValue),
+			Result:    auditResultOK, Detail: string(evidenceJSON),
+		}); err != nil {
+			return EpochAllocation{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return EpochAllocation{}, err
 	}
-	return EpochAllocation{SiteID: siteID, Epoch: next, Allocated: true,
+	return EpochAllocation{SiteID: siteID, Epoch: epochValue, Allocated: allocated,
 		TimelineID: ev.TimelineID, SystemIdentifier: ev.SystemIdentifier,
 		PromotionKey: promotionKey}, nil
 }
 
 // CurrentSiteEpoch 返回站点当前代次；has=false 表示尚未分配（按初始代次 1 处理）。
 func (s *Store) CurrentSiteEpoch(ctx context.Context, siteID string) (uint64, bool, error) {
-	var epoch int64
+	return currentSiteEpochQ(ctx, s.db, siteID)
+}
+
+// CurrentSiteEpochInfo 同时返回当前代次与时间线，供启动阶段核对接管脚本是否
+// 已按当前 timeline 分配（未分配时核心不得开放业务）。
+func (s *Store) CurrentSiteEpochInfo(ctx context.Context, siteID string) (uint64, uint64, bool, error) {
+	var epoch, timeline int64
 	err := s.db.QueryRow(ctx,
-		`SELECT dispatch_epoch FROM rcs_core.site_epochs WHERE site_id=$1`, siteID).Scan(&epoch)
+		`SELECT epoch, timeline_id FROM rcs_core.current_site_epoch WHERE site_id=$1`, siteID).
+		Scan(&epoch, &timeline)
+	if err == store.ErrNoRows {
+		return 1, 0, false, nil
+	}
+	if err != nil {
+		return 0, 0, false, err
+	}
+	return uint64(epoch), uint64(timeline), true, nil
+}
+
+// currentSiteEpochQ 在给定查询器内读取当前代次（只读视图 current_site_epoch）。
+func currentSiteEpochQ(ctx context.Context, q store.Querier, siteID string) (uint64, bool, error) {
+	var epoch int64
+	err := q.QueryRow(ctx,
+		`SELECT epoch FROM rcs_core.current_site_epoch WHERE site_id=$1`, siteID).Scan(&epoch)
 	if err == store.ErrNoRows {
 		return 1, false, nil
 	}
@@ -285,8 +270,10 @@ func (s *Store) CurrentSiteEpoch(ctx context.Context, siteID string) (uint64, bo
 	return uint64(epoch), true, nil
 }
 
-// epochSnapshot 是代次校验所需的最小快照（一次查询）：当前代次、是否已分配、
-// 强制策略与时间线号。
+// EpochRollbackTTL 是回退 observe 的默认有效期：到期自动恢复 enforce（安全方向）。
+const EpochRollbackTTL = 24 * time.Hour
+
+// epochSnapshot 是代次校验所需的最小快照：当前代次、是否已分配、强制策略与时间线。
 type epochSnapshot struct {
 	Epoch       uint64
 	HasEpoch    bool
@@ -294,18 +281,19 @@ type epochSnapshot struct {
 	TimelineID  uint64
 }
 
-// loadEpochSnapshot 读取站点代次策略快照（无记录时返回初始代次 1 与 observe）。
+// loadEpochSnapshot 读取站点代次策略快照（无记录时按初始代次 1 与配置/observe）。
 func (s *Store) loadEpochSnapshot(ctx context.Context, q store.Querier, siteID string) (epochSnapshot, error) {
 	snap := epochSnapshot{Epoch: 1, Enforcement: EpochEnforcementObserve}
 	var epoch, timeline int64
-	var epochSite, policySite *string
+	var epochSite, policySite, policy *string
+	var policyExpires *time.Time
 	err := q.QueryRow(ctx,
-		`SELECT COALESCE(e.dispatch_epoch,1), e.site_id, COALESCE(e.timeline_id,0),
-		        COALESCE(p.enforcement,'observe'), p.site_id
+		`SELECT COALESCE(e.epoch,1), e.site_id, COALESCE(e.timeline_id,0),
+		        p.enforcement, p.site_id, p.expires_at
 		 FROM (SELECT $1::text AS site_id) b
-		 LEFT JOIN rcs_core.site_epochs e ON e.site_id=b.site_id
+		 LEFT JOIN rcs_core.current_site_epoch e ON e.site_id=b.site_id
 		 LEFT JOIN rcs_core.site_epoch_policies p ON p.site_id=b.site_id`,
-		siteID).Scan(&epoch, &epochSite, &timeline, &snap.Enforcement, &policySite)
+		siteID).Scan(&epoch, &epochSite, &timeline, &policy, &policySite, &policyExpires)
 	if err != nil {
 		return epochSnapshot{}, err
 	}
@@ -314,15 +302,53 @@ func (s *Store) loadEpochSnapshot(ctx context.Context, q store.Querier, siteID s
 		snap.HasEpoch = true
 		snap.TimelineID = uint64(timeline)
 	}
+	// 数据库中的站点策略优先；缺行时回落到环境缺省（RCS_EPOCH_MODE 等）。
+	if policySite != nil && policy != nil && strings.TrimSpace(*policy) != "" {
+		snap.Enforcement = strings.TrimSpace(*policy)
+		// 回退 observe 有到期时间：到期自动恢复 enforce，避免长期失去强制校验。
+		if snap.Enforcement == EpochEnforcementObserve && policyExpires != nil &&
+			!policyExpires.After(time.Now().UTC()) {
+			snap.Enforcement = EpochEnforcementEnforce
+		}
+	} else {
+		snap.Enforcement = s.defaultEpochEnforcement(siteID)
+	}
 	if snap.Enforcement == "" {
 		snap.Enforcement = EpochEnforcementObserve
 	}
 	return snap, nil
 }
 
+// ConfigureEpochPolicy 配置站点代次的缺省强制策略（20 §11.2 RCS_EPOCH_MODE /
+// RCS_EPOCH_ENFORCE_SITES）。数据库中的站点策略优先；本配置仅作缺省。
+func (s *Store) ConfigureEpochPolicy(mode string, enforceSites []string) {
+	mode = strings.TrimSpace(mode)
+	if mode != EpochEnforcementObserve && mode != EpochEnforcementEnforce {
+		mode = EpochEnforcementObserve
+	}
+	s.epochPolicyMode = mode
+	s.epochEnforceSites = make(map[string]bool, len(enforceSites))
+	for _, site := range enforceSites {
+		if v := strings.TrimSpace(site); v != "" {
+			s.epochEnforceSites[v] = true
+		}
+	}
+}
+
+// defaultEpochEnforcement 返回站点缺省强制策略：显式站点清单优先于全局模式。
+func (s *Store) defaultEpochEnforcement(siteID string) string {
+	if s.epochEnforceSites != nil && s.epochEnforceSites[siteID] {
+		return EpochEnforcementEnforce
+	}
+	if s.epochPolicyMode != "" {
+		return s.epochPolicyMode
+	}
+	return EpochEnforcementObserve
+}
+
 // SetEpochEnforcement 切换站点代次强制策略（observe/enforce）。回退开关本身
-// 必须可审计：策略更新、审计与门禁事件同事务落库。
-func (s *Store) SetEpochEnforcement(ctx context.Context, siteID, enforcement, actor, reason string) error {
+// 必须可审计：策略更新、回退工单、审计与门禁事件同事务落库（20 §3.4 第 6 条）。
+func (s *Store) SetEpochEnforcement(ctx context.Context, siteID, enforcement, actor, reason, rollbackAck string) error {
 	enforcement = strings.TrimSpace(enforcement)
 	if enforcement != EpochEnforcementObserve && enforcement != EpochEnforcementEnforce {
 		return status.Errorf(codes.InvalidArgument,
@@ -330,6 +356,10 @@ func (s *Store) SetEpochEnforcement(ctx context.Context, siteID, enforcement, ac
 	}
 	if siteID == "" {
 		return status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少站点")
+	}
+	if enforcement == EpochEnforcementObserve && strings.TrimSpace(rollbackAck) == "" {
+		return status.Error(codes.InvalidArgument,
+			"INVALID_REQUEST: 回退 observe 必须提供审计工单号 RCS_EPOCH_ROLLBACK_ACK")
 	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -350,16 +380,23 @@ func (s *Store) SetEpochEnforcement(ctx context.Context, siteID, enforcement, ac
 		return err
 	}
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO rcs_core.site_epoch_policies (site_id, enforcement, updated_by, updated_at)
-		 VALUES ($1,$2,$3,now())
+		`INSERT INTO rcs_core.site_epoch_policies
+		 (site_id, enforcement, reason, rollback_ack, expires_at, updated_by, updated_at)
+		 VALUES ($1,$2,$3,$4,
+		         CASE WHEN $2='observe' THEN now() + $6::interval ELSE NULL END,$5,now())
 		 ON CONFLICT (site_id) DO UPDATE
-		 SET enforcement=$2, updated_by=$3, updated_at=now()`,
-		siteID, enforcement, nullableString(actor)); err != nil {
+		 SET enforcement=$2, reason=$3, rollback_ack=$4,
+		     expires_at=CASE WHEN $2='observe' THEN now() + $6::interval ELSE NULL END,
+		     updated_by=$5, updated_at=now()`,
+		siteID, enforcement, strings.TrimSpace(reason),
+		nullableString(strings.TrimSpace(rollbackAck)), nullableString(actor),
+		fmt.Sprintf("%d milliseconds", EpochRollbackTTL.Milliseconds())); err != nil {
 		return err
 	}
 	if err := recordGateEventTx(ctx, tx, &GateEventInput{
-		SiteID: siteID, Gate: "epoch-policy", Operation: "epoch.policy",
-		Decision: "transition", Reason: reason, Actor: actor,
+		SiteID: siteID, Gate: "epoch-policy", Operation: "ha.epoch.policy",
+		Decision: gateDecisionTransition, Reason: reason, Actor: actor,
+		Ticket: rollbackAck,
 		Detail: map[string]any{"previous": previous, "current": enforcement},
 	}); err != nil {
 		return err
@@ -367,15 +404,15 @@ func (s *Store) SetEpochEnforcement(ctx context.Context, siteID, enforcement, ac
 	if err := recordAuditTx(ctx, tx, siteID, &rcsv1.AuditRecord{
 		PrincipalId: actor, Action: "ha.epoch.policy",
 		ObjectKey: "site:" + siteID, Result: auditResultOK,
-		Detail: fmt.Sprintf(`{"previous":%q,"current":%q,"reason":%q}`,
-			previous, enforcement, reason),
+		Detail: fmt.Sprintf(`{"previous":%q,"current":%q,"reason":%q,"rollbackAck":%q}`,
+			previous, enforcement, reason, rollbackAck),
 	}); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
-// EpochEnforcement 返回站点当前代次策略（缺省 observe）。
+// EpochEnforcement 返回站点当前代次策略（数据库优先，其次环境缺省）。
 func (s *Store) EpochEnforcement(ctx context.Context, siteID string) (string, error) {
 	snap, err := s.loadEpochSnapshot(ctx, s.db, siteID)
 	if err != nil {
@@ -384,13 +421,29 @@ func (s *Store) EpochEnforcement(ctx context.Context, siteID string) (string, er
 	return snap.Enforcement, nil
 }
 
-// AcquireProductionLease 取得站点生产租约：同一 boot_id 可重新取得并换发令牌，
-// 其他未释放且未到期的 boot_id 返回 ErrLeaseHeld；租约到期或被释放后可接管。
+// LeaseAcquireInput 是取得生产租约的输入；TTL 缺省 6s，上限 5 分钟。
+type LeaseAcquireInput struct {
+	SiteID         string
+	BootID         string
+	NodeID         string
+	Token          string
+	TTL            time.Duration
+	ProtectionTier string
+}
+
+// AcquireProductionLease 取得站点生产租约（20 §4.2）：当前租约已过期或同一
+// holder_instance 时可取得，其他未过期持有者返回 ErrLeaseHeld。每次取得换发
+// 新令牌，旧令牌立即失效。
 func (s *Store) AcquireProductionLease(ctx context.Context, in LeaseAcquireInput) (*ProductionLease, error) {
 	if in.SiteID == "" || in.BootID == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少站点或 boot_id")
 	}
 	ttl := normalizeLeaseTTL(in.TTL)
+	tier := strings.TrimSpace(in.ProtectionTier)
+	if tier == "" {
+		// 常态基线是异步流复制 + WAL 归档（20 §6.1）；同步关键事务由状态迁移显式设置。
+		tier = "ASYNC_WAL"
+	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -409,7 +462,7 @@ func (s *Store) AcquireProductionLease(ctx context.Context, in LeaseAcquireInput
 		return nil, fmt.Errorf("%w: 由 boot_id %s 持有至 %s", ErrLeaseHeld,
 			lease.BootID, lease.ExpiresAt.Format(time.RFC3339))
 	}
-	snap, err := s.loadEpochSnapshot(ctx, tx, in.SiteID)
+	epoch, _, err := currentSiteEpochQ(ctx, tx, in.SiteID)
 	if err != nil {
 		return nil, err
 	}
@@ -417,26 +470,24 @@ func (s *Store) AcquireProductionLease(ctx context.Context, in LeaseAcquireInput
 	if token == "" {
 		token = newID()
 	}
-	acquiredAt := now
-	if exists && lease.BootID == in.BootID {
-		acquiredAt = lease.AcquiredAt
-	}
+	expiresAt := now.Add(ttl)
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO rcs_core.production_leases
-		 (site_id, boot_id, node_id, lease_token, dispatch_epoch,
-		  acquired_at, renewed_at, expires_at, released_at)
-		 VALUES ($1,$2,$3,$4,$5,$6,$6,$7,NULL)
+		`INSERT INTO rcs_core.site_production_lease
+		 (site_id, epoch, holder_node, holder_instance, lease_token, mode,
+		  protection_tier, grant_id, heartbeat_at, expires_at)
+		 VALUES ($1,$2,$3,$4,$5,'ACTIVE',$6,NULL,$7,$8)
 		 ON CONFLICT (site_id) DO UPDATE
-		 SET boot_id=$2, node_id=$3, lease_token=$4, dispatch_epoch=$5,
-		     acquired_at=$6, renewed_at=$6, expires_at=$7, released_at=NULL`,
-		in.SiteID, in.BootID, nullableString(in.NodeID), token, snap.Epoch,
-		acquiredAt, now.Add(ttl)); err != nil {
+		 SET epoch=$2, holder_node=$3, holder_instance=$4, lease_token=$5,
+		     mode='ACTIVE', protection_tier=$6, grant_id=NULL,
+		     heartbeat_at=$7, expires_at=$8`,
+		in.SiteID, epoch, nullableString(in.NodeID), in.BootID, token, tier,
+		now, expiresAt); err != nil {
 		return nil, err
 	}
 	if err := recordGateEventTx(ctx, tx, &GateEventInput{
-		SiteID: in.SiteID, Gate: "production-lease", Operation: "lease.acquire",
-		Decision: "transition", Reason: "取得站点生产租约", BootID: in.BootID,
-		LeaseToken: token, Epoch: &snap.Epoch,
+		SiteID: in.SiteID, Gate: "production-lease", Operation: "ha.lease.acquire",
+		Decision: gateDecisionTransition, Reason: "取得站点生产租约", BootID: in.BootID,
+		LeaseToken: token, Epoch: &epoch,
 		Detail: map[string]any{"ttlSeconds": int(ttl.Seconds()), "nodeId": in.NodeID},
 	}); err != nil {
 		return nil, err
@@ -446,22 +497,13 @@ func (s *Store) AcquireProductionLease(ctx context.Context, in LeaseAcquireInput
 	}
 	return &ProductionLease{
 		SiteID: in.SiteID, BootID: in.BootID, NodeID: in.NodeID, LeaseToken: token,
-		DispatchEpoch: snap.Epoch, AcquiredAt: acquiredAt, RenewedAt: now,
-		ExpiresAt: now.Add(ttl),
+		Mode: "ACTIVE", ProtectionTier: tier, Epoch: epoch,
+		HeartbeatAt: now, ExpiresAt: expiresAt,
 	}, nil
 }
 
-// LeaseAcquireInput 是取得生产租约的输入；TTL 缺省 30s，上限 5 分钟。
-type LeaseAcquireInput struct {
-	SiteID string
-	BootID string
-	NodeID string
-	Token  string
-	TTL    time.Duration
-}
-
-// RenewProductionLease 续租：令牌与 boot_id 必须匹配且租约未过期，否则
-// ErrLeaseLost（旧主复电或已被接管后不得继续写入/派发）。
+// RenewProductionLease 续租：令牌、boot_id 必须匹配，租约未过期且代次仍为
+// 当前站点代次，否则 ErrLeaseLost（旧主复电或已被接管后不得继续写入/派发）。
 func (s *Store) RenewProductionLease(ctx context.Context, siteID, bootID, token string,
 	ttl time.Duration) (*ProductionLease, error) {
 	if siteID == "" || bootID == "" || token == "" {
@@ -470,10 +512,11 @@ func (s *Store) RenewProductionLease(ctx context.Context, siteID, bootID, token 
 	ttl = normalizeLeaseTTL(ttl)
 	now := time.Now().UTC()
 	tag, err := s.db.Exec(ctx,
-		`UPDATE rcs_core.production_leases
-		 SET renewed_at=$4, expires_at=$5
-		 WHERE site_id=$1 AND boot_id=$2 AND lease_token=$3
-		   AND released_at IS NULL AND expires_at > $4`,
+		`UPDATE rcs_core.site_production_lease
+		 SET heartbeat_at=$4, expires_at=$5
+		 WHERE site_id=$1 AND holder_instance=$2 AND lease_token=$3
+		   AND expires_at > $4
+		   AND epoch = COALESCE((SELECT epoch FROM rcs_core.current_site_epoch WHERE site_id=$1),1)`,
 		siteID, bootID, token, now, now.Add(ttl))
 	if err != nil {
 		return nil, err
@@ -502,17 +545,17 @@ func (s *Store) ReleaseProductionLease(ctx context.Context, siteID, token, reaso
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	tag, err := tx.Exec(ctx,
-		`UPDATE rcs_core.production_leases
-		 SET released_at=now(), expires_at=now()
-		 WHERE site_id=$1 AND lease_token=$2 AND released_at IS NULL`,
+		`UPDATE rcs_core.site_production_lease
+		 SET mode='PAUSED', expires_at=now(), heartbeat_at=now()
+		 WHERE site_id=$1 AND lease_token=$2 AND expires_at > now()`,
 		siteID, token)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 1 {
 		if err := recordGateEventTx(ctx, tx, &GateEventInput{
-			SiteID: siteID, Gate: "production-lease", Operation: "lease.release",
-			Decision: "transition", Reason: reason, LeaseToken: token,
+			SiteID: siteID, Gate: "production-lease", Operation: "ha.lease.release",
+			Decision: gateDecisionTransition, Reason: reason, LeaseToken: token,
 		}); err != nil {
 			return err
 		}
@@ -520,7 +563,7 @@ func (s *Store) ReleaseProductionLease(ctx context.Context, siteID, token, reaso
 	return tx.Commit(ctx)
 }
 
-// GetProductionLease 返回站点当前生产租约（含已释放/过期行，供状态展示）。
+// GetProductionLease 返回站点当前生产租约（含已过期行，供状态展示）。
 func (s *Store) GetProductionLease(ctx context.Context, siteID string) (*ProductionLease, bool, error) {
 	return queryLease(ctx, s.db, siteID)
 }
@@ -528,24 +571,26 @@ func (s *Store) GetProductionLease(ctx context.Context, siteID string) (*Product
 // queryLease 在给定查询器内读取租约行。
 func queryLease(ctx context.Context, q store.Querier, siteID string) (*ProductionLease, bool, error) {
 	var l ProductionLease
-	var released *time.Time
+	var grantID *string
 	err := q.QueryRow(ctx,
-		`SELECT site_id, boot_id, node_id, lease_token, dispatch_epoch,
-		        acquired_at, renewed_at, expires_at, released_at
-		 FROM rcs_core.production_leases WHERE site_id=$1`, siteID).
-		Scan(&l.SiteID, &l.BootID, &l.NodeID, &l.LeaseToken, &l.DispatchEpoch,
-			&l.AcquiredAt, &l.RenewedAt, &l.ExpiresAt, &released)
+		`SELECT site_id, holder_instance, COALESCE(holder_node,''), lease_token, mode,
+		        protection_tier, grant_id, epoch, heartbeat_at, expires_at
+		 FROM rcs_core.site_production_lease WHERE site_id=$1`, siteID).
+		Scan(&l.SiteID, &l.BootID, &l.NodeID, &l.LeaseToken, &l.Mode,
+			&l.ProtectionTier, &grantID, &l.Epoch, &l.HeartbeatAt, &l.ExpiresAt)
 	if err == store.ErrNoRows {
 		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, err
 	}
-	l.ReleasedAt = released
+	if grantID != nil {
+		l.GrantID = *grantID
+	}
 	return &l, true, nil
 }
 
-// normalizeLeaseTTL 归一化租约时长：缺省 30s，上限 5 分钟。
+// normalizeLeaseTTL 归一化租约时长：缺省 6s，上限 5 分钟。
 func normalizeLeaseTTL(ttl time.Duration) time.Duration {
 	if ttl <= 0 {
 		return DefaultLeaseTTL
@@ -556,7 +601,7 @@ func normalizeLeaseTTL(ttl time.Duration) time.Duration {
 	return ttl
 }
 
-// GateEventInput 是一条 HA 门禁台账输入。
+// GateEventInput 是一条 HA 门禁台账输入（20 §14.1 M5）。
 type GateEventInput struct {
 	SiteID     string
 	Gate       string
@@ -567,6 +612,9 @@ type GateEventInput struct {
 	Epoch      *uint64
 	LeaseToken string
 	Actor      string
+	Approver   string
+	Ticket     string
+	ExpiresAt  *time.Time
 	Detail     map[string]any
 }
 
@@ -603,13 +651,84 @@ func recordGateEventQ(ctx context.Context, q store.Querier, in *GateEventInput) 
 	if in.Epoch != nil {
 		epoch = *in.Epoch
 	}
+	var expires any
+	if in.ExpiresAt != nil {
+		expires = *in.ExpiresAt
+	}
 	_, err := q.Exec(ctx,
 		`INSERT INTO rcs_core.ha_gate_events
-		 (site_id, gate, operation, decision, reason, boot_id, dispatch_epoch,
-		  lease_token, actor, detail, created_at)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,now())`,
+		 (site_id, gate, operation, decision, reason, boot_id, site_epoch,
+		  lease_token, actor, approver, ticket, expires_at, detail, created_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now())`,
 		in.SiteID, in.Gate, in.Operation, in.Decision, in.Reason,
 		nullableString(in.BootID), epoch, nullableString(in.LeaseToken),
-		nullableString(in.Actor), detail)
+		nullableString(in.Actor), nullableString(in.Approver), nullableString(in.Ticket),
+		expires, detail)
 	return err
 }
+
+// requestEpochKey 是请求代次在 context 中的键：服务入口解析一次，写入事务内
+// 再次复核（20 §3.4 第 1 条：不能只信入口值）。
+type requestEpochKey struct{}
+
+// WithRequestEpoch 把请求携带的站点代次放入 context（供事务内复核）。
+func WithRequestEpoch(ctx context.Context, epoch *uint64) context.Context {
+	if epoch == nil {
+		return context.WithValue(ctx, requestEpochKey{}, (*uint64)(nil))
+	}
+	v := *epoch
+	return context.WithValue(ctx, requestEpochKey{}, &v)
+}
+
+// requestEpochFrom 取出请求代次；第二个返回值表示调用方是否显式设置过。
+func requestEpochFrom(ctx context.Context) (*uint64, bool) {
+	v, ok := ctx.Value(requestEpochKey{}).(*uint64)
+	return v, ok
+}
+
+// recheckEpochTx 在写入事务内复核站点代次与代次策略（20 §3.4 第 1 条）。
+// 未显式携带代次时按站点策略判定（observe 放行、enforce 拒绝）。
+func (s *Store) recheckEpochTx(ctx context.Context, tx store.Tx, siteID string) error {
+	reqEpoch, _ := requestEpochFrom(ctx)
+	snap, err := s.loadEpochSnapshot(ctx, tx, siteID)
+	if err != nil {
+		return status.Errorf(codes.Unavailable, "EPOCH_STATE_UNAVAILABLE: 读取站点代次失败: %v", err)
+	}
+	if reqEpoch != nil {
+		if *reqEpoch == snap.Epoch {
+			return nil
+		}
+		return staleEpochError("请求代次 %d 与当前站点代次 %d（timeline %d）不一致",
+			*reqEpoch, snap.Epoch, snap.TimelineID)
+	}
+	if snap.Enforcement == EpochEnforcementEnforce {
+		return status.Errorf(codes.InvalidArgument,
+			"INVALID_ARGUMENT: 缺少 dispatchEpoch，站点 %s 已启用强制校验", siteID)
+	}
+	return nil
+}
+
+// requireLeaseTx 在关键写入事务内复核生产租约（20 §4.2 规则 2）：
+// 未启用 HA 的兼容部署直接放行；启用后必须由当前 boot_id 持有未过期租约。
+func (s *Store) requireLeaseTx(ctx context.Context, tx store.Tx, siteID string) error {
+	if s.ha == nil || !s.ha.Enabled() {
+		return nil
+	}
+	lease, found, err := queryLease(ctx, tx, siteID)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if !found || !lease.Active(now) {
+		return status.Error(codes.FailedPrecondition,
+			"LEASE_EXPIRED: 站点生产租约不可用，拒绝关键写入")
+	}
+	if s.ha.BootID() != "" && lease.BootID != s.ha.BootID() {
+		return status.Error(codes.FailedPrecondition,
+			"NOT_PRODUCER: 生产租约由其他启动实例持有")
+	}
+	return nil
+}
+
+// missingEpochObserved 保证 observe 期缺失代次只记录一次审计，避免每请求放大。
+var missingEpochObserved atomic.Bool

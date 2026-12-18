@@ -135,9 +135,9 @@ func (p *Postgres) InsertTask(ctx context.Context, q store.Querier, in store.Ins
 		`INSERT INTO rcs_core.tasks
 		 (task_id, site_id, source_id, external_task_id, state, priority_class,
 		  task_version, request_digest, program, wms_state, wms_vehicle_id, wms_op_time,
-		  activation_id, policy_revision, dispatch_epoch)
+		  activation_id, policy_revision, site_epoch)
 		 VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,'wait',$9,$10,$11,$12,
-		         COALESCE((SELECT dispatch_epoch FROM rcs_core.site_epochs WHERE site_id=$2),1))`,
+		         COALESCE((SELECT epoch FROM rcs_core.current_site_epoch WHERE site_id=$2),1))`,
 		in.TaskID, in.SiteID, in.SourceID, in.ExternalTaskID, in.State, in.Priority,
 		in.Digest, in.ProgramJSON, nullableString(in.RequestedVehicle), in.WmsOpTime,
 		nullableString(in.ActivationID), in.PolicyRevision); err != nil {
@@ -172,9 +172,9 @@ func (p *Postgres) InsertTaskDependency(ctx context.Context, q store.Querier, in
 func (p *Postgres) WriteTaskOutboxEvent(ctx context.Context, q store.Querier, in store.OutboxEventInput) error {
 	_, err := q.Exec(ctx,
 		`INSERT INTO rcs_core.outbox
-		 (site_id, destination_id, event_key, task_id, projection_version, payload, dispatch_epoch)
+		 (site_id, destination_id, event_key, task_id, projection_version, payload, site_epoch)
 		 VALUES ($1,$2,$3,$4,$5,$6,
-		         COALESCE((SELECT dispatch_epoch FROM rcs_core.site_epochs WHERE site_id=$1),1))`,
+		         COALESCE((SELECT epoch FROM rcs_core.current_site_epoch WHERE site_id=$1),1))`,
 		in.SiteID, in.DestinationID, in.EventKey, in.TaskID, in.ProjectionVersion, in.Payload)
 	return err
 }

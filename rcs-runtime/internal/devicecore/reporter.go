@@ -37,6 +37,8 @@ type Reporter struct {
 	generation   uint64
 	lastSnapSeq  uint64
 	fullReported bool
+	lastEpoch    uint64
+	epochSeen    bool
 	controlSeq   uint64
 	pending      *pendingControl
 	reported     map[string]bool
@@ -310,10 +312,26 @@ func (r *Reporter) SetGateEpochSource(gateDir string) {
 }
 
 // reqCtx 构造统一请求上下文（站点隔离与追踪），配置代次来源时携带 dispatchEpoch。
+// 站点代次变化意味着旧会话作废（20 §5.2）：本地下次上报前重新登记会话并强制
+// 全量快照，重建位姿、载荷、模式与活跃协议命令基线。
 func (r *Reporter) reqCtx(requestID string) *rcsv1.RequestContext {
 	reqCtx := &rcsv1.RequestContext{SiteId: r.siteID, RequestId: requestID}
-	if r.epoch != nil {
-		reqCtx.DispatchEpoch = r.epoch()
+	if r.epoch == nil {
+		return reqCtx
 	}
+	epoch := r.epoch()
+	reqCtx.DispatchEpoch = epoch
+	if epoch == nil {
+		return reqCtx
+	}
+	r.mu.Lock()
+	if r.epochSeen && r.lastEpoch != *epoch {
+		// 代次推进：清空会话代次与全量基线，下一轮 ReportSnapshot 重新登记会话。
+		r.generation = 0
+		r.fullReported = false
+	}
+	r.lastEpoch = *epoch
+	r.epochSeen = true
+	r.mu.Unlock()
 	return reqCtx
 }

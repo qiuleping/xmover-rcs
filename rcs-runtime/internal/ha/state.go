@@ -1,9 +1,9 @@
-// Package ha 提供双机接管（D18）的纯逻辑：生产模式与保护档判定、HA 门禁
-// 文件读取与 boot_id 运行时复核。本包不访问数据库、不持有进程状态，供
-// rcs-core 与接入进程（rcs-api / 设备适配器）共用，便于单元测试。
+// Package ha 提供双机接管（D18）的纯逻辑：生产模式、四阶段子状态、数据保护
+// 档位、降级授权范围判定，以及 HA 门禁文件读取与 boot_id 运行时复核。本包
+// 不访问数据库、不持有进程状态，供 rcs-core 与接入进程共用，便于单元测试。
 //
-// 设计依据：06部署恢复监控与验收.md §2「派发门禁与在途恢复」、
-// 07服务化架构与接口.md §5「部署与接管」、10软件开发方案.md §5「存储与运行角色」。
+// 设计依据：rcs-architecture/20双机接管设计.md v2.0 §4.1（四阶段与五状态）、
+// §4.3（本地门禁）、§6.1（四档保护）、§7.1（降级授权）、§14.3（门禁文件）。
 package ha
 
 import (
@@ -11,22 +11,28 @@ import (
 	"strings"
 )
 
-// 应用生产模式（06 §2）：入口状态、写入门禁、派发门禁与按设备/区域的业务冻结
-// 独立呈现，本包只判定站点级模式与操作是否放行。
+// 运行时生产状态（20 §4.1）：五状态与 04 的四阶段是映射关系，
+// RECONCILING 拆 data/ingress 两个子阶段，WRITE_PAUSED 是门禁关闭状态而非操作阶段。
 const (
-	ModeStandby        = "STANDBY"         // 待命：不写入、不派发、不投递
-	ModeReconciling    = "RECONCILING"     // 对账：只读与观测，不放行写入与派发
-	ModeActiveSync     = "ACTIVE_SYNC"     // 同步主用：关键事务具备同步持久化证据
-	ModeWritePaused    = "WRITE_PAUSED"    // 关键写入暂停：保留查询、观测与已提交回传
-	ModeActiveDegraded = "ACTIVE_DEGRADED" // 受控降级主用：仅在授权范围与有效期内放行
+	ModeStandby        = "STANDBY"         // 待命：无租约/非主库，不写入、不派发
+	ModeReconciling    = "RECONCILING"     // 对账：数据恢复或接入对账子阶段
+	ModeActiveSync     = "ACTIVE_SYNC"     // 生产：档位为 SYNC_CRITICAL 或 ASYNC_WAL
+	ModeWritePaused    = "WRITE_PAUSED"    // 停写：只保留查询、观测与已提交结果投递
+	ModeActiveDegraded = "ACTIVE_DEGRADED" // 降级生产：仅授权范围与有效期内放行
 )
 
-// 四档数据保护级别（06 §2）：同步关键事务 / 异步 WAL / 降级单机 / 停写。
+// RECONCILING 子阶段（20 §4.1：拆 data/ingress，便于 RTO 分段取证）。
 const (
-	ProtectionSyncCritical = "SYNC_CRITICAL" // 同步副本确认关键事务后才应答、发令或回传
-	ProtectionAsyncWAL     = "ASYNC_WAL"     // 异步 WAL 可用但无同步确认（需降级授权）
-	ProtectionDegraded     = "DEGRADED"      // 降级单机生产（需授权、唯一生产者与现场对账）
-	ProtectionWriteStop    = "WRITE_STOP"    // 停写：只读、观测与已提交结果投递
+	ReconcilePhaseData    = "data"    // 数据恢复：PG/Redis/WAL/备份校验
+	ReconcilePhaseIngress = "ingress" // 接入对账：VIP/MQTT、只读回执、任务资源对账
+)
+
+// 四档数据保护（20 §6.1）：与生产状态正交，落在租约与生产状态行上。
+const (
+	ProtectionSyncCritical = "SYNC_CRITICAL" // 关键事务同步备库确认，RPO=0
+	ProtectionAsyncWAL     = "ASYNC_WAL"     // 常态：异步流复制 + 5 分钟 WAL，RPO≤5 分钟
+	ProtectionDegraded     = "DEGRADED"      // 双签授权单机，RPO 实测≤5 分钟
+	ProtectionPaused       = "PAUSED"        // 同步丢失且无授权：停写
 )
 
 // 受控操作类别：核心在服务入口与存储入口按操作类别判定门禁。
@@ -41,24 +47,91 @@ const (
 	OpActivate        = "release.activate" // 发布激活
 )
 
-// 降级授权可用范围（scope 取值）：与受控操作对应，授权必须显式列出范围。
+// 降级授权动作名（scope.allowedActions）：授权显式列出允许的关键动作。
 const (
-	ScopeIngress  = "ingress"
-	ScopeDispatch = "dispatch"
-	ScopeRelease  = "release"
-	ScopeOutbox   = "outbox"
-	ScopeObserve  = "observe"
+	ActionIngress  = "ingress.accept"
+	ActionDispatch = "dispatch"
+	ActionRelease  = "release.activate"
+	ActionOutbox   = "outbox"
+	ActionObserve  = "observe"
+	ActionQuery    = "query"
 )
 
-// Decision 是一次门禁判定的输入快照：站点当前模式、保护档、降级授权范围与
-// 有效性（有效期、代次与时间线核对由调用方完成）。
+// DegradedScope 是降级授权范围（20 §7.1：站点、域/设施组/区域、允许动作、
+// 是否只保在途；禁止新任务类型/新区域/新设备组）。
+// 默认（AllowedActions 为空）只放行在途派发与已提交 Outbox，受理与激活需显式授权。
+type DegradedScope struct {
+	Domains        []string `json:"domains,omitempty"`        // 允许的调度域白名单
+	FacilityGroups []string `json:"facilityGroups,omitempty"` // 允许的设施组白名单
+	Areas          []string `json:"areas,omitempty"`          // 允许的区域白名单
+	InFlightOnly   bool     `json:"inFlightOnly"`             // 只保已受理/在途任务
+	AllowedActions []string `json:"allowedActions,omitempty"` // 显式允许的关键动作
+}
+
+// Normalize 去空白、去重并保持输入顺序，便于持久化与审计比对。
+func (s DegradedScope) Normalize() DegradedScope {
+	return DegradedScope{
+		Domains:        normalizeList(s.Domains),
+		FacilityGroups: normalizeList(s.FacilityGroups),
+		Areas:          normalizeList(s.Areas),
+		InFlightOnly:   s.InFlightOnly,
+		AllowedActions: normalizeList(s.AllowedActions),
+	}
+}
+
+// Allows 判断授权范围是否覆盖指定操作。
+// 未显式列出 allowedActions 时按 U5 默认：只放行在途派发、观测与已提交 Outbox，
+// 新任务受理与发布激活默认拒绝（激活需“仅已批准范围”显式授权）。
+func (s DegradedScope) Allows(op string) bool {
+	action := actionForOp(op)
+	if action == "" {
+		return false
+	}
+	if len(s.AllowedActions) == 0 {
+		switch action {
+		case ActionDispatch, ActionOutbox, ActionObserve, ActionQuery:
+			return true
+		default:
+			return false
+		}
+	}
+	for _, v := range s.AllowedActions {
+		if v == action {
+			return true
+		}
+	}
+	return false
+}
+
+// actionForOp 把受控操作映射为授权动作名。
+func actionForOp(op string) string {
+	switch op {
+	case OpIngressAccept:
+		return ActionIngress
+	case OpDispatch:
+		return ActionDispatch
+	case OpActivate:
+		return ActionRelease
+	case OpOutboxClaim, OpOutboxConfirm:
+		return ActionOutbox
+	case OpObservation, OpSessionRegister:
+		return ActionObserve
+	case OpQuery:
+		return ActionQuery
+	}
+	return ""
+}
+
+// Decision 是一次门禁判定的输入快照：站点当前模式、RECONCILING 子阶段、
+// 保护档、降级授权范围与有效性（有效期/代次/时间线由调用方核对）。
 type Decision struct {
-	Mode           string   // 站点生产模式
-	Protection     string   // 数据保护档
-	Scope          []string // 有效降级授权的业务范围
-	DegradedValid  bool     // 降级授权存在、未过期且代次/时间线匹配
-	DegradedReason string   // 降级授权不可用原因（审计用）
-	LeaseHeld      bool     // 本节点持有有效生产租约
+	Mode           string
+	ReconcilePhase string
+	Protection     string
+	Scope          DegradedScope
+	DegradedValid  bool
+	DegradedReason string
+	LeaseHeld      bool
 }
 
 // Denial 是门禁拒绝结果，携带稳定业务码与可审计原因。
@@ -90,20 +163,48 @@ const (
 	CodeGateUnavailable   = "HA_GATE_UNAVAILABLE"    // 门禁文件不可读（按拒绝处理）
 	CodeGateBootMismatch  = "HA_GATE_BOOT_MISMATCH"  // 门禁 boot_id 与当前启动不符
 	CodeGateEpochMismatch = "HA_GATE_EPOCH_MISMATCH" // 门禁代次与站点当前代次不符
+	CodeGateSiteMismatch  = "HA_GATE_SITE_MISMATCH"  // 门禁站点与当前站点不符
+	CodeGateExpired       = "HA_GATE_EXPIRED"        // 门禁已过授权到期时间
+	CodeGatePermission    = "HA_GATE_PERMISSION"     // 门禁文件权限过宽（应为 0600）
 )
 
-// ProtectionForMode 返回模式对应的数据保护档（未知模式按停写处理）。
+// ProtectionForMode 返回模式的默认保护档（ACTIVE_SYNC 默认常态 ASYNC_WAL）。
 func ProtectionForMode(mode string) string {
 	switch mode {
 	case ModeActiveSync:
-		return ProtectionSyncCritical
+		return ProtectionAsyncWAL
 	case ModeActiveDegraded:
 		return ProtectionDegraded
 	case ModeWritePaused, ModeReconciling, ModeStandby:
-		return ProtectionWriteStop
+		return ProtectionPaused
 	default:
-		return ProtectionWriteStop
+		return ProtectionPaused
 	}
+}
+
+// ValidProtectionTierForMode 校验模式与保护档组合（20 §4.1/§6.1）。
+// ACTIVE_SYNC 允许 SYNC_CRITICAL/ASYNC_WAL；ACTIVE_DEGRADED 只允许 DEGRADED；
+// 其余状态为 PAUSED。
+func ValidProtectionTierForMode(mode, tier string) bool {
+	switch mode {
+	case ModeActiveSync:
+		return tier == ProtectionSyncCritical || tier == ProtectionAsyncWAL
+	case ModeActiveDegraded:
+		return tier == ProtectionDegraded
+	case ModeWritePaused, ModeReconciling, ModeStandby:
+		return tier == ProtectionPaused
+	}
+	return false
+}
+
+// ValidOp 判断是否为已登记的受控操作类别。
+func ValidOp(op string) bool {
+	switch op {
+	case OpQuery, OpObservation, OpSessionRegister, OpIngressAccept,
+		OpDispatch, OpOutboxClaim, OpOutboxConfirm, OpActivate:
+		return true
+	}
+	return false
 }
 
 // ValidMode 判断是否为已登记的生产模式。
@@ -118,55 +219,36 @@ func ValidMode(mode string) bool {
 // ValidProtection 判断是否为四档保护之一。
 func ValidProtection(level string) bool {
 	switch level {
-	case ProtectionSyncCritical, ProtectionAsyncWAL, ProtectionDegraded, ProtectionWriteStop:
+	case ProtectionSyncCritical, ProtectionAsyncWAL, ProtectionDegraded, ProtectionPaused:
 		return true
 	}
 	return false
 }
 
-// HasScope 判断降级授权范围是否包含指定业务范围。
-func HasScope(scope []string, want string) bool {
-	for _, s := range scope {
-		if strings.TrimSpace(s) == want {
-			return true
-		}
-	}
-	return false
+// ValidReconcilePhase 判断 RECONCILING 子阶段是否合法（data/ingress）。
+func ValidReconcilePhase(phase string) bool {
+	return phase == ReconcilePhaseData || phase == ReconcilePhaseIngress
 }
 
-// NormalizeScope 去空白、去重并保持输入顺序，便于持久化与审计比对。
-func NormalizeScope(scope []string) []string {
-	out := make([]string, 0, len(scope))
-	seen := make(map[string]bool, len(scope))
-	for _, s := range scope {
-		s = strings.TrimSpace(s)
-		if s == "" || seen[s] {
-			continue
-		}
-		seen[s] = true
-		out = append(out, s)
-	}
-	return out
-}
-
-// Allow 按当前模式、保护档与降级授权判定操作是否放行。
+// Allow 按当前模式、RECONCILING 子阶段、保护档与降级授权判定操作是否放行。
 //
-// 规则（06 §2）：
+// 规则（20 §4.1、§8.2、§6.1）：
 //   - 只读查询在所有模式放行；
-//   - 待命（STANDBY）不接受任何写入、观测、会话或投递；
-//   - 对账（RECONCILING）允许只读与现场观测/会话登记，不放行写入、派发与投递；
-//   - 同步主用（ACTIVE_SYNC）全量放行；
-//   - 停写（WRITE_PAUSED）只放行查询、观测、会话登记，以及「已提交 Outbox 的
-//     幂等投递与结果回传确认」（06 §2：暂停关键应答和新派发，继续查询、保存
-//     现场观测并维持未决资源保护；已确认结果仍需回传）；
-//   - 降级（ACTIVE_DEGRADED）只在降级授权有效且范围覆盖该操作时放行；授权
-//     过期返回 DEGRADED_AUTH_EXPIRED，由调用方落库转为 WRITE_PAUSED。
+//   - STANDBY 拒绝一切写入、观测、会话与投递；
+//   - RECONCILING(data) 允许只读与设备只读接入；RECONCILING(ingress) 另放行
+//     已提交 Outbox 的对账/续投；两者都禁止新受理、新派发与激活切换；
+//   - ACTIVE_SYNC 全量放行（档位由调用方核对）；
+//   - WRITE_PAUSED 只放行查询、观测、会话登记、已提交 Outbox 幂等投递与结果回传；
+//   - ACTIVE_DEGRADED 只在授权有效且范围覆盖该操作时放行；授权过期返回
+//     DEGRADED_AUTH_EXPIRED，由调用方落库转为 WRITE_PAUSED。
 //
-// 生产租约要求：写入、派发与投递必须由持有有效租约的唯一生产者执行；
-// 只读与现场观测不要求租约（观测用于恢复对账，可在租约尚未取得时保存）。
+// 生产租约：除只读外的操作都要求持有有效租约（20 §4.2：无租约即 STANDBY）。
 func Allow(d Decision, op string) error {
 	if !ValidMode(d.Mode) {
 		return Deny(CodeGateDenied, "站点生产模式 %q 未登记，按拒绝处理", d.Mode)
+	}
+	if !ValidOp(op) {
+		return Deny(CodeGateDenied, "未知操作 %q，按拒绝处理", op)
 	}
 	if op == OpQuery {
 		return nil
@@ -178,49 +260,55 @@ func Allow(d Decision, op string) error {
 		return Deny(CodeNotProducer, "本节点未持有站点生产租约，拒绝 %s", op)
 	}
 
-	switch op {
-	case OpObservation, OpSessionRegister:
-		// 待命已在上面拒绝；其余模式允许保存现场观测与会话基线。
-		return nil
-
-	case OpOutboxClaim, OpOutboxConfirm:
-		switch d.Mode {
-		case ModeActiveSync, ModeWritePaused:
+	switch d.Mode {
+	case ModeReconciling:
+		switch op {
+		case OpObservation, OpSessionRegister:
 			return nil
-		case ModeActiveDegraded:
-			if !d.DegradedValid {
-				return degradedDenial(d, op)
+		case OpOutboxClaim, OpOutboxConfirm:
+			// 接入对账包含 Outbox 续投；数据恢复子阶段尚不投递。
+			if d.ReconcilePhase == ReconcilePhaseIngress {
+				return nil
 			}
-			// 已提交结果投递在降级期保持可用，不额外要求 outbox 范围：
-			// 这些事件在业务事务中已提交，重投沿用原 eventId，副作用幂等。
+			return Deny(CodeGateDenied, "RECONCILING(%s) 暂不投递已提交结果",
+				phaseOrData(d.ReconcilePhase))
+		default:
+			return Deny(CodeGateDenied, "RECONCILING(%s) 拒绝 %s",
+				phaseOrData(d.ReconcilePhase), op)
+		}
+
+	case ModeWritePaused:
+		switch op {
+		case OpObservation, OpSessionRegister, OpOutboxClaim, OpOutboxConfirm:
 			return nil
 		default:
-			return Deny(CodeGateDenied, "站点处于 %s，暂不投递已提交结果", d.Mode)
-		}
-
-	case OpIngressAccept, OpDispatch, OpActivate:
-		if d.Mode == ModeActiveSync {
-			return nil
-		}
-		if d.Mode == ModeActiveDegraded {
-			if !d.DegradedValid {
-				return degradedDenial(d, op)
-			}
-			scope := scopeForOp(op)
-			if scope != "" && !HasScope(d.Scope, scope) {
-				return Deny(CodeDegradedRequired,
-					"降级授权范围 %v 未覆盖 %s（需要 %s）", d.Scope, op, scope)
-			}
-			return nil
-		}
-		if d.Mode == ModeWritePaused {
 			return Deny(CodeWritePaused, "站点处于 WRITE_PAUSED，拒绝 %s", op)
 		}
-		return Deny(CodeGateDenied, "站点处于 %s，拒绝 %s", d.Mode, op)
+
+	case ModeActiveSync:
+		return nil
+
+	case ModeActiveDegraded:
+		if !d.DegradedValid {
+			return degradedDenial(d, op)
+		}
+		if !d.Scope.Allows(op) {
+			return Deny(CodeDegradedRequired,
+				"降级授权范围未覆盖 %s（allowedActions=%v）", op, d.Scope.AllowedActions)
+		}
+		return nil
 
 	default:
-		return Deny(CodeGateDenied, "未知操作 %q，按拒绝处理", op)
+		return Deny(CodeGateDenied, "站点处于 %s，拒绝 %s", d.Mode, op)
 	}
+}
+
+// phaseOrData 返回可读的 RECONCILING 子阶段（缺省 data）。
+func phaseOrData(phase string) string {
+	if phase == "" {
+		return ReconcilePhaseData
+	}
+	return phase
 }
 
 // degradedDenial 生成降级授权不可用的拒绝：过期单独成码，其余按缺少授权。
@@ -231,30 +319,23 @@ func degradedDenial(d Decision, op string) error {
 	return Deny(CodeDegradedRequired, "降级授权不可用（%s），拒绝 %s", d.DegradedReason, op)
 }
 
-// RequiresLease 判断操作是否必须由持有有效生产租约的节点执行：写入、派发与
-// 已提交结果投递要求唯一生产者；只读、现场观测与会话登记不要求租约
-// （观测用于接管对账，可在租约取得前保存）。
+// RequiresLease 判断操作是否必须由持有有效生产租约的节点执行。
+// 20 §4.2：无有效租约即 STANDBY，只读查询除外。
 func RequiresLease(op string) bool {
-	switch op {
-	case OpIngressAccept, OpDispatch, OpOutboxClaim, OpOutboxConfirm, OpActivate:
-		return true
-	}
-	return false
+	return op != OpQuery
 }
 
-// scopeForOp 把受控操作映射为降级授权范围。
-func scopeForOp(op string) string {
-	switch op {
-	case OpIngressAccept:
-		return ScopeIngress
-	case OpDispatch:
-		return ScopeDispatch
-	case OpActivate:
-		return ScopeRelease
-	case OpOutboxClaim, OpOutboxConfirm:
-		return ScopeOutbox
-	case OpObservation, OpSessionRegister:
-		return ScopeObserve
+// normalizeList 去空白、去重并保持输入顺序。
+func normalizeList(values []string) []string {
+	out := make([]string, 0, len(values))
+	seen := make(map[string]bool, len(values))
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
 	}
-	return ""
+	return out
 }

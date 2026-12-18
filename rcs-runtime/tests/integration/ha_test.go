@@ -1,7 +1,8 @@
 package integration
 
-// D18 双机接管集成用例（真实 PostgreSQL）：站点代次幂等分配、代次强制、
-// 停写期操作边界、生产租约唯一、门禁 boot_id 复核与降级授权 TTL/双签。
+// D18 双机接管集成用例（真实 PostgreSQL）：站点代次幂等分配（按 timeline）、
+// 代次强制灰度、停写期操作边界、生产租约唯一、门禁 boot_id/站点复核与降级
+// 授权双签/TTL/范围/到期（20 §3、§4.3、§6.1、§7.1、§14）。
 // 沙箱未设置 RCS_TEST_PG_URL 时按仓库约定 SKIP（见 testPGURL）。
 
 import (
@@ -47,10 +48,12 @@ func newHAHarness(t *testing.T, siteID, bootID string) *haHarness {
 		t.Fatalf("创建存储失败: %v", err)
 	}
 	t.Cleanup(store.Close)
+	store.ConfigureEpochPolicy(core.EpochEnforcementObserve, nil)
 	gateDir := t.TempDir()
 	guard := core.NewHAGuard(store, core.HAConfig{
-		Enabled: true, SiteID: siteID, GateDir: gateDir,
+		Enabled: true, Mode: "active", SiteID: siteID, GateDir: gateDir,
 		BootID: bootID, NodeID: "node-" + bootID, LeaseTTL: time.Minute,
+		Heartbeat: time.Second, Allocator: core.EpochAllocatorCore,
 	}, nil)
 	svc := core.NewServiceWithHA(store, siteID, nil, guard)
 
@@ -80,7 +83,7 @@ func newHAHarness(t *testing.T, siteID, bootID string) *haHarness {
 	}
 }
 
-// activate 完成初始代次分配、租约取得、门禁写入与 ACTIVE_SYNC 状态迁移。
+// activate 完成代次分配、租约取得、双门禁写入与 ACTIVE_SYNC 状态迁移。
 func (h *haHarness) activate(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()
@@ -95,25 +98,29 @@ func (h *haHarness) activate(t *testing.T) {
 	}
 	lease, err := h.store.AcquireProductionLease(ctx, core.LeaseAcquireInput{
 		SiteID: h.siteID, BootID: h.bootID, NodeID: "node-" + h.bootID, TTL: time.Minute,
+		ProtectionTier: ha.ProtectionAsyncWAL,
 	})
 	if err != nil {
 		t.Fatalf("取得生产租约失败: %v", err)
 	}
 	h.writeGates(t, alloc.Epoch)
 	if _, err := h.store.SetProductionState(ctx, core.ProductionStateInput{
-		SiteID: h.siteID, Mode: ha.ModeActiveSync, ProtectionLevel: ha.ProtectionSyncCritical,
+		SiteID: h.siteID, Mode: ha.ModeActiveSync, ProtectionLevel: ha.ProtectionAsyncWAL,
 		Reason: "测试接管", Actor: "test", LeaseToken: lease.LeaseToken,
 	}); err != nil {
 		t.Fatalf("进入 ACTIVE_SYNC 失败: %v", err)
 	}
 }
 
-// writeGates 写入 ingress/dispatch 门禁（绑定当前 boot_id 与代次）。
+// writeGates 写入 ingress/dispatch 门禁（绑定站点、boot_id、代次与到期时间）。
 func (h *haHarness) writeGates(t *testing.T, epoch uint64) {
 	t.Helper()
 	for _, name := range []string{ha.GateIngress, ha.GateDispatch} {
 		raw, _ := json.Marshal(map[string]any{
-			"bootId": h.bootID, "dispatchEpoch": epoch, "reason": "测试批准",
+			"siteId": h.siteID, "bootId": h.bootID, "dispatchEpoch": epoch,
+			"operator": "ops", "ticket": "CHG-TEST",
+			"expiresAt": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			"reason":    "测试批准",
 		})
 		if err := os.WriteFile(filepath.Join(h.gateDir, name+".approved"), raw, 0o600); err != nil {
 			t.Fatalf("写门禁 %s 失败: %v", name, err)
@@ -121,7 +128,7 @@ func (h *haHarness) writeGates(t *testing.T, epoch uint64) {
 	}
 }
 
-// setMode 直接迁移生产状态（保护档按模式取值）。
+// setMode 直接迁移生产状态（保护档按模式取值，RECONCILING 固定 ingress 子阶段）。
 func (h *haHarness) setMode(t *testing.T, mode, protection string) {
 	t.Helper()
 	lease, found, err := h.store.GetProductionLease(context.Background(), h.siteID)
@@ -132,8 +139,12 @@ func (h *haHarness) setMode(t *testing.T, mode, protection string) {
 	if lease.Active(time.Now()) && lease.BootID == h.bootID {
 		token = lease.LeaseToken
 	}
+	phase := ""
+	if mode == ha.ModeReconciling {
+		phase = ha.ReconcilePhaseIngress
+	}
 	if _, err := h.store.SetProductionState(context.Background(), core.ProductionStateInput{
-		SiteID: h.siteID, Mode: mode, ProtectionLevel: protection,
+		SiteID: h.siteID, Mode: mode, ReconcilePhase: phase, ProtectionLevel: protection,
 		Reason: "测试切换", Actor: "test", LeaseToken: token,
 	}); err != nil {
 		t.Fatalf("切换 %s 失败: %v", mode, err)
@@ -150,8 +161,8 @@ func (h *haHarness) submit(t *testing.T, externalID string, epoch *uint64) error
 	return err
 }
 
-// TestHASiteEpochIdempotentAllocation D18-IT-01：初始代次 1；同证据重启不推进；
-// 时间线变化推进 1。
+// TestHASiteEpochIdempotentAllocation D18-IT-01：初始代次 1；同 timeline 重启不推进；
+// 新 timeline 推进 1；普通重启（同 timeline）继续幂等。
 func TestHASiteEpochIdempotentAllocation(t *testing.T) {
 	h := newHAHarness(t, "site-ha-1", "boot-a")
 	ctx := context.Background()
@@ -180,8 +191,8 @@ func TestHASiteEpochIdempotentAllocation(t *testing.T) {
 	}
 }
 
-// TestHAEpochEnforcement D18-IT-02：缺失代次先 observe；enforce 后缺失/旧/更大
-// 代次返回 STALE_EPOCH；回退 observe 恢复放行。
+// TestHAEpochEnforcement D18-IT-02：缺失代次先 observe；enforce 后缺失返回
+// INVALID_ARGUMENT，旧/更大代次返回 STALE_EPOCH；回退 observe 需审计工单。
 func TestHAEpochEnforcement(t *testing.T) {
 	h := newHAHarness(t, "site-ha-2", "boot-a")
 	h.activate(t)
@@ -191,11 +202,13 @@ func TestHAEpochEnforcement(t *testing.T) {
 	if err := h.submit(t, "T-OBSERVE", nil); err != nil {
 		t.Fatalf("observe 模式缺失代次应放行: %v", err)
 	}
-	if err := h.store.SetEpochEnforcement(ctx, h.siteID, core.EpochEnforcementEnforce, "test", "启用强制"); err != nil {
+	if err := h.store.SetEpochEnforcement(ctx, h.siteID, core.EpochEnforcementEnforce,
+		"test", "启用强制", ""); err != nil {
 		t.Fatalf("切换 enforce 失败: %v", err)
 	}
-	if err := h.submit(t, "T-MISSING", nil); err == nil || !strings.Contains(err.Error(), "STALE_EPOCH") {
-		t.Fatalf("enforce 缺失代次应 STALE_EPOCH，实际 %v", err)
+	if err := h.submit(t, "T-MISSING", nil); err == nil ||
+		!strings.Contains(err.Error(), "INVALID_ARGUMENT") {
+		t.Fatalf("enforce 缺失代次应 INVALID_ARGUMENT，实际 %v", err)
 	}
 	epoch1 := uint64(1)
 	if err := h.submit(t, "T-EPOCH1", &epoch1); err != nil {
@@ -217,8 +230,13 @@ func TestHAEpochEnforcement(t *testing.T) {
 	}); err == nil || !strings.Contains(err.Error(), "STALE_EPOCH") {
 		t.Fatalf("旧/更大代次领取应 STALE_EPOCH，实际 %v", err)
 	}
-	// 回退开关可审计：恢复 observe 后缺失代次再次放行。
-	if err := h.store.SetEpochEnforcement(ctx, h.siteID, core.EpochEnforcementObserve, "test", "回退观察"); err != nil {
+	// 回退必须带审计工单号；恢复 observe 后缺失代次再次放行。
+	if err := h.store.SetEpochEnforcement(ctx, h.siteID, core.EpochEnforcementObserve,
+		"test", "回退观察", ""); err == nil {
+		t.Fatal("回退 observe 未提供工单号应拒绝")
+	}
+	if err := h.store.SetEpochEnforcement(ctx, h.siteID, core.EpochEnforcementObserve,
+		"test", "回退观察", "CHG-ROLLBACK-1"); err != nil {
 		t.Fatalf("回退 observe 失败: %v", err)
 	}
 	if err := h.submit(t, "T-OBSERVE-BACK", nil); err != nil {
@@ -227,11 +245,11 @@ func TestHAEpochEnforcement(t *testing.T) {
 }
 
 // TestHAWritePausedBoundary D18-IT-03：停写期拒绝入口写入与发令，允许会话登记
-// 与已提交 Outbox 投递。
+// 与已提交 Outbox 投递（门禁撤销时仍按 U9 例外放行投递）。
 func TestHAWritePausedBoundary(t *testing.T) {
 	h := newHAHarness(t, "site-ha-3", "boot-a")
 	h.activate(t)
-	h.setMode(t, ha.ModeWritePaused, ha.ProtectionWriteStop)
+	h.setMode(t, ha.ModeWritePaused, ha.ProtectionPaused)
 	ctx := context.Background()
 	epoch := uint64(1)
 
@@ -244,6 +262,10 @@ func TestHAWritePausedBoundary(t *testing.T) {
 		DeviceId: "AGV-1", ConnectionId: "conn-1",
 	}); err != nil {
 		t.Fatalf("停写期会话登记应放行: %v", err)
+	}
+	// 撤销 dispatch 门禁：停写期已提交 Outbox 仍可幂等投递（只校验租约/代次）。
+	if err := os.Remove(filepath.Join(h.gateDir, ha.GateDispatch+".approved")); err != nil {
+		t.Fatalf("删除 dispatch 门禁失败: %v", err)
 	}
 	if _, err := h.callback.ClaimEvents(ctx, &rcsv1.ClaimEventsRequest{
 		Context: &rcsv1.RequestContext{SiteId: h.siteID, DispatchEpoch: &epoch},
@@ -260,7 +282,7 @@ func TestHAWritePausedBoundary(t *testing.T) {
 	}
 }
 
-// TestHALeaseAndGate D18-IT-04：生产租约唯一；门禁 boot_id 不符拒绝。
+// TestHALeaseAndGate D18-IT-04：生产租约唯一；门禁 boot_id/站点不符拒绝。
 func TestHALeaseAndGate(t *testing.T) {
 	h := newHAHarness(t, "site-ha-4", "boot-a")
 	h.activate(t)
@@ -272,16 +294,27 @@ func TestHALeaseAndGate(t *testing.T) {
 		t.Fatal("其他 boot_id 不应取得未过期租约")
 	}
 	// 门禁 boot_id 与当前启动不符：运行时复核拒绝入口写入。
-	for _, name := range []string{ha.GateIngress} {
-		raw, _ := json.Marshal(map[string]any{"bootId": "boot-x", "dispatchEpoch": 1})
-		if err := os.WriteFile(filepath.Join(h.gateDir, name+".approved"), raw, 0o600); err != nil {
-			t.Fatalf("写门禁失败: %v", err)
-		}
+	raw, _ := json.Marshal(map[string]any{
+		"siteId": h.siteID, "bootId": "boot-x", "dispatchEpoch": 1,
+	})
+	if err := os.WriteFile(filepath.Join(h.gateDir, ha.GateIngress+".approved"), raw, 0o600); err != nil {
+		t.Fatalf("写门禁失败: %v", err)
 	}
 	epoch := uint64(1)
 	err := h.submit(t, "T-BOOT", &epoch)
 	if err == nil || !strings.Contains(err.Error(), "HA_GATE_BOOT_MISMATCH") {
 		t.Fatalf("门禁 boot_id 不符应拒绝，实际 %v", err)
+	}
+	// 站点不符同样拒绝（防止别站门禁被复用）。
+	raw, _ = json.Marshal(map[string]any{
+		"siteId": "site-other", "bootId": h.bootID, "dispatchEpoch": 1,
+	})
+	if err := os.WriteFile(filepath.Join(h.gateDir, ha.GateIngress+".approved"), raw, 0o600); err != nil {
+		t.Fatalf("写门禁失败: %v", err)
+	}
+	if err := h.submit(t, "T-SITE", &epoch); err == nil ||
+		!strings.Contains(err.Error(), "HA_GATE_SITE_MISMATCH") {
+		t.Fatalf("门禁站点不符应拒绝，实际 %v", err)
 	}
 	// 恢复正确门禁后放行。
 	h.writeGates(t, 1)
@@ -290,43 +323,60 @@ func TestHALeaseAndGate(t *testing.T) {
 	}
 }
 
-// TestHADegradedAuthorization D18-IT-05：双签与 30 分钟上限、范围控制、到期
-// 自动转 WRITE_PAUSED。
+// TestHADegradedAuthorization D18-IT-05：双签/禁止自批、TTL 默认 30 最长 60 分钟、
+// 范围控制、到期自动转 WRITE_PAUSED。
 func TestHADegradedAuthorization(t *testing.T) {
 	h := newHAHarness(t, "site-ha-5", "boot-a")
 	h.activate(t)
 	ctx := context.Background()
 
-	// 双签必须不同、TTL 不得超过 30 分钟。
-	if _, err := h.store.GrantDegradedAuthorization(ctx, core.DegradedAuthorizationInput{
-		AuthorizationID: "auth-bad", SiteID: h.siteID, Scope: []string{ha.ScopeIngress},
-		ProtectionLevel: ha.ProtectionDegraded, ApprovedByPrimary: "alice",
-		ApprovedBySecondary: "alice",
+	if _, err := h.store.GrantDegradedAuthorization(ctx, core.DegradedGrantInput{
+		GrantID: "grant-bad", SiteID: h.siteID,
+		Scope:           ha.DegradedScope{InFlightOnly: true},
+		ProtectionLevel: ha.ProtectionDegraded,
+		Reason:          "测试", RequestedBy: "alice", ApprovedBy: []string{"alice", "alice"},
 	}); err == nil {
 		t.Fatal("同一审批人双签应拒绝")
 	}
-	if _, err := h.store.GrantDegradedAuthorization(ctx, core.DegradedAuthorizationInput{
-		AuthorizationID: "auth-long", SiteID: h.siteID, Scope: []string{ha.ScopeIngress},
-		ProtectionLevel: ha.ProtectionDegraded, ApprovedByPrimary: "alice",
-		ApprovedBySecondary: "bob", TTL: 31 * time.Minute,
+	if _, err := h.store.GrantDegradedAuthorization(ctx, core.DegradedGrantInput{
+		GrantID: "grant-self", SiteID: h.siteID,
+		Scope:           ha.DegradedScope{InFlightOnly: true},
+		ProtectionLevel: ha.ProtectionDegraded,
+		Reason:          "测试", RequestedBy: "alice", ApprovedBy: []string{"alice", "bob"},
 	}); err == nil {
-		t.Fatal("超过 30 分钟有效期应拒绝")
+		t.Fatal("申请人自批应拒绝")
+	}
+	if _, err := h.store.GrantDegradedAuthorization(ctx, core.DegradedGrantInput{
+		GrantID: "grant-long", SiteID: h.siteID,
+		Scope:           ha.DegradedScope{InFlightOnly: true},
+		ProtectionLevel: ha.ProtectionDegraded,
+		Reason:          "测试", RequestedBy: "alice", ApprovedBy: []string{"ops-lead", "site-owner"},
+		TTL: 61 * time.Minute,
+	}); err == nil {
+		t.Fatal("超过 60 分钟有效期应拒绝")
 	}
 
-	auth, err := h.store.GrantDegradedAuthorization(ctx, core.DegradedAuthorizationInput{
-		AuthorizationID: "auth-1", SiteID: h.siteID, Scope: []string{ha.ScopeIngress},
-		ProtectionLevel: ha.ProtectionAsyncWAL, ApprovedByPrimary: "alice",
-		ApprovedBySecondary: "bob", TTL: 30 * time.Minute,
+	// 显式只授权 ingress 动作：发令应因范围不足被拒。
+	grant, err := h.store.GrantDegradedAuthorization(ctx, core.DegradedGrantInput{
+		GrantID: "grant-1", SiteID: h.siteID,
+		Scope: ha.DegradedScope{
+			InFlightOnly: true, AllowedActions: []string{ha.ActionIngress},
+		},
+		ProtectionLevel: ha.ProtectionDegraded,
+		Reason:          "同步副本丢失，限 ingress", RequestedBy: "alice",
+		ApprovedBy: []string{"ops-lead", "site-owner"}, TTL: 30 * time.Minute,
+		Ticket: "CHG-DEGRADE-1",
 	})
 	if err != nil {
 		t.Fatalf("授予降级授权失败: %v", err)
 	}
-	if auth.DispatchEpoch != 1 || auth.ProtectionLevel != ha.ProtectionAsyncWAL {
-		t.Fatalf("授权应绑定当前代次与保护档: %+v", auth)
+	if grant.SiteEpoch != 1 || grant.ProtectionLevel != ha.ProtectionDegraded ||
+		grant.ExpiresAt.Sub(grant.GrantedAt) > 30*time.Minute {
+		t.Fatalf("授权应绑定当前代次、DEGRADED 档与默认 TTL: %+v", grant)
 	}
 	if _, err := h.store.SetProductionState(ctx, core.ProductionStateInput{
-		SiteID: h.siteID, Mode: ha.ModeActiveDegraded, ProtectionLevel: ha.ProtectionAsyncWAL,
-		Reason: "降级", Actor: "alice", DegradedAuthorizationID: "auth-1",
+		SiteID: h.siteID, Mode: ha.ModeActiveDegraded, ProtectionLevel: ha.ProtectionDegraded,
+		Reason: "降级", Actor: "ops-lead", DegradedGrantID: "grant-1",
 	}); err != nil {
 		t.Fatalf("进入降级失败: %v", err)
 	}
@@ -343,17 +393,19 @@ func TestHADegradedAuthorization(t *testing.T) {
 	}
 
 	// 到期：授权失效的请求返回 DEGRADED_AUTH_EXPIRED，并把状态落为 WRITE_PAUSED。
-	short, err := h.store.GrantDegradedAuthorization(ctx, core.DegradedAuthorizationInput{
-		AuthorizationID: "auth-short", SiteID: h.siteID, Scope: []string{ha.ScopeIngress},
-		ProtectionLevel: ha.ProtectionDegraded, ApprovedByPrimary: "alice",
-		ApprovedBySecondary: "carol", TTL: 120 * time.Millisecond,
+	short, err := h.store.GrantDegradedAuthorization(ctx, core.DegradedGrantInput{
+		GrantID: "grant-short", SiteID: h.siteID,
+		Scope:           ha.DegradedScope{InFlightOnly: true, AllowedActions: []string{ha.ActionIngress}},
+		ProtectionLevel: ha.ProtectionDegraded, Reason: "短期",
+		RequestedBy: "alice", ApprovedBy: []string{"ops-lead", "site-owner"},
+		TTL: 120 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("授予短期授权失败: %v", err)
 	}
 	if _, err := h.store.SetProductionState(ctx, core.ProductionStateInput{
 		SiteID: h.siteID, Mode: ha.ModeActiveDegraded, ProtectionLevel: ha.ProtectionDegraded,
-		Reason: "短期降级", Actor: "alice", DegradedAuthorizationID: short.AuthorizationID,
+		Reason: "短期降级", Actor: "ops-lead", DegradedGrantID: short.GrantID,
 	}); err != nil {
 		t.Fatalf("进入短期降级失败: %v", err)
 	}

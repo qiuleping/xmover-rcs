@@ -176,7 +176,8 @@ func (s *Service) SubmitTask(ctx context.Context, req *rcsv1.SubmitTaskRequest) 
 		return nil, err
 	}
 	// D18：受理属于入口写入，校验站点代次与 ingress 门禁/生产状态。
-	if err := s.store.checkRequest(ctx, s.siteID, req.GetContext().DispatchEpoch,
+	var err error
+	if ctx, err = s.store.checkRequest(ctx, s.siteID, req.GetContext().DispatchEpoch,
 		ha.OpIngressAccept, s.sourceID(req.GetActor())); err != nil {
 		return nil, err
 	}
@@ -194,7 +195,8 @@ func (s *Service) SubmitBatch(ctx context.Context, req *rcsv1.SubmitBatchRequest
 		return nil, err
 	}
 	// D18：整批受理同为入口写入，先过代次与门禁再落业务事务。
-	if err := s.store.checkRequest(ctx, s.siteID, req.GetContext().DispatchEpoch,
+	var err error
+	if ctx, err = s.store.checkRequest(ctx, s.siteID, req.GetContext().DispatchEpoch,
 		ha.OpIngressAccept, s.sourceID(req.GetActor())); err != nil {
 		return nil, err
 	}
@@ -239,7 +241,8 @@ func (s *Service) ControlTask(ctx context.Context, req *rcsv1.ControlTaskRequest
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少 taskId")
 	}
 	// D18：取消/改优先级等控制写属于入口写入，校验代次与门禁。
-	if err := s.store.checkRequest(ctx, s.siteID, req.GetContext().DispatchEpoch,
+	var err error
+	if ctx, err = s.store.checkRequest(ctx, s.siteID, req.GetContext().DispatchEpoch,
 		ha.OpIngressAccept, s.sourceID(req.GetActor())); err != nil {
 		return nil, err
 	}
