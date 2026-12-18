@@ -267,10 +267,25 @@ func (s *Store) CreateDraft(ctx context.Context, draftID, baseReleaseID string) 
 	return s.GetDraft(ctx, draftID)
 }
 
+// 基线回填批大小：每批行数与字节上限，控制多张大图发布回填时的内存峰值。
+const (
+	backfillBatchRows  = 8
+	backfillBatchBytes = 32 << 20 // 32 MiB
+)
+
+// releaseArtifact 是基线回填的一件文档制品。
+type releaseArtifact struct {
+	ID      string
+	Content []byte
+}
+
 // backfillReleaseDocuments 把基线发布的文档制品回填为草稿修订 1（18 §5 完整快照视图）。
 // 文档内容保持发布时的原始字节，读取侧仍按两段式解析；schema 版本按内容机械判定，
 // 兼容性按解析结果标记。基线发布不存在返回 RELEASE_NOT_FOUND，发布没有文档制品
 // 返回 RELEASE_HAS_NO_DOCUMENTS，均不产生草稿行。
+//
+// 同一事务连接在 rows 关闭前不能执行其它语句（pgx 会返回 conn busy），因此按批
+// 「先读完并关闭游标，再逐条写入」：读取与写入不交叉，批次受行数和字节双上限约束。
 func backfillReleaseDocuments(ctx context.Context, tx store.Tx, draftID, releaseID string) error {
 	var exists bool
 	if err := tx.QueryRow(ctx,
@@ -281,50 +296,80 @@ func backfillReleaseDocuments(ctx context.Context, tx store.Tx, draftID, release
 	if !exists {
 		return status.Error(codes.NotFound, "RELEASE_NOT_FOUND")
 	}
-	rows, err := tx.Query(ctx,
-		`SELECT artifact_id, content FROM rcs_map.release_artifacts
-		 WHERE release_id=$1 AND artifact_id<>$2 ORDER BY artifact_id`,
-		releaseID, manifestArtifactID)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
 	docIDs := make([]string, 0, 8)
-	for rows.Next() {
-		var docID string
-		var content []byte
-		if err := rows.Scan(&docID, &content); err != nil {
-			return err
-		}
-		_, compat, err := decodeStoredDocument(content, docID)
+	lastID := ""
+	for {
+		batch, err := readArtifactBatch(ctx, tx, releaseID, lastID)
 		if err != nil {
-			return status.Errorf(codes.DataLoss, "DOCUMENT_CORRUPTED: 基线文档 %s 无法解析", docID)
-		}
-		sum := sha256.Sum256(content)
-		// 发布制品的写入方版本无法回溯，留空；schema 版本按内容判定。
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO rcs_map.draft_documents
-			 (draft_id, document_id, draft_revision, content, content_sha256,
-			  deleted, schema_version, writer_schema_version, compatibility)
-			 VALUES ($1,$2,1,$3,$4,false,$5,'',$6)`,
-			draftID, docID, content, hex.EncodeToString(sum[:]),
-			schemaVersionOfStoredContent(content, docID), int32(compat)); err != nil {
 			return err
 		}
-		docIDs = append(docIDs, docID)
-	}
-	if err := rows.Err(); err != nil {
-		return err
+		if len(batch) == 0 {
+			break
+		}
+		// 游标已关闭，当前事务连接可安全执行写入。
+		for _, art := range batch {
+			_, compat, err := decodeStoredDocument(art.Content, art.ID)
+			if err != nil {
+				return status.Errorf(codes.DataLoss, "DOCUMENT_CORRUPTED: 基线文档 %s 无法解析", art.ID)
+			}
+			sum := sha256.Sum256(art.Content)
+			// 发布制品的写入方版本无法回溯，留空；schema 版本按内容判定。
+			if _, err := tx.Exec(ctx,
+				`INSERT INTO rcs_map.draft_documents
+				 (draft_id, document_id, draft_revision, content, content_sha256,
+				  deleted, schema_version, writer_schema_version, compatibility)
+				 VALUES ($1,$2,1,$3,$4,false,$5,'',$6)`,
+				draftID, art.ID, art.Content, hex.EncodeToString(sum[:]),
+				schemaVersionOfStoredContent(art.Content, art.ID), int32(compat)); err != nil {
+				return err
+			}
+			docIDs = append(docIDs, art.ID)
+		}
+		lastID = batch[len(batch)-1].ID
 	}
 	if len(docIDs) == 0 {
 		return status.Error(codes.FailedPrecondition, "RELEASE_HAS_NO_DOCUMENTS: 基线发布没有文档制品")
 	}
 	sort.Strings(docIDs)
 	docIDsJSON, _ := json.Marshal(&docIDs)
-	_, err = tx.Exec(ctx,
+	_, err := tx.Exec(ctx,
 		`UPDATE rcs_map.map_drafts SET document_ids=$1, updated_at=now() WHERE draft_id=$2`,
 		docIDsJSON, draftID)
 	return err
+}
+
+// readArtifactBatch 按 artifact_id 键集分页读取一批发布文档制品，并在返回前关闭游标：
+// 调用方随后可在同一事务连接上写入，不会触发 pgx conn busy。批次在达到行数或
+// 字节上限时结束，剩余行由下一次按 lastID 续读。
+func readArtifactBatch(ctx context.Context, tx store.Tx, releaseID, afterID string) ([]releaseArtifact, error) {
+	rows, err := tx.Query(ctx,
+		`SELECT artifact_id, content FROM rcs_map.release_artifacts
+		 WHERE release_id=$1 AND artifact_id<>$2 AND artifact_id>$3
+		 ORDER BY artifact_id LIMIT $4`,
+		releaseID, manifestArtifactID, afterID, backfillBatchRows)
+	if err != nil {
+		return nil, err
+	}
+	batch := make([]releaseArtifact, 0, backfillBatchRows)
+	total := 0
+	for rows.Next() {
+		var art releaseArtifact
+		if err := rows.Scan(&art.ID, &art.Content); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		batch = append(batch, art)
+		total += len(art.Content)
+		if total >= backfillBatchBytes {
+			break // 达到字节上限：已读出的本批先写入，剩余行下次续读。
+		}
+	}
+	readErr := rows.Err()
+	rows.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	return batch, nil
 }
 
 // draftHeader 在事务内锁定草稿头并返回当前修订、基线发布与文档清单。
