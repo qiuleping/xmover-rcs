@@ -36,9 +36,9 @@
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.41375,
       "policyMsPerCall": {
-        "assignment": 0.0019337474120082816,
-        "route": 0.025482233502538074,
-        "traffic": 0.0020883977900552487
+        "assignment": 0.0017867494824016564,
+        "route": 0.02492047377326565,
+        "traffic": 0.0017955801104972376
       },
       "policyCalls": {
         "assignment": 483,
@@ -64,7 +64,7 @@
         "stations": 4,
         "vehicles": 10
       },
-      "elapsedSeconds": 0.95443941
+      "elapsedSeconds": 0.918193241
     },
     {
       "scenario": "hotspot",
@@ -100,9 +100,9 @@
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.41375,
       "policyMsPerCall": {
-        "assignment": 0.010871635610766046,
-        "route": 0.027724196277495772,
-        "traffic": 0.0020662983425414365
+        "assignment": 0.008838509316770186,
+        "route": 0.02641285956006768,
+        "traffic": 0.0017790055248618785
       },
       "policyCalls": {
         "assignment": 483,
@@ -128,7 +128,7 @@
         "stations": 4,
         "vehicles": 10
       },
-      "elapsedSeconds": 0.987823985
+      "elapsedSeconds": 0.952866155
     },
     {
       "scenario": "hotspot",
@@ -164,9 +164,9 @@
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.41375,
       "policyMsPerCall": {
-        "assignment": 0.0020248447204968944,
-        "route": 0.04473096446700508,
-        "traffic": 0.002405263157894737
+        "assignment": 0.002074534161490683,
+        "route": 0.04042639593908629,
+        "traffic": 0.0021473684210526313
       },
       "policyCalls": {
         "assignment": 483,
@@ -192,7 +192,7 @@
         "stations": 4,
         "vehicles": 10
       },
-      "elapsedSeconds": 1.006292399
+      "elapsedSeconds": 0.958962877
     },
     {
       "scenario": "hotspot",
@@ -228,9 +228,9 @@
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.41375,
       "policyMsPerCall": {
-        "assignment": 0.0019440993788819875,
-        "route": 0.03089678510998308,
-        "traffic": 0.002414364640883978
+        "assignment": 0.0020351966873706005,
+        "route": 0.02607445008460237,
+        "traffic": 0.002607734806629834
       },
       "policyCalls": {
         "assignment": 483,
@@ -256,7 +256,7 @@
         "stations": 4,
         "vehicles": 10
       },
-      "elapsedSeconds": 0.943911473
+      "elapsedSeconds": 1.010527947
     },
     {
       "scenario": "hotspot",
@@ -292,9 +292,9 @@
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.41375,
       "policyMsPerCall": {
-        "assignment": 0.0017846790890269151,
-        "route": 0.02708460236886633,
-        "traffic": 0.0023535911602209944
+        "assignment": 0.0021656314699792963,
+        "route": 0.027517766497461932,
+        "traffic": 0.002243093922651934
       },
       "policyCalls": {
         "assignment": 483,
@@ -320,7 +320,7 @@
         "stations": 4,
         "vehicles": 10
       },
-      "elapsedSeconds": 0.967710442
+      "elapsedSeconds": 1.004001468
     },
     {
       "scenario": "hotspot",
@@ -356,9 +356,9 @@
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.41375,
       "policyMsPerCall": {
-        "assignment": 0.00982815734989648,
-        "route": 0.04084263959390863,
-        "traffic": 0.002157894736842105
+        "assignment": 0.010132505175983438,
+        "route": 0.042079526226734346,
+        "traffic": 0.0023842105263157895
       },
       "policyCalls": {
         "assignment": 483,
@@ -384,7 +384,7 @@
         "stations": 4,
         "vehicles": 10
       },
-      "elapsedSeconds": 0.971791954
+      "elapsedSeconds": 0.989935599
     },
     {
       "scenario": "hotspot",
@@ -420,9 +420,9 @@
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.780625,
       "policyMsPerCall": {
-        "assignment": 0.0060526315789473685,
-        "route": 0.08149507042253522,
-        "traffic": 0.003042105263157895
+        "assignment": 0.005366723259762309,
+        "route": 0.07256549295774649,
+        "traffic": 0.0025395881006864992
       },
       "policyCalls": {
         "assignment": 1178,
@@ -448,7 +448,7 @@
         "stations": 4,
         "vehicles": 20
       },
-      "elapsedSeconds": 2.173993562
+      "elapsedSeconds": 1.911497272
     },
     {
       "scenario": "hotspot",
@@ -484,9 +484,9 @@
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.7939583333333333,
       "policyMsPerCall": {
-        "assignment": 0.027423728813559322,
-        "route": 0.06182093983991738,
-        "traffic": 0.0025250114731528222
+        "assignment": 0.03721101694915254,
+        "route": 0.07317376710560289,
+        "traffic": 0.0029008719596145018
       },
       "policyCalls": {
         "assignment": 1180,
@@ -512,7 +512,7 @@
         "stations": 4,
         "vehicles": 20
       },
-      "elapsedSeconds": 1.911759072
+      "elapsedSeconds": 2.182730023
     },
     {
       "scenario": "hotspot",
@@ -548,9 +548,9 @@
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.8,
       "policyMsPerCall": {
-        "assignment": 0.004975820379965457,
-        "route": 0.09737285885008631,
-        "traffic": 0.001842557251908397
+        "assignment": 0.006263385146804836,
+        "route": 0.11140645332625149,
+        "traffic": 0.002898854961832061
       },
       "policyCalls": {
         "assignment": 1158,
@@ -576,7 +576,7 @@
         "stations": 4,
         "vehicles": 20
       },
-      "elapsedSeconds": 1.897251594
+      "elapsedSeconds": 2.324444685
     },
     {
       "scenario": "hotspot",
@@ -612,9 +612,9 @@
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.780625,
       "policyMsPerCall": {
-        "assignment": 0.005,
-        "route": 0.06930056338028169,
-        "traffic": 0.0022983981693363844
+        "assignment": 0.005354838709677419,
+        "route": 0.07299816901408451,
+        "traffic": 0.002529977116704805
       },
       "policyCalls": {
         "assignment": 1178,
@@ -640,7 +640,7 @@
         "stations": 4,
         "vehicles": 20
       },
-      "elapsedSeconds": 1.8089996990000001
+      "elapsedSeconds": 1.949979819
     },
     {
       "scenario": "hotspot",
@@ -676,9 +676,9 @@
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.780625,
       "policyMsPerCall": {
-        "assignment": 0.004838709677419355,
-        "route": 0.0683149295774648,
-        "traffic": 0.0021757437070938214
+        "assignment": 0.0055687606112054325,
+        "route": 0.07357661971830987,
+        "traffic": 0.002702974828375286
       },
       "policyCalls": {
         "assignment": 1178,
@@ -704,7 +704,7 @@
         "stations": 4,
         "vehicles": 20
       },
-      "elapsedSeconds": 1.768185172
+      "elapsedSeconds": 1.980065089
     },
     {
       "scenario": "hotspot",
@@ -740,9 +740,9 @@
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.8066666666666666,
       "policyMsPerCall": {
-        "assignment": 0.029672634271099743,
-        "route": 0.10994785520650613,
-        "traffic": 0.0029130216189039715
+        "assignment": 0.022843137254901964,
+        "route": 0.09933280178599906,
+        "traffic": 0.002223730517848165
       },
       "policyCalls": {
         "assignment": 1173,
@@ -768,7 +768,7 @@
         "stations": 4,
         "vehicles": 20
       },
-      "elapsedSeconds": 2.22819513
+      "elapsedSeconds": 1.94804682
     },
     {
       "scenario": "hotspot",
@@ -782,36 +782,36 @@
         "Charging": "baseline"
       },
       "arrivals": 403,
-      "completed": 163,
+      "completed": 167,
       "rejected": 0,
-      "throughputPerMin": 16.3,
-      "p50Seconds": 111.783422222,
-      "p95Seconds": 334.323190734,
-      "p99Seconds": 368.167301459,
-      "waitTimeouts": 74,
-      "deadlockDetected": 6,
-      "deadlockResolved": 6,
-      "failures": 6,
-      "retries": 25806,
+      "throughputPerMin": 16.7,
+      "p50Seconds": 116.122175751,
+      "p95Seconds": 332.717197039,
+      "p99Seconds": 364.597007228,
+      "waitTimeouts": 79,
+      "deadlockDetected": 2,
+      "deadlockResolved": 2,
+      "failures": 2,
+      "retries": 25807,
       "policyErrors": 0,
-      "queueMax": 211,
-      "utilization": 0.020714240586302755,
+      "queueMax": 212,
+      "utilization": 0.019636719737174627,
       "utilizationByClass": {
-        "hotspot": 0.21367407407407407,
+        "hotspot": 0.20066666666666666,
         "road": 0.0012377196623771965,
-        "station": 0.8964583333333334
+        "station": 0.9175
       },
       "bottleneckClass": "station",
-      "bottleneckUtilization": 0.8964583333333334,
+      "bottleneckUtilization": 0.9175,
       "policyMsPerCall": {
-        "assignment": 0.010131967213114755,
-        "route": 0.14003693570451436,
-        "traffic": 0.008522292993630574
+        "assignment": 0.010612295081967213,
+        "route": 0.13917173719155684,
+        "traffic": 0.008630573248407642
       },
       "policyCalls": {
         "assignment": 1220,
         "charging": 0,
-        "route": 9503,
+        "route": 10091,
         "traffic": 2512
       },
       "fixture": {
@@ -832,7 +832,7 @@
         "stations": 4,
         "vehicles": 50
       },
-      "elapsedSeconds": 3.215562099
+      "elapsedSeconds": 3.2876257669999998
     },
     {
       "scenario": "hotspot",
@@ -850,32 +850,32 @@
       "rejected": 0,
       "throughputPerMin": 17.8,
       "p50Seconds": 112.95759769,
-      "p95Seconds": 311.9044786,
-      "p99Seconds": 404.717197039,
-      "waitTimeouts": 56,
+      "p95Seconds": 307.693539679,
+      "p99Seconds": 365.517018827,
+      "waitTimeouts": 55,
       "deadlockDetected": 0,
       "deadlockResolved": 0,
       "failures": 0,
-      "retries": 25716,
+      "retries": 25719,
       "policyErrors": 0,
-      "queueMax": 205,
-      "utilization": 0.021262319939347993,
+      "queueMax": 206,
+      "utilization": 0.02066369724538792,
       "utilizationByClass": {
-        "hotspot": 0.21894074074074074,
+        "hotspot": 0.21180740740740742,
         "road": 0.0012377196623771965,
-        "station": 0.9616666666666667
+        "station": 0.968125
       },
       "bottleneckClass": "station",
-      "bottleneckUtilization": 0.9616666666666667,
+      "bottleneckUtilization": 0.968125,
       "policyMsPerCall": {
-        "assignment": 0.04387131147540984,
-        "route": 0.10506757718025324,
-        "traffic": 0.008862238622386224
+        "assignment": 0.04765409836065573,
+        "route": 0.11228615424098551,
+        "traffic": 0.008326773267732677
       },
       "policyCalls": {
         "assignment": 1220,
         "charging": 0,
-        "route": 7029,
+        "route": 7793,
         "traffic": 2439
       },
       "fixture": {
@@ -896,7 +896,7 @@
         "stations": 4,
         "vehicles": 50
       },
-      "elapsedSeconds": 2.784520433
+      "elapsedSeconds": 2.860520767
     },
     {
       "scenario": "hotspot",
@@ -920,21 +920,21 @@
       "deadlockDetected": 0,
       "deadlockResolved": 0,
       "failures": 0,
-      "retries": 25913,
+      "retries": 25905,
       "policyErrors": 0,
       "queueMax": 217,
-      "utilization": 0.025342431134698005,
+      "utilization": 0.02531968663128633,
       "utilizationByClass": {
-        "hotspot": 0.27120740740740745,
+        "hotspot": 0.27094074074074076,
         "road": 0.00089940500899405,
         "station": 0.91625
       },
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.91625,
       "policyMsPerCall": {
-        "assignment": 0.012223880597014927,
-        "route": 0.2531023537803138,
-        "traffic": 0.0090812
+        "assignment": 0.01263101160862355,
+        "route": 0.2650139087018545,
+        "traffic": 0.009372400000000001
       },
       "policyCalls": {
         "assignment": 1206,
@@ -960,7 +960,7 @@
         "stations": 4,
         "vehicles": 50
       },
-      "elapsedSeconds": 4.8484863019999995
+      "elapsedSeconds": 5.059556489
     },
     {
       "scenario": "hotspot",
@@ -974,36 +974,36 @@
         "Charging": "baseline"
       },
       "arrivals": 403,
-      "completed": 163,
+      "completed": 167,
       "rejected": 0,
-      "throughputPerMin": 16.3,
-      "p50Seconds": 111.783422222,
-      "p95Seconds": 334.323190734,
-      "p99Seconds": 368.167301459,
-      "waitTimeouts": 74,
-      "deadlockDetected": 6,
-      "deadlockResolved": 6,
-      "failures": 6,
-      "retries": 25806,
+      "throughputPerMin": 16.7,
+      "p50Seconds": 116.122175751,
+      "p95Seconds": 332.717197039,
+      "p99Seconds": 364.597007228,
+      "waitTimeouts": 79,
+      "deadlockDetected": 2,
+      "deadlockResolved": 2,
+      "failures": 2,
+      "retries": 25807,
       "policyErrors": 0,
-      "queueMax": 211,
-      "utilization": 0.020714240586302755,
+      "queueMax": 212,
+      "utilization": 0.019636719737174627,
       "utilizationByClass": {
-        "hotspot": 0.21367407407407407,
+        "hotspot": 0.20066666666666666,
         "road": 0.0012377196623771965,
-        "station": 0.8964583333333334
+        "station": 0.9175
       },
       "bottleneckClass": "station",
-      "bottleneckUtilization": 0.8964583333333334,
+      "bottleneckUtilization": 0.9175,
       "policyMsPerCall": {
-        "assignment": 0.00960327868852459,
-        "route": 0.13504766915710828,
-        "traffic": 0.008031050955414013
+        "assignment": 0.010647540983606558,
+        "route": 0.1386153998612625,
+        "traffic": 0.008548168789808916
       },
       "policyCalls": {
         "assignment": 1220,
         "charging": 0,
-        "route": 9503,
+        "route": 10091,
         "traffic": 2512
       },
       "fixture": {
@@ -1024,7 +1024,7 @@
         "stations": 4,
         "vehicles": 50
       },
-      "elapsedSeconds": 3.077219582
+      "elapsedSeconds": 3.27730498
     },
     {
       "scenario": "hotspot",
@@ -1038,36 +1038,36 @@
         "Charging": "main"
       },
       "arrivals": 403,
-      "completed": 163,
+      "completed": 167,
       "rejected": 0,
-      "throughputPerMin": 16.3,
-      "p50Seconds": 111.783422222,
-      "p95Seconds": 334.323190734,
-      "p99Seconds": 368.167301459,
-      "waitTimeouts": 74,
-      "deadlockDetected": 6,
-      "deadlockResolved": 6,
-      "failures": 6,
-      "retries": 25806,
+      "throughputPerMin": 16.7,
+      "p50Seconds": 116.122175751,
+      "p95Seconds": 332.717197039,
+      "p99Seconds": 364.597007228,
+      "waitTimeouts": 79,
+      "deadlockDetected": 2,
+      "deadlockResolved": 2,
+      "failures": 2,
+      "retries": 25807,
       "policyErrors": 0,
-      "queueMax": 211,
-      "utilization": 0.020714240586302755,
+      "queueMax": 212,
+      "utilization": 0.019636719737174627,
       "utilizationByClass": {
-        "hotspot": 0.21367407407407407,
+        "hotspot": 0.20066666666666666,
         "road": 0.0012377196623771965,
-        "station": 0.8964583333333334
+        "station": 0.9175
       },
       "bottleneckClass": "station",
-      "bottleneckUtilization": 0.8964583333333334,
+      "bottleneckUtilization": 0.9175,
       "policyMsPerCall": {
-        "assignment": 0.010189344262295081,
-        "route": 0.13829737977480797,
-        "traffic": 0.008246417197452229
+        "assignment": 0.010575409836065574,
+        "route": 0.13554930135764542,
+        "traffic": 0.008052945859872611
       },
       "policyCalls": {
         "assignment": 1220,
         "charging": 0,
-        "route": 9503,
+        "route": 10091,
         "traffic": 2512
       },
       "fixture": {
@@ -1088,7 +1088,7 @@
         "stations": 4,
         "vehicles": 50
       },
-      "elapsedSeconds": 3.141100639
+      "elapsedSeconds": 3.24804
     },
     {
       "scenario": "hotspot",
@@ -1112,21 +1112,21 @@
       "deadlockDetected": 0,
       "deadlockResolved": 0,
       "failures": 0,
-      "retries": 25736,
+      "retries": 25729,
       "policyErrors": 0,
       "queueMax": 204,
-      "utilization": 0.026868840030326004,
+      "utilization": 0.02684609552691433,
       "utilizationByClass": {
-        "hotspot": 0.2880740740740741,
+        "hotspot": 0.28780740740740746,
         "road": 0.00089940500899405,
         "station": 0.9741666666666666
       },
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.9741666666666666,
       "policyMsPerCall": {
-        "assignment": 0.055147595356550574,
-        "route": 0.23297349823321553,
-        "traffic": 0.007200246204349611
+        "assignment": 0.052718905472636815,
+        "route": 0.22901248527679624,
+        "traffic": 0.007966352072219943
       },
       "policyCalls": {
         "assignment": 1206,
@@ -1152,7 +1152,7 @@
         "stations": 4,
         "vehicles": 50
       },
-      "elapsedSeconds": 3.78719065
+      "elapsedSeconds": 3.765719833
     },
     {
       "scenario": "hotspot",
@@ -1166,36 +1166,36 @@
         "Charging": "baseline"
       },
       "arrivals": 781,
-      "completed": 172,
+      "completed": 170,
       "rejected": 0,
-      "throughputPerMin": 17.2,
-      "p50Seconds": 37.143794118,
-      "p95Seconds": 448.150831712,
-      "p99Seconds": 505.83692174,
-      "waitTimeouts": 292,
-      "deadlockDetected": 3,
-      "deadlockResolved": 3,
-      "failures": 3,
-      "retries": 27340,
+      "throughputPerMin": 17,
+      "p50Seconds": 35.690739366,
+      "p95Seconds": 460.082723355,
+      "p99Seconds": 507.737782057,
+      "waitTimeouts": 298,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 27343,
       "policyErrors": 0,
-      "queueMax": 576,
-      "utilization": 0.03272934040940106,
+      "queueMax": 581,
+      "utilization": 0.03269585544604499,
       "utilizationByClass": {
-        "hotspot": 0.34319259259259255,
+        "hotspot": 0.34285925925925925,
         "road": 0.0022007748720077485,
-        "station": 0.955
+        "station": 0.9516666666666667
       },
       "bottleneckClass": "station",
-      "bottleneckUtilization": 0.955,
+      "bottleneckUtilization": 0.9516666666666667,
       "policyMsPerCall": {
-        "assignment": 0.011596812749003984,
-        "route": 0.11065620893561103,
-        "traffic": 0.014341549295774646
+        "assignment": 0.011254980079681275,
+        "route": 0.10504650784616636,
+        "traffic": 0.012769953051643192
       },
       "policyCalls": {
         "assignment": 1255,
         "charging": 0,
-        "route": 12176,
+        "route": 12299,
         "traffic": 2556
       },
       "fixture": {
@@ -1216,7 +1216,7 @@
         "stations": 4,
         "vehicles": 100
       },
-      "elapsedSeconds": 3.401200989
+      "elapsedSeconds": 3.168477091
     },
     {
       "scenario": "hotspot",
@@ -1230,36 +1230,36 @@
         "Charging": "baseline"
       },
       "arrivals": 781,
-      "completed": 178,
+      "completed": 179,
       "rejected": 0,
-      "throughputPerMin": 17.8,
+      "throughputPerMin": 17.9,
       "p50Seconds": 37.143794118,
-      "p95Seconds": 464.80723636,
+      "p95Seconds": 464.230586427,
       "p99Seconds": 487.345762599,
       "waitTimeouts": 291,
       "deadlockDetected": 0,
       "deadlockResolved": 0,
       "failures": 0,
-      "retries": 27364,
+      "retries": 27349,
       "policyErrors": 0,
       "queueMax": 574,
-      "utilization": 0.03596316654030832,
+      "utilization": 0.03564569118018701,
       "utilizationByClass": {
-        "hotspot": 0.3803851851851852,
+        "hotspot": 0.3765703703703704,
         "road": 0.0022049259720492596,
-        "station": 0.993125
+        "station": 0.9983333333333333
       },
       "bottleneckClass": "station",
-      "bottleneckUtilization": 0.993125,
+      "bottleneckUtilization": 0.9983333333333333,
       "policyMsPerCall": {
-        "assignment": 0.06636494023904382,
-        "route": 0.07682246437552388,
-        "traffic": 0.0161230903535574
+        "assignment": 0.07578645418326693,
+        "route": 0.08576663920922571,
+        "traffic": 0.017220864251418597
       },
       "policyCalls": {
         "assignment": 1255,
         "charging": 0,
-        "route": 11930,
+        "route": 12140,
         "traffic": 2291
       },
       "fixture": {
@@ -1280,7 +1280,7 @@
         "stations": 4,
         "vehicles": 100
       },
-      "elapsedSeconds": 3.163779183
+      "elapsedSeconds": 3.533785907
     },
     {
       "scenario": "hotspot",
@@ -1294,31 +1294,31 @@
         "Charging": "baseline"
       },
       "arrivals": 781,
-      "completed": 176,
+      "completed": 177,
       "rejected": 0,
-      "throughputPerMin": 17.6,
-      "p50Seconds": 41.045402186,
+      "throughputPerMin": 17.7,
+      "p50Seconds": 41.812106051,
       "p95Seconds": 460.082723355,
       "p99Seconds": 491.849304214,
       "waitTimeouts": 290,
       "deadlockDetected": 0,
       "deadlockResolved": 0,
       "failures": 0,
-      "retries": 27278,
+      "retries": 27277,
       "policyErrors": 0,
       "queueMax": 575,
-      "utilization": 0.030232499368208238,
+      "utilization": 0.030230603992923932,
       "utilizationByClass": {
-        "hotspot": 0.31880740740740743,
+        "hotspot": 0.31878518518518517,
         "road": 0.0016694340666943406,
         "station": 1
       },
       "bottleneckClass": "station",
       "bottleneckUtilization": 1,
       "policyMsPerCall": {
-        "assignment": 0.01240796812749004,
-        "route": 0.2152975157138581,
-        "traffic": 0.01678790259230165
+        "assignment": 0.013776892430278884,
+        "route": 0.23159839868302903,
+        "traffic": 0.018881775333857032
       },
       "policyCalls": {
         "assignment": 1255,
@@ -1344,7 +1344,7 @@
         "stations": 4,
         "vehicles": 100
       },
-      "elapsedSeconds": 5.161949426
+      "elapsedSeconds": 5.705739042
     },
     {
       "scenario": "hotspot",
@@ -1358,36 +1358,36 @@
         "Charging": "baseline"
       },
       "arrivals": 781,
-      "completed": 172,
+      "completed": 170,
       "rejected": 0,
-      "throughputPerMin": 17.2,
-      "p50Seconds": 37.143794118,
-      "p95Seconds": 448.150831712,
-      "p99Seconds": 505.83692174,
-      "waitTimeouts": 292,
-      "deadlockDetected": 3,
-      "deadlockResolved": 3,
-      "failures": 3,
-      "retries": 27340,
+      "throughputPerMin": 17,
+      "p50Seconds": 35.690739366,
+      "p95Seconds": 460.082723355,
+      "p99Seconds": 507.737782057,
+      "waitTimeouts": 298,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 27343,
       "policyErrors": 0,
-      "queueMax": 576,
-      "utilization": 0.03272934040940106,
+      "queueMax": 581,
+      "utilization": 0.03269585544604499,
       "utilizationByClass": {
-        "hotspot": 0.34319259259259255,
+        "hotspot": 0.34285925925925925,
         "road": 0.0022007748720077485,
-        "station": 0.955
+        "station": 0.9516666666666667
       },
       "bottleneckClass": "station",
-      "bottleneckUtilization": 0.955,
+      "bottleneckUtilization": 0.9516666666666667,
       "policyMsPerCall": {
-        "assignment": 0.012623107569721116,
-        "route": 0.11867419513797635,
-        "traffic": 0.015566118935837245
+        "assignment": 0.012482868525896414,
+        "route": 0.11082746564761363,
+        "traffic": 0.015268388106416276
       },
       "policyCalls": {
         "assignment": 1255,
         "charging": 0,
-        "route": 12176,
+        "route": 12299,
         "traffic": 2556
       },
       "fixture": {
@@ -1408,7 +1408,7 @@
         "stations": 4,
         "vehicles": 100
       },
-      "elapsedSeconds": 3.763612669
+      "elapsedSeconds": 3.568069276
     },
     {
       "scenario": "hotspot",
@@ -1422,36 +1422,36 @@
         "Charging": "main"
       },
       "arrivals": 781,
-      "completed": 172,
+      "completed": 170,
       "rejected": 0,
-      "throughputPerMin": 17.2,
-      "p50Seconds": 37.143794118,
-      "p95Seconds": 448.150831712,
-      "p99Seconds": 505.83692174,
-      "waitTimeouts": 292,
-      "deadlockDetected": 3,
-      "deadlockResolved": 3,
-      "failures": 3,
-      "retries": 27340,
+      "throughputPerMin": 17,
+      "p50Seconds": 35.690739366,
+      "p95Seconds": 460.082723355,
+      "p99Seconds": 507.737782057,
+      "waitTimeouts": 298,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 27343,
       "policyErrors": 0,
-      "queueMax": 576,
-      "utilization": 0.03272934040940106,
+      "queueMax": 581,
+      "utilization": 0.03269585544604499,
       "utilizationByClass": {
-        "hotspot": 0.34319259259259255,
+        "hotspot": 0.34285925925925925,
         "road": 0.0022007748720077485,
-        "station": 0.955
+        "station": 0.9516666666666667
       },
       "bottleneckClass": "station",
-      "bottleneckUtilization": 0.955,
+      "bottleneckUtilization": 0.9516666666666667,
       "policyMsPerCall": {
-        "assignment": 0.01250199203187251,
-        "route": 0.11656233574244415,
-        "traffic": 0.015467527386541469
+        "assignment": 0.011666932270916334,
+        "route": 0.11332978290917961,
+        "traffic": 0.014939749608763693
       },
       "policyCalls": {
         "assignment": 1255,
         "charging": 0,
-        "route": 12176,
+        "route": 12299,
         "traffic": 2556
       },
       "fixture": {
@@ -1472,7 +1472,7 @@
         "stations": 4,
         "vehicles": 100
       },
-      "elapsedSeconds": 3.691124475
+      "elapsedSeconds": 3.501489278
     },
     {
       "scenario": "hotspot",
@@ -1490,27 +1490,27 @@
       "rejected": 0,
       "throughputPerMin": 17.8,
       "p50Seconds": 37.143794118,
-      "p95Seconds": 460.082723355,
+      "p95Seconds": 448.258481395,
       "p99Seconds": 488.80723636,
       "waitTimeouts": 288,
       "deadlockDetected": 0,
       "deadlockResolved": 0,
       "failures": 0,
-      "retries": 27284,
+      "retries": 27283,
       "policyErrors": 0,
       "queueMax": 574,
-      "utilization": 0.032083017437452614,
+      "utilization": 0.03215188273944908,
       "utilizationByClass": {
-        "hotspot": 0.34045925925925924,
+        "hotspot": 0.34126666666666666,
         "road": 0.0016735851667358517,
         "station": 1
       },
       "bottleneckClass": "station",
       "bottleneckUtilization": 1,
       "policyMsPerCall": {
-        "assignment": 0.05496733067729083,
-        "route": 0.1701991011235955,
-        "traffic": 0.017918688803746276
+        "assignment": 0.05887091633466135,
+        "route": 0.17939280898876406,
+        "traffic": 0.018765432098765432
       },
       "policyCalls": {
         "assignment": 1255,
@@ -1536,7 +1536,7 @@
         "stations": 4,
         "vehicles": 100
       },
-      "elapsedSeconds": 3.94679951
+      "elapsedSeconds": 4.098402316
     },
     {
       "scenario": "elevator",
@@ -1572,9 +1572,9 @@
       "bottleneckClass": "lift",
       "bottleneckUtilization": 0.065,
       "policyMsPerCall": {
-        "assignment": 0.0018,
-        "route": 0.084125,
-        "traffic": 0.001773006134969325
+        "assignment": 0.00315,
+        "route": 0.121075,
+        "traffic": 0.001822085889570552
       },
       "policyCalls": {
         "assignment": 40,
@@ -1600,7 +1600,7 @@
         "stations": 12,
         "vehicles": 10
       },
-      "elapsedSeconds": 0.447932667
+      "elapsedSeconds": 0.533256228
     },
     {
       "scenario": "elevator",
@@ -1636,9 +1636,9 @@
       "bottleneckClass": "lift",
       "bottleneckUtilization": 0.065,
       "policyMsPerCall": {
-        "assignment": 0.0125,
-        "route": 0.0772,
-        "traffic": 0.0011411042944785277
+        "assignment": 0.022975000000000002,
+        "route": 0.11085,
+        "traffic": 0.0022576687116564417
       },
       "policyCalls": {
         "assignment": 40,
@@ -1664,7 +1664,7 @@
         "stations": 12,
         "vehicles": 10
       },
-      "elapsedSeconds": 0.439702032
+      "elapsedSeconds": 0.508430091
     },
     {
       "scenario": "elevator",
@@ -1700,9 +1700,9 @@
       "bottleneckClass": "lift",
       "bottleneckUtilization": 0.065,
       "policyMsPerCall": {
-        "assignment": 0.001875,
-        "route": 0.166825,
-        "traffic": 0.0012576687116564417
+        "assignment": 0.0026249999999999997,
+        "route": 0.21695000000000003,
+        "traffic": 0.0021349693251533743
       },
       "policyCalls": {
         "assignment": 40,
@@ -1728,7 +1728,7 @@
         "stations": 12,
         "vehicles": 10
       },
-      "elapsedSeconds": 0.456027621
+      "elapsedSeconds": 0.517356481
     },
     {
       "scenario": "elevator",
@@ -1764,9 +1764,9 @@
       "bottleneckClass": "lift",
       "bottleneckUtilization": 0.065,
       "policyMsPerCall": {
-        "assignment": 0.001875,
-        "route": 0.088825,
-        "traffic": 0.00196319018404908
+        "assignment": 0.0026249999999999997,
+        "route": 0.09965,
+        "traffic": 0.0031963190184049082
       },
       "policyCalls": {
         "assignment": 40,
@@ -1792,7 +1792,7 @@
         "stations": 12,
         "vehicles": 10
       },
-      "elapsedSeconds": 0.46047222
+      "elapsedSeconds": 0.525038802
     },
     {
       "scenario": "elevator",
@@ -1828,9 +1828,9 @@
       "bottleneckClass": "lift",
       "bottleneckUtilization": 0.065,
       "policyMsPerCall": {
-        "assignment": 0.002075,
-        "route": 0.11599999999999999,
-        "traffic": 0.002
+        "assignment": 0.0028250000000000003,
+        "route": 0.10745,
+        "traffic": 0.002423312883435583
       },
       "policyCalls": {
         "assignment": 40,
@@ -1856,7 +1856,7 @@
         "stations": 12,
         "vehicles": 10
       },
-      "elapsedSeconds": 0.511596403
+      "elapsedSeconds": 0.556224156
     },
     {
       "scenario": "elevator",
@@ -1892,9 +1892,9 @@
       "bottleneckClass": "lift",
       "bottleneckUtilization": 0.065,
       "policyMsPerCall": {
-        "assignment": 0.014849999999999999,
-        "route": 0.20190000000000002,
-        "traffic": 0.0017791411042944784
+        "assignment": 0.014875,
+        "route": 0.19755,
+        "traffic": 0.002061349693251534
       },
       "policyCalls": {
         "assignment": 40,
@@ -1920,7 +1920,7 @@
         "stations": 12,
         "vehicles": 10
       },
-      "elapsedSeconds": 0.523881332
+      "elapsedSeconds": 0.484894661
     },
     {
       "scenario": "elevator",
@@ -1956,9 +1956,9 @@
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.1436111111111111,
       "policyMsPerCall": {
-        "assignment": 0.002403361344537815,
-        "route": 0.06,
-        "traffic": 0.0020276679841897236
+        "assignment": 0.0021008403361344537,
+        "route": 0.0578099173553719,
+        "traffic": 0.001525691699604743
       },
       "policyCalls": {
         "assignment": 119,
@@ -1984,7 +1984,7 @@
         "stations": 12,
         "vehicles": 20
       },
-      "elapsedSeconds": 0.557550951
+      "elapsedSeconds": 0.553680715
     },
     {
       "scenario": "elevator",
@@ -2020,9 +2020,9 @@
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.1436111111111111,
       "policyMsPerCall": {
-        "assignment": 0.010848739495798319,
-        "route": 0.05202479338842975,
-        "traffic": 0.0014782608695652175
+        "assignment": 0.006739495798319328,
+        "route": 0.05628099173553719,
+        "traffic": 0.0011897233201581027
       },
       "policyCalls": {
         "assignment": 119,
@@ -2048,7 +2048,7 @@
         "stations": 12,
         "vehicles": 20
       },
-      "elapsedSeconds": 0.523976615
+      "elapsedSeconds": 0.471971624
     },
     {
       "scenario": "elevator",
@@ -2084,9 +2084,9 @@
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.1436111111111111,
       "policyMsPerCall": {
-        "assignment": 0.0016806722689075631,
-        "route": 0.09452892561983471,
-        "traffic": 0.0012490118577075098
+        "assignment": 0.002773109243697479,
+        "route": 0.09876859504132232,
+        "traffic": 0.001474308300395257
       },
       "policyCalls": {
         "assignment": 119,
@@ -2112,7 +2112,7 @@
         "stations": 12,
         "vehicles": 20
       },
-      "elapsedSeconds": 0.489924377
+      "elapsedSeconds": 0.534192963
     },
     {
       "scenario": "elevator",
@@ -2148,9 +2148,9 @@
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.1436111111111111,
       "policyMsPerCall": {
-        "assignment": 0.002722689075630252,
-        "route": 0.0727603305785124,
-        "traffic": 0.001849802371541502
+        "assignment": 0.0016134453781512605,
+        "route": 0.04761157024793389,
+        "traffic": 0.0010948616600790515
       },
       "policyCalls": {
         "assignment": 119,
@@ -2176,7 +2176,7 @@
         "stations": 12,
         "vehicles": 20
       },
-      "elapsedSeconds": 0.613971111
+      "elapsedSeconds": 0.485510819
     },
     {
       "scenario": "elevator",
@@ -2212,9 +2212,9 @@
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.1436111111111111,
       "policyMsPerCall": {
-        "assignment": 0.002487394957983193,
-        "route": 0.06926446280991735,
-        "traffic": 0.0028379446640316203
+        "assignment": 0.0019075630252100842,
+        "route": 0.049702479338842975,
+        "traffic": 0.0018181818181818182
       },
       "policyCalls": {
         "assignment": 119,
@@ -2240,7 +2240,7 @@
         "stations": 12,
         "vehicles": 20
       },
-      "elapsedSeconds": 0.564052599
+      "elapsedSeconds": 0.475746947
     },
     {
       "scenario": "elevator",
@@ -2276,9 +2276,9 @@
       "bottleneckClass": "station",
       "bottleneckUtilization": 0.1436111111111111,
       "policyMsPerCall": {
-        "assignment": 0.011478991596638656,
-        "route": 0.10000826446280993,
-        "traffic": 0.0019446640316205534
+        "assignment": 0.007789915966386555,
+        "route": 0.08753719008264463,
+        "traffic": 0.0011620553359683794
       },
       "policyCalls": {
         "assignment": 119,
@@ -2304,7 +2304,7 @@
         "stations": 12,
         "vehicles": 20
       },
-      "elapsedSeconds": 0.566928798
+      "elapsedSeconds": 0.472104277
     },
     {
       "scenario": "elevator",
@@ -2321,34 +2321,34 @@
       "completed": 180,
       "rejected": 0,
       "throughputPerMin": 18,
-      "p50Seconds": 15.302605738,
-      "p95Seconds": 292.401706691,
-      "p99Seconds": 374.948422502,
-      "waitTimeouts": 7,
+      "p50Seconds": 15.291299195,
+      "p95Seconds": 278.44653545,
+      "p99Seconds": 347.197310623,
+      "waitTimeouts": 9,
       "deadlockDetected": 0,
       "deadlockResolved": 0,
       "failures": 0,
-      "retries": 510,
+      "retries": 535,
       "policyErrors": 0,
       "queueMax": 3,
-      "utilization": 0.004344772661453808,
+      "utilization": 0.003825658847379091,
       "utilizationByClass": {
-        "lift": 0.8266666666666667,
-        "road": 0.0019573135198135195,
+        "lift": 0.7266666666666667,
+        "road": 0.0015224358974358974,
         "station": 0.3225
       },
       "bottleneckClass": "lift",
-      "bottleneckUtilization": 0.8266666666666667,
+      "bottleneckUtilization": 0.7266666666666667,
       "policyMsPerCall": {
-        "assignment": 0.0018895238095238095,
-        "route": 0.027253477588871713,
-        "traffic": 0.003617723718505647
+        "assignment": 0.0016678445229681978,
+        "route": 0.023176642335766422,
+        "traffic": 0.0030527859237536657
       },
       "policyCalls": {
-        "assignment": 525,
+        "assignment": 566,
         "charging": 0,
-        "route": 647,
-        "traffic": 1151
+        "route": 685,
+        "traffic": 1023
       },
       "fixture": {
         "arrivalPerMin": 17.5,
@@ -2368,7 +2368,7 @@
         "stations": 12,
         "vehicles": 50
       },
-      "elapsedSeconds": 0.763727269
+      "elapsedSeconds": 0.738908094
     },
     {
       "scenario": "elevator",
@@ -2386,33 +2386,33 @@
       "rejected": 0,
       "throughputPerMin": 18,
       "p50Seconds": 15.291299195,
-      "p95Seconds": 291.927579698,
-      "p99Seconds": 371.814087848,
-      "waitTimeouts": 6,
+      "p95Seconds": 278.44653545,
+      "p99Seconds": 347.197310623,
+      "waitTimeouts": 9,
       "deadlockDetected": 0,
       "deadlockResolved": 0,
       "failures": 0,
-      "retries": 531,
+      "retries": 535,
       "policyErrors": 0,
       "queueMax": 3,
-      "utilization": 0.004163770634231103,
+      "utilization": 0.003825658847379091,
       "utilizationByClass": {
-        "lift": 0.7933333333333333,
-        "road": 0.001804341491841492,
+        "lift": 0.7266666666666667,
+        "road": 0.0015224358974358974,
         "station": 0.3225
       },
       "bottleneckClass": "lift",
-      "bottleneckUtilization": 0.7933333333333333,
+      "bottleneckUtilization": 0.7266666666666667,
       "policyMsPerCall": {
-        "assignment": 0.010825515947467166,
-        "route": 0.027324888226527573,
-        "traffic": 0.004180831826401447
+        "assignment": 0.01012190812720848,
+        "route": 0.027420437956204382,
+        "traffic": 0.004036168132942326
       },
       "policyCalls": {
-        "assignment": 533,
+        "assignment": 566,
         "charging": 0,
-        "route": 671,
-        "traffic": 1106
+        "route": 685,
+        "traffic": 1023
       },
       "fixture": {
         "arrivalPerMin": 17.5,
@@ -2432,7 +2432,7 @@
         "stations": 12,
         "vehicles": 50
       },
-      "elapsedSeconds": 0.793850349
+      "elapsedSeconds": 0.812033838
     },
     {
       "scenario": "elevator",
@@ -2449,34 +2449,34 @@
       "completed": 180,
       "rejected": 0,
       "throughputPerMin": 18,
-      "p50Seconds": 15.302605738,
-      "p95Seconds": 292.401706691,
-      "p99Seconds": 374.948422502,
-      "waitTimeouts": 7,
+      "p50Seconds": 15.291299195,
+      "p95Seconds": 278.44653545,
+      "p99Seconds": 347.197310623,
+      "waitTimeouts": 9,
       "deadlockDetected": 0,
       "deadlockResolved": 0,
       "failures": 0,
-      "retries": 511,
+      "retries": 536,
       "policyErrors": 0,
       "queueMax": 3,
-      "utilization": 0.004345496669562699,
+      "utilization": 0.003826382855487982,
       "utilizationByClass": {
-        "lift": 0.8266666666666667,
-        "road": 0.001958041958041958,
+        "lift": 0.7266666666666667,
+        "road": 0.0015231643356643358,
         "station": 0.3225
       },
       "bottleneckClass": "lift",
-      "bottleneckUtilization": 0.8266666666666667,
+      "bottleneckUtilization": 0.7266666666666667,
       "policyMsPerCall": {
-        "assignment": 0.0016304761904761904,
-        "route": 0.04535703245749614,
-        "traffic": 0.004120764552562989
+        "assignment": 0.0018568904593639574,
+        "route": 0.04274306569343066,
+        "traffic": 0.003739980449657869
       },
       "policyCalls": {
-        "assignment": 525,
+        "assignment": 566,
         "charging": 0,
-        "route": 647,
-        "traffic": 1151
+        "route": 685,
+        "traffic": 1023
       },
       "fixture": {
         "arrivalPerMin": 17.5,
@@ -2496,7 +2496,7 @@
         "stations": 12,
         "vehicles": 50
       },
-      "elapsedSeconds": 0.749921699
+      "elapsedSeconds": 0.817178923
     },
     {
       "scenario": "elevator",
@@ -2513,34 +2513,34 @@
       "completed": 180,
       "rejected": 0,
       "throughputPerMin": 18,
-      "p50Seconds": 15.302605738,
-      "p95Seconds": 292.401706691,
-      "p99Seconds": 374.948422502,
-      "waitTimeouts": 7,
+      "p50Seconds": 15.291299195,
+      "p95Seconds": 278.44653545,
+      "p99Seconds": 347.197310623,
+      "waitTimeouts": 9,
       "deadlockDetected": 0,
       "deadlockResolved": 0,
       "failures": 0,
-      "retries": 510,
+      "retries": 535,
       "policyErrors": 0,
       "queueMax": 3,
-      "utilization": 0.004344772661453808,
+      "utilization": 0.003825658847379091,
       "utilizationByClass": {
-        "lift": 0.8266666666666667,
-        "road": 0.0019573135198135195,
+        "lift": 0.7266666666666667,
+        "road": 0.0015224358974358974,
         "station": 0.3225
       },
       "bottleneckClass": "lift",
-      "bottleneckUtilization": 0.8266666666666667,
+      "bottleneckUtilization": 0.7266666666666667,
       "policyMsPerCall": {
-        "assignment": 0.0018,
-        "route": 0.028704791344667697,
-        "traffic": 0.004648132059079061
+        "assignment": 0.0016537102473498234,
+        "route": 0.0256992700729927,
+        "traffic": 0.0036246334310850443
       },
       "policyCalls": {
-        "assignment": 525,
+        "assignment": 566,
         "charging": 0,
-        "route": 647,
-        "traffic": 1151
+        "route": 685,
+        "traffic": 1023
       },
       "fixture": {
         "arrivalPerMin": 17.5,
@@ -2560,7 +2560,7 @@
         "stations": 12,
         "vehicles": 50
       },
-      "elapsedSeconds": 0.803312147
+      "elapsedSeconds": 0.771251914
     },
     {
       "scenario": "elevator",
@@ -2577,34 +2577,34 @@
       "completed": 180,
       "rejected": 0,
       "throughputPerMin": 18,
-      "p50Seconds": 15.302605738,
-      "p95Seconds": 292.401706691,
-      "p99Seconds": 374.948422502,
-      "waitTimeouts": 7,
+      "p50Seconds": 15.291299195,
+      "p95Seconds": 278.44653545,
+      "p99Seconds": 347.197310623,
+      "waitTimeouts": 9,
       "deadlockDetected": 0,
       "deadlockResolved": 0,
       "failures": 0,
-      "retries": 510,
+      "retries": 535,
       "policyErrors": 0,
       "queueMax": 3,
-      "utilization": 0.004344772661453808,
+      "utilization": 0.003825658847379091,
       "utilizationByClass": {
-        "lift": 0.8266666666666667,
-        "road": 0.0019573135198135195,
+        "lift": 0.7266666666666667,
+        "road": 0.0015224358974358974,
         "station": 0.3225
       },
       "bottleneckClass": "lift",
-      "bottleneckUtilization": 0.8266666666666667,
+      "bottleneckUtilization": 0.7266666666666667,
       "policyMsPerCall": {
-        "assignment": 0.0017942857142857142,
-        "route": 0.028587326120556412,
-        "traffic": 0.004723718505647264
+        "assignment": 0.0018286219081272083,
+        "route": 0.026213138686131385,
+        "traffic": 0.003933528836754643
       },
       "policyCalls": {
-        "assignment": 525,
+        "assignment": 566,
         "charging": 0,
-        "route": 647,
-        "traffic": 1151
+        "route": 685,
+        "traffic": 1023
       },
       "fixture": {
         "arrivalPerMin": 17.5,
@@ -2624,7 +2624,7 @@
         "stations": 12,
         "vehicles": 50
       },
-      "elapsedSeconds": 0.810755797
+      "elapsedSeconds": 0.813039734
     },
     {
       "scenario": "elevator",
@@ -2642,33 +2642,33 @@
       "rejected": 0,
       "throughputPerMin": 18,
       "p50Seconds": 15.291299195,
-      "p95Seconds": 291.927579698,
-      "p99Seconds": 371.814087848,
-      "waitTimeouts": 6,
+      "p95Seconds": 278.44653545,
+      "p99Seconds": 347.197310623,
+      "waitTimeouts": 9,
       "deadlockDetected": 0,
       "deadlockResolved": 0,
       "failures": 0,
-      "retries": 531,
+      "retries": 536,
       "policyErrors": 0,
       "queueMax": 3,
-      "utilization": 0.0041673906747755575,
+      "utilization": 0.003826382855487982,
       "utilizationByClass": {
-        "lift": 0.7933333333333333,
-        "road": 0.001807983682983683,
+        "lift": 0.7266666666666667,
+        "road": 0.0015231643356643358,
         "station": 0.3225
       },
       "bottleneckClass": "lift",
-      "bottleneckUtilization": 0.7933333333333333,
+      "bottleneckUtilization": 0.7266666666666667,
       "policyMsPerCall": {
-        "assignment": 0.010806754221388368,
-        "route": 0.049780923994038745,
-        "traffic": 0.0041907775768535264
+        "assignment": 0.00984452296819788,
+        "route": 0.038671532846715324,
+        "traffic": 0.003561094819159335
       },
       "policyCalls": {
-        "assignment": 533,
+        "assignment": 566,
         "charging": 0,
-        "route": 671,
-        "traffic": 1106
+        "route": 685,
+        "traffic": 1023
       },
       "fixture": {
         "arrivalPerMin": 17.5,
@@ -2688,7 +2688,7 @@
         "stations": 12,
         "vehicles": 50
       },
-      "elapsedSeconds": 0.811307213
+      "elapsedSeconds": 0.782512224
     },
     {
       "scenario": "elevator",
@@ -2702,37 +2702,37 @@
         "Charging": "baseline"
       },
       "arrivals": 364,
-      "completed": 318,
+      "completed": 312,
       "rejected": 0,
-      "throughputPerMin": 31.8,
-      "p50Seconds": 19.863256022,
-      "p95Seconds": 68.528817435,
-      "p99Seconds": 557.638833774,
-      "waitTimeouts": 36,
+      "throughputPerMin": 31.2,
+      "p50Seconds": 20.109625197,
+      "p95Seconds": 80.844622086,
+      "p99Seconds": 138.101435046,
+      "waitTimeouts": 34,
       "deadlockDetected": 0,
       "deadlockResolved": 0,
       "failures": 0,
-      "retries": 2129,
+      "retries": 1923,
       "policyErrors": 0,
-      "queueMax": 7,
-      "utilization": 0.010575586446568202,
+      "queueMax": 6,
+      "utilization": 0.01093143643208804,
       "utilizationByClass": {
         "lift": 1,
-        "road": 0.006727855477855478,
-        "station": 0.5793055555555555
+        "road": 0.0071335955710955705,
+        "station": 0.5702083333333333
       },
       "bottleneckClass": "lift",
       "bottleneckUtilization": 1,
       "policyMsPerCall": {
-        "assignment": 0.0026821862348178137,
-        "route": 0.029706083976006856,
-        "traffic": 0.012658875552747948
+        "assignment": 0.0025953878406708595,
+        "route": 0.03564669519733714,
+        "traffic": 0.012448402948402947
       },
       "policyCalls": {
-        "assignment": 988,
+        "assignment": 954,
         "charging": 0,
-        "route": 2334,
-        "traffic": 1583
+        "route": 2103,
+        "traffic": 1628
       },
       "fixture": {
         "arrivalPerMin": 35,
@@ -2752,7 +2752,7 @@
         "stations": 12,
         "vehicles": 100
       },
-      "elapsedSeconds": 1.203233276
+      "elapsedSeconds": 1.182940095
     },
     {
       "scenario": "elevator",
@@ -2764,167 +2764,295 @@
         "Route": "baseline",
         "Traffic": "baseline",
         "Charging": "baseline"
+      },
+      "arrivals": 364,
+      "completed": 311,
+      "rejected": 0,
+      "throughputPerMin": 31.1,
+      "p50Seconds": 19.970156535,
+      "p95Seconds": 64.584212349,
+      "p99Seconds": 170.070276269,
+      "waitTimeouts": 34,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 2123,
+      "policyErrors": 0,
+      "queueMax": 6,
+      "utilization": 0.011476252534028382,
+      "utilizationByClass": {
+        "lift": 1,
+        "road": 0.007693764568764569,
+        "station": 0.5679166666666666
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.015525052192066804,
+        "route": 0.03834568965517242,
+        "traffic": 0.012077751196172248
+      },
+      "policyCalls": {
+        "assignment": 958,
+        "charging": 0,
+        "route": 2320,
+        "traffic": 1672
+      },
+      "fixture": {
+        "arrivalPerMin": 35,
+        "arrivalsPlanned": 400,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 1.216551193
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "route-main",
+        "Assignment": "baseline",
+        "Route": "main",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 364,
+      "completed": 316,
+      "rejected": 0,
+      "throughputPerMin": 31.6,
+      "p50Seconds": 19.933163093,
+      "p95Seconds": 79.074805532,
+      "p99Seconds": 126.499053886,
+      "waitTimeouts": 34,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 1873,
+      "policyErrors": 0,
+      "queueMax": 7,
+      "utilization": 0.010908992180712423,
+      "utilizationByClass": {
+        "lift": 1,
+        "road": 0.007078962703962704,
+        "station": 0.5763194444444445
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.0022986036519871108,
+        "route": 0.048703488372093026,
+        "traffic": 0.010623507228158392
+      },
+      "policyCalls": {
+        "assignment": 931,
+        "charging": 0,
+        "route": 2064,
+        "traffic": 1591
+      },
+      "fixture": {
+        "arrivalPerMin": 35,
+        "arrivalsPlanned": 400,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 1.063328643
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "traffic-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "main",
+        "Charging": "baseline"
+      },
+      "arrivals": 364,
+      "completed": 312,
+      "rejected": 0,
+      "throughputPerMin": 31.2,
+      "p50Seconds": 20.109625197,
+      "p95Seconds": 80.844622086,
+      "p99Seconds": 138.101435046,
+      "waitTimeouts": 34,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 1923,
+      "policyErrors": 0,
+      "queueMax": 6,
+      "utilization": 0.01093143643208804,
+      "utilizationByClass": {
+        "lift": 1,
+        "road": 0.0071335955710955705,
+        "station": 0.5702083333333333
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.002568134171907757,
+        "route": 0.036615311459819305,
+        "traffic": 0.011541154791154792
+      },
+      "policyCalls": {
+        "assignment": 954,
+        "charging": 0,
+        "route": 2103,
+        "traffic": 1628
+      },
+      "fixture": {
+        "arrivalPerMin": 35,
+        "arrivalsPlanned": 400,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 1.096781022
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "charging-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "main"
+      },
+      "arrivals": 364,
+      "completed": 312,
+      "rejected": 0,
+      "throughputPerMin": 31.2,
+      "p50Seconds": 20.109625197,
+      "p95Seconds": 80.844622086,
+      "p99Seconds": 138.101435046,
+      "waitTimeouts": 34,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 1923,
+      "policyErrors": 0,
+      "queueMax": 6,
+      "utilization": 0.01093143643208804,
+      "utilizationByClass": {
+        "lift": 1,
+        "road": 0.0071335955710955705,
+        "station": 0.5702083333333333
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.002431865828092243,
+        "route": 0.03431431288635283,
+        "traffic": 0.011337223587223588
+      },
+      "policyCalls": {
+        "assignment": 954,
+        "charging": 0,
+        "route": 2103,
+        "traffic": 1628
+      },
+      "fixture": {
+        "arrivalPerMin": 35,
+        "arrivalsPlanned": 400,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 1.1154887549999999
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "all-main",
+        "Assignment": "main",
+        "Route": "main",
+        "Traffic": "main",
+        "Charging": "main"
       },
       "arrivals": 364,
       "completed": 315,
       "rejected": 0,
       "throughputPerMin": 31.5,
-      "p50Seconds": 19.801789624,
-      "p95Seconds": 63.888312657,
-      "p99Seconds": 552.638833774,
-      "waitTimeouts": 35,
-      "deadlockDetected": 0,
-      "deadlockResolved": 0,
-      "failures": 0,
-      "retries": 2298,
-      "policyErrors": 0,
-      "queueMax": 6,
-      "utilization": 0.010573052418187083,
-      "utilizationByClass": {
-        "lift": 1,
-        "road": 0.006740238927738928,
-        "station": 0.5764583333333333
-      },
-      "bottleneckClass": "lift",
-      "bottleneckUtilization": 1,
-      "policyMsPerCall": {
-        "assignment": 0.01580670611439842,
-        "route": 0.02586165533786486,
-        "traffic": 0.012634566326530611
-      },
-      "policyCalls": {
-        "assignment": 1014,
-        "charging": 0,
-        "route": 2501,
-        "traffic": 1568
-      },
-      "fixture": {
-        "arrivalPerMin": 35,
-        "arrivalsPlanned": 400,
-        "chargeDurationSec": 300,
-        "chargerCapacity": {},
-        "chargers": 0,
-        "directedEdges": 418,
-        "initialSOC": [
-          75,
-          100
-        ],
-        "nodes": 120,
-        "resources": 430,
-        "scenario": "elevator",
-        "serviceTimeSec": 12,
-        "stations": 12,
-        "vehicles": 100
-      },
-      "elapsedSeconds": 1.198617922
-    },
-    {
-      "scenario": "elevator",
-      "vehicles": 100,
-      "seed": 20261218,
-      "policy": {
-        "Name": "route-main",
-        "Assignment": "baseline",
-        "Route": "main",
-        "Traffic": "baseline",
-        "Charging": "baseline"
-      },
-      "arrivals": 364,
-      "completed": 319,
-      "rejected": 0,
-      "throughputPerMin": 31.9,
       "p50Seconds": 19.970156535,
-      "p95Seconds": 65.439681882,
-      "p99Seconds": 557.638833774,
-      "waitTimeouts": 35,
+      "p95Seconds": 64.747675578,
+      "p99Seconds": 149.466353754,
+      "waitTimeouts": 34,
       "deadlockDetected": 0,
       "deadlockResolved": 0,
       "failures": 0,
-      "retries": 1979,
-      "policyErrors": 0,
-      "queueMax": 5,
-      "utilization": 0.011009629307848249,
-      "utilizationByClass": {
-        "lift": 1,
-        "road": 0.00715472027972028,
-        "station": 0.5811805555555555
-      },
-      "bottleneckClass": "lift",
-      "bottleneckUtilization": 1,
-      "policyMsPerCall": {
-        "assignment": 0.002569055036344756,
-        "route": 0.05595612431444241,
-        "traffic": 0.012786948176583494
-      },
-      "policyCalls": {
-        "assignment": 963,
-        "charging": 0,
-        "route": 2188,
-        "traffic": 1563
-      },
-      "fixture": {
-        "arrivalPerMin": 35,
-        "arrivalsPlanned": 400,
-        "chargeDurationSec": 300,
-        "chargerCapacity": {},
-        "chargers": 0,
-        "directedEdges": 418,
-        "initialSOC": [
-          75,
-          100
-        ],
-        "nodes": 120,
-        "resources": 430,
-        "scenario": "elevator",
-        "serviceTimeSec": 12,
-        "stations": 12,
-        "vehicles": 100
-      },
-      "elapsedSeconds": 1.197929738
-    },
-    {
-      "scenario": "elevator",
-      "vehicles": 100,
-      "seed": 20261218,
-      "policy": {
-        "Name": "traffic-main",
-        "Assignment": "baseline",
-        "Route": "baseline",
-        "Traffic": "main",
-        "Charging": "baseline"
-      },
-      "arrivals": 364,
-      "completed": 318,
-      "rejected": 0,
-      "throughputPerMin": 31.8,
-      "p50Seconds": 19.863256022,
-      "p95Seconds": 68.528817435,
-      "p99Seconds": 557.638833774,
-      "waitTimeouts": 36,
-      "deadlockDetected": 0,
-      "deadlockResolved": 0,
-      "failures": 0,
-      "retries": 2129,
+      "retries": 2179,
       "policyErrors": 0,
       "queueMax": 7,
-      "utilization": 0.010575586446568202,
+      "utilization": 0.011154068925571966,
       "utilizationByClass": {
         "lift": 1,
-        "road": 0.006727855477855478,
-        "station": 0.5793055555555555
+        "road": 0.007336101398601399,
+        "station": 0.5743055555555555
       },
       "bottleneckClass": "lift",
       "bottleneckUtilization": 1,
       "policyMsPerCall": {
-        "assignment": 0.002797570850202429,
-        "route": 0.031308054841473865,
-        "traffic": 0.012113708149084017
+        "assignment": 0.015872427983539095,
+        "route": 0.04704566401340595,
+        "traffic": 0.011816403785488958
       },
       "policyCalls": {
-        "assignment": 988,
+        "assignment": 972,
         "charging": 0,
-        "route": 2334,
-        "traffic": 1583
+        "route": 2387,
+        "traffic": 1585
       },
       "fixture": {
         "arrivalPerMin": 35,
@@ -2944,135 +3072,7 @@
         "stations": 12,
         "vehicles": 100
       },
-      "elapsedSeconds": 1.189262313
-    },
-    {
-      "scenario": "elevator",
-      "vehicles": 100,
-      "seed": 20261218,
-      "policy": {
-        "Name": "charging-main",
-        "Assignment": "baseline",
-        "Route": "baseline",
-        "Traffic": "baseline",
-        "Charging": "main"
-      },
-      "arrivals": 364,
-      "completed": 318,
-      "rejected": 0,
-      "throughputPerMin": 31.8,
-      "p50Seconds": 19.863256022,
-      "p95Seconds": 68.528817435,
-      "p99Seconds": 557.638833774,
-      "waitTimeouts": 36,
-      "deadlockDetected": 0,
-      "deadlockResolved": 0,
-      "failures": 0,
-      "retries": 2129,
-      "policyErrors": 0,
-      "queueMax": 7,
-      "utilization": 0.010575586446568202,
-      "utilizationByClass": {
-        "lift": 1,
-        "road": 0.006727855477855478,
-        "station": 0.5793055555555555
-      },
-      "bottleneckClass": "lift",
-      "bottleneckUtilization": 1,
-      "policyMsPerCall": {
-        "assignment": 0.0024149797570850204,
-        "route": 0.025690231362467866,
-        "traffic": 0.009571067593177511
-      },
-      "policyCalls": {
-        "assignment": 988,
-        "charging": 0,
-        "route": 2334,
-        "traffic": 1583
-      },
-      "fixture": {
-        "arrivalPerMin": 35,
-        "arrivalsPlanned": 400,
-        "chargeDurationSec": 300,
-        "chargerCapacity": {},
-        "chargers": 0,
-        "directedEdges": 418,
-        "initialSOC": [
-          75,
-          100
-        ],
-        "nodes": 120,
-        "resources": 430,
-        "scenario": "elevator",
-        "serviceTimeSec": 12,
-        "stations": 12,
-        "vehicles": 100
-      },
-      "elapsedSeconds": 1.014055667
-    },
-    {
-      "scenario": "elevator",
-      "vehicles": 100,
-      "seed": 20261218,
-      "policy": {
-        "Name": "all-main",
-        "Assignment": "main",
-        "Route": "main",
-        "Traffic": "main",
-        "Charging": "main"
-      },
-      "arrivals": 364,
-      "completed": 317,
-      "rejected": 0,
-      "throughputPerMin": 31.7,
-      "p50Seconds": 19.801988005,
-      "p95Seconds": 65.439681882,
-      "p99Seconds": 557.638833774,
-      "waitTimeouts": 35,
-      "deadlockDetected": 0,
-      "deadlockResolved": 0,
-      "failures": 0,
-      "retries": 2069,
-      "policyErrors": 0,
-      "queueMax": 5,
-      "utilization": 0.01095894874022589,
-      "utilizationByClass": {
-        "lift": 1,
-        "road": 0.007116841491841492,
-        "station": 0.5786805555555555
-      },
-      "bottleneckClass": "lift",
-      "bottleneckUtilization": 1,
-      "policyMsPerCall": {
-        "assignment": 0.016196519959058343,
-        "route": 0.043903551074090316,
-        "traffic": 0.012986477784932388
-      },
-      "policyCalls": {
-        "assignment": 977,
-        "charging": 0,
-        "route": 2281,
-        "traffic": 1553
-      },
-      "fixture": {
-        "arrivalPerMin": 35,
-        "arrivalsPlanned": 400,
-        "chargeDurationSec": 300,
-        "chargerCapacity": {},
-        "chargers": 0,
-        "directedEdges": 418,
-        "initialSOC": [
-          75,
-          100
-        ],
-        "nodes": 120,
-        "resources": 430,
-        "scenario": "elevator",
-        "serviceTimeSec": 12,
-        "stations": 12,
-        "vehicles": 100
-      },
-      "elapsedSeconds": 1.188508282
+      "elapsedSeconds": 1.245582536
     },
     {
       "scenario": "charger",
@@ -3109,10 +3109,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 0.97,
       "policyMsPerCall": {
-        "assignment": 0.0038611111111111116,
-        "charging": 0.0060462121212121215,
-        "route": 0.20010526315789473,
-        "traffic": 0.0034034090909090906
+        "assignment": 0.002277777777777778,
+        "charging": 0.0037007575757575756,
+        "route": 0.1563157894736842,
+        "traffic": 0.0017670454545454545
       },
       "policyCalls": {
         "assignment": 36,
@@ -3143,7 +3143,7 @@
         "stations": 18,
         "vehicles": 10
       },
-      "elapsedSeconds": 1.16448026
+      "elapsedSeconds": 0.910519215
     },
     {
       "scenario": "charger",
@@ -3180,10 +3180,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 1,
       "policyMsPerCall": {
-        "assignment": 0.019263157894736843,
-        "charging": 0.0059401515151515155,
-        "route": 0.15109999999999998,
-        "traffic": 0.0038
+        "assignment": 0.026026315789473686,
+        "charging": 0.004296212121212122,
+        "route": 0.12735000000000002,
+        "traffic": 0.001723076923076923
       },
       "policyCalls": {
         "assignment": 38,
@@ -3214,7 +3214,7 @@
         "stations": 18,
         "vehicles": 10
       },
-      "elapsedSeconds": 1.155838494
+      "elapsedSeconds": 0.988856685
     },
     {
       "scenario": "charger",
@@ -3251,10 +3251,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 0.97,
       "policyMsPerCall": {
-        "assignment": 0.004027777777777778,
-        "charging": 0.005366666666666666,
-        "route": 0.3629736842105263,
-        "traffic": 0.002840909090909091
+        "assignment": 0.0034444444444444444,
+        "charging": 0.004409848484848484,
+        "route": 0.2823157894736842,
+        "traffic": 0.0027840909090909092
       },
       "policyCalls": {
         "assignment": 36,
@@ -3285,7 +3285,7 @@
         "stations": 18,
         "vehicles": 10
       },
-      "elapsedSeconds": 1.123283285
+      "elapsedSeconds": 1.005755274
     },
     {
       "scenario": "charger",
@@ -3322,10 +3322,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 0.97,
       "policyMsPerCall": {
-        "assignment": 0.0036111111111111114,
-        "charging": 0.005787121212121212,
-        "route": 0.1808684210526316,
-        "traffic": 0.002727272727272727
+        "assignment": 0.003472222222222222,
+        "charging": 0.004844696969696969,
+        "route": 0.17621052631578946,
+        "traffic": 0.002534090909090909
       },
       "policyCalls": {
         "assignment": 36,
@@ -3356,7 +3356,7 @@
         "stations": 18,
         "vehicles": 10
       },
-      "elapsedSeconds": 1.137167753
+      "elapsedSeconds": 1.040763349
     },
     {
       "scenario": "charger",
@@ -3393,10 +3393,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 1,
       "policyMsPerCall": {
-        "assignment": 0.00372972972972973,
-        "charging": 0.005622727272727272,
-        "route": 0.2298,
-        "traffic": 0.0031105263157894737
+        "assignment": 0.003216216216216216,
+        "charging": 0.005827272727272728,
+        "route": 0.1772,
+        "traffic": 0.003157894736842105
       },
       "policyCalls": {
         "assignment": 37,
@@ -3427,7 +3427,7 @@
         "stations": 18,
         "vehicles": 10
       },
-      "elapsedSeconds": 1.170281204
+      "elapsedSeconds": 1.170746023
     },
     {
       "scenario": "charger",
@@ -3464,10 +3464,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 1,
       "policyMsPerCall": {
-        "assignment": 0.025205128205128206,
-        "charging": 0.004412878787878788,
-        "route": 0.25514634146341464,
-        "traffic": 0.001848684210526316
+        "assignment": 0.018076923076923077,
+        "charging": 0.005625757575757576,
+        "route": 0.26168292682926825,
+        "traffic": 0.002302631578947368
       },
       "policyCalls": {
         "assignment": 39,
@@ -3498,7 +3498,7 @@
         "stations": 18,
         "vehicles": 10
       },
-      "elapsedSeconds": 0.985904901
+      "elapsedSeconds": 1.059947291
     },
     {
       "scenario": "charger",
@@ -3535,10 +3535,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 0.995,
       "policyMsPerCall": {
-        "assignment": 0.002785714285714286,
-        "charging": 0.008753787878787878,
-        "route": 0.20916216216216216,
-        "traffic": 0.0024210526315789475
+        "assignment": 0.0027,
+        "charging": 0.007382575757575757,
+        "route": 0.16759459459459458,
+        "traffic": 0.002424342105263158
       },
       "policyCalls": {
         "assignment": 70,
@@ -3569,7 +3569,7 @@
         "stations": 18,
         "vehicles": 20
       },
-      "elapsedSeconds": 1.183596044
+      "elapsedSeconds": 1.020093718
     },
     {
       "scenario": "charger",
@@ -3606,10 +3606,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 1,
       "policyMsPerCall": {
-        "assignment": 0.02323943661971831,
-        "charging": 0.00871969696969697,
-        "route": 0.21663513513513513,
-        "traffic": 0.002583011583011583
+        "assignment": 0.012464788732394367,
+        "charging": 0.006491666666666667,
+        "route": 0.14383783783783785,
+        "traffic": 0.0015482625482625483
       },
       "policyCalls": {
         "assignment": 71,
@@ -3640,7 +3640,7 @@
         "stations": 18,
         "vehicles": 20
       },
-      "elapsedSeconds": 1.229765079
+      "elapsedSeconds": 1.007649385
     },
     {
       "scenario": "charger",
@@ -3677,10 +3677,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 0.995,
       "policyMsPerCall": {
-        "assignment": 0.0033913043478260873,
-        "charging": 0.009703787878787878,
-        "route": 0.35284722222222226,
-        "traffic": 0.002986842105263158
+        "assignment": 0.0033043478260869567,
+        "charging": 0.008262121212121212,
+        "route": 0.3436666666666667,
+        "traffic": 0.0022269736842105265
       },
       "policyCalls": {
         "assignment": 69,
@@ -3711,7 +3711,7 @@
         "stations": 18,
         "vehicles": 20
       },
-      "elapsedSeconds": 1.258389539
+      "elapsedSeconds": 1.129087475
     },
     {
       "scenario": "charger",
@@ -3748,10 +3748,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 0.995,
       "policyMsPerCall": {
-        "assignment": 0.0037571428571428573,
-        "charging": 0.009487121212121212,
-        "route": 0.2172567567567568,
-        "traffic": 0.0031282894736842106
+        "assignment": 0.0032,
+        "charging": 0.009575,
+        "route": 0.21302702702702703,
+        "traffic": 0.003118421052631579
       },
       "policyCalls": {
         "assignment": 70,
@@ -3782,7 +3782,7 @@
         "stations": 18,
         "vehicles": 20
       },
-      "elapsedSeconds": 1.259472921
+      "elapsedSeconds": 1.226892227
     },
     {
       "scenario": "charger",
@@ -3819,10 +3819,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 1,
       "policyMsPerCall": {
-        "assignment": 0.0033043478260869567,
-        "charging": 0.010604545454545453,
-        "route": 0.20905479452054793,
-        "traffic": 0.002855218855218855
+        "assignment": 0.004942028985507246,
+        "charging": 0.00947878787878788,
+        "route": 0.2069041095890411,
+        "traffic": 0.0031313131313131315
       },
       "policyCalls": {
         "assignment": 69,
@@ -3853,7 +3853,7 @@
         "stations": 18,
         "vehicles": 20
       },
-      "elapsedSeconds": 1.270590572
+      "elapsedSeconds": 1.172756875
     },
     {
       "scenario": "charger",
@@ -3890,10 +3890,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 1,
       "policyMsPerCall": {
-        "assignment": 0.013569444444444445,
-        "charging": 0.008178030303030303,
-        "route": 0.25909333333333334,
-        "traffic": 0.0027653429602888086
+        "assignment": 0.018111111111111113,
+        "charging": 0.010456060606060606,
+        "route": 0.31549333333333335,
+        "traffic": 0.0025162454873646207
       },
       "policyCalls": {
         "assignment": 72,
@@ -3924,7 +3924,7 @@
         "stations": 18,
         "vehicles": 20
       },
-      "elapsedSeconds": 1.097019959
+      "elapsedSeconds": 1.20908867
     },
     {
       "scenario": "charger",
@@ -3961,10 +3961,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 0.975,
       "policyMsPerCall": {
-        "assignment": 0.0029545454545454545,
-        "charging": 0.019468939393939396,
-        "route": 0.18244137931034482,
-        "traffic": 0.0026875000000000002
+        "assignment": 0.0029924242424242426,
+        "charging": 0.020059090909090912,
+        "route": 0.23658620689655172,
+        "traffic": 0.0030303030303030303
       },
       "policyCalls": {
         "assignment": 132,
@@ -3995,7 +3995,7 @@
         "stations": 18,
         "vehicles": 50
       },
-      "elapsedSeconds": 1.376895774
+      "elapsedSeconds": 1.446858638
     },
     {
       "scenario": "charger",
@@ -4032,10 +4032,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 1,
       "policyMsPerCall": {
-        "assignment": 0.012746268656716417,
-        "charging": 0.016027272727272727,
-        "route": 0.1615958904109589,
-        "traffic": 0.0024146341463414634
+        "assignment": 0.021701492537313433,
+        "charging": 0.020156818181818182,
+        "route": 0.1984041095890411,
+        "traffic": 0.003130081300813008
       },
       "policyCalls": {
         "assignment": 134,
@@ -4066,7 +4066,7 @@
         "stations": 18,
         "vehicles": 50
       },
-      "elapsedSeconds": 1.237217578
+      "elapsedSeconds": 1.433518048
     },
     {
       "scenario": "charger",
@@ -4103,10 +4103,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 0.975,
       "policyMsPerCall": {
-        "assignment": 0.0030833333333333333,
-        "charging": 0.020550000000000002,
-        "route": 0.39673103448275865,
-        "traffic": 0.003769811320754717
+        "assignment": 0.0028636363636363638,
+        "charging": 0.018894696969696968,
+        "route": 0.367551724137931,
+        "traffic": 0.003216981132075472
       },
       "policyCalls": {
         "assignment": 132,
@@ -4137,7 +4137,7 @@
         "stations": 18,
         "vehicles": 50
       },
-      "elapsedSeconds": 1.435641501
+      "elapsedSeconds": 1.3820946219999999
     },
     {
       "scenario": "charger",
@@ -4174,10 +4174,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 0.975,
       "policyMsPerCall": {
-        "assignment": 0.0031363636363636364,
-        "charging": 0.019356060606060606,
-        "route": 0.2140344827586207,
-        "traffic": 0.0030833333333333333
+        "assignment": 0.00275,
+        "charging": 0.02009318181818182,
+        "route": 0.21747586206896552,
+        "traffic": 0.0027935606060606063
       },
       "policyCalls": {
         "assignment": 132,
@@ -4208,7 +4208,7 @@
         "stations": 18,
         "vehicles": 50
       },
-      "elapsedSeconds": 1.384587939
+      "elapsedSeconds": 1.342965267
     },
     {
       "scenario": "charger",
@@ -4245,10 +4245,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 1,
       "policyMsPerCall": {
-        "assignment": 0.0029871794871794873,
-        "charging": 0.023315909090909092,
-        "route": 0.1923058823529412,
-        "traffic": 0.002728937728937729
+        "assignment": 0.002980769230769231,
+        "charging": 0.023906060606060608,
+        "route": 0.16795882352941177,
+        "traffic": 0.003056776556776557
       },
       "policyCalls": {
         "assignment": 156,
@@ -4279,7 +4279,7 @@
         "stations": 18,
         "vehicles": 50
       },
-      "elapsedSeconds": 1.414685912
+      "elapsedSeconds": 1.45824045
     },
     {
       "scenario": "charger",
@@ -4316,10 +4316,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 1,
       "policyMsPerCall": {
-        "assignment": 0.02354014598540146,
-        "charging": 0.02461742424242424,
-        "route": 0.36062162162162165,
-        "traffic": 0.0032229299363057324
+        "assignment": 0.015883211678832117,
+        "charging": 0.021470454545454546,
+        "route": 0.3237905405405405,
+        "traffic": 0.002632696390658174
       },
       "policyCalls": {
         "assignment": 137,
@@ -4350,7 +4350,7 @@
         "stations": 18,
         "vehicles": 50
       },
-      "elapsedSeconds": 1.494484594
+      "elapsedSeconds": 1.288037076
     },
     {
       "scenario": "charger",
@@ -4387,10 +4387,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 0.97,
       "policyMsPerCall": {
-        "assignment": 0.0032557377049180327,
-        "charging": 0.03427651515151515,
-        "route": 0.1461222707423581,
-        "traffic": 0.003503506311360449
+        "assignment": 0.0023147540983606556,
+        "charging": 0.025967424242424243,
+        "route": 0.12157423580786025,
+        "traffic": 0.002597475455820477
       },
       "policyCalls": {
         "assignment": 305,
@@ -4421,7 +4421,7 @@
         "stations": 18,
         "vehicles": 100
       },
-      "elapsedSeconds": 1.671872718
+      "elapsedSeconds": 1.366054739
     },
     {
       "scenario": "charger",
@@ -4458,10 +4458,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 1,
       "policyMsPerCall": {
-        "assignment": 0.01581656804733728,
-        "charging": 0.03329469696969697,
-        "route": 0.10497781885397411,
-        "traffic": 0.0028163265306122448
+        "assignment": 0.01528698224852071,
+        "charging": 0.030484848484848486,
+        "route": 0.10235120147874306,
+        "traffic": 0.002408163265306122
       },
       "policyCalls": {
         "assignment": 338,
@@ -4492,7 +4492,7 @@
         "stations": 18,
         "vehicles": 100
       },
-      "elapsedSeconds": 1.6750818440000002
+      "elapsedSeconds": 1.595560581
     },
     {
       "scenario": "charger",
@@ -4509,36 +4509,36 @@
       "completed": 203,
       "rejected": 0,
       "throughputPerMin": 20.3,
-      "p50Seconds": 40.221345531,
-      "p95Seconds": 130.259486327,
-      "p99Seconds": 213.285183935,
+      "p50Seconds": 36.909648447,
+      "p95Seconds": 124.259486327,
+      "p99Seconds": 211.331969176,
       "waitTimeouts": 103,
       "deadlockDetected": 0,
       "deadlockResolved": 0,
       "failures": 0,
-      "retries": 21355,
+      "retries": 20980,
       "policyErrors": 0,
       "queueMax": 373,
-      "utilization": 0.008913936832217917,
+      "utilization": 0.008662087589526827,
       "utilizationByClass": {
-        "charger": 0.24875,
-        "quota": 0.995,
-        "road": 0.006539417613636364,
-        "station": 0.2723148148148148
+        "charger": 0.24375,
+        "quota": 0.975,
+        "road": 0.006292613636363637,
+        "station": 0.2734259259259259
       },
       "bottleneckClass": "quota",
-      "bottleneckUtilization": 0.995,
+      "bottleneckUtilization": 0.975,
       "policyMsPerCall": {
-        "assignment": 0.0027115987460815047,
-        "charging": 0.03494090909090909,
-        "route": 0.26006726457399104,
-        "traffic": 0.0029042553191489366
+        "assignment": 0.0027158273381294963,
+        "charging": 0.034618939393939396,
+        "route": 0.25879199999999997,
+        "traffic": 0.003319178082191781
       },
       "policyCalls": {
-        "assignment": 319,
+        "assignment": 278,
         "charging": 1320,
-        "route": 446,
-        "traffic": 752
+        "route": 375,
+        "traffic": 730
       },
       "fixture": {
         "arrivalPerMin": 60,
@@ -4563,7 +4563,7 @@
         "stations": 18,
         "vehicles": 100
       },
-      "elapsedSeconds": 1.707494541
+      "elapsedSeconds": 1.657433886
     },
     {
       "scenario": "charger",
@@ -4600,10 +4600,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 0.97,
       "policyMsPerCall": {
-        "assignment": 0.0026032786885245903,
-        "charging": 0.034063636363636365,
-        "route": 0.12252620087336244,
-        "traffic": 0.002875175315568022
+        "assignment": 0.0022754098360655735,
+        "charging": 0.027400757575757575,
+        "route": 0.10486462882096069,
+        "traffic": 0.0018302945301542776
       },
       "policyCalls": {
         "assignment": 305,
@@ -4634,7 +4634,7 @@
         "stations": 18,
         "vehicles": 100
       },
-      "elapsedSeconds": 1.600196122
+      "elapsedSeconds": 1.401584375
     },
     {
       "scenario": "charger",
@@ -4671,10 +4671,10 @@
       "bottleneckClass": "quota",
       "bottleneckUtilization": 1,
       "policyMsPerCall": {
-        "assignment": 0.0023825136612021856,
-        "charging": 0.03343257575757576,
-        "route": 0.09170944741532977,
-        "traffic": 0.0018414285714285713
+        "assignment": 0.0022103825136612024,
+        "charging": 0.04066666666666666,
+        "route": 0.09242245989304812,
+        "traffic": 0.00231
       },
       "policyCalls": {
         "assignment": 366,
@@ -4705,7 +4705,7 @@
         "stations": 18,
         "vehicles": 100
       },
-      "elapsedSeconds": 1.277286797
+      "elapsedSeconds": 1.472395154
     },
     {
       "scenario": "charger",
@@ -4722,36 +4722,36 @@
       "completed": 205,
       "rejected": 0,
       "throughputPerMin": 20.5,
-      "p50Seconds": 27.214086014,
-      "p95Seconds": 112.110297778,
-      "p99Seconds": 142.519176809,
+      "p50Seconds": 28.467548194,
+      "p95Seconds": 100.909648447,
+      "p99Seconds": 132.678012577,
       "waitTimeouts": 102,
       "deadlockDetected": 0,
       "deadlockResolved": 0,
       "failures": 0,
-      "retries": 20860,
+      "retries": 20552,
       "policyErrors": 0,
       "queueMax": 371,
-      "utilization": 0.008486556299166373,
+      "utilization": 0.008319243865210756,
       "utilizationByClass": {
         "charger": 0.25,
         "quota": 1,
-        "road": 0.006083688446969697,
+        "road": 0.00591500946969697,
         "station": 0.27564814814814814
       },
       "bottleneckClass": "quota",
       "bottleneckUtilization": 1,
       "policyMsPerCall": {
-        "assignment": 0.01081456953642384,
-        "charging": 0.03859469696969697,
-        "route": 0.19004878048780488,
-        "traffic": 0.002570063694267516
+        "assignment": 0.01673063973063973,
+        "charging": 0.044013636363636366,
+        "route": 0.22918978102189783,
+        "traffic": 0.003828125
       },
       "policyCalls": {
-        "assignment": 302,
+        "assignment": 297,
         "charging": 1320,
-        "route": 451,
-        "traffic": 628
+        "route": 411,
+        "traffic": 704
       },
       "fixture": {
         "arrivalPerMin": 60,
@@ -4776,7 +4776,7 @@
         "stations": 18,
         "vehicles": 100
       },
-      "elapsedSeconds": 1.511529906
+      "elapsedSeconds": 1.711707397
     }
   ]
 }

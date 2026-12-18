@@ -323,6 +323,17 @@ func TestRouteAStarBlocked(t *testing.T) {
 	}
 }
 
+// TestTrafficPriorityHighFirst 交通请求排序与 proto 一致：HIGH=1 先于 NORMAL=2。
+func TestTrafficPriorityHighFirst(t *testing.T) {
+	got := orderRequests(contract.TrafficInput{Requests: []*contract.TrafficRequest{
+		{TaskID: "T-normal", Priority: int32(rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL)},
+		{TaskID: "T-high", Priority: int32(rcsv1.TaskPriorityClass_TASK_PRIORITY_HIGH)},
+	}})
+	if len(got) != 2 || got[0].TaskID != "T-high" {
+		t.Fatalf("交通请求应高优先级在前，实际 %+v", got)
+	}
+}
+
 // TestRouteSameNodeCompletes 起点即目标时返回 0 代价空路线，而不是“无可行路径”。
 // 覆盖 Dijkstra 与 A* 两个实现，避免车辆原地接同工位任务时反复重试到超时。
 func TestRouteSameNodeCompletes(t *testing.T) {

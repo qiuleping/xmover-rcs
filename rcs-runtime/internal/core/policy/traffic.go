@@ -110,12 +110,12 @@ func (c *checker) adopt(g *contract.SegmentGrant) {
 	}
 }
 
-// orderRequests 按任务优先级、等待龄期与稳定任务 ID 排序（13 §3.3 排序规则）。
+// orderRequests 按任务优先级升序、等待龄期降序与稳定任务 ID 排序（13 §3.3 排序规则）。
 func orderRequests(in contract.TrafficInput) []*contract.TrafficRequest {
 	reqs := append([]*contract.TrafficRequest(nil), in.Requests...)
 	sort.SliceStable(reqs, func(i, j int) bool {
 		if reqs[i].Priority != reqs[j].Priority {
-			return reqs[i].Priority > reqs[j].Priority
+			return reqs[i].Priority < reqs[j].Priority
 		}
 		if reqs[i].WaitAge != reqs[j].WaitAge {
 			return reqs[i].WaitAge > reqs[j].WaitAge
