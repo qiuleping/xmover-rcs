@@ -25,7 +25,7 @@ type MapConfig struct {
 	ExportFormatVersion   string        // 草稿导出默认格式版本（R12）
 	ManifestFormatVersion string        // 发布清单格式版本（R13：空按 v1；v2 需版本四项）
 	// SnapshotCacheEntries 是按草稿修订缓存编译快照的条数（MAP-009 规模优化）：
-	// 每个条目保存整站解码文档与节点索引，100k 节点站点约 300 MiB/条，默认 2。
+	// 每个条目保存整站解码文档与节点索引，10 万节点/20 万边约 120 MiB，默认 2。
 	SnapshotCacheEntries int
 }
 
