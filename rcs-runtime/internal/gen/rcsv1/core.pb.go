@@ -1356,7 +1356,6 @@ type TaskEndpoint struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Types that are assignable to Target:
-	//
 	//	*TaskEndpoint_StationPointId
 	//	*TaskEndpoint_AllowedAreaId
 	Target isTaskEndpoint_Target `protobuf_oneof:"target"`
@@ -1437,7 +1436,6 @@ type TaskDependency struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Types that are assignable to Predecessor:
-	//
 	//	*TaskDependency_TaskId
 	//	*TaskDependency_BatchExternalTaskId
 	Predecessor isTaskDependency_Predecessor `protobuf_oneof:"predecessor"`
@@ -2326,7 +2324,6 @@ type GetTaskRequest struct {
 	Context *RequestContext `protobuf:"bytes,1,opt,name=context,proto3" json:"context,omitempty"`
 	Actor   *BusinessActor  `protobuf:"bytes,2,opt,name=actor,proto3" json:"actor,omitempty"`
 	// Types that are assignable to Lookup:
-	//
 	//	*GetTaskRequest_TaskId
 	//	*GetTaskRequest_ExternalTaskId
 	Lookup isGetTaskRequest_Lookup `protobuf_oneof:"lookup"`
@@ -2423,7 +2420,6 @@ type GetBatchRequest struct {
 	Context *RequestContext `protobuf:"bytes,1,opt,name=context,proto3" json:"context,omitempty"`
 	Actor   *BusinessActor  `protobuf:"bytes,2,opt,name=actor,proto3" json:"actor,omitempty"`
 	// Types that are assignable to Lookup:
-	//
 	//	*GetBatchRequest_BatchId
 	//	*GetBatchRequest_ExternalBatchId
 	Lookup isGetBatchRequest_Lookup `protobuf_oneof:"lookup"`
@@ -3109,7 +3105,6 @@ type CallbackEvent struct {
 	TaskVersion    uint64                 `protobuf:"varint,5,opt,name=taskVersion,proto3" json:"taskVersion,omitempty"`
 	OccurredAt     *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=occurredAt,proto3" json:"occurredAt,omitempty"`
 	// Types that are assignable to Payload:
-	//
 	//	*CallbackEvent_StatusChanged
 	//	*CallbackEvent_Handover
 	//	*CallbackEvent_ResourceControl

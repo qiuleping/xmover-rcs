@@ -1510,7 +1510,6 @@ type SendCommandRequest struct {
 	Authorizations        []*ResourceAuthorization `protobuf:"bytes,9,rep,name=authorizations,proto3" json:"authorizations,omitempty"`
 	ExpiresAt             *timestamppb.Timestamp   `protobuf:"bytes,10,opt,name=expiresAt,proto3" json:"expiresAt,omitempty"`
 	// Types that are assignable to Payload:
-	//
 	//	*SendCommandRequest_RobotOrder
 	//	*SendCommandRequest_RobotAction
 	//	*SendCommandRequest_PeripheralAction
@@ -2326,7 +2325,6 @@ type ReportControlEventRequest struct {
 	ControlSeq uint64                 `protobuf:"varint,4,opt,name=controlSeq,proto3" json:"controlSeq,omitempty"`
 	ObservedAt *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=observedAt,proto3" json:"observedAt,omitempty"`
 	// Types that are assignable to Evidence:
-	//
 	//	*ReportControlEventRequest_Execution
 	//	*ReportControlEventRequest_Occupancy
 	//	*ReportControlEventRequest_ModeOrFault
