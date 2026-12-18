@@ -370,6 +370,80 @@ func TestVDA5050GatewayRestartNewSession(t *testing.T) {
 	}
 }
 
+// TestVDA5050GatewayActionCapabilityGate 覆盖 D13-1-10：点/边动作按车型
+// SupportsAction/ParameterKeys 校验，非法动作或参数拒绝且零发布；能力结果
+// 返回完整车型动作矩阵（不只 robot*）。
+func TestVDA5050GatewayActionCapabilityGate(t *testing.T) {
+	ctx := context.Background()
+	broker := startBroker(t)
+	client := startVdaServer(t, broker, "site-a", []string{"AGV-21:2.1.0"})
+	orders := vdaCollect(t, broker, "collect-cap-order", "rcs/sim/order/AGV-21")
+
+	caps, err := client.GetCapabilities(ctx, &rcsv1.DeviceRequest{
+		Context: vdaDeviceCtx("site-a"), DeviceId: "AGV-21",
+	})
+	if err != nil {
+		t.Fatalf("读取能力失败: %v", err)
+	}
+	got := make(map[string]bool)
+	for _, action := range caps.GetActions() {
+		got[action.GetActionType()] = true
+	}
+	for _, want := range []string{"robotOrder", "robotAction", "prepareRobotMap",
+		"pick", "drop", "startCharging", "cancelOrder", "finishResponse"} {
+		if !got[want] {
+			t.Errorf("GetCapabilities 缺少动作 %q: %+v", want, caps.GetActions())
+		}
+	}
+
+	orderWithAction := func(key, actionType string, params map[string]any) *rcsv1.RobotOrder {
+		order := vgTypedOrder(t, key)
+		action := order.Nodes[1].Actions[0]
+		action.ActionType = actionType
+		if params == nil {
+			action.Parameters = nil
+		} else {
+			action.Parameters = mustStruct(t, params)
+		}
+		return order
+	}
+	// 1) 未登记动作。
+	if _, err := client.SendCommand(ctx, gatewayOrderReq("site-a", "AGV-21", "CMD-CAP-1",
+		orderWithAction("RK-CAP-1", "teleport", nil))); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("未登记动作应拒绝，实际 err=%v", err)
+	}
+	// 2) 已登记动作携带白名单外参数。
+	if _, err := client.SendCommand(ctx, gatewayOrderReq("site-a", "AGV-21", "CMD-CAP-2",
+		orderWithAction("RK-CAP-2", "pick",
+			map[string]any{"station": "P-01", "foo": "bar"}))); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("白名单外参数应拒绝，实际 err=%v", err)
+	}
+	// 3) 边动作作用域不匹配（pick 只登记 node）。
+	edgeOrder := vgTypedOrder(t, "RK-CAP-3")
+	edgeOrder.Edges[0].Actions = []*rcsv1.DeviceAction{{
+		ActionId: "E-PICK-1", ActionType: "pick",
+		BlockingType: rcsv1.DeviceAction_BLOCKING_TYPE_HARD,
+		Parameters:   mustStruct(t, map[string]any{"station": "P-01"}),
+	}}
+	if _, err := client.SendCommand(ctx, gatewayOrderReq("site-a", "AGV-21", "CMD-CAP-3",
+		edgeOrder)); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("边动作作用域不匹配应拒绝，实际 err=%v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := len(orders.messages()); n != 0 {
+		t.Errorf("非法动作发布 %d 条，期望 0", n)
+	}
+
+	// 4) 合法动作按白名单参数下发成功。
+	rep, err := client.SendCommand(ctx, gatewayOrderReq("site-a", "AGV-21", "CMD-CAP-4",
+		orderWithAction("RK-CAP-4", "pick",
+			map[string]any{"station": "P-01", "container": "C-1"})))
+	if err != nil || rep.GetDisposition() != rcsv1.SendCommandReply_ATTEMPTED {
+		t.Fatalf("合法动作应下发: rep=%+v err=%v", rep, err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return len(orders.messages()) >= 1 })
+}
+
 // TestVDA5050GatewayEPProfile 校验 XMover EP 2.0.0：
 // profile 主题、首单更新号映射、未释放尾段裁剪、endnode 与数组型参数、
 // 单数 instantAction 主题。

@@ -58,12 +58,49 @@ func businessPhaseFor(deviceAction string) rcsv1.BusinessPhase {
 	}
 }
 
-// businessPhaseFor 把设备动作映射为订单业务阶段（订单级取放拆单）。
+// nodeActionTypeFor 把核心业务动作映射为车型能力表登记的车辆动作。
+func nodeActionTypeFor(deviceAction string) string {
+	switch deviceAction {
+	case "load":
+		return "pick"
+	case "unload":
+		return "drop"
+	case "charge":
+		return "startCharging"
+	default:
+		return deviceAction
+	}
+}
+
+// vehicleActionParams 只保留车型动作白名单内的参数：车辆移动参数（layer/vehicle）
+// 不进入动作参数，避免被适配器按车型 ParameterKeys 拒绝。
+func vehicleActionParams(deviceAction string, params map[string]any) map[string]any {
+	allowed := map[string]struct{}{"station": {}, "container": {}}
+	out := make(map[string]any, len(allowed))
+	switch deviceAction {
+	case "load", "unload":
+		for key := range allowed {
+			if value, ok := params[key]; ok {
+				out[key] = value
+			}
+		}
+	default:
+		for key, value := range params {
+			if key == "layer" || key == "vehicle" {
+				continue
+			}
+			out[key] = value
+		}
+	}
+	return out
+}
+
+// robotOrderForIntent 为机器人命令意图构造类型化订单：单节点或起点到目标点两
 // 节点，动作挂在目标节点；startSequence 从 0 开始（基础单），释放边界为订单
 // 最大节点序号，业务阶段由动作推导。返回订单与本尝试计划尾序号。
 func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID string,
 	it *workerIntent, deviceAction string, params map[string]any) (*rcsv1.RobotOrder, int, error) {
-	station, layer := intentStation(params)
+	station, _ := intentStation(params)
 	if station == "" {
 		return nil, 0, status.Error(codes.InvalidArgument,
 			"INVALID_REQUEST: 机器人动作缺少目标站点")
@@ -90,13 +127,7 @@ func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID stri
 		edges = append(edges, edge)
 	}
 	targetPose := &rcsv1.Pose{MapId: startPose.GetMapId()}
-	actionParams := make(map[string]any, len(params)+1)
-	for k, v := range params {
-		actionParams[k] = v
-	}
-	if _, ok := actionParams["layer"]; !ok && layer != 0 {
-		actionParams["layer"] = layer
-	}
+	actionParams := vehicleActionParams(deviceAction, params)
 	actionStruct, err := structpb.NewStruct(actionParams)
 	if err != nil {
 		return nil, 0, status.Errorf(codes.InvalidArgument,
@@ -104,7 +135,7 @@ func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID stri
 	}
 	action := &rcsv1.DeviceAction{
 		ActionId:     "cmd-" + it.intentID,
-		ActionType:   deviceAction,
+		ActionType:   nodeActionTypeFor(deviceAction),
 		BlockingType: rcsv1.DeviceAction_BLOCKING_TYPE_HARD,
 		Parameters:   actionStruct,
 	}

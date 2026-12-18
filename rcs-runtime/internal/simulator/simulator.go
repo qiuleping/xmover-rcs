@@ -49,7 +49,7 @@ func New(cfg SimConfig, logger *slog.Logger) *Simulator {
 		receiver: NewCallbackReceiver(rec, cfg.CBFailFirst, cfg.CBDedup),
 	}
 	for _, spec := range cfg.Vehicles {
-		s.vehicles = append(s.vehicles, NewVehicle(spec.ID, spec.Version, cfg.Namespace, cfg.MQTTAddr, rec, logger))
+		s.vehicles = append(s.vehicles, NewVehicleWithSpec(spec, cfg.Namespace, cfg.MQTTAddr, rec, logger))
 	}
 	for _, item := range cfg.Facilities {
 		parts := splitFacility(item)

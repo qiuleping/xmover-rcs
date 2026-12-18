@@ -313,10 +313,10 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 		return err == nil && state == 9 && wms == "finished"
 	})
 
-	// 断言 2：车辆物理动作 load/unload 各一次（records：kind=action）。
+	// 断言 2：车辆物理动作 pick/drop 各一次（核心业务动作按车型能力映射）（records：kind=action）。
 	waitCond(t, 30*time.Second, "车辆动作计数", func() bool {
 		cnt := simActionCounts(t, simCtrlAddr)
-		return cnt["load"] == 1 && cnt["unload"] == 1
+		return cnt["pick"] == 1 && cnt["drop"] == 1
 	})
 
 	// 断言 3：车辆解绑（任务终态后 assigned_task_id 置空）。

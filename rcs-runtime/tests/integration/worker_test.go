@@ -315,8 +315,8 @@ func TestWorkerClosesLoadWaitUnloadLoop(t *testing.T) {
 	if got := ledger.total(); got != 2 {
 		t.Errorf("物理动作总数=%d，期望 2（load + unload）", got)
 	}
-	if ledger.count("load") != 1 || ledger.count("unload") != 1 {
-		t.Errorf("物理动作计数 load=%d unload=%d，期望各 1", ledger.count("load"), ledger.count("unload"))
+	if ledger.count("pick") != 1 || ledger.count("drop") != 1 {
+		t.Errorf("物理动作计数 pick=%d drop=%d，期望各 1", ledger.count("pick"), ledger.count("drop"))
 	}
 	if n := queryCount(t, testURL,
 		`SELECT count(*) FROM rcs_core.command_intents WHERE task_id=$1 AND result_state='succeeded'`,
@@ -396,8 +396,8 @@ func TestWorkerResumesAfterRestart(t *testing.T) {
 	if ledger.total() != 2 {
 		t.Errorf("恢复后物理动作总数=%d，期望 2（重发不重复 load）", ledger.total())
 	}
-	if ledger.count("load") != 1 || ledger.count("unload") != 1 {
-		t.Errorf("恢复后物理动作计数 load=%d unload=%d，期望各 1", ledger.count("load"), ledger.count("unload"))
+	if ledger.count("pick") != 1 || ledger.count("drop") != 1 {
+		t.Errorf("恢复后物理动作计数 pick=%d drop=%d，期望各 1", ledger.count("pick"), ledger.count("drop"))
 	}
 	if n := queryCount(t, testURL,
 		`SELECT count(*) FROM rcs_core.send_attempts
