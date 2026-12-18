@@ -558,6 +558,10 @@ func shortestPathArcs(g *routeGraph, fromKey, toKey string) ([]*compiledArc, boo
 	return arcs, ok
 }
 
+// disableRouteHeuristic 仅供测试：置 true 时强制 h=0（退化为 Dijkstra），
+// 用于验证 A* 与 Dijkstra 的路径代价与可达性一致（生产恒为 false）。
+var disableRouteHeuristic bool
+
 // shortestPathArcsBudget 用 A*（优先队列按 g+h）求最小累计耗时路径，返回按顺序
 // 排列的编译弧。转向约束按节点检查：禁止原地转向的节点不接受大于 90 度的方向变化。
 //
@@ -596,6 +600,9 @@ func shortestPathArcsBudget(g *routeGraph, fromKey, toKey string,
 	dist[from] = 0
 	// 启发式下界：只在终点图内取值，跨图段为零（跨图连接零成本，坐标系相互独立）。
 	msPerM := cs.mapMsPerM(toMapID)
+	if disableRouteHeuristic {
+		msPerM = 0
+	}
 	var toNode *compiledNode
 	if msPerM > 0 {
 		if cm, local, ok := cs.nodeAt(to); ok {
