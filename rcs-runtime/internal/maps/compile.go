@@ -94,11 +94,13 @@ type compiledArc struct {
 
 // compiledMap 是单张图的编译结果：邻接表来自跨修订复用的文档制品。
 // 邻接表按 CSR 布局（arcOffsets 前缀和 + arcData 连续数组），避免逐节点切片扩容。
+// once 保证同图只构建一次，使预热与请求、并发请求共享同一构建结果。
 type compiledMap struct {
 	mapID      string
 	artifact   *docArtifact
 	base       int32 // 全局节点分块起点
 	count      int32
+	once       sync.Once
 	built      atomic.Bool
 	arcOffsets []int32
 	arcData    []compiledArc
@@ -134,7 +136,18 @@ type compiledSnapshot struct {
 	filterableConnections []filterConnectionRef
 	scenes                map[string]*rcsv1.MapScene
 
-	loadMu     sync.Mutex
+	// 地图级连接索引（按需构建）：用于按连通性裁剪候选图集与后台预热范围。
+	mapLinksOnce sync.Once
+	mapLinks     map[string][]string // 源图 → 目标图
+	mapLinksRev  map[string][]string // 目标图 → 源图
+
+	// 后台预热：异步构建整站邻接表，失败只留下未构建的图（请求侧仍按需懒构建）。
+	prewarmOnce sync.Once
+	prewarmDone chan struct{}
+
+	// 搜索缓冲池：复用距离/前驱/队列数组，避免大图每次预览分配数 MiB。
+	searchPool sync.Pool
+
 	filterOnce sync.Once
 	// filterableEdges 在首次通行预览时装配（需要解码边属性）。
 	filterableEdges []filterEdgeRef
@@ -351,36 +364,173 @@ func (cs *compiledSnapshot) scene(sceneID string) (*rcsv1.MapScene, bool) {
 
 // ensureFilterable 装配通行预览的问题项来源：只扫描带车型/载荷约束的边与连接，
 // 需要边的通行属性，因此首次通行预览时解码全部文档（内容摘要命中时不重复解码）。
+// 按图并行扫描：已构建邻接表的图在构建期已顺带收集，不再重复遍历。
 func (cs *compiledSnapshot) ensureFilterable() {
 	cs.filterOnce.Do(func() {
+		parallelFor(len(cs.mapOrder), func(i int) {
+			cs.maps[cs.mapOrder[i]].artifact.ensureFilterEdges()
+		})
 		var edges []filterEdgeRef
 		for _, mapID := range cs.mapOrder {
-			art := cs.maps[mapID].artifact
-			art.ensureFilterEdges()
-			edges = append(edges, art.filterEdges...)
+			edges = append(edges, cs.maps[mapID].artifact.filterEdges...)
 		}
 		cs.filterableEdges = edges
 	})
 }
 
-// ensureMap 装载指定地图：拷贝节点分块并发布邻接表（首次访问时执行）。
+// ensureMap 装载指定地图：拷贝节点分块并发布邻接表（首次访问时执行，
+// 同图只构建一次；不同图之间可并行构建）。
 func (cs *compiledSnapshot) ensureMap(mapID string) *compiledMap {
 	cm := cs.maps[mapID]
 	if cm == nil || cm.built.Load() {
 		return cm
 	}
-	cs.loadMu.Lock()
-	defer cs.loadMu.Unlock()
-	if cm.built.Load() {
-		return cm
-	}
-	art := cm.artifact
-	art.ensureArcs()
-	cm.arcOffsets = art.arcOffsets
-	cm.arcData = art.arcData
-	cm.regions = art.regions
-	cm.built.Store(true)
+	cm.once.Do(func() {
+		if cm.built.Load() {
+			return
+		}
+		art := cm.artifact
+		art.ensureArcs()
+		cm.arcOffsets = art.arcOffsets
+		cm.arcData = art.arcData
+		cm.regions = art.regions
+		cm.built.Store(true)
+	})
 	return cm
+}
+
+// prepareMaps 并行构建给定地图的邻接表；已构建的图直接跳过。
+// 供候选图集预构建与后台预热共用，构建结果由 compiledMap.once 原子发布。
+func (cs *compiledSnapshot) prepareMaps(ids []string) {
+	pending := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if cm := cs.maps[id]; cm != nil && !cm.built.Load() {
+			pending = append(pending, id)
+		}
+	}
+	if len(pending) == 0 {
+		return
+	}
+	parallelFor(len(pending), func(i int) {
+		cs.ensureMap(pending[i])
+	})
+}
+
+// prepareRoute 预构建起止图之间可能经过的候选图集（按地图级连接索引裁剪），
+// 使跨图/跨层预览不再在 Dijkstra 展开过程中逐图串行建表。
+// 候选集只用于加速：试算仍按需装载，裁剪不影响可达性判定。
+func (cs *compiledSnapshot) prepareRoute(fromMap, toMap string) {
+	if cs == nil {
+		return
+	}
+	ids := cs.candidateMaps(fromMap, toMap)
+	if ids == nil {
+		ids = cs.mapOrder
+	}
+	cs.prepareMaps(ids)
+}
+
+// ensureMapLinks 由连接索引（已剔除容量 0）建立地图级有向邻接与反向邻接。
+func (cs *compiledSnapshot) ensureMapLinks() {
+	cs.mapLinksOnce.Do(func() {
+		cs.mapLinks = make(map[string][]string, len(cs.mapOrder))
+		cs.mapLinksRev = make(map[string][]string, len(cs.mapOrder))
+		for from, recs := range cs.connsByMap {
+			for _, rec := range recs {
+				if rec.toMapID == "" || rec.toMapID == from {
+					continue
+				}
+				cs.mapLinks[from] = append(cs.mapLinks[from], rec.toMapID)
+				cs.mapLinksRev[rec.toMapID] = append(cs.mapLinksRev[rec.toMapID], from)
+			}
+		}
+	})
+}
+
+// candidateMaps 返回从起点图到终点图可能经过的地图集合：「起点可达」与
+// 「可到达终点」的交集。返回 nil 表示无法裁剪（引用未带地图等），调用方按全站处理。
+func (cs *compiledSnapshot) candidateMaps(fromMap, toMap string) []string {
+	if fromMap == "" || toMap == "" {
+		return nil
+	}
+	if fromMap == toMap {
+		if _, ok := cs.maps[fromMap]; ok {
+			return []string{fromMap}
+		}
+		return nil
+	}
+	cs.ensureMapLinks()
+	fwd := reachableMaps(cs.mapLinks, fromMap)
+	bwd := reachableMaps(cs.mapLinksRev, toMap)
+	if len(fwd) == 0 || len(bwd) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(fwd))
+	for id := range fwd {
+		if bwd[id] {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// reachableMaps 返回从 start 出发可达的地图集合（含 start）。
+func reachableMaps(links map[string][]string, start string) map[string]bool {
+	seen := map[string]bool{start: true}
+	queue := []string{start}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, next := range links[cur] {
+			if seen[next] {
+				continue
+			}
+			seen[next] = true
+			queue = append(queue, next)
+		}
+	}
+	return seen
+}
+
+// startPrewarm 异步预热邻接表：把新修订首请求的建表成本挪出请求路径。
+// limit>0 时只预热节点数最多的前 limit 张图；构建失败不影响请求（懒构建兜底）。
+func (cs *compiledSnapshot) startPrewarm(limit int) {
+	if cs == nil {
+		return
+	}
+	ids := cs.mapOrder
+	if limit > 0 && limit < len(ids) {
+		ids = cs.largestMaps(limit)
+	}
+	cs.prewarmOnce.Do(func() {
+		cs.prewarmDone = make(chan struct{})
+		done := cs.prewarmDone
+		go func() {
+			defer close(done)
+			cs.prepareMaps(ids)
+		}()
+	})
+}
+
+// waitPrewarm 等待后台预热结束（测试与基准使用；请求路径不等待）。
+func (cs *compiledSnapshot) waitPrewarm() {
+	if cs == nil || cs.prewarmDone == nil {
+		return
+	}
+	<-cs.prewarmDone
+}
+
+// largestMaps 按节点数倒序返回前 limit 张图（稳定按地图 ID 兜底排序）。
+func (cs *compiledSnapshot) largestMaps(limit int) []string {
+	ids := append([]string(nil), cs.mapOrder...)
+	sort.SliceStable(ids, func(i, j int) bool {
+		return cs.maps[ids[i]].artifact.nodeCount > cs.maps[ids[j]].artifact.nodeCount
+	})
+	if limit < len(ids) {
+		ids = ids[:limit]
+	}
+	return ids
 }
 
 // nodeAt 按全局下标定位所属图与图内局部下标（地图按 ID 排序，可二分）。

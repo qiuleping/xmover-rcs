@@ -31,6 +31,11 @@ type ServiceOptions struct {
 	SnapshotCacheEntries  int           // 编译快照缓存条数，0=2；单条含整站解码文档
 	CompileCacheEntries   int           // 单图编译制品缓存条数，0=24；按内容摘要复用
 	DiffBaselineEntries   int           // 差异基线发布对象集缓存条数，0=2
+	PreviewSameLimit      int           // 同图预览并发上限，0=8（MAP-009 S3 准入）
+	PreviewCrossLimit     int           // 跨图/跨层预览并发上限，0=4
+	PreviewBudget         time.Duration // 单请求试算预算，0=200ms；负值=不限
+	Prewarm               bool          // 编译快照后是否异步预热邻接表
+	PrewarmMaps           int           // 预热图数（按节点数倒序），0=全部
 	Now                   func() time.Time
 }
 
@@ -50,6 +55,9 @@ type Service struct {
 	compile *compileCache
 	// diff 按 releaseId 缓存基线发布的对象集（MAP-009 S2 差异基线缓存）。
 	diff *releaseDiffCache
+	// admission 是路线预览准入闸门，previewBudget 是单请求试算预算（MAP-009 S3）。
+	admission     *previewAdmission
+	previewBudget time.Duration
 }
 
 // NewService 构造 MapRelease 服务；core 为 rcs-core 激活客户端（可为空，发布时校验），
@@ -75,10 +83,23 @@ func NewServiceWithOptions(store *Store, siteID string, core rcsv1.ReleaseActiva
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
+	if opts.PreviewBudget == 0 {
+		opts.PreviewBudget = defaultPreviewBudget
+	}
 	return &Service{store: store, siteID: siteID, core: core, grantSecret: grantSecret, opts: opts,
-		cache:   newCompiledCache(opts.SnapshotCacheEntries),
-		compile: newCompileCache(opts.CompileCacheEntries),
-		diff:    newReleaseDiffCache(opts.DiffBaselineEntries)}
+		cache:         newCompiledCache(opts.SnapshotCacheEntries),
+		compile:       newCompileCache(opts.CompileCacheEntries),
+		diff:          newReleaseDiffCache(opts.DiffBaselineEntries),
+		admission:     newPreviewAdmission(opts.PreviewSameLimit, opts.PreviewCrossLimit),
+		previewBudget: opts.PreviewBudget}
+}
+
+// previewDeadline 返回本次试算的预算截止时间（零值表示不限）。
+func (s *Service) previewDeadline() time.Time {
+	if s == nil || s.previewBudget <= 0 {
+		return time.Time{}
+	}
+	return time.Now().Add(s.previewBudget)
 }
 
 // checkSite 校验请求站点归属与调用方角色（Q04 方法级角色矩阵 + Q06 车端制品
@@ -406,6 +427,10 @@ func (s *Service) compiledSnapshotFor(ctx context.Context, draftID string, revis
 	cs := compileSnapshot(snap, s.compile)
 	if s.cache != nil {
 		s.cache.put(cacheKey(draftID, uint64(snap.Revision)), cs)
+	}
+	// 异步预热：把新修订首请求的邻接表建表成本挪出请求路径（失败由懒构建兜底）。
+	if s.opts.Prewarm {
+		cs.startPrewarm(s.opts.PrewarmMaps)
 	}
 	return cs, nil
 }
