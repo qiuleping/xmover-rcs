@@ -22,6 +22,11 @@ function fullTs(d) {
   return `${x.getFullYear()}-${p2(x.getMonth() + 1)}-${p2(x.getDate())}T${p2(x.getHours())}:${p2(x.getMinutes())}:${p2(x.getSeconds())}+08:00`;
 }
 
+const HANDOFF_LABEL = {
+  PREPARED: ['PREPARED', 'info'], TRANSFERRING: ['TRANSFERRING', 'violet'],
+  COMMITTED: ['COMMITTED', 'ok'], ABORTED: ['ABORTED', ''], RECONCILING: ['RECONCILING', 'danger'],
+};
+
 const PRIORITY_LABEL = {
   TASK_PRIORITY_HIGH: 'high', TASK_PRIORITY_NORMAL: 'normal',
   TASK_PRIORITY_LOW: 'low', TASK_PRIORITY_NONE: 'none',
@@ -70,7 +75,7 @@ function actionButtons(store, t) {
     ${btn('暂停', 'pause', 'task.control', '', t.state === 'TASK_RUNNING')}
     ${btn('恢复', 'resume', 'task.control', '', t.state === 'TASK_PAUSED')}
     ${btn('改优先级', 'priority', 'task.control', '', isWait)}
-    ${btn('取消', 'cancel', 'task.control', 'danger', isWait || t.state === 'TASK_RUNNING')}
+    ${btn('取消', 'cancel', 'task.control', 'danger', isWait)}
     ${btn('归档', 'archive', 'task.archive', 'ghost', isTerminal)}
     ${taskTk ? `<button class="btn" data-go="#/takeover/${esc(taskTk.takeoverId)}">查看接管 ${esc(taskTk.takeoverId.slice(-4))}</button>` : btn('发起人工接管', 'takeover', 'takeover.request', 'danger', !isTerminal)}
     <button class="btn ghost" data-go="#/tasks">返回列表</button>`;
@@ -90,6 +95,7 @@ function tabContent(store, t, tab) {
               { label: '#', render: (s) => `<span class="mono tiny">${esc(s.stepId)}</span>` },
               { label: '步骤', render: (s) => `<div>${esc(s.title)}</div><div class="sub mono">${esc(s.stepKey)} · it${s.iteration}</div>` },
               { label: '状态', render: (s) => badge(s.state, s.state === 'SUCCEEDED' ? 'ok' : s.state === 'RUNNING' ? 'info' : s.state === 'UNKNOWN' ? 'danger' : s.state === 'PAUSED' ? 'warn' : '', 'mono') },
+              { label: '检查点 / 补偿', render: (s) => `<span class="mono tiny">${esc(s.checkpoint || (s.endedAt ? `CP-${s.stepId}` : '—'))}</span>${s.compensation ? `<div class="mt6">${badge('补偿步骤', 'warn', 'mono')}</div>` : ''}` },
               { label: '开始', render: (s) => `<span class="tiny mono">${ts(s.startedAt)}</span>` },
               { label: '结束', render: (s) => `<span class="tiny mono">${ts(s.endedAt)}</span>` },
               { label: '证据 / 命令', render: (s) => `<span class="tiny">${esc(s.evidence || '—')}</span>${s.commandId ? `<div class="mono tiny muted-2">${esc(s.commandId)}</div>` : ''}` },
@@ -196,6 +202,58 @@ function tabContent(store, t, tab) {
         </div>
       </div>`;
   }
+  if (tab === 'domain') {
+    const hs = store.handoffsOf(t.taskId);
+    return `
+      <div class="grid side">
+        ${card({
+      title: '域交接（domain_handoff）',
+      hint: '03 §4 · 原子切换车辆及任务推进归属',
+      flush: true,
+      body: table({
+        compact: true,
+        columns: [
+          { label: 'handoffId', render: (h) => `<span class="mono tiny">${esc(h.handoffId)}</span>` },
+          { label: '状态', render: (h) => `<span class="badge mono ${HANDOFF_LABEL[h.state] ? HANDOFF_LABEL[h.state][1] : ''}">${esc(h.state)}</span>` },
+          { label: '起 → 讫域', render: (h) => `<span class="mono tiny">${esc(h.fromDomainId)} → ${esc(h.toDomainId)}</span>` },
+          { label: '控制版本', render: (h) => `<span class="mono tiny">v${h.controlVersion}</span>` },
+          { label: '入口 / 出口授权', render: (h) => `<span class="mono tiny">${esc(h.entryResourceId)} / ${esc(h.exitResourceId)}</span>` },
+          { label: '卡住', render: (h) => (h.stuckForMs ? `<span class="tiny" style="color:var(--danger)">${Math.round(h.stuckForMs / 60000)}m</span>` : '—') },
+          { label: '证据时间', render: (h) => `<span class="tiny mono">${h.committedAt ? `COMMITTED ${ts(h.committedAt)}` : `PREPARED ${ts(h.preparedAt)}`}</span>` },
+        ],
+        rows: hs,
+        empty: '无跨域交接',
+        emptyDesc: '任务仅在单一调度域内推进时不产生 domain_handoff',
+      }),
+    })}
+        <div class="vstack" style="gap:12px">
+          ${card({
+      title: '交接状态与推进权',
+      body: `<ul class="small" style="margin:0;padding-left:18px;color:var(--muted);line-height:1.95">
+        <li><span class="mono">PREPARED</span>：来源域准备交接，仍保留推进权</li>
+        <li><span class="mono">TRANSFERRING</span>：车辆/载荷处于交接区，双方都不得重复推进</li>
+        <li><span class="mono">COMMITTED</span>：事务提交并递增控制版本，目标域取得推进权</li>
+        <li><span class="mono">ABORTED</span>：中止并回退归属，保留证据</li>
+        <li><span class="mono">RECONCILING</span>：结果未知，按同一 handoffId 恢复，不新建交接单</li>
+      </ul>`,
+    })}
+          ${card({
+      title: '受影响资源',
+      flush: true,
+      body: `${table({
+        compact: true,
+        columns: [
+          { label: '资源', render: (h) => `<span class="mono tiny">${esc(h.entryResourceId)}</span>` },
+          { label: '角色', render: () => '<span class="tiny">入口授权</span>' },
+        ],
+        rows: hs,
+        empty: '无关联资源',
+      })}
+        <div class="tiny muted" style="padding:8px 12px">点资源名可跳「资源与交通」查看授权五态与等待图。<a data-go="#/fleet/resources?focus=handoff">打开资源视图 →</a></div>`,
+    })}
+        </div>
+      </div>`;
+  }
   if (tab === 'api') {
     const audits = store.audit.filter((a) => a.objectKey === t.taskId);
     return `
@@ -219,13 +277,15 @@ function tabContent(store, t, tab) {
           }),
         })}
         <div>${apiPanel([
-          { path: 'gRPC TaskControl.GetTask', status: 'grpc', note: '返回 TaskView（state/currentStepId/reason/wmsStatus/versions），无步骤与命令明细' },
-          { path: 'gRPC TaskControl.ListTaskHandovers', status: 'grpc', note: '按 handoverId 分页返回交接' },
-          { path: 'gRPC TaskControl.GetOperation', status: 'grpc', note: '按 operationId 查询控制操作结果' },
-          { path: 'POST /ep/rcs/v2.0/task/status', status: 'existing', note: '现有：仅 WMS 投影字段，不含内部步骤/命令' },
-          { path: '任务步骤 / 命令 / 证据查询', status: 'none', note: 'command_intent、send_attempts、control_events 无对外查询出口' },
-          { path: 'POST /tasks/{id}/takeover', status: 'none', note: '人工接管无接口、无持久实体（04 §4 仅描述流程）' },
-        ])}</div>
+      { path: 'gRPC TaskControl.GetTask', status: 'grpc', note: '返回 TaskView（state/currentStepId/reason/wmsStatus/versions），无步骤与命令明细' },
+      { path: 'gRPC TaskControl.ListTaskHandovers', status: 'grpc', note: '按 handoverId 分页返回货物交接；不含 domain_handoff' },
+      { path: 'gRPC TaskControl.GetOperation', status: 'grpc', note: '按 operationId 查询控制操作结果' },
+      { path: 'POST /ep/rcs/v2.0/task/status', status: 'wms', note: '仅 WMS 投影字段；控制台控制动作不得调用 V2.13 入口' },
+      { path: 'POST /api/v1/sites/{siteId}/tasks/{taskId}/control', status: 'none', note: '待建管理路由：返回 OperationView（ACCEPTED/APPLYING/SUCCEEDED），审计主体为人员' },
+      { path: '任务步骤 / 命令 / 证据查询', status: 'none', note: 'command_intent、send_attempts、control_events 无对外查询出口' },
+      { path: 'GET /domain-handoffs?taskId=', status: 'none', note: '跨域交接五态无查询接口；本页为模拟数据' },
+      { path: 'POST /tasks/{id}/takeover', status: 'none', note: '人工接管无接口、无持久实体（04 §4 仅描述流程）' },
+    ])}</div>
       </div>`;
   }
 
@@ -307,7 +367,8 @@ export function render(store, params) {
   const tabItems = [
     { key: 'overview', label: '概览' },
     { key: 'steps', label: '步骤与命令', count: t.steps.length },
-    { key: 'handovers', label: '交接', count: t.handovers.length },
+    { key: 'domain', label: '域与交接', count: store.handoffsOf(t.taskId).length },
+    { key: 'handovers', label: '货物交接', count: t.handovers.length },
     { key: 'callbacks', label: '回传', count: t.callbacks.length },
     { key: 'api', label: '接口与审计' },
   ];
@@ -437,7 +498,7 @@ export function mount(root, store, params) {
       if (act === 'cancel') {
         const ok = await confirmDialog({
           title: `取消任务 ${t.externalTaskId}？`,
-          message: 'V2.13 取消仅允许 wait 状态且无生效授权。执行中任务需先转 CANCELING 并确认现场停止。',
+          message: '控制台取消走管理路由 POST /tasks/{id}/control（task.control + expectedTaskVersion + reason + operationId），不走 WMS V2.13 入口。等待态直接取消；执行中先转 CANCELING。',
           confirmText: '提交取消',
           tone: 'danger',
           needPerm: 'task.control',

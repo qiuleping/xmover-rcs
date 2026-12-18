@@ -19,8 +19,14 @@ class Store {
     this.roleId = localStorage.getItem('rcs-proto-role') || 'dispatcher';
 
     this.tasks = clone(M.TASKS);
-    this.vehicles = clone(M.VEHICLES);
-    this.facilities = clone(M.FACILITIES);
+    this.vehicles = clone(M.VEHICLES).map((v) => ({
+      ...v,
+      charge: M.VEHICLE_CHARGE[v.vehicleId] || { state: 'IDLE', protectThreshold: 18, dispatchable: v.dispatchEnabled, decision: '—' },
+    }));
+    this.facilities = clone(M.FACILITIES).map((f) => ({
+      ...f,
+      queue: M.CHARGER_QUEUES[f.facilityId] || null,
+    }));
     this.alarms = clone(M.ALARMS);
     this.drafts = clone(M.DRAFTS);
     this.releases = clone(M.RELEASES);
@@ -31,16 +37,28 @@ class Store {
     this.domains = clone(M.DOMAINS);
     this.dependencies = clone(M.DEPENDENCIES);
     this.wmsClients = clone(M.WMS_CLIENTS);
+    this.wmsConfig = clone(M.WMS_CONFIG);
     this.callbackFeed = clone(M.CALLBACK_FEED);
     this.takeovers = clone(M.TAKEOVERS);
+    this.resources = clone(M.RESOURCES);
+    this.waits = clone(M.WAITS);
+    this.domainHandoffs = clone(M.DOMAIN_HANDOFFS);
+    this.outboxEvents = clone(M.OUTBOX_EVENTS);
+    this.layoutReceipts = clone(M.LAYOUT_RECEIPTS);
+    this.decisions = clone(M.DECISIONS);
+    this.production = clone(M.PRODUCTION);
     this.events = [];
     this.seq = 30;
 
     // 演示与页面局部状态
-    this.view = { taskTab: 'overview', mapTab: 'drafts', alarmTab: 'active', systemTab: 'services', fleetTab: 'vehicles', wmsTab: 'publish' };
+    this.view = {
+      taskTab: 'overview', mapTab: 'drafts', alarmTab: 'active', systemTab: 'services',
+      fleetTab: 'vehicles', wmsTab: 'overview', wmsSample: 'publish',
+    };
     this.selectedDraftId = 'D-0042';
     this.demo = { taskId: null, index: 0, running: false };
-    this.drainBlockers = [];
+    this.expectedActiveBaseline = this.site.activeActivationId;
+    this.lastOperation = null;
 
     this.listeners = new Set();
     this.addEvent('system', '原型载入', '全部数据为前端模拟，非真实站点数据', 'info');
@@ -72,6 +90,39 @@ class Store {
   policy(kind) { return this.policies.find((p) => p.kind === kind); }
   takeover(id) { return this.takeovers.find((t) => t.takeoverId === id); }
   activeTakeover() { return this.takeovers.find((t) => t.state !== 'CLOSED'); }
+  resource(id) { return this.resources.find((r) => r.resourceId === id); }
+  domain(id) { return this.domains.find((d) => d.domainId === id); }
+  handoffsOf(taskId) { return this.domainHandoffs.filter((h) => h.taskId === taskId); }
+  stuckHandoffs() { return this.domainHandoffs.filter((h) => h.state !== 'COMMITTED' && h.state !== 'ABORTED'); }
+  outboxEvent(id) { return this.outboxEvents.find((e) => e.eventId === id); }
+
+  // 数据范围（Q10）：一期站点级 + 区域级只读范围；写动作高危的接管/冻结要求域归属。
+  dataScope(roleId = this.roleId) {
+    const map = {
+      dispatcher: { type: 'domain', label: 'F1 A 区、F1 B 区（D-F1A/D-F1B）', ids: ['D-F1A', 'D-F1B'] },
+      ops: { type: 'site', label: '全站点（设备与链路）', ids: [this.site.siteId] },
+      field: { type: 'area', label: '现场区域 F1-B / NARROW-01', ids: ['F1-B/NARROW-01'] },
+      admin: { type: 'site', label: '全站点', ids: [this.site.siteId] },
+      viewer: { type: 'site', label: '全站点只读', ids: [this.site.siteId] },
+    };
+    return map[roleId] || { type: 'site', label: '全站点', ids: [this.site.siteId] };
+  }
+
+  // 控制台任务控制走管理路由（待建），返回 OperationView 形状而非 V2.13 信封。
+  newOperation(action, taskId) {
+    this.lastOperation = {
+      operationId: `OP-${this.seq++}`, action, taskId,
+      state: 'ACCEPTED', acceptedAt: new Date(), appliedAt: null,
+      principalId: `operator:${this.roleId}`,
+    };
+    return this.lastOperation;
+  }
+  finishOperation(state = 'SUCCEEDED') {
+    if (!this.lastOperation) return null;
+    this.lastOperation.state = state;
+    this.lastOperation.appliedAt = new Date();
+    return this.lastOperation;
+  }
 
   addEvent(kind, title, desc = '', tone = 'info') {
     this.events.unshift({ at: new Date(), kind, title, desc, tone });
@@ -86,24 +137,38 @@ class Store {
     });
   }
 
-  // ---------- 任务控制（模拟 ControlTask） ----------
+  // ---------- 任务控制（管理路由 POST /tasks/{id}/control，返回 OperationView） ----------
   cancelTask(taskId) {
     const t = this.task(taskId);
     if (!t) return { ok: false, msg: '任务不存在' };
-    if (!['TASK_ACCEPTED', 'TASK_READY', 'TASK_WAITING_DEPENDENCY'].includes(t.state)) {
-      return { ok: false, msg: '仅 WAIT 状态任务可取消（V2.13 WAIT_ONLY 条件不满足）' };
+    if (t.state === 'TASK_RUNNING' || t.state === 'TASK_PAUSED') {
+      // 02 §2：执行中取消先进入 CANCELING，确认停止/载荷/位置后再终态。
+      t.state = 'TASK_CANCELING';
+      t.reason = { code: 'CANCEL_REQUESTED', subject: taskId, message: '已请求核心取消：等待车辆停止回执与载荷/位置确认' };
+      t.taskVersion += 1;
+      t.updatedAt = new Date();
+      const op = this.newOperation('CANCEL', taskId);
+      this.addAudit('task.control', taskId, 'ok', `CANCEL → CANCELING · operationId=${op.operationId}`);
+      this.addEvent('task', `任务 ${t.externalTaskId} 进入 CANCELING`, '等待车辆停止回执；结果未知时转 RECONCILING', 'warn');
+      this.emit();
+      return { ok: true, msg: '已提交取消（OperationView=APPLYING）；确认停止后进入 CANCELED' };
+    }
+    if (!['TASK_ACCEPTED', 'TASK_READY', 'TASK_WAITING_DEPENDENCY', 'TASK_CANCELING'].includes(t.state)) {
+      return { ok: false, msg: `当前状态 ${t.state} 不允许取消` };
     }
     t.state = 'TASK_CANCELED';
     t.wmsStatus = { ...t.wmsStatus, state: 'cancel', operationAt: new Date() };
     t.taskVersion += 1;
     t.updatedAt = new Date();
-    t.reason = { code: 'CANCELED', subject: taskId, message: '由调度员取消' };
-    t.steps = t.steps.map((s) => (['WAITING', 'RUNNING'].includes(s.state) ? { ...s, state: 'CANCELED' } : s));
+    t.reason = { code: 'CANCELED', subject: taskId, message: '由调度员经管理路由取消（携带 reason 与 expectedTaskVersion）' };
+    t.steps = t.steps.map((s) => (['WAITING', 'RUNNING', 'CANCELING'].includes(s.state) ? { ...s, state: 'CANCELED' } : s));
+    const op = this.newOperation('CANCEL', taskId);
+    this.finishOperation();
     this.pushCallback(t, 'statusChanged');
-    this.addAudit('task.control', taskId, 'ok', 'CANCEL / WAIT_ONLY');
-    this.addEvent('task', `任务 ${t.externalTaskId} 已取消`, '仅等待态可取消', 'warn');
+    this.addAudit('task.control', taskId, 'ok', `CANCEL · operationId=${op.operationId} · expectedTaskVersion=${t.taskVersion}`);
+    this.addEvent('task', `任务 ${t.externalTaskId} 已取消`, '管理路由取消，审计主体为人员（operator）', 'warn');
     this.emit();
-    return { ok: true, msg: '已取消（CANCEL / WAIT_ONLY）' };
+    return { ok: true, msg: '已取消（OperationView=SUCCEEDED）' };
   }
 
   changePriority(taskId, cls) {
@@ -121,10 +186,12 @@ class Store {
     }
     t.taskVersion += 1;
     t.updatedAt = new Date();
-    this.addAudit('task.control', taskId, 'ok', `CHANGE_PRIORITY → ${cls}`);
-    this.addEvent('task', `任务 ${t.externalTaskId} 优先级调整为 ${cls.replace('TASK_PRIORITY_', '')}`, '仅等待态可调整', 'info');
+    const op = this.newOperation('CHANGE_PRIORITY', taskId);
+    this.finishOperation();
+    this.addAudit('task.control', taskId, 'ok', `CHANGE_PRIORITY → ${cls} · operationId=${op.operationId}`);
+    this.addEvent('task', `任务 ${t.externalTaskId} 优先级调整为 ${cls.replace('TASK_PRIORITY_', '')}`, '管理路由控制，携带 expectedTaskVersion', 'info');
     this.emit();
-    return { ok: true, msg: '优先级已提交（CHANGE_PRIORITY / WAIT_ONLY）' };
+    return { ok: true, msg: '优先级已提交（OperationView=SUCCEEDED）' };
   }
 
   pauseTask(taskId) {
@@ -132,12 +199,14 @@ class Store {
     if (!t) return { ok: false, msg: '任务不存在' };
     if (t.state !== 'TASK_RUNNING') return { ok: false, msg: '仅执行中任务可暂停' };
     t.state = 'TASK_PAUSED';
-    t.reason = { code: 'PAUSED_BY_OPERATOR', subject: taskId, message: '按已确认安全等待点暂停，占用继续计入容量' };
+    t.reason = { code: 'PAUSED_AT_SAFE_POINT', subject: taskId, message: '核心在安全等待点确认后暂停；占用继续计入容量' };
     t.taskVersion += 1;
     t.updatedAt = new Date();
-    this.addAudit('task.control', taskId, 'ok', 'PAUSE');
+    const op = this.newOperation('PAUSE', taskId);
+    this.finishOperation();
+    this.addAudit('task.control', taskId, 'ok', `PAUSE · operationId=${op.operationId}`);
     this.emit();
-    return { ok: true, msg: '已暂停（等待现场确认后进入 PAUSED）' };
+    return { ok: true, msg: '已暂停：核心在安全等待点确认后生效（OperationView=SUCCEEDED）' };
   }
 
   resumeTask(taskId) {
@@ -148,7 +217,9 @@ class Store {
     t.reason = null;
     t.taskVersion += 1;
     t.updatedAt = new Date();
-    this.addAudit('task.control', taskId, 'ok', 'RESUME');
+    const op = this.newOperation('RESUME', taskId);
+    this.finishOperation();
+    this.addAudit('task.control', taskId, 'ok', `RESUME · operationId=${op.operationId}`);
     this.emit();
     return { ok: true, msg: '已恢复（重查车辆、任务版本与授权）' };
   }
@@ -159,7 +230,8 @@ class Store {
     if (!['TASK_SUCCEEDED', 'TASK_FAILED', 'TASK_CANCELED'].includes(t.state)) {
       return { ok: false, msg: '仅已确认终态且无未决指令的任务可归档' };
     }
-    this.addAudit('task.control', taskId, 'ok', 'ARCHIVE');
+    const op = this.newOperation('ARCHIVE', taskId);
+    this.addAudit('task.archive', taskId, 'ok', `ARCHIVE · operationId=${op.operationId}`);
     this.tasks = this.tasks.filter((x) => x.taskId !== taskId);
     this.addEvent('task', `任务 ${t.externalTaskId} 已归档`, '保留审计、幂等记录与对账证据', 'info');
     this.emit();
@@ -245,6 +317,21 @@ class Store {
       const v = this.vehicle('XQE201-02');
       if (v) { v.taskId = t.taskId; v.agvState = 'work'; v.dispatchEnabled = true; }
       t.commands.push({ commandId: `CMD-${9100 + i}`, attemptNo: 1, deviceId: 'XQE201-02', actionType: 'robotOrder', disposition: 'ATTEMPTED', execState: 'EXECUTION_ACCEPTED', sentAt: new Date(), protocolRef: { protocolVersion: 'VDA 2.1.0', orderId: 'ORD-3401', orderUpdateId: 0 }, evidence: '订单已下发，等待车端受理' });
+      this.domainHandoffs.unshift({
+        handoffId: `HO-20261218-${70 + i}`, taskId: t.taskId, state: 'PREPARED',
+        fromDomainId: 'D-F1A', toDomainId: 'D-F2B', controlVersion: 1,
+        entryResourceId: 'F1-A/RAMP-F2', exitResourceId: 'F2-B/CONV-2',
+        preparedAt: new Date(), committedAt: null, stuckForMs: 0,
+        reason: '演示任务跨域：来源域保留推进权，等待目标域入口授权',
+      });
+    }
+    if (i === 3) {
+      const h = this.domainHandoffs.find((x) => x.taskId === t.taskId);
+      if (h) { h.state = 'TRANSFERRING'; h.reason = '车辆进入坡道，等待目标域落点等待位确认'; }
+    }
+    if (i === 4) {
+      const h = this.domainHandoffs.find((x) => x.taskId === t.taskId);
+      if (h) { h.state = 'COMMITTED'; h.committedAt = new Date(); h.reason = '控制版本递增，目标域取得推进权'; }
     }
     if (i >= 2 && i <= 4) {
       const last = t.commands[t.commands.length - 1];
@@ -268,24 +355,41 @@ class Store {
 
   pushCallback(task, type) {
     const version = task.taskVersion;
+    const eventId = `EVT-${7000 + Math.floor(Math.random() * 900)}`;
+    const reqId = `${task.externalTaskId}-${Math.random().toString(16).slice(2, 8)}`;
     task.callbacks.push({
-      eventId: `EVT-${7000 + Math.floor(Math.random() * 900)}`,
+      eventId,
       taskVersion: version, type, occurredAt: new Date(),
-      delivery: { state: 'DELIVERED', reqId: `${task.externalTaskId}-${Math.random().toString(16).slice(2, 8)}`, attempt: 1, isSuccess: true },
+      delivery: { state: 'DELIVERED', reqId, attempt: 1, isSuccess: true },
+    });
+    this.outboxEvents.unshift({
+      eventId, destinationId: task.sourceId || 'WMS-01', taskId: task.taskId,
+      externalTaskId: task.externalTaskId, type, state: 'DELIVERED', attempt: 1,
+      nextRetryAt: null, httpStatus: 200, error: '',
+      reqId, reqTime: new Date().toISOString(),
+      payload: {
+        ReqId: reqId, ClientId: task.clientId === 'WMS-002' ? '300002' : '300001',
+        ReqTime: new Date().toISOString().slice(0, 19),
+        Data: {
+          Id: task.externalTaskId, Status: task.wmsStatus.state,
+          Station: task.wmsStatus.externalStationCode, Layer: task.wmsStatus.layer,
+          VehicleId: task.wmsStatus.vehicleId, OpTime: new Date().toISOString().slice(0, 19),
+        },
+      },
     });
     this.outbox.totalPending += 1;
     this.health.outboxPending = this.outbox.totalPending;
   }
 
-  // ---------- 地图：校验 / 修复 / 发布 / 回退 ----------
+  // ---------- 地图：校验 / 修复 / 发布 / 排空 / 回退 ----------
   validateDraft(draftId) {
     const d = this.draft(draftId);
     if (!d) return { ok: false, msg: '草稿不存在' };
-    const blockers = d.issues.filter((i) => i.severity === 'BLOCKER' || i.severity === 'ERROR');
+    const blockers = d.issues.filter((i) => i.severity === 'SEVERITY_BLOCKING');
     d.validatedRevision = d.draftRevision;
     d.validationState = blockers.length ? 'failed' : 'passed';
     d.lastValidation = { at: new Date(), blockers: blockers.length };
-    this.addAudit('map.validate', `${draftId}@${d.draftRevision}`, blockers.length ? 'failed' : 'ok', `阻断 ${blockers.length} 项`);
+    this.addAudit('map.validate', `${draftId}@${d.draftRevision}`, blockers.length ? 'failed' : 'ok', `SEVERITY_BLOCKING ${blockers.length} 项`);
     this.addEvent('map', `草稿 ${draftId} 校验${blockers.length ? '未通过' : '通过'}`, `draftRevision=${d.draftRevision}，阻断问题 ${blockers.length} 项`, blockers.length ? 'danger' : 'ok');
     this.emit();
     return { ok: true, passed: !blockers.length, blockers };
@@ -304,11 +408,36 @@ class Store {
     this.emit();
   }
 
+  // 排空阻断由 rcs-core 用当前状态判定：这里模拟核心的判定函数，前端只读。
+  computeDrainIssues() {
+    // 只有执行中的任务占用旧版本资源与推进权；等待中任务尚未取得授权，可改绑新版本。
+    const affected = this.tasks.filter((t) => t.state === 'TASK_RUNNING');
+    return affected.map((t) => ({
+      severity: 'SEVERITY_BLOCKING',
+      code: 'DRAIN_TASK_ACTIVE',
+      subject: t.taskId,
+      message: `任务 ${t.externalTaskId} 处于 ${t.state}，仍绑定旧激活版本；需到达安全交接点或暂停后才能激活新版本`,
+      documentId: null,
+      objectId: t.taskId,
+      fieldPath: null,
+    }));
+  }
+
   publishDraft(draftId) {
     const d = this.draft(draftId);
     if (!d) return { ok: false, msg: '草稿不存在' };
     if (d.validationState !== 'passed') return { ok: false, msg: '当前修订未通过组合校验，不能发布' };
     if (d.validatedRevision !== d.draftRevision) return { ok: false, msg: '校验后草稿已变更，请重新校验' };
+    if (this.expectedActiveBaseline !== this.site.activeActivationId) {
+      const expected = this.expectedActiveBaseline;
+      const current = this.site.activeActivationId;
+      this.expectedActiveBaseline = current;
+      this.addAudit('release.request', draftId, 'conflict', `409 EXPECTED_ACTIVE_MISMATCH expected=${expected} current=${current}`);
+      return {
+        ok: false, conflict: true,
+        msg: `409 EXPECTED_ACTIVE_MISMATCH：页面加载时激活为 ${expected}，当前已变为 ${current}`,
+      };
+    }
     const activationId = newId('ACT', this.seq++);
     const relNums = this.releases
       .map((r) => parseInt(String(r.releaseId || '').replace(/\D/g, ''), 10))
@@ -319,16 +448,12 @@ class Store {
       operator: `operator:${this.roleId}`, note: d.title,
       draftId: d.draftId, draftRevision: d.draftRevision, activeActivationId: this.site.activeActivationId,
       issues: [], artifacts: [
-        { artifactId: `art-map-${releaseId}`, contentType: 'application/vnd.rcs.map+json', sizeBytes: 186_112, sha256: 'b71e…9c04' },
-        { artifactId: `art-policy-${releaseId}`, contentType: 'application/vnd.rcs.policy+json', sizeBytes: 2_112, sha256: '4a0c…11ee' },
+        { artifactId: `art-map-${releaseId}`, contentType: 'application/x-protobuf', sizeBytes: 186_112, sha256: 'b71e…9c04' },
+        { artifactId: `art-policy-${releaseId}`, contentType: 'application/x-protobuf', sizeBytes: 2_112, sha256: '4a0c…11ee' },
       ],
       _target: { draftId: d.draftId, draftRevision: d.draftRevision },
     };
     this.releases.unshift(act);
-    this.drainBlockers = [
-      { type: 'task', id: 'T-20261218-0007', reason: '在途任务绑定旧版本 F2-B@12，需在新版本并存前完成交接点核对' },
-      { type: 'vehicle', id: 'XNA151-16-01', reason: '旧版车辆仍在 NARROW-01 内，容量账本需跨版本统一核算' },
-    ];
     this.addAudit('release.request', activationId, 'ok', `draft=${d.draftId}@${d.draftRevision} releaseId=${releaseId} expectedActive=${this.site.activeActivationId}`);
     this.addEvent('map', `发布已受理 ${activationId}`, `HTTP 202 · draft=${d.draftId}@${d.draftRevision}`, 'info');
     this.emit();
@@ -340,21 +465,51 @@ class Store {
     if (!r) return;
     if (r.state === 'PENDING') { r.state = 'VALIDATING'; r.issues = []; }
     else if (r.state === 'VALIDATING') {
-      r.state = this.drainBlockers.length ? 'WAITING_DRAIN' : 'ACTIVE';
+      const blockers = this.computeDrainIssues();
+      r.issues = blockers;
+      r.state = blockers.length ? 'WAITING_DRAIN' : 'ACTIVE';
       if (r.state === 'ACTIVE') this.activate(r);
+    } else if (r.state === 'WAITING_DRAIN') {
+      // 核心用当前状态复核；前端不清空 issues，只轮询结果。
+      const blockers = this.computeDrainIssues();
+      r.issues = blockers;
+      if (!blockers.length) {
+        r.state = 'ACTIVE';
+        this.activate(r);
+        this.addEvent('map', `核心复核通过，激活 ${r.activationId}`, '受影响任务已到安全交接点，旧版授权已释放', 'ok');
+      } else {
+        this.addEvent('map', '核心复核：排空未完成', `仍有 ${blockers.length} 项阻断（DRAIN_TASK_ACTIVE）`, 'warn');
+      }
     }
     this.addEvent('map', `激活状态 ${r.state}`, `${activationId}${r.state === 'WAITING_DRAIN' ? '：需排空受影响区域' : ''}`, r.state === 'ACTIVE' ? 'ok' : 'info');
     this.emit();
   }
 
-  confirmDrain(activationId) {
+  requestDrainReview(activationId) {
     const r = this.release(activationId);
-    if (!r) return;
-    this.drainBlockers = [];
-    r.state = 'ACTIVE';
-    this.activate(r);
-    this.addEvent('map', `排空完成，激活 ${r.activationId}`, '事务内比较 expectedActiveActivationId 后切换指针', 'ok');
+    if (!r || r.state !== 'WAITING_DRAIN') return;
+    r.drainReview = { requestedAt: new Date(), requestedBy: `operator:${this.roleId}` };
+    this.addAudit('release.drain_request', activationId, 'ok', '请求核心复核排空（前端不清空阻断）');
+    this.addEvent('map', `已请求核心复核排空 ${activationId}`, 'rcs-core 以当前任务与资源状态判定，前端按 GET /releases/{id} 轮询', 'info');
     this.emit();
+  }
+
+  // 演示 expectedActiveActivationId 冲突：另一管理员抢先切换激活。
+  simulateConcurrentActivation() {
+    const activationId = `ACT-20261218-${String(90 + (this.seq++ % 9)).padStart(4, '0')}`;
+    this.releases.forEach((x) => { if (x.state === 'ACTIVE') x.state = 'SUPERSEDED'; });
+    this.releases.unshift({
+      activationId, releaseId: 'REL-0001', state: 'ACTIVE', requestedAt: new Date(),
+      operator: 'operator:admin-wang', note: '另一管理员抢先激活（冲突演示）',
+      draftId: null, draftRevision: 0, activeActivationId: this.site.activeActivationId,
+      issues: [], artifacts: [],
+    });
+    this.site.activeActivationId = activationId;
+    this.health.activationId = activationId;
+    this.addAudit('release.activate', activationId, 'ok', '并发激活（演示）');
+    this.addEvent('map', '另一管理员已切换激活版本', `当前激活 ${activationId}；本页 expectedActiveActivationId 已过期`, 'warn');
+    this.emit();
+    return activationId;
   }
 
   activate(r) {
@@ -365,6 +520,7 @@ class Store {
     this.health.activationId = r.activationId;
     this.health.activationState = 'ACTIVE';
     r.activeActivationId = null;
+    this.expectedActiveBaseline = r.activationId;
     if (r.draftId) {
       const d = this.draft(r.draftId);
       if (d) d.validationState = 'released';
@@ -375,6 +531,16 @@ class Store {
   rollbackRelease(releaseId) {
     const target = this.releases.find((r) => r.releaseId === releaseId);
     if (!target) return { ok: false, msg: '目标发布不存在' };
+    if (this.expectedActiveBaseline !== this.site.activeActivationId) {
+      const expected = this.expectedActiveBaseline;
+      const current = this.site.activeActivationId;
+      this.expectedActiveBaseline = current;
+      this.addAudit('release.request', releaseId, 'conflict', `409 EXPECTED_ACTIVE_MISMATCH expected=${expected} current=${current}`);
+      return {
+        ok: false, conflict: true,
+        msg: `409 EXPECTED_ACTIVE_MISMATCH：页面加载时激活为 ${expected}，当前已变为 ${current}`,
+      };
+    }
     const activationId = newId('ACT', this.seq++);
     const r = {
       activationId, releaseId: target.releaseId, state: 'VALIDATING', requestedAt: new Date(),
@@ -383,9 +549,6 @@ class Store {
       issues: [], artifacts: target.artifacts || [], _rollbackTo: target.releaseId,
     };
     this.releases.unshift(r);
-    this.drainBlockers = [
-      { type: 'task', id: 'T-20261218-0009', reason: '在途任务绑定当前版本，回退前需确认剩余步骤与资源' },
-    ];
     this.addAudit('release.request', activationId, 'ok', `rollbackReleaseId=${target.releaseId} expectedActive=${this.site.activeActivationId}`);
     this.addEvent('map', `回退已受理 ${activationId}`, `rollbackReleaseId=${target.releaseId}`, 'warn');
     this.emit();
@@ -465,6 +628,114 @@ class Store {
     }
     this.addAudit('takeover.recover', takeoverId, 'ok', `result=${result} ${note || ''}`);
     this.addEvent('takeover', `接管 ${takeoverId} 已关闭`, `结论 ${result}；受影响区域重新授权`, 'ok');
+    this.emit();
+  }
+
+  // ---------- 资源授权 / 交通 / 域排空 ----------
+  freezeResource(resourceId, reason) {
+    const r = this.resource(resourceId);
+    if (!r) return { ok: false, msg: '资源不存在' };
+    r.frozen = true;
+    r.authState = 'UNKNOWN';
+    r.freshness = 'STALE';
+    r.updatedAt = new Date();
+    r.note = reason;
+    this.health.frozenResources = this.resources.filter((x) => x.frozen).length;
+    this.addAudit('resource.freeze', resourceId, 'ok', reason);
+    this.addEvent('resource', `资源 ${resourceId} 已冻结`, `${reason}；容量保留，不参与新分配`, 'danger');
+    this.emit();
+    return { ok: true };
+  }
+
+  unfreezeResource(resourceId, evidence) {
+    const r = this.resource(resourceId);
+    if (!r) return { ok: false, msg: '资源不存在' };
+    r.frozen = false;
+    r.authState = 'RELEASED';
+    r.freshness = 'FRESH';
+    r.updatedAt = new Date();
+    r.note = evidence || '现场证据确认后解除';
+    this.health.frozenResources = this.resources.filter((x) => x.frozen).length;
+    this.addAudit('resource.unfreeze', resourceId, 'ok', r.note);
+    this.addEvent('resource', `资源 ${resourceId} 已解除冻结`, r.note, 'ok');
+    this.emit();
+    return { ok: true };
+  }
+
+  setDomainDrain(domainId, mode, reason) {
+    const d = this.domain(domainId);
+    if (!d) return { ok: false, msg: '调度域不存在' };
+    if (mode === 'DRAINING') {
+      d.state = 'frozen';
+      d.drainState = 'DRAINING';
+    } else if (mode === 'FROZEN') {
+      d.state = 'frozen';
+      d.drainState = 'DRAINED';
+    } else {
+      d.state = 'active';
+      d.drainState = 'OPEN';
+    }
+    this.addAudit(`domain.${mode === 'OPEN' ? 'reopen' : 'drain'}`, domainId, 'ok', reason);
+    this.addEvent('resource', `调度域 ${domainId} → ${d.drainState}`, `${reason}；域内新放行${mode === 'OPEN' ? '已恢复' : '已暂停'}`, mode === 'OPEN' ? 'ok' : 'warn');
+    this.emit();
+    return { ok: true };
+  }
+
+  // ---------- 回传处置（Q9：需 reason、二次确认、写审计） ----------
+  retryOutbox(eventId, reason) {
+    const e = this.outboxEvent(eventId);
+    if (!e) return { ok: false, msg: '事件不存在' };
+    e.state = 'RETRY_SCHEDULED';
+    e.attempt += 1;
+    e.nextRetryAt = new Date(Date.now() + 30_000);
+    e.retryReason = reason;
+    e.retriedBy = `operator:${this.roleId}`;
+    this.outbox.totalReview = Math.max(0, this.outbox.totalReview - 1);
+    this.outbox.totalPending += 1;
+    this.addAudit('outbox.retry', eventId, 'ok', `reason=${reason}；沿用原 ReqId=${e.reqId}（ReqTime 不变）`);
+    this.addEvent('wms', `回传事件 ${eventId} 已重投`, `沿用原 ReqId=${e.reqId}，attempt=${e.attempt}；原因：${reason}`, 'warn');
+    this.emit();
+    return { ok: true };
+  }
+
+  markOutboxHandled(eventId, note) {
+    const e = this.outboxEvent(eventId);
+    if (!e) return { ok: false, msg: '事件不存在' };
+    e.state = 'HANDLED';
+    e.handledAt = new Date();
+    e.handledNote = note;
+    this.outbox.totalReview = Math.max(0, this.outbox.totalReview - 1);
+    this.addAudit('outbox.review', eventId, 'ok', note);
+    this.addEvent('wms', `回传事件 ${eventId} 已标记处理`, `保留原始报文供对账；说明：${note}`, 'ok');
+    this.emit();
+    return { ok: true };
+  }
+
+  // ---------- D18 生产控制面 ----------
+  setGate(name, state, reason) {
+    if (!this.production.gates[name]) return;
+    this.production.gates[name] = { state, reason };
+    this.addAudit('production.gate', name, 'ok', `${state} · ${reason}`);
+    this.addEvent('system', `门禁 ${name} → ${state}`, reason, state === 'OPEN' ? 'ok' : 'danger');
+    this.emit();
+  }
+
+  completeProductionStep(key) {
+    const s = this.production.steps.find((x) => x.key === key);
+    if (!s || s.done) return;
+    s.done = true;
+    s.at = new Date();
+    s.by = `operator:${this.roleId}`;
+    this.addAudit('production.step', key, 'ok', s.label);
+    this.addEvent('system', `D18 步骤完成：${s.label}`, `dispatchEpoch=${this.production.dispatchEpoch}`, 'ok');
+    this.emit();
+  }
+
+  revokeGrant() {
+    if (!this.production.degradationGrant) return;
+    this.production.degradationGrant.state = 'REVOKED';
+    this.addAudit('production.grant', this.production.degradationGrant.grantId, 'ok', '撤销降级授权');
+    this.addEvent('system', '降级授权已撤销', '写入门禁回到正常判定', 'warn');
     this.emit();
   }
 

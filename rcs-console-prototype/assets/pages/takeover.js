@@ -214,7 +214,7 @@ function detailView(store, t) {
       ['内部状态', badge(task.state.replace('TASK_', ''), 'info', 'mono')],
       ['当前步骤', esc((task.steps.find((s) => s.stepId === task.currentStepId) || {}).title || '—')],
       ['阻塞原因', esc(task.reason ? task.reason.code : '—')],
-      ['版本组合', `<span class="mono tiny">${esc(task.versions.releaseId)} / ${esc(task.versions.mapVersion || task.versions.mapRevision)}</span>`],
+      ['版本组合', `<span class="mono tiny">${esc(task.versions.releaseId)} / ${esc(task.versions.mapRevision)}</span>`],
     ]),
   }) : ''}
       ${t.state === 'CLOSED' ? card({

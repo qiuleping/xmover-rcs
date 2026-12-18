@@ -32,6 +32,7 @@ const NAV = [
     items: [
       { key: 'fleet/vehicles', label: '车辆监控', hash: '#/fleet/vehicles' },
       { key: 'fleet/facilities', label: '设施监控', hash: '#/fleet/facilities' },
+      { key: 'fleet/resources', label: '资源与交通', hash: '#/fleet/resources' },
     ],
   },
   {
@@ -52,8 +53,11 @@ const NAV = [
 
 function parseHash() {
   const raw = (location.hash || '#/overview').replace(/^#\/?/, '');
-  const [head, ...rest] = raw.split('/');
-  return { head: head || 'overview', rest: rest.filter(Boolean) };
+  const [pathPart, query = ''] = raw.split('?');
+  const [head, ...rest] = pathPart.split('/');
+  const q = {};
+  new URLSearchParams(query).forEach((v, k) => { q[k] = v; });
+  return { head: head || 'overview', rest: rest.filter(Boolean), q };
 }
 
 function resolve(head) {
@@ -104,7 +108,8 @@ function sidebar(activeKey) {
     ${NAV.map((g) => `<div class="nav-group">
       <div class="nav-group-title">${esc(g.group)}</div>
       ${g.items.map((it) => {
-        const isActive = activeKey === 'fleet' ? it.key.startsWith('fleet') : it.key === activeKey;
+        const current = (location.hash || '').split('?')[0];
+        const isActive = activeKey === 'fleet' ? current === it.hash : it.key === activeKey;
         return `<div class="nav-item ${isActive ? 'active' : ''}" data-go="${it.hash}">
           <span class="dot"></span><span>${esc(it.label)}</span>${navBadge(it.badge)}
         </div>`;
@@ -113,8 +118,8 @@ function sidebar(activeKey) {
     <div class="sidebar-foot">
       <div class="row"><span>站点</span><b>${esc(store.site.siteId)}</b></div>
       <div class="row"><span>激活版本</span><b class="mono">${esc(store.site.activeActivationId)}</b></div>
-      <div class="row"><span>生产模式</span><b>${esc(store.site.productionMode)}</b></div>
-      <div class="row"><span>派发代次</span><b class="mono">${store.site.dispatchEpoch}</b></div>
+      <div class="row"><span>生产模式</span><b>${esc(store.production.mode)}</b></div>
+      <div class="row"><span>派发代次</span><b class="mono">${store.production.dispatchEpoch}</b></div>
       <div class="row mt6"><a href="./设计说明.md" target="_blank" class="tiny">设计说明（Markdown）</a></div>
       <div class="row"><span class="tiny">原型数据均为模拟</span></div>
     </div>
@@ -169,7 +174,7 @@ setInterval(tickClock, 1000);
 let lastPath = '';
 
 function render() {
-  const { head, rest } = parseHash();
+  const { head, rest, q } = parseHash();
   const path = location.hash;
   const sameRoute = path === lastPath;
   const keepY = window.scrollY;
@@ -178,24 +183,37 @@ function render() {
   app.classList.remove('app-loading');
 
   let pageModule = module;
-  let params = { rest };
+  let params = { rest, q };
   // 任务详情：/tasks/{taskId}
   if (key === 'tasks' && rest.length && rest[0] !== 'new') {
     pageModule = taskDetail;
     params = { taskId: decodeURIComponent(rest[0]) };
   }
   if (key === 'fleet') {
-    params = { sub: rest[0] === 'facilities' ? 'facilities' : 'vehicles' };
+    params = {
+      sub: rest[0] === 'facilities' ? 'facilities' : rest[0] === 'resources' ? 'resources' : 'vehicles',
+      domain: q.domain || '',
+      focus: q.focus || '',
+    };
   }
+  if (key === 'wms') params = { sub: rest[0] || '' };
   if (key === 'system') params = { sub: rest[0] || 'services' };
 
   const meta = pageModule.meta || { title: 'RCS 调度运营工作台', subtitle: '' };
   const crumb = `<span class="muted">${esc(meta.group || 'RCS')}</span> / <b>${esc(meta.title)}</b>${params.taskId ? ` <span class="mono muted">${esc(params.taskId)}</span>` : ''}`;
 
+  const closedGates = Object.entries(store.production.gates).filter(([, g]) => g.state !== 'OPEN');
+  const gateBanner = closedGates.length ? `<div class="notice danger" style="margin:12px 20px 0">
+      <div class="n-title">门禁未就绪：${closedGates.map(([k, g]) => `${k}=${g.state}`).join(' · ')}</div>
+      写入 / 派发关闭期间，业务请求返回 <span class="mono">503 SITE_NOT_READY</span>；请到
+      <a data-go="#/system/takeover">系统 · 站点接管（D18）</a> 查看降级授权与对账进度。
+    </div>` : '';
+
   app.innerHTML = `<div class="app-shell">
     ${sidebar(key)}
     <div class="main">
       ${topbar(meta, crumb)}
+      ${gateBanner}
       <main id="page-root" class="page">${pageModule.render(store, params)}</main>
     </div>
   </div>`;

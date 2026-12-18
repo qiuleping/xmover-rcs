@@ -1,6 +1,6 @@
 // 系统与权限
 import {
-  card, table, badge, kv, notice, apiPanel, esc, toast, openModal,
+  card, table, badge, kv, notice, apiPanel, esc, toast, openModal, gateBadge,
 } from '../ui.js';
 
 export const meta = {
@@ -32,6 +32,34 @@ const RETENTION = [
 
 const AUDIT_FILTER = { q: '', result: 'all', action: 'all' };
 
+// 权限码 → 服务端现有可执行点。d56301b 只有「令牌→站点」与内部服务证书角色，
+// 22 个权限码没有人员级映射；本表用于评审时逐条核对落地差距。
+const PERM_SERVER = [
+  { code: 'dashboard.read', route: 'GET /ops/status', enforced: '仅令牌→站点，无动作级', scope: '站点只读' },
+  { code: 'task.read', route: 'gRPC GetTask', enforced: '内部服务身份', scope: '站点 / 域（只读）' },
+  { code: 'task.control', route: 'POST /tasks/{id}/control（待建）', enforced: '无人员主体；V2.13 不是控制台入口', scope: '域（写）' },
+  { code: 'task.archive', route: 'gRPC ControlTask(ARCHIVE)', enforced: '内部服务身份', scope: '域（写）' },
+  { code: 'fleet.read', route: 'gRPC GetDeviceState', enforced: '内部服务身份', scope: '站点 / 设备组' },
+  { code: 'fleet.control', route: 'POST /resources/{id}/freeze（待建）', enforced: '无接口、无人员校验', scope: '域 / 区域（写）' },
+  { code: 'map.read', route: 'GET /map-drafts/{id}', enforced: '令牌→站点', scope: '站点' },
+  { code: 'map.edit', route: 'PUT/PATCH/DELETE documents', enforced: '令牌→站点（任何登记令牌均可编辑）', scope: '站点' },
+  { code: 'map.publish', route: 'POST /releases', enforced: '令牌→站点（无角色区分）', scope: '站点（高危）' },
+  { code: 'map.rollback', route: 'POST /releases + rollbackReleaseId', enforced: '与发布共用令牌，未区分', scope: '站点（高危）' },
+  { code: 'policy.read', route: '—', enforced: '无读取接口', scope: '站点' },
+  { code: 'policy.publish', route: 'POST /releases（策略文档）', enforced: '令牌→站点', scope: '站点' },
+  { code: 'alarm.read', route: '—', enforced: '无告警实体', scope: '站点 / 设备组' },
+  { code: 'alarm.ack', route: '—', enforced: '无接口', scope: '区域' },
+  { code: 'takeover.request', route: '—', enforced: '无接管实体', scope: '域 / 区域' },
+  { code: 'takeover.confirm', route: '—', enforced: '无接口；职责分离无法强制', scope: '区域 / 设备' },
+  { code: 'report.read', route: '—', enforced: '无聚合接口', scope: '站点' },
+  { code: 'ops.read', route: 'GET /ops/status · outbox-backlog · diagnostics', enforced: '令牌→站点', scope: '站点' },
+  { code: 'outbox.retry', route: 'POST /outbox/{eventId}/retry（待建）', enforced: '无接口', scope: '站点（写 + 审计）' },
+  { code: 'ops.diagnostics', route: 'GET /ops/diagnostics', enforced: '令牌→站点', scope: '设备组' },
+  { code: 'audit.read', route: 'GET /ops/audit', enforced: '令牌→站点', scope: '站点' },
+  { code: 'system.read', route: 'GET /ops/status', enforced: '令牌→站点', scope: '站点' },
+  { code: 'system.manage', route: '—', enforced: '无账号/角色接口；生产门禁无写入口', scope: '站点（高危）' },
+];
+
 function p2(n) { return String(n).padStart(2, '0'); }
 function ts(d) {
   const x = d instanceof Date ? d : new Date(d);
@@ -59,23 +87,24 @@ function servicesTab(store) {
   })}
       ${card({
     title: '生产模式与派发门禁',
-    hint: '06 §2',
+    hint: '06 §2 · 详细控制面见「站点接管（D18）」',
+    right: '<button class="btn sm ghost" data-go="#/system/takeover">D18 控制面</button>',
     body: `<div class="grid two">
       ${kv([
-      ['生产模式', badge(store.site.productionMode, 'ok', 'mono')],
-      ['站点派发代次', `<span class="mono">${store.site.dispatchEpoch}</span>`],
+      ['生产模式', badge(store.production.mode, store.production.mode === 'ACTIVE_SYNC' ? 'ok' : 'warn', 'mono')],
+      ['站点派发代次', `<span class="mono">${store.production.dispatchEpoch}</span>`],
       ['激活版本', `<span class="mono">${esc(store.site.activeActivationId)}</span>`],
+      ['入口 / 写入 / 派发', `<span class="hstack" style="gap:4px">${gateBadge(store.production.gates.ingress.state)}${gateBadge(store.production.gates.write.state)}${gateBadge(store.production.gates.dispatch.state)}</span>`],
     ])}
       ${kv([
-      ['PG 主库', badge('PRIMARY · 同步复制正常', 'ok')],
-      ['备库延迟', '<span class="mono">0.4 s</span>'],
-      ['VIP 持有', '<span class="mono">node-a</span>'],
-      ['隔离证据', badge('已确认', 'ok')],
+      ['PG 主库 / 时间线', `<span class="mono tiny">${esc(store.production.pg.role)} · ${esc(store.production.pg.timeline)}</span>`],
+      ['备库延迟', `<span class="mono">${store.production.pg.replayLagMs} ms</span>`],
+      ['隔离证据', badge(store.production.isolation.confirmed ? '已确认' : '未确认', store.production.isolation.confirmed ? 'ok' : 'danger')],
+      ['降级授权', store.production.degradationGrant ? badge(store.production.degradationGrant.state, 'warn', 'mono') : badge('无', '')],
     ])}
       </div>
       <div class="divider"></div>
-      <div class="hstack tiny muted">其他模式：${badge('STANDBY', '', 'mono')} ${badge('RECONCILING', 'warn', 'mono')} ${badge('ACTIVE_SYNC', 'ok', 'mono')} ${badge('WRITE_PAUSED', 'danger', 'mono')} ${badge('ACTIVE_DEGRADED', 'warn', 'mono')}
-        <span class="muted-2">· 降级主用需值班人员授权并绑定时间与范围</span></div>`,
+      <div class="hstack tiny muted">角色分离：门禁 / 隔离证据 / 降级授权 / 对账进度在 D18 页分栏呈现；门禁关闭时全站横幅提示 503 SITE_NOT_READY。</div>`,
   })}
     </div>
 
@@ -105,6 +134,96 @@ function servicesTab(store) {
   })}
     </div>
   </div>`;
+}
+
+function takeoverTab(store) {
+  const p = store.production;
+  const g = p.gates;
+  const grant = p.degradationGrant;
+  const canManage = store.can('system.manage');
+  return `
+  ${notice(p.gates.dispatch.state !== 'OPEN' || p.gates.write.state !== 'OPEN' ? 'danger' : '', 'D18 双机接管控制面', '入口 / 写入 / 派发三重门禁独立呈现（06 §2）；隔离证据、降级授权与对账进度分别可核对。门禁未就绪时全局横幅提示 503 SITE_NOT_READY。')}
+
+  <div class="section mt14" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px">
+    ${['ingress', 'write', 'dispatch'].map((k) => card({
+    title: { ingress: '入口门禁', write: '写入门禁', dispatch: '派发门禁' }[k],
+    hint: k === 'dispatch' ? `dispatchEpoch=${p.dispatchEpoch}` : '',
+    body: `<div class="hstack mb10">${gateBadge(g[k].state)}${badge(k, '', 'mono')}</div>
+        <div class="small" style="color:var(--text-2)">${esc(g[k].reason)}</div>
+        <div class="hstack mt10">
+          ${canManage ? `<button class="btn sm ghost" data-gate="${k}" data-state="${g[k].state === 'OPEN' ? 'CLOSED' : 'OPEN'}">演练：${g[k].state === 'OPEN' ? '关闭' : '打开'}</button>` : '<span class="tiny muted-2">需要 system.manage</span>'}
+        </div>`,
+  })).join('')}
+  </div>
+
+  <div class="grid two section">
+    ${card({
+    title: '主备与隔离证据',
+    hint: 'GET /production-state（待建）',
+    body: `${kv([
+      ['生产模式', badge(p.mode, p.mode === 'ACTIVE_SYNC' ? 'ok' : 'warn', 'mono')],
+      ['PG 角色 / 时间线', `<span class="mono">${esc(p.pg.role)} · ${esc(p.pg.timeline)}</span>`],
+      ['复制延迟', `<span class="mono">${p.pg.replayLagMs} ms</span>`],
+      ['隔离方式', esc(p.isolation.method)],
+      ['隔离证据', `<span class="tiny">${esc(p.isolation.evidence)}</span>`],
+      ['确认人 / 时间', `<span class="mono tiny">${esc(p.isolation.confirmedBy)} · ${ts(p.isolation.at)}</span>`],
+    ])}
+      <div class="tiny muted mt8">隔离确认是独立字段，不再用一个绿色徽标代替；未确认时备机保持 STANDBY 并告警。</div>`,
+  })}
+    ${card({
+    title: '降级授权（degradation grant）',
+    hint: '绑定站点 / 时间线 / 代次 / 业务范围 / 过期时间',
+    body: grant ? `${kv([
+      ['授权单', `<span class="mono">${esc(grant.grantId)}</span>`],
+      ['状态', badge(grant.state, grant.state === 'ACTIVE' ? 'ok' : '', 'mono')],
+      ['批准人', `<span class="mono">${esc(grant.grantedBy)}</span>`],
+      ['覆盖业务', `<span class="mono tiny">${grant.scope.join(', ')}</span>`],
+      ['绑定时间线 / 代次', `<span class="mono tiny">${esc(grant.timeline)} · epoch=${grant.dispatchEpoch}</span>`],
+      ['到期', `<span class="mono">${ts(grant.expiresAt)}</span>`],
+    ])}
+      <div class="hstack mt10">${canManage && grant.state === 'ACTIVE' ? '<button class="btn sm danger" id="revokeGrant">撤销授权</button>' : '<span class="tiny muted-2">到期自动回到 WRITE_PAUSED</span>'}</div>`
+      : `${notice('', '无降级授权', '正常主用模式下不需要降级授权；备机转主用时必须由值班管理员批准并绑定时间线与代次。')}`,
+  })}
+  </div>
+
+  <div class="grid two section">
+    ${card({
+    title: '对账进度（RECONCILING）',
+    hint: `${p.reconcile.progress}/${p.reconcile.total}`,
+    body: `<div class="bar-track"><div class="bar-fill ${p.reconcile.state === 'DONE' ? 'ok' : 'warn'}" style="width:${(p.reconcile.progress / p.reconcile.total) * 100}%"></div></div>
+      <div class="mt10">${table({
+      compact: true,
+      columns: [
+        { label: '汇集项', render: (x) => esc(x.item) },
+        { label: '进度', render: (x) => badge(x.done ? '完成' : '进行中', x.done ? 'ok' : 'warn', 'mono') },
+      ],
+      rows: p.reconcile.items,
+    })}</div>
+      <div class="tiny muted mt8">未知目标：${p.reconcile.unknownTargets.length ? esc(p.reconcile.unknownTargets.join(', ')) : '无'}；未核对目标继续隔离，不自动释放。</div>`,
+  })}
+    ${card({
+    title: '接管四步检查单',
+    hint: '06 §2 第 1–4 步',
+    flush: true,
+    body: `${table({
+      compact: true,
+      columns: [
+        { label: '步骤', render: (s) => `<span class="small">${esc(s.label)}</span>` },
+        { label: '状态', render: (s) => (s.done ? badge('完成', 'ok') : badge('待执行', 'warn')) },
+        { label: '执行人 / 时间', render: (s) => `<span class="mono tiny">${esc(s.by || '—')} · ${s.at ? ts(s.at) : '—'}</span>` },
+        { label: '', render: (s) => (!s.done && canManage ? `<button class="btn sm" data-step="${esc(s.key)}">执行</button>` : '') },
+      ],
+      rows: p.steps,
+    })}`,
+  })}
+  </div>
+
+  <div class="section mt14">${apiPanel([
+    { path: 'GET /api/v1/sites/{siteId}/ops/status', status: 'existing', note: '现有：只返回 dependencies 与 health，不含生产模式 / 门禁 / 代次 / 降级授权' },
+    { path: 'GET /production-state', status: 'none', note: '待建：mode、gates{ingress,write,dispatch}、dispatchEpoch、pg{role,replayLagMs,timeline}、isolation、degradationGrant、reconcile' },
+    { path: 'POST /degradation-grants · /takeover-steps', status: 'none', note: '待建：批准/延长/撤销降级授权；四步推进 + 检查单，均落审计并绑定 dispatchEpoch' },
+    { path: 'gRPC OpsStatus.GetBusinessHealth', status: 'grpc', note: '仅业务健康计数，不含 D18 控制面' },
+  ])}</div>`;
 }
 
 function rbacTab(store) {
@@ -141,14 +260,34 @@ function rbacTab(store) {
     title: r.name,
     hint: `${r.perms.length} 项权限`,
     body: `<div class="tiny muted mb6">${esc(r.desc)}</div>
+      <div class="tiny mb6">数据范围：${badge(store.dataScope(r.roleId).type, 'info', 'mono')} <span class="muted">${esc(store.dataScope(r.roleId).label)}</span></div>
       <div class="wrap-gap">${r.perms.slice(0, 8).map((p) => `<span class="chip mono" style="font-size:10px">${esc(p)}</span>`).join('')}${r.perms.length > 8 ? `<span class="chip tiny">+${r.perms.length - 8}</span>` : ''}</div>`,
   })).join('')}
   </div>
 
+  <div class="section mt14">${card({
+    title: '权限码 → 服务端映射与数据范围',
+    hint: 'd56301b 现状：22+1 个权限码在服务端 0 映射',
+    flush: true,
+    body: table({
+      compact: true,
+      columns: [
+        { label: '权限码', width: '170px', render: (x) => `<span class="mono tiny">${esc(x.code)}</span>` },
+        { label: '现有可执行点（d56301b）', render: (x) => `<span class="mono tiny">${esc(x.route)}</span>` },
+        { label: '服务端校验现状', render: (x) => `<span class="small">${esc(x.enforced)}</span>` },
+        { label: '数据范围要求', render: (x) => `<span class="tiny">${esc(x.scope)}</span>` },
+      ],
+      rows: PERM_SERVER,
+    }),
+  })}
+  <div class="tiny muted mt6">结论：现在只有「令牌 → 站点」与内部服务证书角色（wms/map/robot/periph），没有任何人员权限码可在服务端执行；发起接管与现场确认无法强制职责分离。需要先补 operator / role / permission / dataScope 契约，再接管理路由中间件。</div>
+  </div>
+
   <div class="section">${apiPanel([
     { path: 'Bearer 令牌（admin token → siteId）', status: 'existing', note: '现有：rcs-api 管理/运维路由；令牌站点与路径站点必须一致，越权落审计' },
-    { path: 'gRPC 调用方角色（证书 Subject.OU）', status: 'grpc', note: '现有：wms / map / robot / periph 四类服务角色' },
-    { path: 'GET /users · /roles · /permissions', status: 'none', note: '无人员账号体系、无角色与权限接口' },
+    { path: 'gRPC 调用方角色（证书 Subject.OU）', status: 'grpc', note: '现有：wms / map / robot / periph 四类服务角色，与 22 个权限码无映射' },
+    { path: '(method, path) → permission 中间件', status: 'none', note: '待建：运营/管理路由按权限码校验，越权返回 403 PERMISSION_DENIED 并写 denied 审计' },
+    { path: 'GET /users · /roles · /permissions · /data-scopes', status: 'none', note: '无人员账号体系、无角色与权限接口、无区域级数据范围' },
     { path: 'POST /users/{id}/roles', status: 'none', note: '权限变更与复核流程待建' },
   ])}</div>`;
 }
@@ -247,6 +386,7 @@ export function render(store, params) {
   const tab = params.sub || 'services';
   const tabs = [
     ['services', '服务与站点'],
+    ['takeover', '站点接管（D18）'],
     ['rbac', '角色与权限'],
     ['audit', '审计日志'],
     ['retention', '数据留存'],
@@ -262,11 +402,36 @@ export function render(store, params) {
     </div>
   </div>
   <div class="tabs">${tabs.map(([k, l]) => `<button class="tab ${tab === k ? 'active' : ''}" data-go="#/system/${k}">${esc(l)}</button>`).join('')}</div>
-  <div id="sysBox">${tab === 'rbac' ? rbacTab(store) : tab === 'audit' ? auditTab(store) : tab === 'retention' ? retentionTab(store) : servicesTab(store)}</div>`;
+  <div id="sysBox">${tab === 'rbac' ? rbacTab(store) : tab === 'audit' ? auditTab(store) : tab === 'retention' ? retentionTab(store) : tab === 'takeover' ? takeoverTab(store) : servicesTab(store)}</div>`;
 }
 
 export function mount(root, store, params) {
-  if ((params.sub || 'services') !== 'audit') return;
+  const sub = params.sub || 'services';
+  if (sub === 'takeover') {
+    root.querySelectorAll('[data-gate]').forEach((el) => {
+      el.addEventListener('click', () => {
+        if (!store.can('system.manage')) { toast('403', '当前角色无 system.manage 权限', 'danger'); return; }
+        const gate = el.getAttribute('data-gate');
+        const state = el.getAttribute('data-state');
+        store.setGate(gate, state, state === 'OPEN' ? '演练后恢复放行' : '演练：模拟门禁关闭');
+        toast(`门禁 ${gate} → ${state}`, state === 'OPEN' ? '业务恢复' : '全站横幅提示 503 SITE_NOT_READY', state === 'OPEN' ? 'ok' : 'danger');
+      });
+    });
+    root.querySelectorAll('[data-step]').forEach((el) => {
+      el.addEventListener('click', () => {
+        if (!store.can('system.manage')) { toast('403', '当前角色无 system.manage 权限', 'danger'); return; }
+        store.completeProductionStep(el.getAttribute('data-step'));
+        toast('步骤已完成', '已写入审计并绑定 dispatchEpoch', 'ok');
+      });
+    });
+    root.querySelector('#revokeGrant')?.addEventListener('click', () => {
+      if (!store.can('system.manage')) { toast('403', '当前角色无 system.manage 权限', 'danger'); return; }
+      store.revokeGrant();
+      toast('降级授权已撤销', '写入门禁回到正常判定', 'warn');
+    });
+    return;
+  }
+  if (sub !== 'audit') return;
 
   root.querySelector('#auditQ')?.addEventListener('change', (e) => { AUDIT_FILTER.q = e.target.value.trim(); store.emit(); });
   root.querySelector('#auditResult')?.addEventListener('change', (e) => { AUDIT_FILTER.result = e.target.value; store.emit(); });

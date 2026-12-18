@@ -11,7 +11,7 @@ export const meta = {
   subtitle: '按内部 TaskView 与 V2.13 投影双视角管理任务；取消/改优先级受 WAIT_ONLY 条件约束。',
 };
 
-const FILTER = { q: '', state: 'all', priority: 'all', source: 'all' };
+const FILTER = { q: '', state: 'all', priority: 'all', source: 'all', domain: 'all' };
 
 const STATE_LABEL = {
   TASK_ACCEPTED: '已受理', TASK_WAITING_DEPENDENCY: '等依赖', TASK_READY: '待调度',
@@ -32,31 +32,47 @@ function filtered(store) {
     if (FILTER.state !== 'all' && t.state !== FILTER.state) return false;
     if (FILTER.priority !== 'all' && t.priorityClass !== FILTER.priority) return false;
     if (FILTER.source !== 'all' && t.sourceId !== FILTER.source) return false;
+    if (FILTER.domain !== 'all') {
+      const v = t.vehicleId ? store.vehicle(t.vehicleId) : null;
+      if (!v || v.domainId !== FILTER.domain) return false;
+    }
     if (FILTER.q) {
       const q = FILTER.q.toLowerCase();
-      const hay = `${t.taskId} ${t.externalTaskId} ${t.vehicleId || ''} ${t.currentStepId || ''}`.toLowerCase();
+      const hay = `${t.taskId} ${t.externalTaskId} ${t.vehicleId || ''} ${t.currentStepId || ''} ${t.batchId || ''}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   });
 }
 
+function dueCell(t) {
+  if (!t.dueAt) return '<span class="muted-2">—</span>';
+  const due = new Date(t.dueAt);
+  const terminal = ['TASK_SUCCEEDED', 'TASK_FAILED', 'TASK_CANCELED'].includes(t.state);
+  const overdue = !terminal && due.getTime() < Date.now();
+  return `<span class="tiny mono" style="${overdue ? 'color:#fca5a5' : ''}">${ts(due)}</span>${overdue ? '<div class="sub tiny" style="color:#fca5a5">已逾期</div>' : ''}`;
+}
+
 function rowsHtml(store) {
   const rows = filtered(store);
   if (!rows.length) {
-    return `<tr><td class="empty-row" colspan="9">没有符合筛选条件的任务<div class="tiny muted-2 mt6">清空搜索或切换状态筛选；也可用右上角「模拟 WMS 提交」新建一条演示任务</div></td></tr>`;
+    return `<tr><td class="empty-row" colspan="12">没有符合筛选条件的任务<div class="tiny muted-2 mt6">清空搜索或切换状态/域筛选；也可用右上角「模拟 WMS 提交」新建一条演示任务</div></td></tr>`;
   }
   return rows.map((t) => {
     const abn = t.state === 'TASK_RECONCILING' || t.state === 'TASK_FAILED';
+    const v = t.vehicleId ? store.vehicle(t.vehicleId) : null;
     return `<tr class="clickable ${abn ? '' : ''}" data-task="${esc(t.taskId)}">
       <td>
         <div class="mono">${esc(t.externalTaskId)}</div>
-        <div class="tiny muted-2 mono">${esc(t.taskId)}</div>
+        <div class="tiny muted-2 mono">${esc(t.taskId)}${t.batchId ? ` · ${esc(t.batchId)}` : ''}</div>
       </td>
       <td>${taskStateBadge(t.state)}</td>
       <td>${wmsBadge(t.wmsStatus.state)}</td>
       <td class="tiny">${esc((t.priorityClass || '').replace('TASK_PRIORITY_', '').toLowerCase() || '—')}</td>
       <td class="mono tiny">${esc(t.vehicleId || '—')}</td>
+      <td class="mono tiny">${esc(v ? v.domainId : '—')}</td>
+      <td>${dueCell(t)}</td>
+      <td class="tiny">${t.blockedByTaskIds.length ? t.blockedByTaskIds.map((id) => `<a class="mono" data-go="#/tasks/${esc(id)}">${esc(id)}</a>`).join('、') : (t.reason ? `<span class="mono tiny" title="${esc(t.reason.message)}">${esc(t.reason.code)}</span>` : '—')}</td>
       <td class="tiny">${esc((t.steps.find((s) => s.stepId === t.currentStepId) || {}).title || '—')}</td>
       <td class="num mono">v${t.taskVersion}</td>
       <td class="tiny mono">${ts(t.updatedAt)}</td>
@@ -220,19 +236,26 @@ export function render(store) {
         <option value="all">全部来源</option>
         ${sources.map((s) => `<option value="${esc(s)}" ${FILTER.source === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
       </select>
+      <select id="domain" style="width:150px">
+        <option value="all">全部调度域</option>
+        ${store.domains.map((d) => `<option value="${esc(d.domainId)}" ${FILTER.domain === d.domainId ? 'selected' : ''}>${esc(d.domainId)}</option>`).join('')}
+      </select>
       <button class="btn sm ghost" id="reset">重置</button>
       <span class="tiny muted-2" id="count">${filtered(store).length} 条</span>
     </div>
     ${table({
       columns: [
-        { label: '任务', width: '176px' },
+        { label: '任务', width: '190px' },
         { label: '内部状态', width: '98px' },
         { label: 'WMS 投影', width: '96px' },
-        { label: '优先级', width: '78px' },
+        { label: '优先级', width: '70px' },
         { label: '车辆', width: '120px' },
-        { label: '当前步骤', width: '210px' },
-        { label: '版本', cls: 'num', width: '54px' },
-        { label: '更新时间', width: '118px' },
+        { label: '调度域', width: '82px' },
+        { label: '截止 dueAt', width: '116px' },
+        { label: '阻塞来源', width: '150px' },
+        { label: '当前步骤', width: '200px' },
+        { label: '版本', cls: 'num', width: '50px' },
+        { label: '更新时间', width: '112px' },
         { label: '操作', width: '170px' },
       ],
       rows: [],
@@ -243,10 +266,11 @@ export function render(store) {
 
   <div class="mt14">${apiPanel([
     { path: 'gRPC TaskControl.GetTask', status: 'grpc', note: '按 taskId 或 externalTaskId 查单条 TaskView；无列表/分页' },
-    { path: 'gRPC TaskControl.ControlTask', status: 'grpc', note: 'CANCEL / PAUSE / RESUME / CHANGE_PRIORITY / ARCHIVE，含 WAIT_ONLY 条件' },
-    { path: 'POST /ep/rcs/v2.0/task/status', status: 'existing', note: '现有：WMS 按外部 ID 查询，仅返回 V2.13 投影字段' },
-    { path: 'POST /ep/rcs/v2.0/task/cancel · /priority · /clear', status: 'existing', note: '现有：等待态取消/改优先级；clear 仅终态归档且需站点启用' },
-    { path: 'GET /tasks?state=&pageToken=', status: 'none', note: '列表与筛选、任务步骤/命令/交接时间线均无 HTTP 或 gRPC 出口' },
+    { path: 'gRPC TaskControl.ControlTask', status: 'grpc', note: 'CANCEL / PAUSE / RESUME / CHANGE_PRIORITY / ARCHIVE（operationId 去重、expectedTaskVersion）' },
+    { path: 'POST /ep/rcs/v2.0/task/cancel · /priority · /clear', status: 'wms', note: '仅 WMS 入口：PrincipalId=ClientId、固定 WAIT_ONLY/ARCHIVE，控制台不得调用' },
+    { path: 'POST /ep/rcs/v2.0/task/status', status: 'wms', note: '仅 WMS 按外部 ID 查询投影；控制台不走此入口' },
+    { path: 'POST /api/v1/sites/{siteId}/tasks/{taskId}/control', status: 'none', note: '待建管理路由：body {action, expectedTaskVersion, reason, operationId}，返回 OperationView；权限 task.control / task.archive' },
+    { path: 'GET /tasks?state=&domainId=&pageToken=', status: 'none', note: '列表、分页、按域/批次筛选无 HTTP 或 gRPC 出口' },
     { path: '任务实时推送', status: 'none', note: '无 WebSocket/SSE；原型以本地状态模拟' },
   ])}</div>`;
 }
@@ -266,11 +290,13 @@ export function mount(root, store) {
   q?.addEventListener('input', () => { FILTER.q = q.value.trim(); refresh(); });
   root.querySelector('#prio')?.addEventListener('change', (e) => { FILTER.priority = e.target.value; refresh(); });
   root.querySelector('#src')?.addEventListener('change', (e) => { FILTER.source = e.target.value; refresh(); });
+  root.querySelector('#domain')?.addEventListener('change', (e) => { FILTER.domain = e.target.value; refresh(); });
   root.querySelector('#reset')?.addEventListener('click', () => {
-    FILTER.q = ''; FILTER.state = 'all'; FILTER.priority = 'all'; FILTER.source = 'all';
+    FILTER.q = ''; FILTER.state = 'all'; FILTER.priority = 'all'; FILTER.source = 'all'; FILTER.domain = 'all';
     q.value = '';
     root.querySelector('#prio').value = 'all';
     root.querySelector('#src').value = 'all';
+    root.querySelector('#domain').value = 'all';
     root.querySelectorAll('[data-state]').forEach((x) => x.classList.toggle('active', x.getAttribute('data-state') === 'all'));
     refresh();
   });

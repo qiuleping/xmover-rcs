@@ -101,6 +101,27 @@ export function render(store) {
   })}
   </div>
 
+  <div class="section mt14">${card({
+    title: '最近决策（只读）',
+    hint: '13 §5.3 · 策略版本 / 快照摘要 / 落选原因',
+    flush: true,
+    body: table({
+      compact: true,
+      columns: [
+        { label: '时间', render: (d) => `<span class="tiny mono">${new Date(d.at).toLocaleTimeString('zh-CN')}</span>` },
+        { label: '类别', render: (d) => badge(KIND_LABEL[d.kind][0], 'info', 'mono') },
+        { label: '策略版本', render: (d) => `<span class="mono tiny">${esc(d.policyRevision)}</span>` },
+        { label: '快照摘要', render: (d) => `<span class="mono tiny">${esc(d.snapshotDigest)}</span>` },
+        { label: '候选 / 命中', render: (d) => `<span class="tiny">${d.candidates} → <span class="mono">${esc(d.chosen)}</span></span>` },
+        { label: '耗时', render: (d) => `<span class="mono tiny">${d.elapsedMs}ms</span>${d.fallback ? ` ${badge('降级基线', 'warn', 'mono')}` : ''}` },
+        { label: '原因 / 落选', render: (d) => `<span class="tiny">${esc(d.reason)}</span>` },
+      ],
+      rows: store.decisions,
+      empty: '暂无决策记录',
+      emptyDesc: '任务分配、路径、交通与充电决策会在此留痕（原型模拟）',
+    }),
+  })}</div>
+
   <div class="section mt14">${apiPanel([
     { path: 'gRPC ReleaseActivation / MapRelease（StrategyDocument）', status: 'doc', note: '策略参数以 DraftDocument.strategy 随发布组合提交（release.proto 已定义）' },
     { path: 'POST /api/v1/sites/{siteId}/releases', status: 'existing', note: '现有：发布/回退入口，但原型未实现策略文档内容提交' },

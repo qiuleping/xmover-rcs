@@ -60,10 +60,14 @@ const KPI_DEFS = [
   { name: '平均等待', def: 'READY → ASSIGNED 的时长 P50/P95', source: '任务状态迁移', now: '仅有状态迁移记录，无对外接口' },
   { name: '平均执行时长', def: 'ASSIGNED → SUCCEEDED 的时长', source: '任务状态迁移', now: '同上' },
   { name: '回传成功率', def: 'DELIVERED / (DELIVERED + NEEDS_REVIEW + 重试中)', source: 'Outbox 投递记录', now: '仅积压快照，无历史成功率' },
+  { name: '回传重试分布', def: '按 attempt 分桶（1× / 2× / ≥3×）与按目的端', source: 'Outbox 投递记录', now: '无事件级聚合，需 /outbox/events' },
+  { name: '充电排队 P95', def: '等待充电桩到开始充电的 P95 时长', source: '充电决策 + 桩会话', now: '无采集；05 §1 指标待现场签字' },
+  { name: '补电绕行', def: '为补电偏离原任务路径的额外距离均值', source: '路径与充电决策', now: '无采集' },
+  { name: '低电量保护触发', def: 'soc < reserveThreshold 触发保护的次数', source: '充电策略运行记录', now: '无采集' },
   { name: '人工干预率', def: '发生接管或手动完成的任务占比', source: '接管记录 + finished_manual', now: '接管无实体' },
 ];
 
-function downloadCsv() {
+function downloadCsv(store) {
   const lines = [
     '指标,数值,口径',
     '任务完成率,96.8%,SUCCEEDED / 已受理',
@@ -72,6 +76,9 @@ function downloadCsv() {
     '平均执行(分),6.4,ASSIGNED→SUCCEEDED',
     '回传成功率,99.2%,DELIVERED 占比',
     '人工干预率,1.8%,接管/人工完成',
+    '充电排队 P95(分),6.2,等待充电桩 P95',
+    '补电绕行(米/次),48,去桩绕行距离均值',
+    '低电量保护触发(次/日),2,保护阈值触发次数',
   ];
   const blob = new Blob([`\uFEFF${lines.join('\n')}`], { type: 'text/csv;charset=utf-8' });
   const url = URL.createObjectURL(blob);
@@ -80,7 +87,8 @@ function downloadCsv() {
   a.download = 'rcs-report-demo.csv';
   a.click();
   URL.revokeObjectURL(url);
-  toast('已导出（演示）', '真实产品导出应记录操作人与查询条件', 'ok');
+  if (store) store.addAudit('report.export', 'rcs-report-demo.csv', 'ok', `range=${RANGE} · 导出 CSV`);
+  toast('已导出（演示）', '导出动作已登记 report.export 审计（原型模拟）', 'ok');
 }
 
 export function render(store) {
@@ -133,6 +141,40 @@ export function render(store) {
 
   <div class="grid two section">
     ${card({
+    title: '回传投递',
+    hint: '09 §4 · A22',
+    body: `<div class="grid three">
+      <div><div class="tiny muted">成功率</div><div class="value" style="font-size:20px;color:#86efac">99.2%</div></div>
+      <div><div class="tiny muted">待修复</div><div class="value" style="font-size:20px;color:#fca5a5">${store.outbox.totalReview}</div></div>
+      <div><div class="tiny muted">重试分布</div><div class="tiny mono">1× 12 · 2× 4 · ≥3× 2</div></div>
+    </div>
+    <div class="mt10">${barRows([
+    { label: 'WMS-01 送达', v: 412, tone: 'ok' },
+    { label: 'WMS-01 待修复', v: 1, tone: 'danger' },
+    { label: 'WMS-02 送达', v: 137, tone: 'ok' },
+    { label: 'WMS-02 待修复', v: 1, tone: 'danger' },
+  ], ' 条')}</div>
+    <div class="tiny muted mt6">数据源：Outbox 投递记录；当前无历史聚合接口，指标为占位值。</div>`,
+  })}
+    ${card({
+    title: '充电与补能',
+    hint: '05 §1 对照指标 · A07',
+    body: `<div class="grid three">
+      <div><div class="tiny muted">充电排队 P95</div><div class="value" style="font-size:20px">6.2<small>min</small></div></div>
+      <div><div class="tiny muted">补电绕行</div><div class="value" style="font-size:20px">48<small>m/次</small></div></div>
+      <div><div class="tiny muted">低电量保护触发</div><div class="value" style="font-size:20px;color:#fcd34d">2<small>次/日</small></div></div>
+    </div>
+    <div class="mt10">${barRows([
+    { label: '桩 A-01 可用', v: 92, tone: 'ok' },
+    { label: '桩 A-02 故障', v: 8, tone: 'danger' },
+    { label: '补电排队占比', v: 14, tone: 'warn' },
+  ])}</div>
+    <div class="tiny muted mt6">口径待现场签字（Q4）；桩故障与保护触发需联动 05 §1 决策记录。</div>`,
+  })}
+  </div>
+
+  <div class="grid two section">
+    ${card({
     title: '车辆利用率',
     hint: '工作时长 / 在线时长',
     body: barRows(vehicleUse.map((v) => ({ label: v.label, v: v.v, tone: v.tone }))),
@@ -156,9 +198,11 @@ export function render(store) {
 
   <div class="section">${apiPanel([
     { path: 'GET /reports/tasks?from=&to=&groupBy=', status: 'none', note: '无报表接口；需新增聚合查询或离线汇总表' },
+    { path: 'GET /reports/outbox?from=&to=', status: 'none', note: '无回传历史聚合；只能读当前积压快照' },
+    { path: 'GET /reports/charging?from=&to=', status: 'none', note: '无充电对照指标（排队 P95 / 绕行 / 保护触发）采集与聚合' },
     { path: 'gRPC OpsStatus.GetBusinessHealth', status: 'grpc', note: '仅当前时点计数（活动/等待/执行/失败），无历史区间' },
     { path: 'GET /api/v1/sites/{siteId}/ops/outbox-backlog', status: 'existing', note: '现有：回传积压快照，可推导当前质量但无历史成功率' },
-    { path: 'GET /api/v1/sites/{siteId}/ops/audit', status: 'existing', note: '现有：审计可分页查询，可作为人工干预统计的原始数据' },
+    { path: 'GET /api/v1/sites/{siteId}/ops/audit', status: 'existing', note: '现有：审计可分页查询，可作为人工干预与导出审计的原始数据' },
     { path: 'RPO / RTO 演练报表', status: 'none', note: '验收记录目前为文档交付物，无系统化存储与查询' },
   ])}</div>`;
 }
@@ -167,5 +211,5 @@ export function mount(root, store) {
   root.querySelectorAll('[data-range]').forEach((el) => {
     el.addEventListener('click', () => { RANGE = el.getAttribute('data-range'); store.emit(); });
   });
-  root.querySelector('#exportCsv')?.addEventListener('click', downloadCsv);
+  root.querySelector('#exportCsv')?.addEventListener('click', () => downloadCsv(store));
 }

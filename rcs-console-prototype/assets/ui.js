@@ -54,10 +54,32 @@ export function agvBadge(state) {
 export function severityBadge(sev) {
   const map = {
     critical: ['严重', 'danger'], major: ['重要', 'warn'], minor: ['次要', 'info'], info: ['提示', ''],
-    BLOCKER: ['阻断', 'danger'], ERROR: ['错误', 'danger'], WARN: ['警告', 'warn'], INFO: ['提示', ''],
+    // 契约 Issue.Severity 取值（common.proto）
+    SEVERITY_BLOCKING: ['BLOCKING · 阻断', 'danger'],
+    SEVERITY_WARNING: ['WARNING · 警告', 'warn'],
+    SEVERITY_INFO: ['INFO · 提示', ''],
+    SEVERITY_UNSPECIFIED: ['UNSPECIFIED', ''],
   };
   const [label, tone] = map[sev] || [sev, ''];
   return `<span class="badge ${tone}">${esc(label)}</span>`;
+}
+
+// 跨域交接五态（03 §4）
+export function handoffBadge(state) {
+  const map = {
+    PREPARED: ['PREPARED', 'info'], TRANSFERRING: ['TRANSFERRING', 'violet'],
+    COMMITTED: ['COMMITTED', 'ok'], ABORTED: ['ABORTED', ''],
+    RECONCILING: ['RECONCILING', 'danger'],
+  };
+  const [label, tone] = map[state] || [state, ''];
+  return `<span class="badge mono ${tone}">${esc(label)}</span>`;
+}
+
+// D18 门禁状态
+export function gateBadge(state) {
+  const map = { OPEN: ['OPEN', 'ok'], CLOSED: ['CLOSED', 'danger'], DEGRADED: ['DEGRADED', 'warn'] };
+  const [label, tone] = map[state] || [state, ''];
+  return `<span class="badge mono ${tone}">${esc(label)}</span>`;
 }
 
 export function releaseBadge(state) {
@@ -177,6 +199,7 @@ const API_STATUS = {
   existing: ['tag-exist', '现有 HTTP 路由'],
   doc: ['tag-doc', '契约已定义 · 未实现'],
   grpc: ['tag-grpc', '仅内部 gRPC'],
+  wms: ['tag-doc', '仅 WMS 入口 · 控制台不得调用'],
   none: ['tag-none', '无后端支撑'],
 };
 

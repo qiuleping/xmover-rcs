@@ -16,15 +16,18 @@ export function render(store) {
   const activeAlarms = store.alarms.filter((a) => a.status === 'active');
   const activeTakeover = store.activeTakeover();
 
+  const frozenResources = store.resources.filter((r) => r.frozen).length;
+  const stuck = store.stuckHandoffs();
   const kpi = [
-    { label: '活动任务', value: store.health.activeTasks, foot: '非终态任务数（activeTasks）', tone: '' },
-    { label: '等待中', value: store.health.waitingTasks, foot: '依赖 / 待调度 / none 暂缓', tone: 'warn' },
-    { label: '执行中', value: store.health.runningTasks, foot: '含等待资源的步骤', tone: 'ok' },
-    { label: '待对账 / 失败', value: `${reconciling + store.health.failedTasks}`, foot: `对账 ${reconciling} · 失败 ${store.health.failedTasks}`, tone: 'danger' },
-    { label: '冻结资源', value: store.health.frozenResources, foot: '容量保留，不参与新分配', tone: 'warn' },
-    { label: '在线车辆', value: `${online}/${store.vehicles.length}`, foot: `手动 ${store.vehicles.filter((v) => v.mode === 'MANUAL').length} · 过期状态 ${store.vehicles.filter((v) => v.stale).length}`, tone: '' },
-    { label: '回传未确认', value: store.outbox.totalPending, foot: `待修复 ${store.outbox.totalReview} · 最老 ${Math.round(store.outbox.oldestAgeMs / 1000)}s`, tone: 'warn' },
-    { label: '激活版本', value: `<span class="mono" style="font-size:13px" title="${esc(store.site.activeActivationId)}">ACT-…${esc(store.site.activeActivationId.slice(-4))}</span>`, foot: `state=${store.health.activationState}`, tone: 'ok' },
+    { label: '活动任务', value: store.health.activeTasks, foot: '非终态任务数（activeTasks）', tone: '', go: '#/tasks' },
+    { label: '等待中', value: store.health.waitingTasks, foot: '依赖 / 待调度 / none 暂缓', tone: 'warn', go: '#/tasks' },
+    { label: '执行中', value: store.health.runningTasks, foot: '含等待资源的步骤', tone: 'ok', go: '#/tasks' },
+    { label: '待对账 / 失败', value: `${reconciling + store.health.failedTasks}`, foot: `对账 ${reconciling} · 失败 ${store.health.failedTasks}`, tone: 'danger', go: '#/tasks' },
+    { label: '冻结资源', value: frozenResources, foot: `授权五态见资源与交通 · 容量保留`, tone: 'warn', go: '#/fleet/resources' },
+    { label: '卡住交接', value: stuck.length, foot: 'PREPARED / TRANSFERRING / RECONCILING', tone: 'danger', go: '#/fleet/resources?focus=handoff' },
+    { label: '在线车辆', value: `${online}/${store.vehicles.length}`, foot: `手动 ${store.vehicles.filter((v) => v.mode === 'MANUAL').length} · 过期状态 ${store.vehicles.filter((v) => v.stale).length}`, tone: '', go: '#/fleet/vehicles' },
+    { label: '回传未确认', value: store.outbox.totalPending, foot: `待修复 ${store.outbox.totalReview} · 最老 ${Math.round(store.outbox.oldestAgeMs / 1000)}s`, tone: 'warn', go: '#/wms/outbox' },
+    { label: '激活版本', value: `<span class="mono" style="font-size:13px" title="${esc(store.site.activeActivationId)}">ACT-…${esc(store.site.activeActivationId.slice(-4))}</span>`, foot: `state=${store.health.activationState}`, tone: 'ok', go: '#/maps' },
   ];
 
   const domains = table({
@@ -32,10 +35,12 @@ export function render(store) {
     columns: [
       { label: '调度域', render: (d) => `<span class="mono">${esc(d.domainId)}</span> <span class="tiny muted">${esc(d.name)}</span>` },
       { label: '状态', render: (d) => (d.state === 'active' ? badge('active', 'ok') : badge('frozen', 'danger')) },
+      { label: '排空', render: (d) => badge(d.drainState, d.drainState === 'OPEN' ? 'ok' : d.drainState === 'DRAINING' ? 'warn' : 'danger', 'mono') },
       { label: '车辆', cls: 'num', render: (d) => d.vehicles },
       { label: '等待任务', cls: 'num', render: (d) => d.waitingTasks },
     ],
     rows: store.domains,
+    rowAttr: (d) => `class="clickable" data-go="#/fleet/resources?domain=${esc(d.domainId)}"`,
   });
 
   const deps = table({
@@ -108,7 +113,7 @@ export function render(store) {
       title: '流程 C · 草稿 → 校验 → 发布 → 回退',
       done: draft && draft.validationState === 'released',
       progress: draft ? (draft.validationState === 'passed' ? 66 : draft.validationState === 'failed' ? 33 : draft.validationState === 'released' ? 100 : 0) : 0,
-      desc: draft ? `草稿 ${draft.draftId}@${draft.draftRevision} · ${draft.validationState} · 阻断问题 ${draft.issues.filter((i) => i.severity !== 'WARN').length}` : '',
+      desc: draft ? `草稿 ${draft.draftId}@${draft.draftRevision} · ${draft.validationState} · 阻断问题 ${draft.issues.filter((i) => i.severity === 'SEVERITY_BLOCKING').length}` : '',
       cta: '进入地图与版本',
       go: '#/maps',
     },
@@ -118,7 +123,7 @@ export function render(store) {
   <div class="page-head">
     <div>
       <h1>实时态势</h1>
-      <div class="sub">${esc(meta.subtitle)} <span class="muted-2">站点 ${esc(store.site.siteId)} · ${esc(store.site.name)} · 生产模式 ${esc(store.site.productionMode)}</span></div>
+      <div class="sub">${esc(meta.subtitle)} <span class="muted-2">站点 ${esc(store.site.siteId)} · ${esc(store.site.name)} · 生产模式 ${esc(store.production.mode)} · 派发代次 ${store.production.dispatchEpoch}</span></div>
     </div>
     <div class="head-actions">
       <button class="btn ghost" data-go="#/wms">WMS 接入演示</button>
@@ -131,7 +136,7 @@ export function render(store) {
     `范围 ${esc(activeTakeover.scopeType)}:${esc(activeTakeover.scopeId)} · 新分配已关闭，相关授权冻结。 <a data-go="#/takeover/${esc(activeTakeover.takeoverId)}">进入接管工作台 →</a>`) : ''}
 
   <div class="grid kpi section">
-    ${kpi.map((k) => `<div class="card kpi-card">
+    ${kpi.map((k) => `<div class="card kpi-card ${k.go ? 'clickable' : ''}" ${k.go ? `data-go="${esc(k.go)}"` : ''}>
       <div class="label">${esc(k.label)}</div>
       <div class="value" style="${k.tone === 'danger' ? 'color:#fca5a5' : k.tone === 'warn' ? 'color:#fcd34d' : k.tone === 'ok' ? 'color:#86efac' : ''}">${k.value}</div>
       <div class="foot">${esc(k.foot)}</div>
@@ -181,11 +186,13 @@ export function render(store) {
 
   <div class="section">
     ${apiPanel([
-      { path: 'gRPC OpsStatus.GetBusinessHealth', status: 'grpc', note: 'GetBusinessHealth 仅向管理路由提供，浏览器经 rcs-api 代理；任务/车辆/告警列表无对应查询接口' },
+      { path: 'gRPC OpsStatus.GetBusinessHealth', status: 'grpc', note: '仅向管理路由提供当前时点计数；任务/车辆/告警列表无查询接口' },
       { path: 'GET /api/v1/sites/{siteId}/ops/status', status: 'existing', note: '现有：依赖可达性 + 业务健康投影（internal/api/ops.go）' },
-      { path: 'GET /api/v1/sites/{siteId}/ops/outbox-backlog', status: 'existing', note: '现有：回传积压与待修复数' },
+      { path: 'GET /api/v1/sites/{siteId}/ops/outbox-backlog', status: 'existing', note: '现有：回传积压与待修复数（聚合，无事件明细）' },
       { path: 'GET /api/v1/sites/{siteId}/ops/diagnostics', status: 'existing', note: '现有：诊断样本查询（代理 rcs-periph）' },
-      { path: '车辆实时位姿 / 设施状态订阅', status: 'none', note: '无 HTTP/WS 推送出口；当前仅核心持久快照与适配器查询，需新增推送或轮询接口' },
+      { path: '资源授权 / 等待图 / 域排空', status: 'none', note: '无只读聚合；本页「冻结资源」「卡住交接」KPI 为模拟数据，下钻到资源与交通页' },
+      { path: '跨域交接（domain_handoff）', status: 'none', note: '无查询接口；卡住交接计数与任务详情交接页签为模拟' },
+      { path: '车辆实时位姿 / 设施状态订阅', status: 'none', note: '无 HTTP/WS 推送出口；当前仅核心持久快照与适配器查询' },
       { path: '统计聚合（任务趋势、等待原因）', status: 'none', note: '无聚合查询；详见报表页说明' },
     ])}
   </div>`;
@@ -206,7 +213,7 @@ export function mount(root, store) {
             <dt>车型 / 域</dt><dd>${esc(v.machineType)} · ${esc(v.domainId)}</dd>
             <dt>电量 socPercent</dt><dd>${v.socPercent}%</dd>
             <dt>位姿 pose</dt><dd class="mono">${esc(v.pose.mapId)} (${v.pose.xM}, ${v.pose.yM})</dd>
-            <dt>会话代数</dt><dd class="mono">sessionGeneration=${v.sessionGeneration}</dd>
+            <dt>会话代次</dt><dd class="mono">sessionGeneration=${v.sessionGeneration}</dd>
             <dt>当前任务</dt><dd>${v.taskId ? `<a data-go="#/tasks/${esc(v.taskId)}">${esc(v.taskId)}</a>` : '—'}</dd>
             <dt>载荷观测</dt><dd>${esc(v.load.state)}${v.load.loadId ? ` · ${esc(v.load.loadId)}` : ''}</dd>
             <dt>活动订单</dt><dd class="mono">${v.activeOrder ? `${esc(v.activeOrder.orderId)} updateId=${v.activeOrder.orderUpdateId}` : '—'}</dd>

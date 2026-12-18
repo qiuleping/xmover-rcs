@@ -60,13 +60,15 @@ function alarmDrawer(store, a) {
         <dt>建议处置</dt><dd>${esc(a.suggestion)}</dd>
       </dl>`}
       <div class="divider"></div>
-      <div class="hstack">
+      <div class="hstack" style="flex-wrap:wrap">
         <button class="btn sm ${canAck ? '' : 'disabled'}" data-ack>确认</button>
         <button class="btn sm ghost ${canAck ? '' : 'disabled'}" data-silence>静默 30 分钟</button>
         <button class="btn sm ok ${canAck ? '' : 'disabled'}" data-resolve>标记已恢复</button>
+        ${a.impact.resources.length ? `<button class="btn sm danger" data-freeze-res>冻结受影响通道</button>` : ''}
+        ${a.objectType === 'vehicle' ? '<button class="btn sm" data-takeover>发起人工接管</button>' : ''}
         <button class="btn sm ghost" data-go="${esc(a.link)}">前往处置</button>
       </div>
-      <div class="tiny muted-2 mt10">确认/静默/恢复均需写审计（人员、时间、对象、结果）；原型不落库。</div>`,
+      <div class="tiny muted-2 mt10">确认/静默/恢复、冻结与接管均需写审计（人员、时间、对象、结果）；原型不落库。</div>`,
     onMount: (wrap) => {
       wrap.querySelectorAll('[data-go]').forEach((b) => b.addEventListener('click', () => {
         store.navigate(b.getAttribute('data-go')); wrap.remove();
@@ -86,6 +88,23 @@ function alarmDrawer(store, a) {
       wrap.querySelector('[data-resolve]')?.addEventListener('click', () => {
         if (!guard()) return;
         store.resolveAlarm(a.alarmId); wrap.remove(); toast('已标记恢复', '需连续有效观测才解除资源冻结', 'ok');
+      });
+      wrap.querySelector('[data-freeze-res]')?.addEventListener('click', () => {
+        if (!store.can('fleet.control')) { toast('403', '当前角色无 fleet.control 权限', 'danger'); return; }
+        const resId = a.impact.resources[0];
+        store.freezeResource(resId, `由告警 ${a.alarmId} 发起冻结`);
+        wrap.remove();
+        toast('已冻结受影响通道', `${resId} · 容量保留，等待现场证据`, 'warn');
+      });
+      wrap.querySelector('[data-takeover]')?.addEventListener('click', () => {
+        if (!store.can('takeover.request')) { toast('403', '当前角色无 takeover.request 权限', 'danger'); return; }
+        const tk = store.startTakeover({
+          scopeType: 'vehicle', scopeId: a.objectId, reason: a.title,
+          taskId: a.impact.tasks[0] || null,
+        });
+        wrap.remove();
+        toast('接管已发起', `${tk.takeoverId} · PREPARED`, 'warn');
+        store.navigate(`#/takeover/${tk.takeoverId}`);
       });
     },
   });
@@ -178,8 +197,27 @@ export function render(store) {
     </ul>`,
   })}
       ${card({
+    title: '规则与观测窗（只读）',
+    hint: '06 §3 · 规则引擎不在本期',
+    flush: true,
+    body: table({
+      compact: true,
+      columns: [
+        { label: '规则', render: (r) => `<span class="mono tiny">${esc(r.code)}</span>` },
+        { label: '阈值 / 观测窗', render: (r) => `<span class="tiny">${esc(r.rule)}</span>` },
+        { label: '动作', render: (r) => `<span class="tiny">${esc(r.action)}</span>` },
+      ],
+      rows: [
+        { code: 'LINK_DOWN', rule: '网关连续 3×上报周期无样本（默认 90s）', action: '链路告警；受影响设备派发门禁关闭' },
+        { code: 'STATE_STALE', rule: '快照超过有效期（车型配置）', action: '冻结派发；恢复需连续有效观测 + 物理确认' },
+        { code: 'OUTBOX_BACKLOG', rule: '单目的端 pending>5 或 oldest>60s', action: '回传告警；可跳回传处置' },
+        { code: 'RESOURCE_UNKNOWN', rule: '授权 UNKNOWN 持续 >2min', action: '资源告警；容量保留不释放' },
+      ],
+    }),
+  })}
+      ${card({
     title: '当前能力边界',
-    body: notice('warn', '无告警服务', '仓库内无告警聚合与订阅服务；运维只读接口仅有链路健康、回传积压、诊断样本与审计。告警规则、去重、静默、责任人轮值均属待建。'),
+    body: notice('warn', '无告警服务', '仓库内无告警聚合与订阅服务；运维只读接口仅有链路健康、回传积压、诊断样本与审计。规则阈值、去重、静默到期、责任人轮值与升级路径均属待建。'),
   })}
     </div>
   </div>
