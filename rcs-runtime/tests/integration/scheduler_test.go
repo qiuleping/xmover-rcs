@@ -127,7 +127,7 @@ func seedOccupancy(t *testing.T, testURL, siteID, resourceID, occupancy string) 
 func reportAutoVehicle(t *testing.T, store *core.Store, siteID, vehicleID, node string) {
 	t.Helper()
 	ctx := context.Background()
-	if _, err := store.StartDeviceSession(ctx, siteID, vehicleID, "conn-"+vehicleID, "sim.v1", 0, "", ""); err != nil {
+	if _, err := store.StartDeviceSession(ctx, siteID, nil, vehicleID, "conn-"+vehicleID, "sim.v1", 0, "", ""); err != nil {
 		t.Fatalf("会话登记失败: %v", err)
 	}
 	if _, err := store.ReportDeviceState(ctx, siteID, &rcsv1.ReportDeviceStateRequest{

@@ -90,6 +90,7 @@ func main() {
 			ResourceURL:        cfg.ResourceCallbackURL,
 			ClientID:           cfg.CallbackClientID,
 			EnableResourceCtrl: cfg.EnableResourceCtrl,
+			HAGateDir:          cfg.HAGateDir,
 		}, logger)
 		go worker.Run(workerCtx)
 		logger.Info("outbox worker started", "statusURL", cfg.StatusCallbackURL)

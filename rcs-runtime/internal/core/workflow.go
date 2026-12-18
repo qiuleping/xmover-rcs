@@ -226,8 +226,10 @@ func insertWorkflowCommandIntent(ctx context.Context, tx store.Tx, in *WorkflowS
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO rcs_core.command_intents
 		 (intent_id, site_id, task_id, step_key, iteration, action_type,
-		  target_resource_id, parameter_schema_id, parameters, compensates_step_id, state)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'committed')`,
+		  target_resource_id, parameter_schema_id, parameters, compensates_step_id, state,
+		  dispatch_epoch)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'committed',
+		         COALESCE((SELECT dispatch_epoch FROM rcs_core.site_epochs WHERE site_id=$2),1))`,
 		newID(), siteID, in.TaskID, stepOf(in).GetKey(), stepOf(in).GetIteration(),
 		action.GetActionType(), action.GetTargetResourceId(),
 		nullableString(action.GetParameterSchemaId()),

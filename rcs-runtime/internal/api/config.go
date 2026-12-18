@@ -23,6 +23,7 @@ type Config struct {
 	AdminTokens         map[string]string // 管理令牌 → 站点（Bearer 鉴权，08契约 §5）
 	PeriphAddr          string            // rcs-periph gRPC 地址（配置后启用运维诊断路由，D17）
 	MapUI               string            // 地图编辑器界面模式：legacy/new/both（D16-2，默认 legacy）
+	HAGateDir           string            // D18 HA 门禁目录（配置后入站请求携带站点代次）
 }
 
 // 地图编辑器界面模式（D16-2）：旧 /ui/ 单页、新版 Vue 产物或两者并存。
@@ -53,6 +54,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		MapAddr:             getenv("RCS_MAP_ADDR"),
 		PeriphAddr:          getenv("RCS_PERIPH_ADDR"),
 		MapUI:               getenv("RCS_MAP_UI"),
+		HAGateDir:           getenv("RCS_HA_GATE_DIR"),
 	}
 	// D16-2 界面开关：未配置默认 legacy，仅接受 legacy/new/both。
 	if cfg.MapUI == "" {

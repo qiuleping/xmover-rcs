@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/ha"
 	"rcs.local/runtime/internal/platform"
 )
 
@@ -24,6 +25,7 @@ type Service struct {
 	store  *Store
 	siteID string
 	logger *slog.Logger
+	ha     *HAGuard
 }
 
 // NewService 构造核心服务。
@@ -37,6 +39,18 @@ func NewServiceWithLogger(store *Store, siteID string, logger *slog.Logger) *Ser
 		logger = slog.New(slog.NewTextHandler(&discardWriter{}, nil))
 	}
 	return &Service{store: store, siteID: siteID, logger: logger}
+}
+
+// NewServiceWithHA 构造启用双机接管门禁的核心服务（D18）：门禁运行时同时
+// 挂到存储，使 gRPC 入口与内部工作者路径共用同一代次与生产状态判定。
+func NewServiceWithHA(store *Store, siteID string, logger *slog.Logger,
+	guard *HAGuard) *Service {
+	svc := NewServiceWithLogger(store, siteID, logger)
+	if guard != nil {
+		guard.Attach()
+		svc.ha = guard
+	}
+	return svc
 }
 
 // 方法级角色矩阵（Q04）：调用方证书 Subject.OU 声明的业务角色。
@@ -161,6 +175,11 @@ func (s *Service) SubmitTask(ctx context.Context, req *rcsv1.SubmitTaskRequest) 
 	if err := s.checkPeerRole(ctx, roleWMS); err != nil {
 		return nil, err
 	}
+	// D18：受理属于入口写入，校验站点代次与 ingress 门禁/生产状态。
+	if err := s.store.checkRequest(ctx, s.siteID, req.GetContext().DispatchEpoch,
+		ha.OpIngressAccept, s.sourceID(req.GetActor())); err != nil {
+		return nil, err
+	}
 	rep, err := s.store.SubmitTask(ctx, s.siteID, s.sourceID(req.GetActor()),
 		req.GetContext().GetRequestId(), req.GetTask())
 	return rep, wrapStoreErr(err, "任务受理")
@@ -172,6 +191,11 @@ func (s *Service) SubmitBatch(ctx context.Context, req *rcsv1.SubmitBatchRequest
 		return nil, err
 	}
 	if err := s.checkPeerRole(ctx, roleWMS); err != nil {
+		return nil, err
+	}
+	// D18：整批受理同为入口写入，先过代次与门禁再落业务事务。
+	if err := s.store.checkRequest(ctx, s.siteID, req.GetContext().DispatchEpoch,
+		ha.OpIngressAccept, s.sourceID(req.GetActor())); err != nil {
 		return nil, err
 	}
 	rep, err := s.store.SubmitBatch(ctx, s.siteID, s.sourceID(req.GetActor()),
@@ -213,6 +237,11 @@ func (s *Service) ControlTask(ctx context.Context, req *rcsv1.ControlTaskRequest
 	}
 	if req.GetTaskId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少 taskId")
+	}
+	// D18：取消/改优先级等控制写属于入口写入，校验代次与门禁。
+	if err := s.store.checkRequest(ctx, s.siteID, req.GetContext().DispatchEpoch,
+		ha.OpIngressAccept, s.sourceID(req.GetActor())); err != nil {
+		return nil, err
 	}
 	op, err := s.store.ControlTask(ctx, req, s.siteID, s.sourceID(req.GetActor()))
 	return op, wrapStoreErr(err, "任务控制")
@@ -257,8 +286,8 @@ func (s *Service) ClaimEvents(ctx context.Context, req *rcsv1.ClaimEventsRequest
 	if req.GetDestinationId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少 destinationId")
 	}
-	rep, err := s.store.ClaimEvents(ctx, s.siteID, req.GetClaimId(), req.GetWorkerId(),
-		req.GetDestinationId(), req.GetLimit())
+	rep, err := s.store.ClaimEvents(ctx, s.siteID, req.GetContext().DispatchEpoch,
+		req.GetClaimId(), req.GetWorkerId(), req.GetDestinationId(), req.GetLimit())
 	return rep, wrapStoreErr(err, "事件领取")
 }
 
@@ -270,9 +299,9 @@ func (s *Service) RecordDelivery(ctx context.Context, req *rcsv1.RecordDeliveryR
 	if err := s.checkPeerRole(ctx, roleWMS); err != nil {
 		return nil, err
 	}
-	rep, err := s.store.RecordDelivery(ctx, s.siteID, req.GetWorkerId(), req.GetEventId(),
-		req.GetLeaseToken(), req.GetOutcome(), req.GetHttpStatus(), req.GetReason().GetMessage(),
-		req.GetRetryAfterMs())
+	rep, err := s.store.RecordDelivery(ctx, s.siteID, req.GetContext().DispatchEpoch,
+		req.GetWorkerId(), req.GetEventId(), req.GetLeaseToken(), req.GetOutcome(),
+		req.GetHttpStatus(), req.GetReason().GetMessage(), req.GetRetryAfterMs())
 	return rep, wrapStoreErr(err, "投递登记")
 }
 
@@ -306,8 +335,9 @@ func (s *Service) StartDeviceSession(ctx context.Context, req *rcsv1.StartDevice
 		return nil, err
 	}
 	principal, role, _ := platform.PeerIdentity(ctx)
-	rep, err := s.store.StartDeviceSession(ctx, s.siteID, req.GetDeviceId(), req.GetConnectionId(),
-		req.GetDeviceProfileRevision(), req.GetExpectedSessionGeneration(), principal, role)
+	rep, err := s.store.StartDeviceSession(ctx, s.siteID, req.GetContext().DispatchEpoch,
+		req.GetDeviceId(), req.GetConnectionId(), req.GetDeviceProfileRevision(),
+		req.GetExpectedSessionGeneration(), principal, role)
 	return rep, wrapStoreErr(err, "会话登记")
 }
 

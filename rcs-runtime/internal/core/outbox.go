@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/ha"
 	"rcs.local/runtime/internal/store"
 )
 
@@ -24,10 +25,15 @@ const (
 // 按投影版本约束队首——前序未送达事件处于退避或租约中时，后续版本不出队
 // （避免同任务状态回调乱序）。相同 claimId 在租约有效期内重放时返回已登记
 // 租约，供领取响应丢失后查询恢复。
-func (s *Store) ClaimEvents(ctx context.Context, siteID, claimID, workerID, destinationID string,
-	limit uint32) (*rcsv1.ClaimEventsReply, error) {
+// D18：领取校验站点代次与投递门禁；WRITE_PAUSED 允许领取已提交事件，
+// 保证接管前排队的业务结果继续幂等投递（06 §2）。
+func (s *Store) ClaimEvents(ctx context.Context, siteID string, reqEpoch *uint64,
+	claimID, workerID, destinationID string, limit uint32) (*rcsv1.ClaimEventsReply, error) {
 	if limit == 0 || limit > 100 {
 		limit = 20
+	}
+	if err := s.checkRequest(ctx, siteID, reqEpoch, ha.OpOutboxClaim, workerID); err != nil {
+		return nil, err
 	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -170,9 +176,14 @@ func replayClaim(ctx context.Context, tx store.Tx, siteID, destinationID, claimI
 // 已送达事件重放返回稳定结果 DELIVERED（确认响应丢失后可复用原凭据查询）；
 // 过期未接管、被抢占（旧 token）、非当前工作者或不在租约中的确认被拒，无法改变
 // 已登记结果；超过重试上限转 NEEDS_REVIEW。
-func (s *Store) RecordDelivery(ctx context.Context, siteID, workerID, eventID, leaseToken string,
+// D18：确认校验站点代次与投递门禁；旧代次工作者或旧租约无法确认结果。
+func (s *Store) RecordDelivery(ctx context.Context, siteID string, reqEpoch *uint64,
+	workerID, eventID, leaseToken string,
 	outcome rcsv1.RecordDeliveryRequest_Outcome, httpStatus uint32, reason string,
 	retryAfterMs uint32) (*rcsv1.RecordDeliveryReply, error) {
+	if err := s.checkRequest(ctx, siteID, reqEpoch, ha.OpOutboxConfirm, workerID); err != nil {
+		return nil, err
+	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err

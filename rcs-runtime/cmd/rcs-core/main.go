@@ -85,7 +85,25 @@ func main() {
 		os.Exit(1)
 	}
 	grpcServer := grpc.NewServer(serverOpts...)
-	svc := core.NewServiceWithLogger(st, siteID, logger)
+	// D18 双机接管：RCS_HA_ENABLED 或显式配置 RCS_HA_GATE_DIR 时启用严格门禁。
+	guard := buildHAGuard(st, siteID, logger)
+	svc := core.NewServiceWithHA(st, siteID, logger, guard)
+	var bootstrap core.BootstrapResult
+	if guard != nil {
+		haCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		bootstrap, err = guard.Bootstrap(haCtx, os.Getenv("RCS_HA_PROMOTION_ID"))
+		cancel()
+		if err != nil {
+			// 接管未完成不阻断进程：核心保持待命/停写，由接管流程修正门禁或租约。
+			logger.Warn("ha bootstrap incomplete", "mode", bootstrap.Mode,
+				"epoch", bootstrap.Epoch, "reason", err.Error())
+		} else {
+			logger.Info("ha bootstrap", "mode", bootstrap.Mode, "epoch", bootstrap.Epoch,
+				"allocated", bootstrap.AllocatedEpoch, "dispatchGate", bootstrap.DispatchGate)
+		}
+		// 生产租约按周期续约；丢失租约后自动退出生产状态。
+		go guard.RunLeaseRenewal(context.Background())
+	}
 	rcsv1.RegisterTaskControlServer(grpcServer, svc)
 	rcsv1.RegisterCallbackOutboxServer(grpcServer, svc)
 	rcsv1.RegisterReleaseActivationServer(grpcServer, svc)
@@ -140,8 +158,58 @@ func main() {
 			logger.Warn("core worker stop timeout")
 		}
 	}
+	// 优雅停机主动释放生产租约，缩短备机接管等待；释放失败不影响退出。
+	if guard != nil && bootstrap.LeaseToken != "" {
+		releaseCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := st.ReleaseProductionLease(releaseCtx, siteID, bootstrap.LeaseToken,
+			"核心优雅停机释放租约"); err != nil {
+			logger.Warn("release production lease failed", "error", err)
+		}
+		cancel()
+	}
 	grpcServer.GracefulStop()
 	logger.Info("rcs-core stopped")
+}
+
+// buildHAGuard 按环境变量装配 D18 门禁运行时：RCS_HA_ENABLED 显式开关，
+// 未设置时以是否配置 RCS_HA_GATE_DIR 判定；未启用返回 nil（保留单机开发兼容）。
+// RCS_HA_LEASE_TTL_MS 控制生产租约时长，RCS_HA_NODE_ID 用于台账展示，
+// RCS_HA_BOOT_ID 供容器内显式注入宿主机启动标识。
+func buildHAGuard(st *core.Store, siteID string, logger *slog.Logger) *core.HAGuard {
+	gateDir := strings.TrimSpace(os.Getenv("RCS_HA_GATE_DIR"))
+	enabled := strings.TrimSpace(os.Getenv("RCS_HA_ENABLED"))
+	on := gateDir != ""
+	switch strings.ToLower(enabled) {
+	case "", "auto":
+		on = gateDir != ""
+	case "1", "true", "yes", "on":
+		on = true
+	default:
+		on = false
+	}
+	if !on {
+		logger.Info("ha gate disabled: standalone mode")
+		return nil
+	}
+	ttl := core.DefaultLeaseTTL
+	if v := strings.TrimSpace(os.Getenv("RCS_HA_LEASE_TTL_MS")); v != "" {
+		if ms, err := strconv.Atoi(v); err == nil && ms > 0 {
+			ttl = time.Duration(ms) * time.Millisecond
+		} else {
+			logger.Warn("invalid RCS_HA_LEASE_TTL_MS", "value", v)
+		}
+	}
+	if gateDir == "" {
+		gateDir = "/run/rcs-ha"
+	}
+	nodeID := strings.TrimSpace(os.Getenv("RCS_HA_NODE_ID"))
+	if nodeID == "" {
+		nodeID, _ = os.Hostname()
+	}
+	return core.NewHAGuard(st, core.HAConfig{
+		Enabled: true, SiteID: siteID, GateDir: gateDir,
+		BootID: os.Getenv("RCS_HA_BOOT_ID"), NodeID: nodeID, LeaseTTL: ttl,
+	}, logger)
 }
 
 // loadWorkerConfig 从环境变量装配工作者外部客户端与流程配置：

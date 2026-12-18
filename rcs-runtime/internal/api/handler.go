@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/ha"
 )
 
 // V2.13 业务错误码（Int8）。成功为 0，非零按站点联调结果映射；D04 先按类别定码。
@@ -38,11 +39,16 @@ type Handler struct {
 	cfg    Config
 	core   rcsv1.TaskControlClient
 	logger *slog.Logger
+	// epoch 从 ingress 门禁读站点代次（未配置 HA 门禁时为 nil，请求不携带代次）。
+	epoch ha.EpochSource
 }
 
 // NewHandler 组装 V2.13 五条路由与健康探针的 HTTP handler。
 func NewHandler(cfg Config, core rcsv1.TaskControlClient, logger *slog.Logger) http.Handler {
 	h := &Handler{cfg: cfg, core: core, logger: logger}
+	if cfg.HAGateDir != "" {
+		h.epoch = ha.NewGateEpochSource(cfg.HAGateDir, ha.GateIngress)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /ep/rcs/v2.0/task", h.publish)
 	mux.HandleFunc("POST /ep/rcs/v2.0/task/cancel", h.cancel)
@@ -52,6 +58,16 @@ func NewHandler(cfg Config, core rcsv1.TaskControlClient, logger *slog.Logger) h
 	mux.HandleFunc("GET /healthz", h.health)
 	mux.HandleFunc("GET /readyz", h.ready)
 	return mux
+}
+
+// requestContext 构造入口请求上下文：配置 HA 门禁目录时从 ingress 门禁读取
+// 当前站点代次并携带，供核心按站点策略校验（D18）；读取不到保持缺省。
+func (h *Handler) requestContext(requestID string) *rcsv1.RequestContext {
+	reqCtx := &rcsv1.RequestContext{SiteId: h.cfg.SiteID, RequestId: requestID}
+	if h.epoch != nil {
+		reqCtx.DispatchEpoch = h.epoch()
+	}
+	return reqCtx
 }
 
 // decodeRequest 解析 V2.13 信封并做入口校验：必填字段、PascalCase、时间格式与客户端登记。
@@ -257,7 +273,7 @@ func (h *Handler) controlAction(w http.ResponseWriter, req V213Request, external
 	err := h.callCore(context.Background(), func(ctx context.Context) error {
 		var callErr error
 		task, callErr = h.core.GetTask(ctx, &rcsv1.GetTaskRequest{
-			Context: &rcsv1.RequestContext{SiteId: h.cfg.SiteID, RequestId: req.ReqId},
+			Context: h.requestContext(req.ReqId),
 			Lookup:  &rcsv1.GetTaskRequest_ExternalTaskId{ExternalTaskId: externalTaskID},
 		})
 		return callErr
@@ -267,7 +283,7 @@ func (h *Handler) controlAction(w http.ResponseWriter, req V213Request, external
 		return
 	}
 	controlReq := &rcsv1.ControlTaskRequest{
-		Context:     &rcsv1.RequestContext{SiteId: h.cfg.SiteID, RequestId: req.ReqId},
+		Context:     h.requestContext(req.ReqId),
 		OperationId: h.operationID(req.ClientId, route, req.ReqId),
 		TaskId:      task.GetTaskId(),
 		Action:      action,
@@ -311,7 +327,7 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	err = h.callCore(r.Context(), func(ctx context.Context) error {
 		var callErr error
 		task, callErr = h.core.GetTask(ctx, &rcsv1.GetTaskRequest{
-			Context: &rcsv1.RequestContext{SiteId: h.cfg.SiteID, RequestId: req.ReqId},
+			Context: h.requestContext(req.ReqId),
 			Lookup:  &rcsv1.GetTaskRequest_ExternalTaskId{ExternalTaskId: data.Id},
 		})
 		return callErr

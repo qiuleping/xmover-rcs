@@ -30,6 +30,8 @@ type Store struct {
 	db        store.DB
 	repo      store.Repository
 	policyReg *policy.Registry
+	// ha 是 D18 双机接管门禁运行时（未启用 HA 的兼容部署为 nil）。
+	ha *HAGuard
 }
 
 // NewStore 建立 PostgreSQL 连接池并返回存储（兼容既有调用，D03-1 前行为不变）。

@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/ha"
 	"rcs.local/runtime/internal/store"
 )
 
@@ -79,11 +80,12 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 	var storedManifest []byte
 	var storedState string
 	var storedIssues []byte
+	var storedEpoch int64
 	proceed := false
 	err = tx.QueryRow(ctx,
-		`SELECT release_id, manifest, state, issues FROM rcs_core.activations
+		`SELECT release_id, manifest, state, issues, dispatch_epoch FROM rcs_core.activations
 		 WHERE activation_id=$1 AND site_id=$2 FOR UPDATE`, activationID, siteID).
-		Scan(&storedRelease, &storedManifest, &storedState, &storedIssues)
+		Scan(&storedRelease, &storedManifest, &storedState, &storedIssues, &storedEpoch)
 	switch {
 	case err == nil:
 		if storedRelease != releaseID || !bytes.Equal(normalizeJSON(storedManifest), normalizeJSON(manifestJSON)) {
@@ -105,13 +107,35 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 	}
 
 	if !proceed {
+		// D18/U11：新激活必须携带当前站点代次并通过 ingress 门禁；代次缺失按
+		// 站点策略 observe/enforce 处理，旧或更大代次返回 STALE_EPOCH。
+		if err := s.checkRequest(ctx, siteID, req.GetContext().DispatchEpoch,
+			ha.OpActivate, req.GetRequestedBy().GetPrincipalId()); err != nil {
+			return nil, err
+		}
 		// 登记激活请求。
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO rcs_core.activations
-			 (activation_id, site_id, release_id, manifest, state, expected_active, requested_by)
-			 VALUES ($1,$2,$3,$4,'pending',$5,$6)`,
+			 (activation_id, site_id, release_id, manifest, state, expected_active, requested_by,
+			  dispatch_epoch)
+			 VALUES ($1,$2,$3,$4,'pending',$5,$6,
+			         COALESCE((SELECT dispatch_epoch FROM rcs_core.site_epochs WHERE site_id=$2),1))`,
 			activationID, siteID, releaseID, manifestJSON,
 			nullableString(req.GetExpectedActiveActivationId()), req.GetRequestedBy().GetPrincipalId()); err != nil {
+			return nil, err
+		}
+	} else {
+		// 既有未终态激活重试：绑定代次必须仍是当前代次（跨代次的未完成业务
+		// 迁移作废，需按新代次重新提交）；门禁仍按发布激活判定。
+		currentEpoch, _, err := s.CurrentSiteEpoch(ctx, siteID)
+		if err != nil {
+			return nil, err
+		}
+		if uint64(storedEpoch) != currentEpoch {
+			return nil, staleEpochError("激活 %s 绑定代次 %d 与当前 %d 不一致",
+				activationID, storedEpoch, currentEpoch)
+		}
+		if err := s.authorize(ctx, ha.OpActivate, req.GetRequestedBy().GetPrincipalId()); err != nil {
 			return nil, err
 		}
 	}

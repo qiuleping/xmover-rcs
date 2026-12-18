@@ -24,6 +24,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/ha"
 	"rcs.local/runtime/internal/store"
 )
 
@@ -175,13 +176,29 @@ func (w *Worker) Run(ctx context.Context) {
 }
 
 // tick 执行一轮调度与任务推进；单步失败记录日志并等待下一轮重试。
+// D18：每轮先复核 dispatch 门禁与生产状态（租约/代次/门禁文件），未放行时
+// 整轮跳过，避免停写期或旧主继续提交资源授权与发令。
 func (w *Worker) tick(ctx context.Context) {
+	if err := w.st.authorize(ctx, ha.OpDispatch, "rcs-core-worker"); err != nil {
+		w.cfg.Logger.Debug("dispatch gated", "siteId", w.cfg.SiteID, "reason", err.Error())
+		return
+	}
 	if err := w.schedule(ctx); err != nil {
 		w.cfg.Logger.Warn("worker schedule failed", "siteId", w.cfg.SiteID, "error", err)
 	}
 	if err := w.driveTasks(ctx); err != nil {
 		w.cfg.Logger.Warn("worker drive failed", "siteId", w.cfg.SiteID, "error", err)
 	}
+}
+
+// permitContext 构造发令许可请求上下文并携带当前站点代次（D18：许可入口
+// 按代次与站点策略校验；无代次记录的兼容部署保持为空按 observe 处理）。
+func (w *Worker) permitContext(ctx context.Context, requestID string) *rcsv1.RequestContext {
+	reqCtx := &rcsv1.RequestContext{SiteId: w.cfg.SiteID, RequestId: requestID}
+	if epoch, has, err := w.st.CurrentSiteEpoch(ctx, w.cfg.SiteID); err == nil && has {
+		reqCtx.DispatchEpoch = &epoch
+	}
+	return reqCtx
 }
 
 // ensureWorkflow 加载默认工作流脚本到 rcs-lua；失败不退出进程，后续求值自动重试。
@@ -533,7 +550,7 @@ func (w *Worker) dispatchNewIntent(ctx context.Context, taskID, vehicleID, devic
 		return err
 	}
 	if _, err := w.st.CheckCommandPermit(ctx, w.cfg.SiteID, &rcsv1.CheckCommandPermitRequest{
-		Context:              &rcsv1.RequestContext{SiteId: w.cfg.SiteID, RequestId: "permit-" + commandID},
+		Context:              w.permitContext(ctx, "permit-"+commandID),
 		Target:               &rcsv1.DeviceSession{DeviceId: deviceID, SessionGeneration: session.GetSessionGeneration()},
 		CommandId:            commandID,
 		AttemptNo:            attemptNo,
@@ -647,7 +664,7 @@ func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID st
 		return err
 	}
 	if _, err := w.st.CheckCommandPermit(ctx, w.cfg.SiteID, &rcsv1.CheckCommandPermitRequest{
-		Context:              &rcsv1.RequestContext{SiteId: w.cfg.SiteID, RequestId: "permit-" + it.commandID},
+		Context:              w.permitContext(ctx, "permit-"+it.commandID),
 		Target:               &rcsv1.DeviceSession{DeviceId: deviceID, SessionGeneration: session.GetSessionGeneration()},
 		CommandId:            it.commandID,
 		AttemptNo:            attemptNo + 1,
