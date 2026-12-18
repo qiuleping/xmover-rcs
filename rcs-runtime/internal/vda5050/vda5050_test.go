@@ -4,8 +4,14 @@ package vda5050
 // 状态与能力归一化、旧报文拒绝、连接代次与执行状态推断。
 
 import (
+	"context"
+	"strings"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 )
@@ -339,5 +345,256 @@ func TestBuildOrderMapping(t *testing.T) {
 	})
 	if refA.GetActionId() != "CMD-A1" {
 		t.Errorf("即时动作稳定映射错误: %+v", refA)
+	}
+}
+
+// orderTestNodes 构造基础订单节点/边（节点数与边数满足 n / n-1）。
+func orderTestNodes(ids ...string) ([]*rcsv1.RouteNode, []*rcsv1.RouteEdge) {
+	nodes := make([]*rcsv1.RouteNode, 0, len(ids))
+	for _, id := range ids {
+		nodes = append(nodes, &rcsv1.RouteNode{NodeId: id,
+			Pose: &rcsv1.Pose{MapId: "map-sim", XM: 1, YM: 2}})
+	}
+	edges := make([]*rcsv1.RouteEdge, 0, len(ids)-1)
+	for i := 0; i+1 < len(ids); i++ {
+		edges = append(edges, &rcsv1.RouteEdge{
+			EdgeId: "E" + ids[i] + ids[i+1], StartNodeId: ids[i], EndNodeId: ids[i+1],
+		})
+	}
+	return nodes, edges
+}
+
+// assertRelease 断言节点/边释放位与序号。
+func assertRelease(t *testing.T, om *orderMessage, nodeSeq, nodeReleased, edgeSeq, edgeReleased []int) {
+	t.Helper()
+	for i, want := range nodeSeq {
+		if om.Nodes[i].SequenceId != want {
+			t.Errorf("节点 %d 序号 %d，期望 %d", i, om.Nodes[i].SequenceId, want)
+		}
+		if got := boolToInt(om.Nodes[i].Released); got != nodeReleased[i] {
+			t.Errorf("节点 %d 释放 %d，期望 %d", i, got, nodeReleased[i])
+		}
+	}
+	for i, want := range edgeSeq {
+		if om.Edges[i].SequenceId != want {
+			t.Errorf("边 %d 序号 %d，期望 %d", i, om.Edges[i].SequenceId, want)
+		}
+		if got := boolToInt(om.Edges[i].Released); got != edgeReleased[i] {
+			t.Errorf("边 %d 释放 %d，期望 %d", i, got, edgeReleased[i])
+		}
+	}
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+// TestBuildOrderReleaseBoundary 冻结边界矩阵（R2/N4）：基础单与续单的
+// {start-1,start,start+1,start+2,max,max+2}、奇数拒绝、越界拒绝与锚点不释放。
+func TestBuildOrderReleaseBoundary(t *testing.T) {
+	nodes, edges := orderTestNodes("A", "B", "C")
+	base := func(r uint32) *rcsv1.RobotOrder {
+		return &rcsv1.RobotOrder{
+			RobotOrderKey: "RK", UpdateIndex: 0, Nodes: nodes, Edges: edges,
+			StartSequence: protoUint32(0), ReleasedThroughSequence: protoUint32(r),
+		}
+	}
+	// 基础单 start=0，max=4：R=0 仅 nodes[0]；R=2 释放节点 0..1 与边 0；
+	// R=4 全部释放；R=1（边序号）、R=6（超上界）拒绝。
+	om, _, err := buildOrderMessage(base(0), orderTrack{}, 1, "t", VersionVDA301)
+	if err != nil {
+		t.Fatalf("R=start 基础单应通过: %v", err)
+	}
+	assertRelease(t, om, []int{0, 2, 4}, []int{1, 0, 0}, []int{1, 3}, []int{0, 0})
+	om, _, err = buildOrderMessage(base(2), orderTrack{}, 1, "t", VersionVDA301)
+	if err != nil {
+		t.Fatalf("R=start+2 基础单应通过: %v", err)
+	}
+	assertRelease(t, om, []int{0, 2, 4}, []int{1, 1, 0}, []int{1, 3}, []int{1, 0})
+	om, _, err = buildOrderMessage(base(4), orderTrack{}, 1, "t", VersionVDA301)
+	if err != nil {
+		t.Fatalf("R=max 基础单应通过: %v", err)
+	}
+	assertRelease(t, om, []int{0, 2, 4}, []int{1, 1, 1}, []int{1, 3}, []int{1, 1})
+	for _, r := range []uint32{1, 6} {
+		if _, _, err := buildOrderMessage(base(r), orderTrack{}, 1, "t", VersionVDA301); err == nil {
+			t.Errorf("基础单 R=%d 应拒绝", r)
+		}
+	}
+
+	// 续单 start=4（上一单尾序号），max=8，锚点恒不释放。
+	contNodes, contEdges := orderTestNodes("A", "B", "C")
+	prev := orderTrack{has: true, orderID: "RK", update: 0, tailSeq: 4, lastNodeID: "A"}
+	cont := func(r uint32) *rcsv1.RobotOrder {
+		return &rcsv1.RobotOrder{
+			RobotOrderKey: "RK", UpdateIndex: 1, Nodes: contNodes, Edges: contEdges,
+			StartSequence: protoUint32(4), ReleasedThroughSequence: protoUint32(r),
+		}
+	}
+	om, _, err = buildOrderMessage(cont(4), prev, 2, "t", VersionVDA301)
+	if err != nil {
+		t.Fatalf("续单 R=start 应通过: %v", err)
+	}
+	assertRelease(t, om, []int{4, 6, 8}, []int{0, 0, 0}, []int{5, 7}, []int{0, 0})
+	om, _, err = buildOrderMessage(cont(6), prev, 2, "t", VersionVDA301)
+	if err != nil {
+		t.Fatalf("续单 R=start+2 应通过: %v", err)
+	}
+	assertRelease(t, om, []int{4, 6, 8}, []int{0, 1, 0}, []int{5, 7}, []int{1, 0})
+	om, _, err = buildOrderMessage(cont(8), prev, 2, "t", VersionVDA301)
+	if err != nil {
+		t.Fatalf("续单 R=max 应通过: %v", err)
+	}
+	assertRelease(t, om, []int{4, 6, 8}, []int{0, 1, 1}, []int{5, 7}, []int{1, 1})
+	for _, r := range []uint32{2, 3, 5, 10} { // start-2/start-1 低于起点、奇数、超上界
+		if _, _, err := buildOrderMessage(cont(r), prev, 2, "t", VersionVDA301); err == nil {
+			t.Errorf("续单 R=%d 应拒绝", r)
+		}
+	}
+
+	// 设置 R 未设置 start：拒绝 RELEASE_BOUNDARY_REQUIRES_START（不得回退旧推导）。
+	missingStart := cont(6)
+	missingStart.StartSequence = nil
+	if _, _, err := buildOrderMessage(missingStart, prev, 2, "t", VersionVDA301); err == nil ||
+		!strings.Contains(err.Error(), "RELEASE_BOUNDARY_REQUIRES_START") {
+		t.Errorf("设 R 未设 start 应返回 RELEASE_BOUNDARY_REQUIRES_START，got %v", err)
+	}
+
+	// n=2 退化用例（N4）：max=start+2，R=max 全部释放。
+	n2Nodes, n2Edges := orderTestNodes("A", "B")
+	n2 := &rcsv1.RobotOrder{RobotOrderKey: "RK2", Nodes: n2Nodes, Edges: n2Edges,
+		StartSequence: protoUint32(0), ReleasedThroughSequence: protoUint32(2)}
+	om, _, err = buildOrderMessage(n2, orderTrack{}, 3, "t", VersionVDA301)
+	if err != nil {
+		t.Fatalf("n=2 R=max 应通过: %v", err)
+	}
+	assertRelease(t, om, []int{0, 2}, []int{1, 1}, []int{1}, []int{1})
+}
+
+// TestBuildOrderActions 点边动作编码：actionId 必填且全单唯一，参数保持 JSON 类型。
+func TestBuildOrderActions(t *testing.T) {
+	nodes, edges := orderTestNodes("A", "B")
+	params, _ := structpb.NewStruct(map[string]any{"container": "C1"})
+	nodes[0].Actions = []*rcsv1.DeviceAction{{
+		ActionId: "ACT-1", ActionType: "pick", Parameters: params,
+		BlockingType: rcsv1.DeviceAction_BLOCKING_TYPE_SOFT,
+	}}
+	edges[0].Actions = []*rcsv1.DeviceAction{{ActionId: "ACT-2", ActionType: "lift"}}
+	order := &rcsv1.RobotOrder{RobotOrderKey: "RK", Nodes: nodes, Edges: edges,
+		StartSequence: protoUint32(0), ReleasedThroughSequence: protoUint32(2)}
+	om, _, err := buildOrderMessage(order, orderTrack{}, 1, "t", VersionVDA301)
+	if err != nil {
+		t.Fatalf("点边动作订单应通过: %v", err)
+	}
+	if len(om.Nodes[0].Actions) != 1 || om.Nodes[0].Actions[0].ActionId != "ACT-1" ||
+		om.Nodes[0].Actions[0].BlockingType != "SOFT" ||
+		om.Nodes[0].Actions[0].ActionParameters["container"] != "C1" {
+		t.Errorf("节点动作编码错误: %+v", om.Nodes[0].Actions)
+	}
+	if len(om.Edges[0].Actions) != 1 || om.Edges[0].Actions[0].ActionId != "ACT-2" {
+		t.Errorf("边动作编码错误: %+v", om.Edges[0].Actions)
+	}
+
+	// 缺失 actionId 与全单重复 actionId 均拒绝（fail-closed，禁止丢动作）。
+	nodes[1].Actions = []*rcsv1.DeviceAction{{ActionType: "drop"}}
+	if _, _, err := buildOrderMessage(order, orderTrack{}, 2, "t", VersionVDA301); err == nil {
+		t.Errorf("缺失 actionId 应拒绝")
+	}
+	nodes[1].Actions = []*rcsv1.DeviceAction{{ActionId: "ACT-1", ActionType: "drop"}}
+	if _, _, err := buildOrderMessage(order, orderTrack{}, 3, "t", VersionVDA301); err == nil {
+		t.Errorf("重复 actionId 应拒绝")
+	}
+}
+
+// TestOrderTrackTakeover 续单三值核对与核心值接管（R1/M5）：
+// 本地无状态时采用 lastConfirmedSequence，不一致返回 SEQUENCE_STATE_CONFLICT。
+func TestOrderTrackTakeover(t *testing.T) {
+	cfg := Config{SiteID: "site-a", Vehicles: []VehicleConfig{
+		{ID: "AGV-1", Protocol: VersionVDA210, SupportsTypedOrder: true},
+	}}
+	s := NewService(cfg, nil)
+	d := s.device("AGV-1")
+	nodes, edges := orderTestNodes("A", "B")
+	cont := &rcsv1.RobotOrder{RobotOrderKey: "RK", UpdateIndex: 1, Nodes: nodes, Edges: edges,
+		StartSequence: protoUint32(4)}
+
+	// 本地无状态（重启/换实例）：采用核心已确认尾序号。
+	prev, err := s.orderTrackForPublish(d, cont, protoUint32(4))
+	if err != nil {
+		t.Fatalf("本地无状态应按核心值接管: %v", err)
+	}
+	if !prev.has || prev.tailSeq != 4 || prev.update != 0 || prev.lastNodeID != "A" {
+		t.Errorf("接管跟踪错误: %+v", prev)
+	}
+	// 订单 start 与核心值不一致：拒绝。
+	if _, err := s.orderTrackForPublish(d, cont, protoUint32(6)); status.Code(err) != codes.InvalidArgument ||
+		!strings.Contains(err.Error(), "SEQUENCE_STATE_CONFLICT") {
+		t.Errorf("start 与核心值不一致应 SEQUENCE_STATE_CONFLICT，got %v", err)
+	}
+	// 本地与核心不一致：拒绝。
+	d.sentOrder = orderTrack{has: true, orderID: "RK", update: 0, tailSeq: 6, lastNodeID: "A"}
+	if _, err := s.orderTrackForPublish(d, cont, protoUint32(4)); err == nil ||
+		!strings.Contains(err.Error(), "SEQUENCE_STATE_CONFLICT") {
+		t.Errorf("本地与核心不一致应拒绝，got %v", err)
+	}
+	// 核心已确认但订单未声明 startSequence：拒绝（不得回退旧推导）。
+	d.sentOrder = orderTrack{}
+	noStart := &rcsv1.RobotOrder{RobotOrderKey: "RK", UpdateIndex: 1, Nodes: nodes, Edges: edges}
+	if _, err := s.orderTrackForPublish(d, noStart, protoUint32(4)); err == nil {
+		t.Errorf("核心已确认但未设 start 应拒绝")
+	}
+	// 基础单 startSequence 非 0：拒绝。
+	base := &rcsv1.RobotOrder{RobotOrderKey: "RK", UpdateIndex: 0, Nodes: nodes, Edges: edges,
+		StartSequence: protoUint32(2)}
+	if _, err := s.orderTrackForPublish(d, base, nil); err == nil {
+		t.Errorf("基础单 startSequence 非 0 应拒绝")
+	}
+}
+
+// TestSendCommandFailsClosedWithoutPermit 未配置核心许可客户端时拒绝发布（R15）。
+func TestSendCommandFailsClosedWithoutPermit(t *testing.T) {
+	cfg := Config{SiteID: "site-a", Namespace: "ns", Vehicles: []VehicleConfig{
+		{ID: "AGV-1", Protocol: VersionVDA210, SupportsTypedOrder: true},
+	}}
+	s := NewService(cfg, nil)
+	nodes, edges := orderTestNodes("A", "B")
+	rep, err := s.SendCommand(context.Background(), &rcsv1.SendCommandRequest{
+		Context:   &rcsv1.RequestContext{SiteId: "site-a", RequestId: "R1"},
+		Target:    &rcsv1.DeviceSession{DeviceId: "AGV-1"},
+		CommandId: "CMD-1",
+		Payload: &rcsv1.SendCommandRequest_RobotOrder{
+			RobotOrder: &rcsv1.RobotOrder{RobotOrderKey: "RK", Nodes: nodes, Edges: edges},
+		},
+	})
+	if err != nil {
+		t.Fatalf("未配置许可客户端应返回拒绝回复: %v", err)
+	}
+	if rep.GetDisposition() != rcsv1.SendCommandReply_REJECTED_BEFORE_SEND ||
+		rep.GetReason().GetCode() != "CORE_UNREACHABLE" {
+		t.Errorf("未配置许可客户端应 fail-closed: %+v", rep)
+	}
+}
+
+// TestOrderHasTypedFields 类型化字段识别（能力位 false 时整体拒绝的依据）。
+func TestOrderHasTypedFields(t *testing.T) {
+	nodes, edges := orderTestNodes("A", "B")
+	if orderHasTypedFields(&rcsv1.RobotOrder{Nodes: nodes, Edges: edges}) {
+		t.Errorf("基础订单不应判定为类型化")
+	}
+	nodes[0].Actions = []*rcsv1.DeviceAction{{ActionId: "A1", ActionType: "pick"}}
+	if !orderHasTypedFields(&rcsv1.RobotOrder{Nodes: nodes, Edges: edges}) {
+		t.Errorf("含点动作应判定为类型化")
+	}
+	nodes[0].Actions = nil
+	edges[0].Actions = []*rcsv1.DeviceAction{{ActionId: "A2", ActionType: "lift"}}
+	if !orderHasTypedFields(&rcsv1.RobotOrder{Nodes: nodes, Edges: edges}) {
+		t.Errorf("含边动作应判定为类型化")
+	}
+	if !orderHasTypedFields(&rcsv1.RobotOrder{Nodes: nodes, Edges: edges,
+		ReleasedThroughSequence: protoUint32(0)}) {
+		t.Errorf("含释放边界应判定为类型化")
 	}
 }

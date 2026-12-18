@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -22,6 +24,20 @@ const (
 	actStateRejected     = "rejected"
 	actStateSuperseded   = "superseded"
 )
+
+// 清单格式支持集（A1/R13）：空值等价 v1，不向下游传递；v2 需清单版本四项非空。
+const (
+	manifestFormatV1 = "v1"
+	manifestFormatV2 = "v2"
+)
+
+// manifestFormatCheck 是一次 A1 清单格式校验结果：reject 非空表示拒绝终态，
+// issue 非空表示放行但需在响应与审计中记录的 Issue（空值按 v1 放行）。
+type manifestFormatCheck struct {
+	format string
+	issue  *rcsv1.Issue
+	reject *rcsv1.Issue
+}
 
 // ActivateRelease 持久登记激活请求并完成校验、排空等待与比较切换（08契约 §5）。
 //
@@ -98,6 +114,24 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 		}
 	}
 
+	// A1/R13 清单格式判定：field 7 优先于清单本体。不支持的格式直接进入 REJECTED
+	// 终态（OK + state=REJECTED），不进入 WAITING_DRAIN、不写激活指针、不准备车端地图。
+	check := checkManifestFormat(req.GetFormatVersion())
+	if check.reject != nil {
+		return s.rejectActivation(ctx, tx, siteID, req, activationID, releaseID, check.reject)
+	}
+	var releaseIssues []*rcsv1.Issue
+	if check.issue != nil {
+		releaseIssues = append(releaseIssues, check.issue)
+	}
+	// v2 清单要求版本四项非空（A3）：核心在本事务内只读制品库核对；
+	// 空值/v1 不读取清单（A1/A2），保持既有激活路径不变。
+	if check.format == manifestFormatV2 {
+		if issue := validateManifestVersions(ctx, tx, releaseID, manifest); issue != nil {
+			return s.rejectActivation(ctx, tx, siteID, req, activationID, releaseID, issue)
+		}
+	}
+
 	// 锁定生效指针行（并发发布串行化，原子切换；08契约 §5）。
 	current, err := lockActiveRow(ctx, tx, siteID)
 	if err != nil {
@@ -155,7 +189,8 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 			if err := tx.Commit(ctx); err != nil {
 				return nil, err
 			}
-			return activationView(actStateWaitingDrain, activationID, releaseID, current), nil
+			return activationViewWithIssues(actStateWaitingDrain, activationID, releaseID, current,
+				releaseIssues), nil
 		}
 	}
 
@@ -199,7 +234,8 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return activationView(actStateActive, activationID, releaseID, activationID), nil
+	return activationViewWithIssues(actStateActive, activationID, releaseID, activationID,
+		releaseIssues), nil
 }
 
 // GetActivationStatus 按激活 ID 查询激活状态与当前生效指针（配置服务对账入口）。
@@ -273,6 +309,121 @@ func activationView(state, activationID, releaseID, activeID string) *rcsv1.Rele
 	}
 }
 
+// activationViewWithIssues 构造 ReleaseView 并附加本次激活产生的 Issue
+// （如空 formatVersion 按 v1 放行的 MANIFEST_FORMAT_ASSUMED_V1）。
+func activationViewWithIssues(state, activationID, releaseID, activeID string,
+	issues []*rcsv1.Issue) *rcsv1.ReleaseView {
+	view := activationView(state, activationID, releaseID, activeID)
+	for _, issue := range issues {
+		if issue != nil {
+			view.Issues = append(view.Issues, issue)
+		}
+	}
+	return view
+}
+
+// checkManifestFormat 按 A1 判定 ActivateReleaseRequest.formatVersion：
+// 支持集 {"", "v1", "v2"}；空值等价 v1、放行并记 Issue（不读取清单）；
+// 支持集外格式返回拒绝 Issue（UNSUPPORTED_MANIFEST_FORMAT）。
+func checkManifestFormat(raw string) manifestFormatCheck {
+	format := strings.TrimSpace(raw)
+	switch format {
+	case "":
+		// core-first 窗口兼容旧 map：空值按 v1 放行，避免误拒全部 v1 激活。
+		return manifestFormatCheck{format: manifestFormatV1, issue: &rcsv1.Issue{
+			Code:     "MANIFEST_FORMAT_ASSUMED_V1",
+			Severity: rcsv1.Issue_SEVERITY_INFO,
+			Message:  "请求未声明 formatVersion，按 v1 放行（不读取清单）",
+		}}
+	case manifestFormatV1, manifestFormatV2:
+		return manifestFormatCheck{format: format}
+	default:
+		return manifestFormatCheck{reject: &rcsv1.Issue{
+			Code:     "UNSUPPORTED_MANIFEST_FORMAT",
+			Severity: rcsv1.Issue_SEVERITY_BLOCKING,
+			Message:  fmt.Sprintf("清单格式 %q 不在支持集 {\"\", \"v1\", \"v2\"}", raw),
+		}}
+	}
+}
+
+// validateManifestVersions 在激活事务内读取并核验 v2 清单的版本四项（A3/S-a）：
+// releaseId/mapRevision/domainRevision/deviceProfileRevision 必填，
+// workflowRevision/policyRevision 可空。读取或解析失败返回 MANIFEST_FETCH_FAILED。
+func validateManifestVersions(ctx context.Context, tx store.Tx, releaseID string,
+	ref *rcsv1.ArtifactRef) *rcsv1.Issue {
+	content, err := loadVerifiedArtifact(ctx, tx, releaseID, ref)
+	if err != nil {
+		return &rcsv1.Issue{
+			Code:     artifactIssueCode(err),
+			Severity: rcsv1.Issue_SEVERITY_BLOCKING,
+			Message:  fmt.Sprintf("读取发布清单失败: %v", err),
+		}
+	}
+	var manifest rcsv1.ReleaseManifest
+	if err := protojson.Unmarshal(content, &manifest); err != nil {
+		return &rcsv1.Issue{
+			Code:     "MANIFEST_FETCH_FAILED",
+			Severity: rcsv1.Issue_SEVERITY_BLOCKING,
+			Message:  fmt.Sprintf("发布清单无法解析: %v", err),
+		}
+	}
+	versions := manifest.GetVersions()
+	if versions == nil || versions.GetReleaseId() == "" || versions.GetMapRevision() == "" ||
+		versions.GetDomainRevision() == "" || versions.GetDeviceProfileRevision() == "" {
+		return &rcsv1.Issue{
+			Code:     "MANIFEST_VERSIONS_MISSING",
+			Severity: rcsv1.Issue_SEVERITY_BLOCKING,
+			Message:  "v2 清单必填版本缺失（releaseId/mapRevision/domainRevision/deviceProfileRevision）",
+		}
+	}
+	return nil
+}
+
+// artifactIssueCode 把制品读取错误映射为契约业务码：摘要/长度不符保留
+// ARTIFACT_DIGEST_MISMATCH（A4），其余读取失败归 MANIFEST_FETCH_FAILED。
+func artifactIssueCode(err error) string {
+	if st, ok := status.FromError(err); ok {
+		msg := st.Message()
+		if idx := strings.Index(msg, ":"); idx > 0 {
+			if code := strings.TrimSpace(msg[:idx]); code == "ARTIFACT_DIGEST_MISMATCH" {
+				return code
+			}
+		}
+	}
+	return "MANIFEST_FETCH_FAILED"
+}
+
+// rejectActivation 把激活置为 REJECTED 终态并同事务写审计，返回 OK + state=REJECTED
+// 的视图（契约 §5：激活被拒不产生 gRPC 错误码）。不写生效指针、不做投影。
+func (s *Store) rejectActivation(ctx context.Context, tx store.Tx, siteID string,
+	req *rcsv1.ActivateReleaseRequest, activationID, releaseID string,
+	issue *rcsv1.Issue) (*rcsv1.ReleaseView, error) {
+	if _, err := tx.Exec(ctx,
+		`UPDATE rcs_core.activations SET state='rejected', updated_at=now()
+		 WHERE activation_id=$1`, activationID); err != nil {
+		return nil, err
+	}
+	detail, _ := json.Marshal(map[string]any{
+		"formatVersion": req.GetFormatVersion(),
+		"issues":        []string{issue.GetCode()},
+	})
+	if err := recordAuditTx(ctx, tx, siteID, &rcsv1.AuditRecord{
+		RequestId:   req.GetContext().GetRequestId(),
+		PrincipalId: req.GetRequestedBy().GetPrincipalId(),
+		Action:      "release.activate", ObjectKey: activationID,
+		Result: "error:" + issue.GetCode(), Detail: string(detail),
+	}); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &rcsv1.ReleaseView{
+		ActivationId: activationID, ReleaseId: releaseID,
+		State: rcsv1.ReleaseView_REJECTED, Issues: []*rcsv1.Issue{issue},
+	}, nil
+}
+
 // ActivateRelease 是 ReleaseActivation 服务方法：登记并完成比较切换（站点隔离；
 // 发布激活审计由存储事务同事务写入，Q04 关键审计可靠）。
 func (s *Service) ActivateRelease(ctx context.Context, req *rcsv1.ActivateReleaseRequest) (*rcsv1.ReleaseView, error) {
@@ -294,4 +445,21 @@ func (s *Service) GetActivationStatus(ctx context.Context, req *rcsv1.GetActivat
 		return nil, err
 	}
 	return s.store.GetActivationStatus(ctx, s.siteID, req.GetActivationId())
+}
+
+// GetActivationCapabilities 是 ReleaseActivation 服务方法：能力探测（N5/U1）。
+// rcs-map 写 v2 清单前必须调用，返回 manifestFormats 含 "v2" 才允许冻结 v2；
+// 旧核心无此方法时调用方收到 UNIMPLEMENTED（A6/A7）。
+func (s *Service) GetActivationCapabilities(ctx context.Context,
+	req *rcsv1.GetActivationCapabilitiesRequest) (*rcsv1.ActivationCapabilities, error) {
+	if err := s.checkSite(ctx, req.GetContext(), nil); err != nil {
+		return nil, err
+	}
+	if err := s.checkPeerRole(ctx, "map"); err != nil {
+		return nil, err
+	}
+	return &rcsv1.ActivationCapabilities{
+		ManifestFormats:          []string{manifestFormatV1, manifestFormatV2},
+		MaxDocumentSchemaVersion: manifestFormatV2,
+	}, nil
 }
