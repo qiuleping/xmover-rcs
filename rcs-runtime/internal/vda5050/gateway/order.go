@@ -170,6 +170,23 @@ type CompiledOrder struct {
 	TrimmedEdgeIDs []string
 }
 
+// AdoptedOrder 由核心已确认尾序号重建续单锚点：适配器重启/换实例后本地无编译
+// 状态时，以共享订单键、已确认序号与锚点节点接管，动作身份取本次续单首节点，
+// 后续 CompileOrder 仍按锚点一致性校验（ADOPTED_FROM_CORE）。
+func AdoptedOrder(orderID string, updateID, tailSequence int, tailNodeID string,
+	tailActions []Action) (*CompiledOrder, error) {
+	ids, digest, err := actionIdentity(tailActions)
+	if err != nil {
+		return nil, err
+	}
+	return &CompiledOrder{
+		OrderID: orderID, OrderUpdateID: updateID,
+		StartSequence: tailSequence, ReleasedThroughSequence: tailSequence,
+		TailSequence: tailSequence, TailNodeID: tailNodeID, TailReleased: true,
+		TailActionIDs: ids, TailDigest: digest,
+	}, nil
+}
+
 // PhysicalActionCount 返回去重后的动作数：同一 actionId 在节点和 endnode
 // 中重复引用只算一次物理执行（19VDA5050网关适配方案.md §3）。
 func (c *CompiledOrder) PhysicalActionCount() int {
@@ -381,9 +398,9 @@ func (c *Compiler) CompileOrder(in OrderInput, prev *CompiledOrder) (*CompiledOr
 		seq := start + 2*i
 		released := seq <= releaseTo
 		if prev != nil && i == 0 {
-			// 锚点沿用原序号与上一版释放状态。
+			// 续单锚点沿用原序号，但本版不重新释放（冻结契约：锚点恒不释放）。
 			seq = prev.TailSequence
-			released = prev.TailReleased
+			released = false
 		}
 		actions, err := encodeActions(n.Actions)
 		if err != nil {
@@ -457,6 +474,43 @@ func (c *Compiler) CompileOrder(in OrderInput, prev *CompiledOrder) (*CompiledOr
 		out.TrimmedEdgeIDs = append(out.TrimmedEdgeIDs, edges[i].EdgeID)
 	}
 	return out, nil
+}
+
+// CompileInstantAction 编译通用即时动作（暂停、恢复、取消、充电等）：
+// actionId 稳定复用命令 ID，blockingType 按 profile 白名单校验（3.0.1 只允许
+// NONE），参数保持数组型 [{key,value}]。编译只生成载荷，不发布。
+func (c *Compiler) CompileInstantAction(actionID, actionType, blockingType string,
+	params []Parameter, relatedOrderID string) (*WireInstantAction, []byte, string, error) {
+	if actionID == "" || actionType == "" {
+		return nil, nil, "", fmt.Errorf("即时动作缺少 actionId 或 actionType")
+	}
+	if blockingType == "" {
+		blockingType = "HARD"
+	}
+	action := Action{ActionID: actionID, ActionType: actionType,
+		BlockingType: blockingType, Parameters: params}
+	encoded, err := encodeActions([]Action{action})
+	if err != nil {
+		return nil, nil, "", err
+	}
+	msg := &WireInstantAction{
+		HeaderID: c.nextHeader(), Timestamp: c.timestamp(),
+		Version:      string(c.device.Protocol.WireVersion),
+		Manufacturer: c.device.Manufacturer, SerialNumber: c.device.SerialNumber,
+		Actions: encoded,
+	}
+	if c.device.Protocol.EmitRelatedOrderID && relatedOrderID != "" {
+		msg.RelatedOrderID = relatedOrderID
+	}
+	payload, err := c.encodeInstantAction(msg)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	topic, err := c.device.Topic(ChannelInstantAction)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("即时动作主题渲染失败: %w", err)
+	}
+	return msg, payload, topic, nil
 }
 
 // CompileCancel 编译取消即时动作，固定 STOP_AT_NEXT_NODE。

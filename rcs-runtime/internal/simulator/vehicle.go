@@ -21,22 +21,35 @@ const (
 
 // orderMessage 是 VDA 5050 订单报文（2.1.0 与 3.0.1 共用结构）。
 type orderMessage struct {
-	HeaderId      int64             `json:"headerId"`
-	Timestamp     string            `json:"timestamp"`
-	Version       string            `json:"version"`
-	OrderId       string            `json:"orderId"`
-	OrderUpdateId int               `json:"orderUpdateId"`
-	Nodes         []nodeMessage     `json:"nodes"`
-	Edges         []json.RawMessage `json:"edges"`
-	Actions       []actionMessage   `json:"actions"`
+	HeaderId      int64           `json:"headerId"`
+	Timestamp     string          `json:"timestamp"`
+	Version       string          `json:"version"`
+	OrderId       string          `json:"orderId"`
+	OrderUpdateId int             `json:"orderUpdateId"`
+	Nodes         []nodeMessage   `json:"nodes"`
+	Edges         []edgeMessage   `json:"edges"`
+	Actions       []actionMessage `json:"actions"`
 }
 
-// nodeMessage 是路径节点。
+// nodeMessage 是路径节点；兼容标准 nodePosition 与旧仿真 position 两种键。
 type nodeMessage struct {
-	NodeId     string     `json:"nodeId"`
-	SequenceId int        `json:"sequenceId"`
-	Released   bool       `json:"released"`
-	Position   posMessage `json:"position"`
+	NodeId       string          `json:"nodeId"`
+	SequenceId   int             `json:"sequenceId"`
+	Released     bool            `json:"released"`
+	NodePosition *posMessage     `json:"nodePosition,omitempty"`
+	Position     *posMessage     `json:"position,omitempty"`
+	Actions      []actionMessage `json:"actions"`
+}
+
+// position 返回节点位姿（优先标准 nodePosition，旧报文回退 position）。
+func (n nodeMessage) position() posMessage {
+	if n.NodePosition != nil {
+		return *n.NodePosition
+	}
+	if n.Position != nil {
+		return *n.Position
+	}
+	return posMessage{}
 }
 
 // posMessage 是车辆位姿。
@@ -47,21 +60,22 @@ type posMessage struct {
 	MapId string  `json:"mapId"`
 }
 
-// actionMessage 是订单动作。
+// actionMessage 是订单动作；参数保留原始 JSON 形状（数组型 [{key,value}]）。
 type actionMessage struct {
-	ActionId         string         `json:"actionId"`
-	ActionType       string         `json:"actionType"`
-	BlockingType     string         `json:"blockingType"`
-	ActionParameters map[string]any `json:"actionParameters"`
+	ActionId         string `json:"actionId"`
+	ActionType       string `json:"actionType"`
+	BlockingType     string `json:"blockingType"`
+	ActionParameters any    `json:"actionParameters"`
 }
 
 // edgeMessage 是订单边（解析校验与构造报文共用）。
 type edgeMessage struct {
-	EdgeId      string `json:"edgeId"`
-	SequenceId  int    `json:"sequenceId"`
-	Released    bool   `json:"released"`
-	StartNodeId string `json:"startNodeId"`
-	EndNodeId   string `json:"endNodeId"`
+	EdgeId      string          `json:"edgeId"`
+	SequenceId  int             `json:"sequenceId"`
+	Released    bool            `json:"released"`
+	StartNodeId string          `json:"startNodeId"`
+	EndNodeId   string          `json:"endNodeId"`
+	Actions     []actionMessage `json:"actions"`
 }
 
 // actionStateMsg 是状态报文中的动作进度。
@@ -385,41 +399,37 @@ func (v *VehicleSim) currentNode() string {
 }
 
 // execute 执行订单：逐节点行驶、逐动作完成并计数，最后回执终态。
+// 动作集合 = 节点动作 + 边动作 + 根动作，节点/边动作按报文顺序执行（同一
+// actionId 在终点描述与节点重复引用时由上层保证只出现一次）。
 func (v *VehicleSim) execute(om orderMessage, fault string) {
 	pos := posMessage{X: 1, Y: 1, Theta: 0, MapId: "map-sim"}
 	if len(om.Nodes) > 0 {
-		pos = om.Nodes[0].Position
+		pos = om.Nodes[0].position()
 	}
-	for _, n := range om.Nodes {
+	for i, n := range om.Nodes {
 		v.delayStep()
-		pos = n.Position
+		pos = n.position()
 		v.mu.Lock()
 		v.lastPos = pos
 		v.lastNodeID = n.NodeId
 		v.mu.Unlock()
 		v.publishState(stateMsg{
 			OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId, Driving: true,
-			AgvPosition: pos, LastNodeId: n.NodeId, ActionStates: runningStates(om.Actions),
+			AgvPosition: pos, LastNodeId: n.NodeId, ActionStates: runningStates(n.Actions),
 			Velocity: map[string]float64{"vx": 1, "vy": 0, "omega": 0},
 			Load:     map[string]any{"loads": []any{}, "loadState": "EMPTY"},
 		})
+		for _, a := range n.Actions {
+			v.executeOrderAction(om, a, pos, fault)
+		}
+		if i < len(om.Edges) {
+			for _, a := range om.Edges[i].Actions {
+				v.executeOrderAction(om, a, pos, fault)
+			}
+		}
 	}
 	for _, a := range om.Actions {
-		// 动作 RUNNING → 完成（物理动作计数）→ FINISHED。
-		v.delayStep()
-		v.publishState(stateMsg{
-			OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId, Driving: false,
-			AgvPosition: pos, LastNodeId: v.currentNode(),
-			ActionStates: []actionStateMsg{{ActionId: a.ActionId, ActionType: a.ActionType, ActionStatus: "RUNNING"}},
-		})
-		v.delayStep()
-		v.rec.Bump("action", v.id)
-		v.rec.Record("action", v.id, a.ActionType)
-		v.publishState(stateMsg{
-			OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId, Driving: false,
-			AgvPosition: pos, LastNodeId: v.currentNode(),
-			ActionStates: []actionStateMsg{{ActionId: a.ActionId, ActionType: a.ActionType, ActionStatus: "FINISHED"}},
-		})
+		v.executeOrderAction(om, a, pos, fault)
 	}
 	// 终态：全部动作完成、停止行驶；drop_receipt 故障不回执终态。
 	if fault != faultDropReceipt {
@@ -449,6 +459,28 @@ func (v *VehicleSim) execute(om orderMessage, fault string) {
 			}
 		})
 	}
+}
+
+// executeOrderAction 执行一个订单动作：RUNNING → 物理动作计数 → FINISHED。
+func (v *VehicleSim) executeOrderAction(om orderMessage, a actionMessage, pos posMessage, fault string) {
+	v.delayStep()
+	v.publishState(stateMsg{
+		OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId, Driving: false,
+		AgvPosition: pos, LastNodeId: v.currentNode(),
+		ActionStates: []actionStateMsg{{ActionId: a.ActionId, ActionType: a.ActionType, ActionStatus: "RUNNING"}},
+	})
+	v.delayStep()
+	v.rec.Bump("action", v.id)
+	v.rec.Record("action", v.id, a.ActionType)
+	finalStatus := "FINISHED"
+	if fault == faultDropReceipt {
+		finalStatus = "RUNNING"
+	}
+	v.publishState(stateMsg{
+		OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId, Driving: false,
+		AgvPosition: pos, LastNodeId: v.currentNode(),
+		ActionStates: []actionStateMsg{{ActionId: a.ActionId, ActionType: a.ActionType, ActionStatus: finalStatus}},
+	})
 }
 
 // delayStep 用固定种子产生短时延，保证同种子下步骤节奏可重放。
@@ -533,8 +565,9 @@ func (v *VehicleSim) topicState() string          { return v.prefix() + "/state/
 func (v *VehicleSim) topicConnection() string     { return v.prefix() + "/connection/" + v.id }
 func (v *VehicleSim) topicInstantActions() string { return v.prefix() + "/instantActions/" + v.id }
 
-// validateOrderShapes 按 VDA 5050 订单规则校验报文形状：节点序号 0/2/4...，
-// 边序号 1/3/5... 且边 i 连接节点 i 与节点 i+1（严格仿真拒绝不合规订单）。
+// validateOrderShapes 按 VDA 5050 订单规则校验报文形状：节点序号从起始序号
+// 每步 +2，边序号为其间隔 +1；边必须连接相邻节点（3.0.1 省略端点时按序号关联）。
+// 起始序号允许非零（已授权续段/base 从已确认尾序号开始），未释放尾段可被裁剪。
 func validateOrderShapes(om orderMessage) error {
 	if len(om.Nodes) == 0 {
 		return fmt.Errorf("订单 %s 缺少节点", om.OrderId)
@@ -542,18 +575,18 @@ func validateOrderShapes(om orderMessage) error {
 	if len(om.Edges) != len(om.Nodes)-1 {
 		return fmt.Errorf("订单 %s 边数 %d 与节点数 %d 不匹配", om.OrderId, len(om.Edges), len(om.Nodes))
 	}
+	start := om.Nodes[0].SequenceId
 	for i, n := range om.Nodes {
-		if n.SequenceId != 2*i {
-			return fmt.Errorf("订单 %s 节点 %s 序号 %d 应为 %d", om.OrderId, n.NodeId, n.SequenceId, 2*i)
+		if n.SequenceId != start+2*i {
+			return fmt.Errorf("订单 %s 节点 %s 序号 %d 应为 %d", om.OrderId, n.NodeId, n.SequenceId, start+2*i)
 		}
 	}
-	for i, raw := range om.Edges {
-		var e edgeMessage
-		if err := json.Unmarshal(raw, &e); err != nil {
-			return fmt.Errorf("订单 %s 边 %d 无法解析: %v", om.OrderId, i, err)
+	for i, e := range om.Edges {
+		if e.SequenceId != start+2*i+1 {
+			return fmt.Errorf("订单 %s 边 %s 序号 %d 应为 %d", om.OrderId, e.EdgeId, e.SequenceId, start+2*i+1)
 		}
-		if e.SequenceId != 2*i+1 {
-			return fmt.Errorf("订单 %s 边 %s 序号 %d 应为 %d", om.OrderId, e.EdgeId, e.SequenceId, 2*i+1)
+		if e.StartNodeId == "" && e.EndNodeId == "" {
+			continue // 3.0.1 边按序号关联相邻节点
 		}
 		if e.StartNodeId != om.Nodes[i].NodeId || e.EndNodeId != om.Nodes[i+1].NodeId {
 			return fmt.Errorf("订单 %s 边 %s 未连接相邻节点", om.OrderId, e.EdgeId)
@@ -564,21 +597,20 @@ func validateOrderShapes(om orderMessage) error {
 
 // buildOrder 构造可发布的订单报文（场景与测试复用）：节点/边序号交错连续。
 func buildOrder(orderID string, updateID int, version string, actions ...actionMessage) orderMessage {
-	edge, _ := json.Marshal(edgeMessage{
-		EdgeId: "E1", SequenceId: 1, Released: true,
-		StartNodeId: "N1", EndNodeId: "N2",
-	})
 	return orderMessage{
 		HeaderId: 1, Timestamp: nowString(), Version: version,
 		OrderId: orderID, OrderUpdateId: updateID,
 		Nodes: []nodeMessage{{
 			NodeId: "N1", SequenceId: 0, Released: true,
-			Position: posMessage{X: 1, Y: 1, Theta: 0, MapId: "map-sim"},
+			NodePosition: &posMessage{X: 1, Y: 1, Theta: 0, MapId: "map-sim"},
 		}, {
 			NodeId: "N2", SequenceId: 2, Released: true,
-			Position: posMessage{X: 5, Y: 1, Theta: 0, MapId: "map-sim"},
+			NodePosition: &posMessage{X: 5, Y: 1, Theta: 0, MapId: "map-sim"},
 		}},
-		Edges:   []json.RawMessage{edge},
+		Edges: []edgeMessage{{
+			EdgeId: "E1", SequenceId: 1, Released: true,
+			StartNodeId: "N1", EndNodeId: "N2",
+		}},
 		Actions: actions,
 	}
 }
