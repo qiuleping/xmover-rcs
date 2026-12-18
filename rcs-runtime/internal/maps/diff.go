@@ -75,43 +75,7 @@ func (s *Service) GetDraftDiff(ctx context.Context, req *rcsv1.GetDraftDiffReque
 	// 对象级比较：以 (kind, id) 为键，文档内对象与文档本体都参与。
 	current := collectAllObjects(currentDocs)
 	base := collectAllObjects(baseMaps)
-	keys := make([]string, 0, len(current)+len(base))
-	seen := make(map[string]bool, len(current)+len(base))
-	for k := range current {
-		seen[k] = true
-		keys = append(keys, k)
-	}
-	for k := range base {
-		if !seen[k] {
-			keys = append(keys, k)
-		}
-	}
-	sort.Strings(keys)
-	var objects []*rcsv1.ObjectDiff
-	for _, k := range keys {
-		cur, okCur := current[k]
-		old, okOld := base[k]
-		switch {
-		case okCur && okOld:
-			if proto.Equal(cur.msg, old.msg) {
-				continue
-			}
-			objects = append(objects, &rcsv1.ObjectDiff{
-				DocumentId: documentOf(cur), Kind: cur.kind, ObjectId: cur.id,
-				Change: rcsv1.DiffChange_DIFF_CHANGE_MODIFIED, FieldPaths: diffFields(old.msg, cur.msg),
-			})
-		case okCur:
-			objects = append(objects, &rcsv1.ObjectDiff{
-				DocumentId: documentOf(cur), Kind: cur.kind, ObjectId: cur.id,
-				Change: rcsv1.DiffChange_DIFF_CHANGE_ADDED,
-			})
-		default:
-			objects = append(objects, &rcsv1.ObjectDiff{
-				DocumentId: documentOf(old), Kind: old.kind, ObjectId: old.id,
-				Change: rcsv1.DiffChange_DIFF_CHANGE_REMOVED,
-			})
-		}
-	}
+	objects := diffObjectSets(current, base)
 
 	// 引用影响：被删除对象仍被当前对象引用（跨图删除后目标端反向引用会暴露）。
 	reply.ReferenceImpacts = referenceImpacts(current, objects)
@@ -253,6 +217,49 @@ func collectAllObjects(docs map[string]*rcsv1.MapDocument) map[string]diffObject
 			diffObject{kind: rcsv1.MapObjectKind_MAP_OBJECT_KIND_DOCUMENT, id: mapID, docID: mapID, msg: md}
 	}
 	return out
+}
+
+// diffObjectSets 比较当前与基线对象集合，返回按稳定键排序的对象级差异。
+// 提取为纯函数：差异 RPC、基准与复用缓存共用同一比较语义。
+func diffObjectSets(current, base map[string]diffObject) []*rcsv1.ObjectDiff {
+	keys := make([]string, 0, len(current)+len(base))
+	seen := make(map[string]bool, len(current)+len(base))
+	for k := range current {
+		seen[k] = true
+		keys = append(keys, k)
+	}
+	for k := range base {
+		if !seen[k] {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	var objects []*rcsv1.ObjectDiff
+	for _, k := range keys {
+		cur, okCur := current[k]
+		old, okOld := base[k]
+		switch {
+		case okCur && okOld:
+			if proto.Equal(cur.msg, old.msg) {
+				continue
+			}
+			objects = append(objects, &rcsv1.ObjectDiff{
+				DocumentId: documentOf(cur), Kind: cur.kind, ObjectId: cur.id,
+				Change: rcsv1.DiffChange_DIFF_CHANGE_MODIFIED, FieldPaths: diffFields(old.msg, cur.msg),
+			})
+		case okCur:
+			objects = append(objects, &rcsv1.ObjectDiff{
+				DocumentId: documentOf(cur), Kind: cur.kind, ObjectId: cur.id,
+				Change: rcsv1.DiffChange_DIFF_CHANGE_ADDED,
+			})
+		default:
+			objects = append(objects, &rcsv1.ObjectDiff{
+				DocumentId: documentOf(old), Kind: old.kind, ObjectId: old.id,
+				Change: rcsv1.DiffChange_DIFF_CHANGE_REMOVED,
+			})
+		}
+	}
+	return objects
 }
 
 // documentOf 返回对象所属文档 ID（对象所在地图的文档 ID）。

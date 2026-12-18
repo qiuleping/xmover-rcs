@@ -29,6 +29,7 @@ type ServiceOptions struct {
 	ImportTTL             time.Duration // 导入候选有效期，0=30 分钟
 	ExportFormatVersion   string        // 导出默认格式版本，空=v1
 	ManifestFormatVersion string        // 发布清单格式版本，空=v1；v2 时清单 versions 四项必填
+	SnapshotCacheEntries  int           // 编译快照缓存条数，0=2；单条含整站解码文档
 	Now                   func() time.Time
 }
 
@@ -42,6 +43,8 @@ type Service struct {
 	core        rcsv1.ReleaseActivationClient
 	grantSecret string
 	opts        ServiceOptions
+	// cache 按 (draftId, draftRevision) 复用解码与编译结果（MAP-009）。
+	cache *compiledCache
 }
 
 // NewService 构造 MapRelease 服务；core 为 rcs-core 激活客户端（可为空，发布时校验），
@@ -67,7 +70,8 @@ func NewServiceWithOptions(store *Store, siteID string, core rcsv1.ReleaseActiva
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	return &Service{store: store, siteID: siteID, core: core, grantSecret: grantSecret, opts: opts}
+	return &Service{store: store, siteID: siteID, core: core, grantSecret: grantSecret, opts: opts,
+		cache: newCompiledCache(opts.SnapshotCacheEntries)}
 }
 
 // checkSite 校验请求站点归属与调用方角色（Q04 方法级角色矩阵 + Q06 车端制品
@@ -356,15 +360,44 @@ func requestDigest(draftID string, expectedRevision uint64, writerVersion string
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// ValidateDraft 校验草稿：加载指定修订的完整快照并做组合校验，
+// ValidateDraft 校验草稿：优先复用该修订的编译快照（解码与结构索引只做一次），
 // 只读（含未知字段）文档返回阻断问题，未通过时由 rcs-api 映射 422。
 func (s *Service) ValidateDraft(ctx context.Context, req *rcsv1.ValidateDraftRequest) (*rcsv1.ValidationReport, error) {
 	if err := s.checkSite(ctx, req.GetContext()); err != nil {
 		return nil, err
 	}
-	snap, err := s.store.LoadSnapshot(ctx, req.GetDraftId(), req.GetDraftRevision())
+	cs, err := s.compiledSnapshotFor(ctx, req.GetDraftId(), req.GetDraftRevision())
 	if err != nil {
 		return nil, err
 	}
-	return validateSnapshot(snap), nil
+	return cs.validationReport(), nil
+}
+
+// compiledSnapshotFor 返回指定修订的编译快照：命中缓存时跳过整站文档读取与
+// protojson 解析，未命中时加载快照并编译后写入有限容量缓存。
+func (s *Service) compiledSnapshotFor(ctx context.Context, draftID string, revision uint64) (*compiledSnapshot, error) {
+	if s.cache != nil {
+		rev := revision
+		if rev == 0 {
+			// 头版本请求：先解析当前修订再查缓存；解析失败按 LoadSnapshot 的
+			// 错误语义返回（此处不提前暴露，避免改变错误码）。
+			if view, err := s.store.GetDraft(ctx, draftID); err == nil {
+				rev = view.GetDraftRevision()
+			}
+		}
+		if rev != 0 {
+			if cs := s.cache.get(cacheKey(draftID, rev)); cs != nil {
+				return cs, nil
+			}
+		}
+	}
+	snap, err := s.store.LoadSnapshot(ctx, draftID, revision)
+	if err != nil {
+		return nil, err
+	}
+	cs := compileSnapshot(snap)
+	if s.cache != nil {
+		s.cache.put(cacheKey(draftID, uint64(snap.Revision)), cs)
+	}
+	return cs, nil
 }

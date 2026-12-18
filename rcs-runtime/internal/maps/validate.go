@@ -29,39 +29,43 @@ type validationResult struct {
 
 // validateSnapshot 校验整份草稿快照，返回校验报告（含编译器版本与校验时间）。
 func validateSnapshot(snap *DraftSnapshot) *rcsv1.ValidationReport {
+	return validateDecodedDocs(snap.DraftID, snap.Revision, decodeSnapshotDocs(snap))
+}
+
+// validateDecodedDocs 校验已解码文档：从编译快照复用时不再重复 protojson 解析。
+func validateDecodedDocs(draftID string, revision int64, decoded []decodedDoc) *rcsv1.ValidationReport {
 	report := &rcsv1.ValidationReport{
-		DraftId:         snap.DraftID,
-		DraftRevision:   uint64(snap.Revision),
+		DraftId:         draftID,
+		DraftRevision:   uint64(revision),
 		Passed:          true,
 		CompilerVersion: compilerVersion,
 		ValidatedAt:     timestamppb.Now(),
 	}
 	// 文档级：只读文档、解析失败与单文档结构校验。
-	docs := make(map[string]*rcsv1.MapDocument, len(snap.Documents))
-	nodeIndex := make(map[string]map[string]bool, len(snap.Documents)) // mapId → nodeId 集合
-	for _, d := range snap.Documents {
-		doc, decodedCompat, err := decodeStoredDocument(d.Content, d.DocumentID)
-		if err != nil {
+	docs := make(map[string]*rcsv1.MapDocument, len(decoded))
+	nodeIndex := make(map[string]map[string]bool, len(decoded)) // mapId → nodeId 集合
+	for _, d := range decoded {
+		if d.err != nil {
 			report.Issues = append(report.Issues, issue(rcsv1.Issue_SEVERITY_BLOCKING,
-				"DOCUMENT_CORRUPTED", d.DocumentID, "", "", "文档无法解析，结构可能损坏"))
+				"DOCUMENT_CORRUPTED", d.documentID, "", "", "文档无法解析，结构可能损坏"))
 			continue
 		}
 		// 只读文档（含未知字段或声明版本过新）只能查看，发布前必须在新区块中重建（N4）。
-		if mergeCompatibility(int32(d.Compatibility), decodedCompat) == rcsv1.DraftDocument_COMPATIBILITY_READ_ONLY {
+		if d.compat == rcsv1.DraftDocument_COMPATIBILITY_READ_ONLY {
 			report.Issues = append(report.Issues, issue(rcsv1.Issue_SEVERITY_BLOCKING,
-				"DOCUMENT_READ_ONLY", d.DocumentID, "", "",
+				"DOCUMENT_READ_ONLY", d.documentID, "", "",
 				"文档含未知字段（只读），只能在新区块中重建后才能发布"))
 			continue
 		}
-		md := doc.GetMapDocument()
+		md := d.doc.GetMapDocument()
 		if md == nil {
 			continue // 外设配置/流程/策略文档本期不做地图引用校验
 		}
 		if md.GetMapId() == "" {
-			md.MapId = d.DocumentID
+			md.MapId = d.documentID
 		}
-		docs[d.DocumentID] = md
-		res := validateMapDocumentStrict(d.DocumentID, md)
+		docs[d.documentID] = md
+		res := validateMapDocumentStrict(d.documentID, md)
 		report.Issues = append(report.Issues, res.issues...)
 		nodeIndex[md.GetMapId()] = res.nodes
 	}
