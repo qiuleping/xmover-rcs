@@ -267,6 +267,13 @@ func (s *Service) GetDeviceState(ctx context.Context, req *rcsv1.DeviceRequest) 
 
 // SendCommand 下发命令：订单、即时动作或地图准备。
 // 只接受机器人载荷；校验能力、发送期限；同 commandId 重试复用稳定协议引用。
+//
+// D11-2 协议层接入点（尚未接线，避免与执行闭环任务冲突）：
+// internal/vda5050/gateway 已提供按站点/车型隔离的三套协议配置、XMover EP
+// 订单编译（base/horizon、续段、未释放尾段裁剪）、取消与状态归一化。
+// 后续接入时应在 CheckCommandPermit 通过后调用 gateway.Compiler 编码并发布，
+// 本函数现有的 buildOrderMessage/publishAction 仍是当前可运行路径，
+// 禁止在适配器层再拼接原始报文字符串。
 func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest) (*rcsv1.SendCommandReply, error) {
 	if err := s.checkSite(ctx, req.GetContext(), "core"); err != nil {
 		return nil, err
