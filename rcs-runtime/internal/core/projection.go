@@ -28,6 +28,9 @@ import (
 // defaultProjectionDomain 是地图与设备配置都未声明调度域时的兜底域（单域站点）。
 const defaultProjectionDomain = "default"
 
+// manifestArtifactID 是清单制品的固定 artifactId（与 rcs-map 冻结约定一致）。
+const manifestArtifactID = "manifest"
+
 // projectionCounts 是一次执行域投影的规模统计（写入 release_projections 与审计）。
 type projectionCounts struct {
 	Domains   int

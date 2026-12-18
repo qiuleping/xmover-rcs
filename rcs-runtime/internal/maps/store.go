@@ -238,15 +238,93 @@ func (s *Store) GetDraft(ctx context.Context, draftID string) (*rcsv1.DraftView,
 	}, nil
 }
 
-// CreateDraft 创建空草稿（幂等：同 draftId 返回已有草稿）。
+// CreateDraft 创建草稿（幂等：同 draftId 返回已有草稿）。
+// baseReleaseId 非空且首次创建时，按该发布的完整快照回填初始文档清单与内容（18 §5）：
+// 发布文档制品（artifactId 即 documentId）按发布时的原始字节写入草稿修订 1，
+// 保证建草稿后即可读取基线文档、发布差异有共同基线。回填失败整体回滚，不留下空草稿。
 func (s *Store) CreateDraft(ctx context.Context, draftID, baseReleaseID string) (*rcsv1.DraftView, error) {
-	if _, err := s.db.Exec(ctx,
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx,
 		`INSERT INTO rcs_map.map_drafts (draft_id, draft_revision, base_release_id, document_ids)
 		 VALUES ($1,1,$2,$3) ON CONFLICT (draft_id) DO NOTHING`,
-		draftID, baseReleaseID, `[]`); err != nil {
+		draftID, nullableString(baseReleaseID), `[]`)
+	if err != nil {
+		return nil, err
+	}
+	// 仅在本次真正新建草稿时回填，重复请求（同名草稿）原样返回已有内容。
+	if tag.RowsAffected() == 1 && baseReleaseID != "" {
+		if err := backfillReleaseDocuments(ctx, tx, draftID, baseReleaseID); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return s.GetDraft(ctx, draftID)
+}
+
+// backfillReleaseDocuments 把基线发布的文档制品回填为草稿修订 1（18 §5 完整快照视图）。
+// 文档内容保持发布时的原始字节，读取侧仍按两段式解析；schema 版本按内容机械判定，
+// 兼容性按解析结果标记。基线发布不存在返回 RELEASE_NOT_FOUND，发布没有文档制品
+// 返回 RELEASE_HAS_NO_DOCUMENTS，均不产生草稿行。
+func backfillReleaseDocuments(ctx context.Context, tx store.Tx, draftID, releaseID string) error {
+	var exists bool
+	if err := tx.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM rcs_map.release_requests WHERE release_id=$1)`,
+		releaseID).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return status.Error(codes.NotFound, "RELEASE_NOT_FOUND")
+	}
+	rows, err := tx.Query(ctx,
+		`SELECT artifact_id, content FROM rcs_map.release_artifacts
+		 WHERE release_id=$1 AND artifact_id<>$2 ORDER BY artifact_id`,
+		releaseID, manifestArtifactID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	docIDs := make([]string, 0, 8)
+	for rows.Next() {
+		var docID string
+		var content []byte
+		if err := rows.Scan(&docID, &content); err != nil {
+			return err
+		}
+		_, compat, err := decodeStoredDocument(content, docID)
+		if err != nil {
+			return status.Errorf(codes.DataLoss, "DOCUMENT_CORRUPTED: 基线文档 %s 无法解析", docID)
+		}
+		sum := sha256.Sum256(content)
+		// 发布制品的写入方版本无法回溯，留空；schema 版本按内容判定。
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO rcs_map.draft_documents
+			 (draft_id, document_id, draft_revision, content, content_sha256,
+			  deleted, schema_version, writer_schema_version, compatibility)
+			 VALUES ($1,$2,1,$3,$4,false,$5,'',$6)`,
+			draftID, docID, content, hex.EncodeToString(sum[:]),
+			schemaVersionOfStoredContent(content, docID), int32(compat)); err != nil {
+			return err
+		}
+		docIDs = append(docIDs, docID)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(docIDs) == 0 {
+		return status.Error(codes.FailedPrecondition, "RELEASE_HAS_NO_DOCUMENTS: 基线发布没有文档制品")
+	}
+	sort.Strings(docIDs)
+	docIDsJSON, _ := json.Marshal(&docIDs)
+	_, err = tx.Exec(ctx,
+		`UPDATE rcs_map.map_drafts SET document_ids=$1, updated_at=now() WHERE draft_id=$2`,
+		docIDsJSON, draftID)
+	return err
 }
 
 // draftHeader 在事务内锁定草稿头并返回当前修订、基线发布与文档清单。

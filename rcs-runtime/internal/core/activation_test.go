@@ -54,3 +54,40 @@ func TestCheckManifestFormat(t *testing.T) {
 		})
 	}
 }
+
+// TestIssuePersistenceRoundTrip 验证 activations.issues 的编码/还原（无数据库）：
+// 业务字段、严重级别与对象定位完整保留，空列表写为 [] 且可还原为空。
+func TestIssuePersistenceRoundTrip(t *testing.T) {
+	in := []*rcsv1.Issue{
+		{
+			Code: "WAITING_DRAIN", Subject: "D1", ObjectId: "D1",
+			Severity: rcsv1.Issue_SEVERITY_WARNING, Message: "调度域 D1 待排空",
+		},
+		{
+			Code: "DRAIN_TASK_ACTIVE", Subject: "T-1", ObjectId: "T-1",
+			Severity: rcsv1.Issue_SEVERITY_BLOCKING, DocumentId: "map-1",
+			FieldPath: "edges[0]", Message: "任务 T-1 仍在途",
+		},
+	}
+	got := decodeIssues(issueJSON(in))
+	if len(got) != len(in) {
+		t.Fatalf("Issue 数量=%d，期望 %d", len(got), len(in))
+	}
+	for i := range in {
+		if got[i].GetCode() != in[i].GetCode() ||
+			got[i].GetSubject() != in[i].GetSubject() ||
+			got[i].GetObjectId() != in[i].GetObjectId() ||
+			got[i].GetSeverity() != in[i].GetSeverity() ||
+			got[i].GetDocumentId() != in[i].GetDocumentId() ||
+			got[i].GetFieldPath() != in[i].GetFieldPath() ||
+			got[i].GetMessage() != in[i].GetMessage() {
+			t.Errorf("第 %d 条 Issue 还原不一致: got %+v want %+v", i, got[i], in[i])
+		}
+	}
+	if empty := decodeIssues(issueJSON(nil)); len(empty) != 0 {
+		t.Errorf("空列表应还原为空，got %+v", empty)
+	}
+	if raw := string(issueJSON(nil)); strings.TrimSpace(raw) != "[]" {
+		t.Errorf("空列表应编码为 []，got %q", raw)
+	}
+}

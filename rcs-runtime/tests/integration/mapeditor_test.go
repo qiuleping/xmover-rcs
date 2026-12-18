@@ -729,6 +729,68 @@ func sha256Of(data []byte) []byte {
 	return sum[:]
 }
 
+// TestCreateDraftFromReleaseSnapshot 验证基于发布版本建草稿时回填完整文档快照（18 §5）：
+// 文档清单与内容在修订 1 即可读、重复请求幂等、基线发布不存在时明确拒绝且不留空草稿。
+func TestCreateDraftFromReleaseSnapshot(t *testing.T) {
+	ctx := context.Background()
+	client, store, _ := startEditorService(t, time.Hour)
+
+	// 源草稿写两份地图文档并冻结为发布。
+	createEditorDraft(t, client, "draft-src")
+	applyDocs(t, client, "draft-src", "op-src", 1, editorDoc("map-a"), editorDoc("map-b"))
+	frozen, err := store.FreezeRelease(ctx, "draft-src", 2, "op-freeze", "editor", "", "v2")
+	if err != nil {
+		t.Fatalf("冻结发布失败: %v", err)
+	}
+
+	view, err := client.CreateDraft(ctx, &rcsv1.CreateDraftRequest{
+		Context: editorCtx(), OperationId: "draft-copy", BaseReleaseId: ptrStr(frozen.ReleaseId),
+	})
+	if err != nil {
+		t.Fatalf("基于发布建草稿失败: %v", err)
+	}
+	if view.GetBaseReleaseId() != frozen.ReleaseId || view.GetDraftRevision() != 1 {
+		t.Fatalf("草稿基线或版本不符: %+v", view)
+	}
+	if len(view.GetDocumentIds()) != 2 ||
+		view.GetDocumentIds()[0] != "map-a" || view.GetDocumentIds()[1] != "map-b" {
+		t.Fatalf("草稿应回填发布文档清单，实际 %+v", view.GetDocumentIds())
+	}
+
+	// 基线文档在修订 1 可读，内容与发布一致。
+	for _, docID := range view.GetDocumentIds() {
+		doc, err := client.GetDraftDocument(ctx, &rcsv1.GetDraftDocumentRequest{
+			Context: editorCtx(), DraftId: "draft-copy", DocumentId: docID,
+		})
+		if err != nil {
+			t.Fatalf("读取基线文档 %s 失败: %v", docID, err)
+		}
+		if doc.GetDocumentId() != docID || doc.GetMapDocument().GetMapId() != docID {
+			t.Fatalf("基线文档内容不符: %+v", doc)
+		}
+	}
+
+	// 重复建草稿：幂等返回同一快照，不重复追加文档。
+	again, err := client.CreateDraft(ctx, &rcsv1.CreateDraftRequest{
+		Context: editorCtx(), OperationId: "draft-copy", BaseReleaseId: ptrStr(frozen.ReleaseId),
+	})
+	if err != nil || again.GetDraftRevision() != 1 || len(again.GetDocumentIds()) != 2 {
+		t.Fatalf("重复建草稿应幂等: view=%+v err=%v", again, err)
+	}
+
+	// 基线发布不存在：返回 RELEASE_NOT_FOUND，且不留下空草稿。
+	if _, err := client.CreateDraft(ctx, &rcsv1.CreateDraftRequest{
+		Context: editorCtx(), OperationId: "draft-missing", BaseReleaseId: ptrStr("rel-missing"),
+	}); status.Code(err) != codes.NotFound || !strings.Contains(err.Error(), "RELEASE_NOT_FOUND") {
+		t.Fatalf("不存在的基线发布应 RELEASE_NOT_FOUND: %v", err)
+	}
+	if _, err := client.GetDraft(ctx, &rcsv1.GetDraftRequest{
+		Context: editorCtx(), DraftId: "draft-missing",
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("回填失败不应留下空草稿: %v", err)
+	}
+}
+
 // statePtr 构造 optional 发布状态指针。
 func statePtr(state rcsv1.ReleaseView_State) *rcsv1.ReleaseView_State {
 	return &state
