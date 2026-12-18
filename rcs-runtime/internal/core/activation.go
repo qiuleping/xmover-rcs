@@ -78,11 +78,12 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 	var storedRelease string
 	var storedManifest []byte
 	var storedState string
+	var storedIssues []byte
 	proceed := false
 	err = tx.QueryRow(ctx,
-		`SELECT release_id, manifest, state FROM rcs_core.activations
+		`SELECT release_id, manifest, state, issues FROM rcs_core.activations
 		 WHERE activation_id=$1 AND site_id=$2 FOR UPDATE`, activationID, siteID).
-		Scan(&storedRelease, &storedManifest, &storedState)
+		Scan(&storedRelease, &storedManifest, &storedState, &storedIssues)
 	switch {
 	case err == nil:
 		if storedRelease != releaseID || !bytes.Equal(normalizeJSON(storedManifest), normalizeJSON(manifestJSON)) {
@@ -90,12 +91,13 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 				"IDEMPOTENCY_CONFLICT: 同 activationId 异参")
 		}
 		if storedState == actStateActive || storedState == actStateRejected || storedState == actStateSuperseded {
-			// 终态原参幂等：返回已有结果（含当前生效指针）。
+			// 终态原参幂等：返回已有结果（含持久化的校验 Issue 与当前生效指针）。
 			activeID, _ := s.repo.CurrentActivation(ctx, tx, siteID)
 			if err := tx.Commit(ctx); err != nil {
 				return nil, err
 			}
-			return activationView(storedState, activationID, releaseID, activeID), nil
+			return activationViewWithIssues(storedState, activationID, releaseID, activeID,
+				decodeIssues(storedIssues)), nil
 		}
 		proceed = true // 原参且在途（waiting_drain/pending）：继续推进切换。
 	case err != store.ErrNoRows:
@@ -141,9 +143,15 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 	// 比较切换：预期激活 ID 必须等于当前生效指针（可选字段）。
 	if req.ExpectedActiveActivationId != nil {
 		if exp := req.GetExpectedActiveActivationId(); exp != current {
+			conflictIssue := &rcsv1.Issue{
+				Code:     "VERSION_CONFLICT",
+				Severity: rcsv1.Issue_SEVERITY_BLOCKING,
+				Message:  fmt.Sprintf("预期激活 %s，当前生效 %s", exp, current),
+			}
 			if _, err := tx.Exec(ctx,
-				`UPDATE rcs_core.activations SET state='rejected', updated_at=now()
-				 WHERE activation_id=$1`, activationID); err != nil {
+				`UPDATE rcs_core.activations SET state='rejected', issues=$2, updated_at=now()
+				 WHERE activation_id=$1`, activationID,
+				issueJSON([]*rcsv1.Issue{conflictIssue})); err != nil {
 				return nil, err
 			}
 			// 拒绝也是业务变更：审计与事务同写（Q04 关键审计可靠）。
@@ -173,9 +181,13 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 			return nil, err
 		}
 		if draining > 0 {
+			// WAITING_DRAIN 可读原因：受影响调度域 + 仍绑定旧激活的在途任务明细，
+			// 与状态同事务持久化，供 GetActivationStatus 反复读取（前端展示排空原因）。
+			issues := append(append([]*rcsv1.Issue{}, releaseIssues...),
+				buildDrainIssues(ctx, tx, siteID, current, releaseID, draining)...)
 			if _, err := tx.Exec(ctx,
-				`UPDATE rcs_core.activations SET state='waiting_drain', updated_at=now()
-				 WHERE activation_id=$1`, activationID); err != nil {
+				`UPDATE rcs_core.activations SET state='waiting_drain', issues=$2, updated_at=now()
+				 WHERE activation_id=$1`, activationID, issueJSON(issues)); err != nil {
 				return nil, err
 			}
 			// 进入排空是业务变更：审计与事务同写（Q04 关键审计可靠）。
@@ -190,7 +202,7 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 				return nil, err
 			}
 			return activationViewWithIssues(actStateWaitingDrain, activationID, releaseID, current,
-				releaseIssues), nil
+				issues), nil
 		}
 	}
 
@@ -202,10 +214,10 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 		return nil, err
 	}
 
-	// 原子切换生效指针并标记激活。
+	// 原子切换生效指针并标记激活（校验 Issue 一并持久化，重建状态时仍可回读）。
 	if _, err := tx.Exec(ctx,
-		`UPDATE rcs_core.activations SET state='active', updated_at=now()
-		 WHERE activation_id=$1`, activationID); err != nil {
+		`UPDATE rcs_core.activations SET state='active', issues=$2, updated_at=now()
+		 WHERE activation_id=$1`, activationID, issueJSON(releaseIssues)); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx,
@@ -238,12 +250,14 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 		releaseIssues), nil
 }
 
-// GetActivationStatus 按激活 ID 查询激活状态与当前生效指针（配置服务对账入口）。
+// GetActivationStatus 按激活 ID 查询激活状态、校验 Issue 与当前生效指针（配置服务对账入口）。
 func (s *Store) GetActivationStatus(ctx context.Context, siteID, activationID string) (*rcsv1.ReleaseView, error) {
 	var releaseID, state string
+	var issuesRaw []byte
 	err := s.db.QueryRow(ctx,
-		`SELECT release_id, state FROM rcs_core.activations
-		 WHERE activation_id=$1 AND site_id=$2`, activationID, siteID).Scan(&releaseID, &state)
+		`SELECT release_id, state, issues FROM rcs_core.activations
+		 WHERE activation_id=$1 AND site_id=$2`, activationID, siteID).
+		Scan(&releaseID, &state, &issuesRaw)
 	if err == store.ErrNoRows {
 		return nil, status.Error(codes.NotFound, "ACTIVATION_NOT_FOUND")
 	}
@@ -251,7 +265,8 @@ func (s *Store) GetActivationStatus(ctx context.Context, siteID, activationID st
 		return nil, err
 	}
 	activeID, _ := s.repo.CurrentActivation(ctx, s.db, siteID)
-	return activationView(state, activationID, releaseID, activeID), nil
+	return activationViewWithIssues(state, activationID, releaseID, activeID,
+		decodeIssues(issuesRaw)), nil
 }
 
 // lockActiveRow 锁定生效指针行（并发发布串行化），无行返回空串。
@@ -320,6 +335,120 @@ func activationViewWithIssues(state, activationID, releaseID, activeID string,
 		}
 	}
 	return view
+}
+
+// issueJSON 把 Issue 列表编码为 activations.issues 的 JSONB 值（空列表写 []）。
+// 单个 Issue 用 protojson 编码，保持字段名与接口一致，避免重复维护字段映射。
+func issueJSON(issues []*rcsv1.Issue) []byte {
+	raws := make([]json.RawMessage, 0, len(issues))
+	for _, issue := range issues {
+		if issue == nil {
+			continue
+		}
+		raw, err := protojson.Marshal(issue)
+		if err != nil {
+			continue
+		}
+		raws = append(raws, raw)
+	}
+	out, err := json.Marshal(raws)
+	if err != nil {
+		return []byte("[]")
+	}
+	return out
+}
+
+// decodeIssues 还原 activations.issues 中的 Issue 列表；损坏条目跳过，
+// 状态查询不因历史脏数据失败。
+func decodeIssues(raw []byte) []*rcsv1.Issue {
+	var raws []json.RawMessage
+	if err := json.Unmarshal(raw, &raws); err != nil {
+		return nil
+	}
+	issues := make([]*rcsv1.Issue, 0, len(raws))
+	for _, r := range raws {
+		var issue rcsv1.Issue
+		if err := protojson.Unmarshal(r, &issue); err != nil {
+			continue
+		}
+		issues = append(issues, &issue)
+	}
+	return issues
+}
+
+// maxDrainTaskIssues 限制 WAITING_DRAIN 视图列出的在途任务条数（其余按域汇总计数）。
+const maxDrainTaskIssues = 20
+
+// buildDrainIssues 构造 WAITING_DRAIN 的可读原因（18 §6）：受影响调度域与仍绑定
+// 旧激活的在途任务明细。域从本次发布制品尽力解析，解析失败不影响排空判定本身。
+func buildDrainIssues(ctx context.Context, tx store.Tx, siteID, currentActivationID,
+	releaseID string, draining int) []*rcsv1.Issue {
+	domains := releaseDomainIDs(ctx, tx, releaseID)
+	issues := make([]*rcsv1.Issue, 0, len(domains)+maxDrainTaskIssues)
+	if len(domains) == 0 {
+		// 无法解析调度域时至少给出整体排空原因，不留「只有状态没有原因」。
+		issues = append(issues, &rcsv1.Issue{
+			Code:     "WAITING_DRAIN",
+			Severity: rcsv1.Issue_SEVERITY_WARNING,
+			Message: fmt.Sprintf("%d 个在途任务仍绑定激活 %s，需排空后切换",
+				draining, currentActivationID),
+		})
+	}
+	for _, domain := range domains {
+		issues = append(issues, &rcsv1.Issue{
+			Code: "WAITING_DRAIN", Subject: domain, ObjectId: domain,
+			Severity: rcsv1.Issue_SEVERITY_WARNING,
+			Message: fmt.Sprintf("调度域 %s 受本次发布影响；%d 个在途任务仍绑定激活 %s，需排空后切换",
+				domain, draining, currentActivationID),
+		})
+	}
+	rows, err := tx.Query(ctx,
+		`SELECT task_id, external_task_id, state FROM rcs_core.tasks
+		 WHERE site_id=$1 AND activation_id=$2 AND state NOT IN (9,10,11)
+		 ORDER BY task_id LIMIT $3`,
+		siteID, currentActivationID, maxDrainTaskIssues)
+	if err != nil {
+		return issues
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var taskID, externalID string
+		var state int32
+		if err := rows.Scan(&taskID, &externalID, &state); err != nil {
+			return issues
+		}
+		issues = append(issues, &rcsv1.Issue{
+			Code: "DRAIN_TASK_ACTIVE", Subject: taskID, ObjectId: taskID,
+			Severity: rcsv1.Issue_SEVERITY_WARNING,
+			Message: fmt.Sprintf("在途任务 %s（外部 %s，状态 %d）仍绑定激活 %s，等待终态后排空切换",
+				taskID, externalID, state, currentActivationID),
+		})
+	}
+	return issues
+}
+
+// releaseDomainIDs 从发布文档制品解析受影响调度域（地图 domainId、冲突组所有域、
+// 设备配置 domainId、跨图连接两端域）；制品缺失或单文档解析失败时返回已解析部分。
+func releaseDomainIDs(ctx context.Context, tx store.Tx, releaseID string) []string {
+	rows, err := tx.Query(ctx,
+		`SELECT artifact_id, content FROM rcs_map.release_artifacts
+		 WHERE release_id=$1 AND artifact_id<>$2 ORDER BY artifact_id`,
+		releaseID, manifestArtifactID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	p := newReleaseProjection()
+	for rows.Next() {
+		var docID string
+		var content []byte
+		if err := rows.Scan(&docID, &content); err != nil {
+			return nil
+		}
+		// 尽力解析：流程/策略等非执行域文档或损坏文档不产生域，不影响排空判定。
+		_ = p.addDocument(docID, content)
+	}
+	return sortedKeys(p.domains)
 }
 
 // checkManifestFormat 按 A1 判定 ActivateReleaseRequest.formatVersion：
@@ -399,8 +528,8 @@ func (s *Store) rejectActivation(ctx context.Context, tx store.Tx, siteID string
 	req *rcsv1.ActivateReleaseRequest, activationID, releaseID string,
 	issue *rcsv1.Issue) (*rcsv1.ReleaseView, error) {
 	if _, err := tx.Exec(ctx,
-		`UPDATE rcs_core.activations SET state='rejected', updated_at=now()
-		 WHERE activation_id=$1`, activationID); err != nil {
+		`UPDATE rcs_core.activations SET state='rejected', issues=$2, updated_at=now()
+		 WHERE activation_id=$1`, activationID, issueJSON([]*rcsv1.Issue{issue})); err != nil {
 		return nil, err
 	}
 	detail, _ := json.Marshal(map[string]any{

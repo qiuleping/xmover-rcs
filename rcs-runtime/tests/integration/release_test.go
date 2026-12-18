@@ -147,6 +147,16 @@ func ptrStr(s string) *string {
 	return &s
 }
 
+// hasIssue 判断 Issue 列表是否包含指定 code 的条目；subject 非空时还需匹配对象。
+func hasIssue(issues []*rcsv1.Issue, code, subject string) bool {
+	for _, issue := range issues {
+		if issue.GetCode() == code && (subject == "" || issue.GetSubject() == subject) {
+			return true
+		}
+	}
+	return false
+}
+
 // artifactSha 读取制品存储摘要（hex → bytes）。
 func artifactSha(t *testing.T, conn *pgx.Conn, releaseID, artifactID string) []byte {
 	t.Helper()
@@ -487,6 +497,22 @@ func TestReleaseWaitingDrainAndRollback(t *testing.T) {
 	if v2.GetState() != rcsv1.ReleaseView_WAITING_DRAIN {
 		t.Fatalf("v2 应 WAITING_DRAIN，实际 %s", v2.GetState())
 	}
+	// WAITING_DRAIN 必须返回可读原因：受影响调度域 + 仍绑定旧激活的在途任务。
+	if !hasIssue(v2.GetIssues(), "WAITING_DRAIN", "D1") {
+		t.Errorf("WAITING_DRAIN 应返回受影响调度域 D1: %+v", v2.GetIssues())
+	}
+	if !hasIssue(v2.GetIssues(), "DRAIN_TASK_ACTIVE", "") {
+		t.Errorf("WAITING_DRAIN 应返回在途任务明细: %+v", v2.GetIssues())
+	}
+	// 排空原因与状态同事务持久化：按激活 ID 重新查询仍可读到。
+	drainStatus, err := coreRel.GetActivationStatus(ctx, &rcsv1.GetActivationStatusRequest{
+		Context: &rcsv1.RequestContext{SiteId: "site-a"}, ActivationId: v2.GetActivationId(),
+	})
+	if err != nil || drainStatus.GetState() != rcsv1.ReleaseView_WAITING_DRAIN ||
+		!hasIssue(drainStatus.GetIssues(), "WAITING_DRAIN", "D1") ||
+		!hasIssue(drainStatus.GetIssues(), "DRAIN_TASK_ACTIVE", "") {
+		t.Fatalf("排空原因未持久化: view=%+v err=%v", drainStatus, err)
+	}
 	var pointer string
 	_ = conn.QueryRow(ctx,
 		`SELECT activation_id FROM rcs_core.active_activation WHERE site_id='site-a'`).Scan(&pointer)
@@ -690,6 +716,10 @@ func TestActivationCapabilitiesAndManifestFormat(t *testing.T) {
 	})
 	if err != nil || statusView.GetState() != rcsv1.ReleaseView_REJECTED {
 		t.Fatalf("拒绝终态未持久化: view=%+v err=%v", statusView, err)
+	}
+	// 拒绝原因必须随状态持久化，GetActivationStatus 可回读（前端展示具体原因）。
+	if !hasIssue(statusView.GetIssues(), "UNSUPPORTED_MANIFEST_FORMAT", "") {
+		t.Fatalf("拒绝原因未持久化: %+v", statusView.GetIssues())
 	}
 
 	// v2 缺版本四项：REJECTED + MANIFEST_VERSIONS_MISSING。
