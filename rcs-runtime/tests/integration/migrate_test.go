@@ -405,8 +405,13 @@ func TestRoleIsolation(t *testing.T) {
 	}
 
 	// 以 core 角色连接：写执行域应成功，访问制品域应被拒。
-	roleURL := strings.Replace(testURL, "rcs@", role+":x@", 1)
-	roleConn, err := pgx.Connect(ctx, roleURL)
+	// 管理连接串可能带密码，不能按 "rcs@" 文本替换，解析 URL 后替换用户。
+	roleURL, err := url.Parse(testURL)
+	if err != nil {
+		t.Fatalf("解析测试库连接串失败: %v", err)
+	}
+	roleURL.User = url.UserPassword(role, "x")
+	roleConn, err := pgx.Connect(ctx, roleURL.String())
 	if err != nil {
 		t.Fatalf("角色连接失败: %v", err)
 	}
