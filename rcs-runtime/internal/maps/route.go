@@ -16,6 +16,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -82,6 +83,14 @@ func (s *Service) PreviewRoute(ctx context.Context, req *rcsv1.PreviewRouteReque
 		req.GetFrom().GetNodeId() == "" || req.GetTo().GetNodeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少起止节点")
 	}
+	// 准入控制：同图与跨图/跨层分层限额，超限立即拒绝（返回空响应，不产生半成品）。
+	cross := req.GetFrom().GetMapId() == "" || req.GetTo().GetMapId() == "" ||
+		req.GetFrom().GetMapId() != req.GetTo().GetMapId()
+	release, err := s.admission.enter(cross)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	cs, err := s.compiledSnapshotFor(ctx, req.GetDraftId(), req.GetDraftRevision())
 	if err != nil {
 		return nil, err
@@ -119,9 +128,13 @@ func (s *Service) PreviewRoute(ctx context.Context, req *rcsv1.PreviewRouteReque
 		reply.HeadingRad = &h
 	}
 
-	g := newRouteGraph(cs, req.GetMode(), req.GetVehicleTypeId(), req.GetLoad(), reply)
 	fromMapID, fromNodeID := cs.mapIDOf(req.GetFrom()), req.GetFrom().GetNodeId()
 	toMapID, toNodeID := cs.mapIDOf(req.GetTo()), req.GetTo().GetNodeId()
+	// 候选图集预构建：跨图/跨层预览并行建好沿路多图的邻接表与约束边，
+	// 避免在搜索展开过程中逐图串行建表（判定仍按需装载，裁剪不影响可达性）。
+	cs.prepareRoute(fromMapID, toMapID)
+
+	g := newRouteGraph(cs, req.GetMode(), req.GetVehicleTypeId(), req.GetLoad(), reply)
 	if !cs.hasNode(fromMapID, fromNodeID) {
 		return nil, status.Errorf(codes.InvalidArgument, "INVALID_REQUEST: 起点节点不存在: %s",
 			fromMapID+"/"+fromNodeID)
@@ -139,7 +152,11 @@ func (s *Service) PreviewRoute(ctx context.Context, req *rcsv1.PreviewRouteReque
 		return reply, nil
 	}
 
-	pathArcs, ok := shortestPathArcs(g, fromKey, toKey)
+	pathArcs, ok, exceeded := shortestPathArcsBudget(g, fromKey, toKey, s.previewDeadline())
+	if exceeded {
+		// 预算耗尽：中止试算并降级为不带预览的结果（不返回半成品分段）。
+		return degradeBudget(reply), nil
+	}
 	if !ok {
 		reply.Reachable = false
 		reply.Issues = append(reply.Issues, issue(rcsv1.Issue_SEVERITY_WARNING,
@@ -149,6 +166,21 @@ func (s *Service) PreviewRoute(ctx context.Context, req *rcsv1.PreviewRouteReque
 	reply.Reachable = true
 	appendRouteSegments(reply, pathArcs)
 	return reply, nil
+}
+
+// degradeBudget 把预算超限的试算降级为不带预览的结果：清空分段与汇总，
+// 只保留绑定修订的响应头与可重试提示（避免把半成品路径返回给编辑器）。
+func degradeBudget(reply *rcsv1.PreviewRouteReply) *rcsv1.PreviewRouteReply {
+	if reply == nil {
+		reply = &rcsv1.PreviewRouteReply{}
+	}
+	reply.Reachable = false
+	reply.Segments = nil
+	reply.DistanceM = 0
+	reply.EstimatedTravelMs = 0
+	reply.Issues = append(reply.Issues, issue(rcsv1.Issue_SEVERITY_WARNING,
+		"ROUTE_PREVIEW_BUDGET_EXCEEDED", "", "", "", "试算超出单请求预算，已降级为不带分段的结果，请稍后重试"))
+	return reply
 }
 
 // appendRouteSegments 把编译弧直接写为响应的分段与汇总，避免先生成 routeArc
@@ -373,11 +405,11 @@ func edgeTravelMs(e *rcsv1.MapEdge, distanceM, speedMps float64) uint64 {
 	return uint64(distanceM / speedMps * 1000)
 }
 
-// routeQueue 是 Dijkstra 的最小堆（按累计耗时），使用值元素与手工下沉，
-// 避免 container/heap 的接口装箱与逐元素指针分配。
+// routeQueueItem 是队列项：f=g+h 为优先级，g 为当前最优累计耗时。
 type routeQueueItem struct {
 	idx  int32
-	cost float64
+	g    float64
+	cost float64 // f = g + h
 }
 
 // routeQueue 是二叉最小堆。
@@ -386,8 +418,8 @@ type routeQueue struct {
 }
 
 // push 入堆并上浮。
-func (q *routeQueue) push(idx int32, cost float64) {
-	q.items = append(q.items, routeQueueItem{idx: idx, cost: cost})
+func (q *routeQueue) push(idx int32, g, cost float64) {
+	q.items = append(q.items, routeQueueItem{idx: idx, g: g, cost: cost})
 	i := len(q.items) - 1
 	for i > 0 {
 		parent := (i - 1) / 2
@@ -400,7 +432,7 @@ func (q *routeQueue) push(idx int32, cost float64) {
 }
 
 // pop 弹出最小元素并下沉。
-func (q *routeQueue) pop() (int32, float64) {
+func (q *routeQueue) pop() routeQueueItem {
 	root := q.items[0]
 	last := len(q.items) - 1
 	q.items[0] = q.items[last]
@@ -421,13 +453,90 @@ func (q *routeQueue) pop() (int32, float64) {
 		q.items[small], q.items[i] = q.items[i], q.items[small]
 		i = small
 	}
-	return root.idx, root.cost
+	return root
 }
 
-// shortestPath 用 Dijkstra 求最小累计耗时路径，返回按顺序排列的弧（兼容入口：
+// searchScratch 是单次试算的工作区：从快照内的池复用，避免大图每次预览分配数 MiB。
+type searchScratch struct {
+	dist      []float64
+	prev      []int32
+	prevArc   []*compiledArc
+	heading   []float64
+	headingOK []bool
+	heu       []float64 // 到终点的耗时下界（0=未启用启发式）
+	queue     []routeQueueItem
+}
+
+// reset 复用底层数组并按节点总数重置（不分配，按需扩容一次）。
+func (s *searchScratch) reset(n int) {
+	if cap(s.dist) < n {
+		s.dist = make([]float64, n)
+		s.prev = make([]int32, n)
+		s.prevArc = make([]*compiledArc, n)
+		s.heading = make([]float64, n)
+		s.headingOK = make([]bool, n)
+		s.heu = make([]float64, n)
+	}
+	s.dist, s.prev = s.dist[:n], s.prev[:n]
+	s.prevArc, s.heading, s.headingOK = s.prevArc[:n], s.heading[:n], s.headingOK[:n]
+	s.heu = s.heu[:n]
+	const inf = math.MaxFloat64 / 4
+	for i := 0; i < n; i++ {
+		s.dist[i] = inf
+		s.prev[i] = -1
+		s.prevArc[i] = nil
+		s.headingOK[i] = false
+		s.heu[i] = 0
+	}
+	s.queue = s.queue[:0]
+}
+
+// acquireSearch 取得搜索工作区（数组已重置）。
+func (cs *compiledSnapshot) acquireSearch(n int) *searchScratch {
+	sc, _ := cs.searchPool.Get().(*searchScratch)
+	if sc == nil {
+		sc = &searchScratch{}
+	}
+	sc.reset(n)
+	return sc
+}
+
+// releaseSearch 归还搜索工作区供后续请求复用。
+func (cs *compiledSnapshot) releaseSearch(sc *searchScratch) {
+	if sc != nil {
+		cs.searchPool.Put(sc)
+	}
+}
+
+// mapMsPerM 返回终点图内「每米最小耗时」的下界（= 1000/最大有效速度）。
+// 只在终点图内生效：跨图连接是零成本跳跃，跨图段不参与启发式，保证下界成立。
+// 返回 0 表示不可用（图未构建、存在零耗时边或没有带长度的边）。
+func (cs *compiledSnapshot) mapMsPerM(mapID string) float64 {
+	cm := cs.maps[mapID]
+	if cm == nil || !cm.built.Load() {
+		return 0
+	}
+	ratio := 0.0
+	for i := range cm.arcData {
+		arc := &cm.arcData[i]
+		if arc.distanceM <= 0 {
+			continue
+		}
+		if arc.travelMs == 0 {
+			return 0
+		}
+		r := float64(arc.travelMs) / arc.distanceM
+		if ratio == 0 || r < ratio {
+			ratio = r
+		}
+	}
+	return ratio
+}
+
+// shortestPath 用 Dijkstra/A* 求最小累计耗时路径，返回按顺序排列的弧（兼容入口：
 // 单测与外部调用方使用）。生产预览走 shortestPathArcs 以避免中转对象。
 func shortestPath(g *routeGraph, fromKey, toKey string) ([]*routeArc, bool) {
-	compiled, ok := shortestPathArcs(g, fromKey, toKey)
+	compiled, ok, _ := shortestPathArcsBudget(g, fromKey, toKey, time.Time{})
 	if !ok {
 		return nil, false
 	}
@@ -443,51 +552,93 @@ func shortestPath(g *routeGraph, fromKey, toKey string) ([]*routeArc, bool) {
 	return arcs, true
 }
 
-// shortestPathArcs 用 Dijkstra 求最小累计耗时路径，返回按顺序排列的编译弧。
-// 转向约束按节点检查：禁止原地转向的节点不接受大于 90 度的方向变化。
-// 单图邻接表按需装载（跨修订复用），跨图通过连接索引继续扩展；邻接表的目标
-// 下标是图内局部下标，按所属图的全局分块起点换算。
+// shortestPathArcs 用最小累计耗时求路径（无预算限制的兼容入口）。
 func shortestPathArcs(g *routeGraph, fromKey, toKey string) ([]*compiledArc, bool) {
+	arcs, ok, _ := shortestPathArcsBudget(g, fromKey, toKey, time.Time{})
+	return arcs, ok
+}
+
+// disableRouteHeuristic 仅供测试：置 true 时强制 h=0（退化为 Dijkstra），
+// 用于验证 A* 与 Dijkstra 的路径代价与可达性一致（生产恒为 false）。
+var disableRouteHeuristic bool
+
+// shortestPathArcsBudget 用 A*（优先队列按 g+h）求最小累计耗时路径，返回按顺序
+// 排列的编译弧。转向约束按节点检查：禁止原地转向的节点不接受大于 90 度的方向变化。
+//
+// 规模优化（MAP-009 S3）：
+//   - 候选图集预构建：先按地图级连接索引并行建好沿路多图邻接表；
+//   - 启发式：仅对终点图内的节点生效，h = 直线距离 × 每米最小耗时下界，
+//     按弧长递推（h_child = max(0, h - 弧长×下界)），跨图段 h=0 退化为 Dijkstra；
+//   - 工作区复用：距离/前驱/队列数组从快照池复用，避免每次试算分配数 MiB；
+//   - 预算：deadline 到期即中止并返回 exceeded=true（调用方降级，不返回半成品）。
+func shortestPathArcsBudget(g *routeGraph, fromKey, toKey string,
+	deadline time.Time) ([]*compiledArc, bool, bool) {
 	cs := g.cs
 	if cs == nil {
-		return nil, false
+		return nil, false, false
 	}
 	fromMapID, fromNodeID := splitNodeKey(fromKey)
 	toMapID, toNodeID := splitNodeKey(toKey)
+	// 候选图集预构建：把跨图/跨层多图建表并行化并移出搜索展开过程。
+	cs.prepareRoute(fromMapID, toMapID)
 	from, okFrom := cs.resolveNode(fromMapID, fromNodeID)
 	to, okTo := cs.resolveNode(toMapID, toNodeID)
 	if !okFrom || !okTo {
-		return nil, false
+		return nil, false, false
 	}
 	if from == to {
-		return nil, true
+		return nil, true, false
 	}
-	n := cs.total
-	const inf = math.MaxFloat64 / 4
-	dist := make([]float64, n)
-	for i := range dist {
-		dist[i] = inf
+	if !deadline.IsZero() && time.Now().After(deadline) {
+		return nil, false, true
 	}
-	prev := make([]int32, n)
-	for i := range prev {
-		prev[i] = -1
-	}
-	prevArc := make([]*compiledArc, n)
-	heading := make([]float64, n)
-	headingKnown := make([]bool, n)
-	visited := make([]bool, n)
-	dist[from] = 0
-	q := routeQueue{items: make([]routeQueueItem, 0, 64)}
-	q.push(from, 0)
 
-	for len(q.items) > 0 {
-		cur, cost := q.pop()
-		if visited[cur] {
-			continue
+	sc := cs.acquireSearch(cs.total)
+	defer cs.releaseSearch(sc)
+	dist, prev, prevArc := sc.dist, sc.prev, sc.prevArc
+	heading, headingOK, heu := sc.heading, sc.headingOK, sc.heu
+	dist[from] = 0
+	// 启发式下界：只在终点图内取值，跨图段为零（跨图连接零成本，坐标系相互独立）。
+	msPerM := cs.mapMsPerM(toMapID)
+	if disableRouteHeuristic {
+		msPerM = 0
+	}
+	var toNode *compiledNode
+	if msPerM > 0 {
+		if cm, local, ok := cs.nodeAt(to); ok {
+			toNode = &cm.artifact.nodes[local]
+			if !toNode.hasPose {
+				toNode = nil
+			}
 		}
-		visited[cur] = true
+	}
+	if toNode != nil {
+		if cm, local, ok := cs.nodeAt(from); ok && cm.mapID == toMapID {
+			n := &cm.artifact.nodes[local]
+			if n.hasPose {
+				heu[from] = math.Hypot(n.x-toNode.x, n.y-toNode.y) * msPerM
+			}
+		}
+	} else {
+		msPerM = 0
+	}
+	q := routeQueue{items: sc.queue}
+	q.push(from, 0, heu[from])
+
+	const inf = math.MaxFloat64 / 4
+	pops := 0
+	for len(q.items) > 0 {
+		item := q.pop()
+		cur := item.idx
+		if item.g > dist[cur] {
+			continue // 同节点已有更优路径入队（启发式下界收紧时可能重复入队）
+		}
 		if cur == to {
 			break
+		}
+		pops++
+		if !deadline.IsZero() && pops&1023 == 0 && time.Now().After(deadline) {
+			return nil, false, true
 		}
 		cm, local, ok := cs.nodeAt(cur)
 		if !ok {
@@ -498,31 +649,45 @@ func shortestPathArcs(g *routeGraph, fromKey, toKey string) ([]*compiledArc, boo
 			continue
 		}
 		node := &cm.artifact.nodes[local]
-		if cm != nil {
-			start, end := cm.arcOffsets[local], cm.arcOffsets[local+1]
-			arcs := cm.arcData[start:end]
-			for i := range arcs {
-				arc := &arcs[i]
-				if !turnAllowedCompiled(node, arc, heading[cur], headingKnown[cur]) {
-					continue
-				}
-				if g.traversable && !g.arcAllowed(arc) {
-					continue
-				}
-				next := cost + float64(arc.travelMs)
-				target := cm.base + arc.to
-				if next >= dist[target] {
-					continue
-				}
-				dist[target] = next
-				prev[target] = cur
-				prevArc[target] = arc
-				if arc.hasHeading {
-					heading[target] = arc.headingRad
-					headingKnown[target] = true
-				}
-				q.push(target, next)
+		curDist := dist[cur]
+		// 进入终点图后按坐标补齐下界：跨图段 h=0 起步，进入目标图才开始剪枝。
+		if msPerM > 0 && heu[cur] == 0 && toNode != nil && cm.mapID == toMapID && node.hasPose {
+			heu[cur] = math.Hypot(node.x-toNode.x, node.y-toNode.y) * msPerM
+		}
+		curH := heu[cur]
+		start, end := cm.arcOffsets[local], cm.arcOffsets[local+1]
+		arcs := cm.arcData[start:end]
+		for i := range arcs {
+			arc := &arcs[i]
+			if !turnAllowedCompiled(node, arc, heading[cur], headingOK[cur]) {
+				continue
 			}
+			if g.traversable && !g.arcAllowed(arc) {
+				continue
+			}
+			next := curDist + float64(arc.travelMs)
+			target := cm.base + arc.to
+			if next >= dist[target] {
+				continue
+			}
+			childH := curH
+			if msPerM > 0 && childH > 0 {
+				childH -= arc.distanceM * msPerM
+				if childH < 0 {
+					childH = 0
+				}
+			}
+			if childH > heu[target] {
+				heu[target] = childH
+			}
+			dist[target] = next
+			prev[target] = cur
+			prevArc[target] = arc
+			if arc.hasHeading {
+				heading[target] = arc.headingRad
+				headingOK[target] = true
+			}
+			q.push(target, next, next+heu[target])
 		}
 		for _, conn := range cs.connsByMap[node.mapID] {
 			if conn.fromNodeID != node.nodeID {
@@ -532,7 +697,7 @@ func shortestPathArcs(g *routeGraph, fromKey, toKey string) ([]*compiledArc, boo
 				continue
 			}
 			target, ok := cs.resolveNode(conn.toMapID, conn.toNodeID)
-			if !ok || cost >= dist[target] {
+			if !ok || curDist >= dist[target] {
 				continue
 			}
 			arc := &compiledArc{
@@ -541,31 +706,32 @@ func shortestPathArcs(g *routeGraph, fromKey, toKey string) ([]*compiledArc, boo
 				fromNodeID: conn.fromNodeID, toNodeID: conn.toNodeID,
 				physicalResourceIDs: conn.msg.GetPhysicalResourceIds(),
 			}
-			dist[target] = cost
+			dist[target] = curDist
 			prev[target] = cur
 			prevArc[target] = arc
-			q.push(target, cost)
+			q.push(target, curDist, curDist+heu[target])
 		}
 	}
+	sc.queue = q.items
 	if dist[to] == inf {
-		return nil, false
+		return nil, false, false
 	}
 	var arcs []*compiledArc
 	for key := to; key != from; {
 		pa := prevArc[key]
 		if pa == nil {
-			return nil, false
+			return nil, false, false
 		}
 		arcs = append(arcs, pa)
 		key = prev[key]
 		if key < 0 {
-			return nil, false
+			return nil, false, false
 		}
 	}
 	for i, j := 0, len(arcs)-1; i < j; i, j = i+1, j-1 {
 		arcs[i], arcs[j] = arcs[j], arcs[i]
 	}
-	return arcs, true
+	return arcs, true, false
 }
 
 // splitNodeKey 把 "mapId/nodeId" 拆成地图与节点；无分隔符时地图为空。

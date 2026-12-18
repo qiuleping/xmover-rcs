@@ -7,6 +7,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
@@ -17,7 +18,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
+	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/maps"
 	"rcs.local/runtime/internal/store"
 	"rcs.local/runtime/internal/store/postgres"
 )
@@ -108,6 +113,22 @@ func applyRealMigrations(t *testing.T, conn *pgx.Conn) {
 	}
 }
 
+// countMigrations 返回迁移目录下的 .sql 文件数（目录即迁移清单的真实来源）。
+func countMigrations(t *testing.T, dir string) int {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("读取迁移目录 %s 失败: %v", dir, err)
+	}
+	n := 0
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			n++
+		}
+	}
+	return n
+}
+
 // TestMigrateEmptyInit 验证空库初始化：两域迁移全部应用并写入版本记录。
 func TestMigrateEmptyInit(t *testing.T) {
 	ctx := context.Background()
@@ -119,19 +140,37 @@ func TestMigrateEmptyInit(t *testing.T) {
 
 	applyRealMigrations(t, conn)
 
-	// 版本记录应覆盖 core 十七版与 map 四版（0003 起任务状态机与回传数据模型，
-	// core 0006 激活与任务版本绑定、0009 调度/交通/跨域、0010 策略运行时配置与
+	// 版本记录应与迁移目录逐条对应（core 至少 16 版：0003 起任务状态机与回传数据
+	// 模型、0006 激活与任务版本绑定、0009 调度/交通/跨域、0010 策略运行时配置与
 	// 充电桩、0011 操作审计与运维查询、0012 Outbox 定序与租约绑定、0013 设备冻结
 	// 与发令许可索引、0014 设备会话绑定调用方传输身份、0015 地图激活执行域投影
-	// 记录、0016 订单序号状态、0017 激活校验与排空原因留存；map 0002 布局接收、
-	// 0003 发布制品、0004 草稿追加修订/墓碑/schema/幂等回执/导入候选）。
+	// 记录、0016 订单序号状态；map 至少 5 版：0002 布局接收、0003 发布制品、
+	// 0004 草稿追加修订/墓碑/schema/幂等回执/导入候选、0005 草稿文档制品 bytea）。
+	root := migrateRoot(t)
+	want := map[string]int{
+		"core": countMigrations(t, filepath.Join(root, "migrations", "core")),
+		"map":  countMigrations(t, filepath.Join(root, "migrations", "map")),
+	}
+	if want["core"] < 16 || want["map"] < 5 {
+		t.Fatalf("迁移数量少于已知基线: core=%d map=%d", want["core"], want["map"])
+	}
+	for domain, expected := range want {
+		var got int
+		if err := conn.QueryRow(ctx,
+			`SELECT count(*) FROM rcs_meta.schema_migrations WHERE domain=$1`, domain).Scan(&got); err != nil {
+			t.Fatalf("查询 %s 域版本记录失败: %v", domain, err)
+		}
+		if got != expected {
+			t.Errorf("%s 域版本记录 %d，期望 %d（与迁移目录一致）", domain, got, expected)
+		}
+	}
 	var count int
 	if err := conn.QueryRow(ctx,
 		`SELECT count(*) FROM rcs_meta.schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("查询版本记录失败: %v", err)
 	}
-	if count != 21 {
-		t.Errorf("schema_migrations 记录数 %d，期望 21", count)
+	if count != want["core"]+want["map"] {
+		t.Errorf("schema_migrations 记录数 %d，期望 %d", count, want["core"]+want["map"])
 	}
 
 	// 关键表与约束就位。
@@ -143,6 +182,7 @@ func TestMigrateEmptyInit(t *testing.T) {
 		"rcs_core.release_projections",
 		"rcs_core.order_sequence_state",
 		"rcs_map.map_drafts",
+		"rcs_map.draft_documents",
 		"rcs_map.releases",
 	} {
 		var ok bool
@@ -153,6 +193,19 @@ func TestMigrateEmptyInit(t *testing.T) {
 		if !ok {
 			t.Errorf("表 %s 未创建", rel)
 		}
+	}
+
+	// 草稿文档制品必须是 bytea（MAP-009 S2 protobuf 二进制）：jsonb 无法保存含 NUL
+	// 的二进制，会让保存/校验/发布/差异在真库上失败（22021/22P02）。
+	var dataType string
+	if err := conn.QueryRow(ctx,
+		`SELECT data_type FROM information_schema.columns
+		 WHERE table_schema='rcs_map' AND table_name='draft_documents' AND column_name='content'`,
+	).Scan(&dataType); err != nil {
+		t.Fatalf("查询 draft_documents.content 类型失败: %v", err)
+	}
+	if dataType != "bytea" {
+		t.Errorf("draft_documents.content 类型 %q，期望 bytea", dataType)
 	}
 }
 
@@ -214,6 +267,154 @@ func TestMigrateUpgradeSample(t *testing.T) {
 	}
 	if !idxOK {
 		t.Error("升级索引 external_tasks_status_idx 未创建")
+	}
+}
+
+// TestMigrateDraftDocumentByteaUpgrade 验证草稿文档制品升级路径不丢数据：
+// 先在 map 0001–0004 基线（content 为 jsonb）写入存量 JSON 文档，再应用 0005 把
+// content 转为 bytea；存量行仍可按 JSON 读取，随后把同一文档写回为 protobuf 二进制
+// 也能正常读取，证明升级与双格式兼容都成立。
+func TestMigrateDraftDocumentByteaUpgrade(t *testing.T) {
+	ctx := context.Background()
+	testURL := newTestDB(t, testPGURL(t))
+	conn, err := pgx.Connect(ctx, testURL)
+	if err != nil {
+		t.Fatalf("连接测试库失败: %v", err)
+	}
+	defer conn.Close(ctx)
+
+	root := migrateRoot(t)
+	mapDir := filepath.Join(root, "migrations", "map")
+	// 基线：只应用 map 0001–0004，content 仍为 jsonb。
+	baseDir := t.TempDir()
+	for _, name := range []string{
+		"0001_init.sql", "0002_layout_receipts.sql",
+		"0003_releases.sql", "0004_draft_history.sql",
+	} {
+		data, err := os.ReadFile(filepath.Join(mapDir, name))
+		if err != nil {
+			t.Fatalf("读取迁移 %s 失败: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(baseDir, name), data, 0o644); err != nil {
+			t.Fatalf("写入基线迁移 %s 失败: %v", name, err)
+		}
+	}
+	if err := store.Migrate(ctx, postgres.WrapConn(conn), "map", baseDir); err != nil {
+		t.Fatalf("应用 map 基线迁移失败: %v", err)
+	}
+
+	legacy := &rcsv1.DraftDocument{
+		DocumentId: "map-legacy",
+		Content: &rcsv1.DraftDocument_MapDocument{MapDocument: &rcsv1.MapDocument{
+			MapId: "map-legacy", FloorId: "F1", SchemaVersion: "v2",
+			Nodes: []*rcsv1.MapNode{
+				{NodeId: "N1", Pose: &rcsv1.Pose{XM: 0, YM: 0}},
+				{NodeId: "N2", Pose: &rcsv1.Pose{XM: 5, YM: 0}},
+			},
+			Edges: []*rcsv1.MapEdge{{EdgeId: "E1", FromNodeId: "N1", ToNodeId: "N2", LengthM: 5}},
+		}},
+	}
+	legacyJSON, err := protojson.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("编码存量 JSON 文档失败: %v", err)
+	}
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO rcs_map.map_drafts (draft_id, draft_revision, document_ids)
+		 VALUES ('draft-up', 1, $1)`, []byte(`["map-legacy"]`)); err != nil {
+		t.Fatalf("写入草稿头失败: %v", err)
+	}
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO rcs_map.draft_documents
+		 (draft_id, document_id, draft_revision, content, content_sha256, deleted, schema_version)
+		 VALUES ('draft-up','map-legacy',1,$1,$2,false,'v2')`,
+		legacyJSON, "sha-legacy"); err != nil {
+		t.Fatalf("写入存量 JSON 文档失败: %v", err)
+	}
+
+	// 升级：应用含 0005 的完整 map 迁移目录。
+	if err := store.Migrate(ctx, postgres.WrapConn(conn), "map", mapDir); err != nil {
+		t.Fatalf("升级迁移失败: %v", err)
+	}
+
+	// 1) 存量行按 UTF-8 文本转换后仍可读，语义不变。
+	var migrated []byte
+	if err := conn.QueryRow(ctx,
+		`SELECT content FROM rcs_map.draft_documents WHERE draft_id='draft-up' AND document_id='map-legacy'`,
+	).Scan(&migrated); err != nil {
+		t.Fatalf("读取迁移后存量行失败: %v", err)
+	}
+	if !json.Valid(migrated) {
+		t.Fatalf("迁移后存量行不是合法 JSON: %q", string(migrated))
+	}
+	var migratedDoc rcsv1.DraftDocument
+	if err := protojson.Unmarshal(migrated, &migratedDoc); err != nil {
+		t.Fatalf("迁移后存量行无法解析为文档: %v", err)
+	}
+	if !proto.Equal(legacy, &migratedDoc) {
+		t.Fatalf("迁移后存量文档语义变化: %+v", &migratedDoc)
+	}
+
+	// 2) 依赖 content 的索引仍可用（类型变更不需要重建）。
+	for _, idx := range []string{
+		"draft_documents_pkey", "draft_documents_head_idx", "draft_documents_revision_idx",
+	} {
+		var ok bool
+		if err := conn.QueryRow(ctx,
+			`SELECT count(*) > 0 FROM pg_indexes WHERE schemaname='rcs_map' AND indexname=$1`,
+			idx).Scan(&ok); err != nil {
+			t.Fatalf("检查索引 %s 失败: %v", idx, err)
+		}
+		if !ok {
+			t.Errorf("索引 %s 在升级后丢失", idx)
+		}
+	}
+
+	// 3) 读取路径（maps.Store）对存量 JSON 行保持可用。
+	mapStore, err := maps.NewStore(ctx, testURL)
+	if err != nil {
+		t.Fatalf("创建地图存储失败: %v", err)
+	}
+	t.Cleanup(mapStore.Close)
+	raw, err := mapStore.GetDraftDocument(ctx, "draft-up", 0, "map-legacy")
+	if err != nil {
+		t.Fatalf("升级后读取存量文档失败: %v", err)
+	}
+	if !json.Valid(raw) {
+		t.Fatalf("升级后读取的存量文档不是 JSON: %q", string(raw))
+	}
+
+	// 4) 写回 protobuf 二进制（新修订）：读取路径按首字节识别格式，内容不丢。
+	binary, err := proto.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("编码 protobuf 二进制失败: %v", err)
+	}
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO rcs_map.draft_documents
+		 (draft_id, document_id, draft_revision, content, content_sha256, deleted, schema_version)
+		 VALUES ('draft-up','map-legacy',2,$1,$2,false,'v2')`,
+		binary, "sha-binary"); err != nil {
+		t.Fatalf("写入二进制文档失败: %v", err)
+	}
+	if _, err := conn.Exec(ctx,
+		`UPDATE rcs_map.map_drafts SET draft_revision=2 WHERE draft_id='draft-up'`); err != nil {
+		t.Fatalf("更新草稿头失败: %v", err)
+	}
+	snap, err := mapStore.LoadSnapshot(ctx, "draft-up", 0)
+	if err != nil {
+		t.Fatalf("读取升级后快照失败: %v", err)
+	}
+	if len(snap.Documents) != 1 {
+		t.Fatalf("快照文档数 %d，期望 1", len(snap.Documents))
+	}
+	if json.Valid(snap.Documents[0].Content) {
+		t.Fatal("二进制制品被当作 JSON：写入路径未使用 protobuf 二进制")
+	}
+	var round rcsv1.DraftDocument
+	if err := proto.Unmarshal(snap.Documents[0].Content, &round); err != nil {
+		t.Fatalf("二进制制品解码失败: %v", err)
+	}
+	if !proto.Equal(legacy, &round) {
+		t.Fatalf("写回二进制后内容与原文不一致（升级丢数据）: %+v", &round)
 	}
 }
 

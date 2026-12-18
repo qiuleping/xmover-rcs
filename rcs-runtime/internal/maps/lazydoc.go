@@ -99,27 +99,41 @@ type docArtifact struct {
 	mdRaw      []byte // 二进制 MapDocument 原始字节（线格式直读用，空=不可用）
 }
 
-// codedArc 是待归位的弧：源节点局部下标 + 弧本体。
-type codedArc struct {
+// arcPart 是待归位的弧：源节点局部下标 + 弧本体（并行分片的中间结果）。
+type arcPart struct {
 	from int32
 	arc  compiledArc
 }
 
-// assembleArcs 把弧按源节点归位为 CSR 布局（保持文档内同源边的相对顺序）。
-func assembleArcs(nodeCount int, coded []codedArc) ([]int32, []compiledArc) {
+// arcSource 是线格式单次扫描的结果：边消息字节视图与区域消息。
+// 一次扫描同时取出边与区域，避免为建邻接表和限速索引各遍历一遍整站文档。
+type arcSource struct {
+	edges   [][]byte
+	regions []*rcsv1.MapRegion
+}
+
+// assembleArcs 把弧按源节点归位为 CSR 布局。parts 按文档内边序号分片
+// （串行构建时为单分片），按分片顺序合并即保持同源边的文档顺序，结果与串行一致；
+// 弧数组按有效弧数一次预分配，不做扩容拷贝。
+func assembleArcs(nodeCount int, parts [][]arcPart) ([]int32, []compiledArc) {
 	offsets := make([]int32, nodeCount+1)
-	for i := range coded {
-		offsets[coded[i].from+1]++
+	for _, part := range parts {
+		for i := range part {
+			offsets[part[i].from+1]++
+		}
 	}
 	for i := 1; i < len(offsets); i++ {
 		offsets[i] += offsets[i-1]
 	}
-	data := make([]compiledArc, len(coded))
+	data := make([]compiledArc, offsets[nodeCount])
 	cursor := make([]int32, nodeCount)
-	for i := range coded {
-		from := coded[i].from
-		data[offsets[from]+cursor[from]] = coded[i].arc
-		cursor[from]++
+	copy(cursor, offsets[:nodeCount])
+	for _, part := range parts {
+		for i := range part {
+			p := &part[i]
+			data[cursor[p.from]] = p.arc
+			cursor[p.from]++
+		}
 	}
 	return offsets, data
 }
@@ -379,14 +393,15 @@ func (a *docArtifact) prepareLocked(withArcs bool) {
 }
 
 // ensureFilterEdges 收集带车型/载荷约束的边（通行预览问题项来源，按图一次）。
+// 线格式只读取约束字段（edgeId/allowedVehicleTypes/maxLoadKg），不为整条边建消息。
 func (a *docArtifact) ensureFilterEdges() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.filterReady {
 		return
 	}
-	a.filterReady = true
 	if a.scanErr != nil {
+		a.filterReady = true
 		return
 	}
 	if a.binary && !disableWireDecode && a.mdRaw != nil {
@@ -396,27 +411,27 @@ func (a *docArtifact) ensureFilterEdges() {
 			if num != mapDocumentEdgesField || typ != protowire.BytesType {
 				return nil
 			}
-			var e wireEdge
-			if err := parseWireEdge(bytesVal, &e); err != nil {
+			edge, err := parseWireFilterEdge(bytesVal)
+			if err != nil || edge == nil {
 				return err
 			}
-			if len(e.allowed) > 0 || e.maxLoad != nil {
-				edges = append(edges, filterEdgeRef{mapID: a.mapID, edge: e.filterMessage()})
-			}
+			edges = append(edges, filterEdgeRef{mapID: a.mapID, edge: edge})
 			return nil
 		})
 		if err == nil {
-			a.filterEdges = edges
+			a.filterEdges, a.filterReady = edges, true
 			return
 		}
 	}
 	// 回退：解码路径逐边收集（存量 JSON 或线格式异常）。
 	doc, _, err := decodeStoredDocument(a.content, a.documentID)
 	if err != nil {
+		a.filterReady = true
 		return
 	}
 	md := doc.GetMapDocument()
 	if md == nil {
+		a.filterReady = true
 		return
 	}
 	edges := make([]filterEdgeRef, 0, 8)
@@ -425,7 +440,33 @@ func (a *docArtifact) ensureFilterEdges() {
 			edges = append(edges, filterEdgeRef{mapID: a.mapID, edge: e})
 		}
 	}
-	a.filterEdges = edges
+	a.filterEdges, a.filterReady = edges, true
+}
+
+// parseWireFilterEdge 只读取通行判定字段：edgeId(1)、allowedVehicleTypes(7)、
+// maxLoadKg(9)；无约束时返回 nil（不需要登记问题项）。
+func parseWireFilterEdge(val []byte) (*rcsv1.MapEdge, error) {
+	edge := &rcsv1.MapEdge{}
+	err := walkWireValues(val, func(num protowire.Number, typ protowire.Type,
+		varint uint64, fixed64 uint64, bytesVal []byte) error {
+		switch num {
+		case 1:
+			edge.EdgeId = unsafeString(bytesVal)
+		case 7:
+			edge.AllowedVehicleTypes = append(edge.AllowedVehicleTypes, unsafeString(bytesVal))
+		case 9:
+			v := math.Float64frombits(fixed64)
+			edge.MaxLoadKg = &v
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(edge.AllowedVehicleTypes) == 0 && edge.MaxLoadKg == nil {
+		return nil, nil
+	}
+	return edge, nil
 }
 
 // buildNodesLocked 构建编译节点表、节点索引与带约束边清单。
@@ -453,13 +494,14 @@ func (a *docArtifact) buildNodesLocked(md *rcsv1.MapDocument) {
 			a.filterEdges = append(a.filterEdges, filterEdgeRef{mapID: a.mapID, edge: e})
 		}
 	}
+	a.filterReady = true
 	a.nodesReady = true
 }
 
 // buildArcsLocked 构建邻接表与限速区域索引（局部目标下标，跨修订复用）。
 func (a *docArtifact) buildArcsLocked(md *rcsv1.MapDocument) {
 	a.regions = buildRegionIndex(md, a.nodes)
-	coded := make([]codedArc, 0, len(md.GetEdges()))
+	coded := make([]arcPart, 0, len(md.GetEdges()))
 	for _, e := range md.GetEdges() {
 		from, okFrom := a.index[e.GetFromNodeId()]
 		to, okTo := a.index[e.GetToNodeId()]
@@ -483,9 +525,9 @@ func (a *docArtifact) buildArcsLocked(md *rcsv1.MapDocument) {
 			}
 			arc.hasHeading = true
 		}
-		coded = append(coded, codedArc{from: from, arc: arc})
+		coded = append(coded, arcPart{from: from, arc: arc})
 	}
-	a.arcOffsets, a.arcData = assembleArcs(len(a.nodes), coded)
+	a.arcOffsets, a.arcData = assembleArcs(len(a.nodes), [][]arcPart{coded})
 	a.built.Store(true)
 }
 
@@ -579,121 +621,221 @@ func walkWireValues(b []byte, visit func(num protowire.Number, typ protowire.Typ
 // buildFromWireLocked 按线格式直读构建节点表与邻接表；失败时由调用方回退解码。
 func (a *docArtifact) buildFromWireLocked(needNodes, needArcs bool) error {
 	if needNodes {
-		nodes := make([]compiledNode, 0, a.nodeCount)
-		index := make(map[string]int32, a.nodeCount)
-		err := walkWireValues(a.mdRaw, func(num protowire.Number, typ protowire.Type,
-			varint uint64, fixed64 uint64, bytesVal []byte) error {
-			if num != mapDocumentNodesField || typ != protowire.BytesType {
-				return nil
-			}
-			cn := compiledNode{mapID: a.mapID, local: int32(len(nodes))}
-			if err := parseWireNode(bytesVal, &cn); err != nil {
-				return err
-			}
-			nodes = append(nodes, cn)
-			index[cn.nodeID] = cn.local
-			return nil
-		})
-		if err != nil {
+		if err := a.buildNodesFromWireLocked(); err != nil {
 			return err
 		}
-		if len(nodes) != a.nodeCount {
-			return fmt.Errorf("节点计数不一致: 扫描 %d，线格式 %d", a.nodeCount, len(nodes))
-		}
-		a.nodes, a.index = nodes, index
-		a.nodesReady = true
 	}
 	if !needArcs {
 		return nil
 	}
-	// 区域数量少（个位到百级），仍按消息解析后建网格索引。
-	var regions []*rcsv1.MapRegion
-	if err := walkWireValues(a.mdRaw, func(num protowire.Number, typ protowire.Type,
-		varint uint64, fixed64 uint64, bytesVal []byte) error {
-		if num == mapDocumentRegionsField && typ == protowire.BytesType {
-			var r rcsv1.MapRegion
-			if err := proto.Unmarshal(bytesVal, &r); err != nil {
-				return err
-			}
-			regions = append(regions, &r)
-		}
-		return nil
-	}); err != nil {
+	if len(a.nodes) != a.nodeCount {
+		return fmt.Errorf("节点表未就绪: %d/%d", len(a.nodes), a.nodeCount)
+	}
+	// 单次扫描同时取出边与区域：邻接表与限速索引共用同一趟遍历。
+	src, err := scanArcSource(a.mdRaw)
+	if err != nil {
 		return err
 	}
-	var ri *regionIndex
-	if len(regions) > 0 {
-		ri = buildRegionIndex(&rcsv1.MapDocument{Regions: regions}, a.nodes)
+	if len(src.edges) != a.edgeCount {
+		return fmt.Errorf("边计数不一致: 扫描 %d，线格式 %d", a.edgeCount, len(src.edges))
 	}
-	coded := make([]codedArc, 0, a.edgeCount)
+	var ri *regionIndex
+	if len(src.regions) > 0 {
+		ri = buildRegionIndex(&rcsv1.MapDocument{Regions: src.regions}, a.nodes)
+	}
+	res, err := buildArcsParallel(src.edges, a.index, a.nodes, a.mapID, ri, !a.filterReady)
+	if err != nil {
+		return err
+	}
+	a.arcOffsets, a.arcData, a.regions = res.offsets, res.data, ri
+	if !a.filterReady {
+		a.filterEdges, a.filterReady = res.filter, true
+	}
+	a.built.Store(true)
+	return nil
+}
+
+// buildNodesFromWireLocked 按线格式构建节点表与节点索引。
+func (a *docArtifact) buildNodesFromWireLocked() error {
+	nodes := make([]compiledNode, 0, a.nodeCount)
+	index := make(map[string]int32, a.nodeCount)
 	err := walkWireValues(a.mdRaw, func(num protowire.Number, typ protowire.Type,
 		varint uint64, fixed64 uint64, bytesVal []byte) error {
-		if num != mapDocumentEdgesField || typ != protowire.BytesType {
+		if num != mapDocumentNodesField || typ != protowire.BytesType {
 			return nil
 		}
-		var e wireEdge
-		if err := parseWireEdge(bytesVal, &e); err != nil {
+		cn := compiledNode{mapID: a.mapID, local: int32(len(nodes))}
+		if err := parseWireNode(bytesVal, &cn); err != nil {
 			return err
 		}
-		from, okFrom := a.index[e.fromNode]
-		to, okTo := a.index[e.toNode]
-		if !okFrom || !okTo {
-			return nil // 端点缺失已由校验报告定位
-		}
-		fromNode, toNode := &a.nodes[from], &a.nodes[to]
-		dist := e.lengthM
-		if dist <= 0 {
-			if len(e.geometry) == 8 {
-				d := 0.0
-				for i := 2; i < len(e.geometry); i += 2 {
-					d += math.Hypot(e.geometry[i]-e.geometry[i-2], e.geometry[i+1]-e.geometry[i-1])
-				}
-				dist = d
-			} else if fromNode.hasPose && toNode.hasPose {
-				dist = math.Hypot(toNode.x-fromNode.x, toNode.y-fromNode.y)
-			}
-		}
-		speed := 0.0
-		switch {
-		case e.speed != nil && *e.speed > 0:
-			speed = *e.speed
-		case ri != nil && fromNode.hasPose && toNode.hasPose:
-			speed = ri.speedLimitAt((fromNode.x+toNode.x)/2, (fromNode.y+toNode.y)/2)
-		}
-		if speed <= 0 {
-			if e.roadClass == rcsv1.MapEdge_BRANCH {
-				speed = defaultBranchSpeedMps
-			} else {
-				speed = defaultMainSpeedMps
-			}
-		}
-		travel := e.nominalMs
-		if travel == 0 {
-			travel = uint64(dist / speed * 1000)
-		}
-		arc := compiledArc{
-			to: to, kind: rcsv1.RouteSegment_KIND_EDGE, mapID: a.mapID, objectID: e.id,
-			fromNodeID: fromNode.nodeID, toNodeID: toNode.nodeID,
-			distanceM: dist, travelMs: travel,
-			allowedVehicles: e.allowed, maxLoadKg: e.maxLoad,
-		}
-		if fromNode.hasPose && toNode.hasPose {
-			arc.headingRad = math.Atan2(toNode.y-fromNode.y, toNode.x-fromNode.x)
-			if e.direction == rcsv1.MapEdge_TRAVEL_DIRECTION_REVERSE_ONLY {
-				arc.headingRad = math.Atan2(fromNode.y-toNode.y, fromNode.x-toNode.x)
-			}
-			arc.hasHeading = true
-		}
-		coded = append(coded, codedArc{from: from, arc: arc})
+		nodes = append(nodes, cn)
+		index[cn.nodeID] = cn.local
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	a.arcOffsets, a.arcData = assembleArcs(len(a.nodes), coded)
-	a.regions = ri
-	a.built.Store(true)
+	if len(nodes) != a.nodeCount {
+		return fmt.Errorf("节点计数不一致: 扫描 %d，线格式 %d", a.nodeCount, len(nodes))
+	}
+	a.nodes, a.index = nodes, index
+	a.nodesReady = true
 	return nil
+}
+
+// scanArcSource 顺序跳过非边字段，收集边消息字节视图与区域消息（各一次遍历）。
+func scanArcSource(mdRaw []byte) (arcSource, error) {
+	var src arcSource
+	for len(mdRaw) > 0 {
+		num, typ, n := protowire.ConsumeTag(mdRaw)
+		if n < 0 {
+			return src, protowire.ParseError(n)
+		}
+		mdRaw = mdRaw[n:]
+		if typ != protowire.BytesType {
+			n = protowire.ConsumeFieldValue(num, typ, mdRaw)
+			if n < 0 {
+				return src, protowire.ParseError(n)
+			}
+			mdRaw = mdRaw[n:]
+			continue
+		}
+		val, n := protowire.ConsumeBytes(mdRaw)
+		if n < 0 {
+			return src, protowire.ParseError(n)
+		}
+		mdRaw = mdRaw[n:]
+		switch num {
+		case mapDocumentEdgesField:
+			src.edges = append(src.edges, val)
+		case mapDocumentRegionsField:
+			var r rcsv1.MapRegion
+			if err := proto.Unmarshal(val, &r); err != nil {
+				return src, err
+			}
+			src.regions = append(src.regions, &r)
+		}
+	}
+	return src, nil
+}
+
+// arcBuildResult 是邻接表构建结果（CSR 布局 + 带约束边清单）。
+type arcBuildResult struct {
+	offsets []int32
+	data    []compiledArc
+	filter  []filterEdgeRef
+}
+
+// buildArcsParallel 按边序号分片解析并归位为 CSR 邻接表：分片只影响耗时，
+// 归位顺序仍按分片序号合并，结果与串行构建逐字节一致。
+func buildArcsParallel(edges [][]byte, index map[string]int32, nodes []compiledNode,
+	mapID string, ri *regionIndex, wantFilter bool) (arcBuildResult, error) {
+	shards := arcShardCount(len(edges))
+	parts := make([][]arcPart, shards)
+	filters := make([][]filterEdgeRef, shards)
+	errs := make([]error, shards)
+	chunk := (len(edges) + shards - 1) / shards
+	parallelFor(shards, func(s int) {
+		lo, hi := s*chunk, s*chunk+chunk
+		if hi > len(edges) {
+			hi = len(edges)
+		}
+		if lo >= hi {
+			return
+		}
+		part := make([]arcPart, 0, hi-lo)
+		var flt []filterEdgeRef
+		for _, raw := range edges[lo:hi] {
+			from, arc, filter, ok, err := buildWireArc(raw, index, nodes, mapID, ri, wantFilter)
+			if err != nil {
+				errs[s] = err
+				return
+			}
+			if filter != nil {
+				flt = append(flt, filterEdgeRef{mapID: mapID, edge: filter})
+			}
+			if !ok {
+				continue
+			}
+			part = append(part, arcPart{from: from, arc: arc})
+		}
+		parts[s], filters[s] = part, flt
+	})
+	for _, err := range errs {
+		if err != nil {
+			return arcBuildResult{}, err
+		}
+	}
+	var filter []filterEdgeRef
+	for s := range filters {
+		filter = append(filter, filters[s]...)
+	}
+	offsets, data := assembleArcs(len(nodes), parts)
+	return arcBuildResult{offsets: offsets, data: data, filter: filter}, nil
+}
+
+// buildWireArc 由线格式边消息生成一条编译弧：端点缺失时 ok=false（校验报告定位），
+// wantFilter 为真且边带车型/载荷约束时同时返回问题项所需的精简边消息。
+func buildWireArc(raw []byte, index map[string]int32, nodes []compiledNode, mapID string,
+	ri *regionIndex, wantFilter bool) (int32, compiledArc, *rcsv1.MapEdge, bool, error) {
+	var e wireEdge
+	if err := parseWireEdge(raw, &e); err != nil {
+		return 0, compiledArc{}, nil, false, err
+	}
+	var filter *rcsv1.MapEdge
+	if wantFilter && (len(e.allowed) > 0 || e.maxLoad != nil) {
+		filter = e.filterMessage()
+	}
+	from, okFrom := index[e.fromNode]
+	to, okTo := index[e.toNode]
+	if !okFrom || !okTo {
+		return 0, compiledArc{}, filter, false, nil
+	}
+	fromNode, toNode := &nodes[from], &nodes[to]
+	dist := e.lengthM
+	if dist <= 0 {
+		if len(e.geometry) == 8 {
+			d := 0.0
+			for i := 2; i < len(e.geometry); i += 2 {
+				d += math.Hypot(e.geometry[i]-e.geometry[i-2], e.geometry[i+1]-e.geometry[i-1])
+			}
+			dist = d
+		} else if fromNode.hasPose && toNode.hasPose {
+			dist = math.Hypot(toNode.x-fromNode.x, toNode.y-fromNode.y)
+		}
+	}
+	speed := 0.0
+	switch {
+	case e.speed != nil && *e.speed > 0:
+		speed = *e.speed
+	case ri != nil && fromNode.hasPose && toNode.hasPose:
+		speed = ri.speedLimitAt((fromNode.x+toNode.x)/2, (fromNode.y+toNode.y)/2)
+	}
+	if speed <= 0 {
+		if e.roadClass == rcsv1.MapEdge_BRANCH {
+			speed = defaultBranchSpeedMps
+		} else {
+			speed = defaultMainSpeedMps
+		}
+	}
+	travel := e.nominalMs
+	if travel == 0 {
+		travel = uint64(dist / speed * 1000)
+	}
+	arc := compiledArc{
+		to: to, kind: rcsv1.RouteSegment_KIND_EDGE, mapID: mapID, objectID: e.id,
+		fromNodeID: fromNode.nodeID, toNodeID: toNode.nodeID,
+		distanceM: dist, travelMs: travel,
+		allowedVehicles: e.allowed, maxLoadKg: e.maxLoad,
+	}
+	if fromNode.hasPose && toNode.hasPose {
+		arc.headingRad = math.Atan2(toNode.y-fromNode.y, toNode.x-fromNode.x)
+		if e.direction == rcsv1.MapEdge_TRAVEL_DIRECTION_REVERSE_ONLY {
+			arc.headingRad = math.Atan2(fromNode.y-toNode.y, fromNode.x-toNode.x)
+		}
+		arc.hasHeading = true
+	}
+	return from, arc, filter, true, nil
 }
 
 // unsafeString 把线格式字节视图零拷贝转为字符串。视图指向制品持有的只读内容字节，

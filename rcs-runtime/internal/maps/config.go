@@ -31,6 +31,15 @@ type MapConfig struct {
 	// CompileCacheEntries 是按文档内容摘要复用单图解码结果与邻接表的条数
 	// （MAP-009 S2 增量编译）：10 图站点约 10 条，默认 24（2–3 个修订的余量）。
 	CompileCacheEntries int
+	// PreviewSameLimit / PreviewCrossLimit 是路线预览的同图与跨图/跨层并发上限
+	// （MAP-009 S3 准入）：超出立即返回可重试的 ResourceExhausted。
+	PreviewSameLimit  int
+	PreviewCrossLimit int
+	// PreviewBudget 是单请求试算预算：超时中止并降级为不带预览的结果；0=关闭。
+	PreviewBudget time.Duration
+	// Prewarm 为真时编译快照后异步预热邻接表；PrewarmMaps 限制预热图数（0=全部）。
+	Prewarm     bool
+	PrewarmMaps int
 }
 
 // LoadConfig 从环境变量加载 rcs-map 配置，缺失必填项时报告字段名。
@@ -64,6 +73,49 @@ func LoadConfig(getenv func(string) string) (MapConfig, error) {
 		}
 		compileCacheEntries = n
 	}
+	previewSameLimit := 8
+	if raw := strings.TrimSpace(getenv("RCS_MAP_PREVIEW_SAME_LIMIT")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 64 {
+			return MapConfig{}, errors.New("RCS_MAP_PREVIEW_SAME_LIMIT 必须是 1–64 的整数")
+		}
+		previewSameLimit = n
+	}
+	previewCrossLimit := 4
+	if raw := strings.TrimSpace(getenv("RCS_MAP_PREVIEW_CROSS_LIMIT")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 64 {
+			return MapConfig{}, errors.New("RCS_MAP_PREVIEW_CROSS_LIMIT 必须是 1–64 的整数")
+		}
+		previewCrossLimit = n
+	}
+	previewBudgetMs := 200
+	if raw := strings.TrimSpace(getenv("RCS_MAP_PREVIEW_BUDGET_MS")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 || n > 5000 {
+			return MapConfig{}, errors.New("RCS_MAP_PREVIEW_BUDGET_MS 必须是 0–5000 的整数（0=关闭）")
+		}
+		previewBudgetMs = n
+	}
+	prewarm := true
+	if raw := strings.TrimSpace(getenv("RCS_MAP_PREWARM")); raw != "" {
+		switch raw {
+		case "0", "false", "off":
+			prewarm = false
+		case "1", "true", "on":
+			prewarm = true
+		default:
+			return MapConfig{}, errors.New("RCS_MAP_PREWARM 仅支持 0/1（或 true/false）")
+		}
+	}
+	prewarmMaps := 0
+	if raw := strings.TrimSpace(getenv("RCS_MAP_PREWARM_MAPS")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 || n > 64 {
+			return MapConfig{}, errors.New("RCS_MAP_PREWARM_MAPS 必须是 0–64 的整数（0=全部）")
+		}
+		prewarmMaps = n
+	}
 	cfg := MapConfig{
 		SiteID:                strings.TrimSpace(getenv("RCS_SITE_ID")),
 		PGURL:                 strings.TrimSpace(getenv("RCS_PG_URL")),
@@ -77,6 +129,11 @@ func LoadConfig(getenv func(string) string) (MapConfig, error) {
 		ManifestFormatVersion: normalizeSchemaVersion(manifestFormat),
 		SnapshotCacheEntries:  snapshotCacheEntries,
 		CompileCacheEntries:   compileCacheEntries,
+		PreviewSameLimit:      previewSameLimit,
+		PreviewCrossLimit:     previewCrossLimit,
+		PreviewBudget:         time.Duration(previewBudgetMs) * time.Millisecond,
+		Prewarm:               prewarm,
+		PrewarmMaps:           prewarmMaps,
 	}
 	var problems []error
 	if cfg.SiteID == "" {

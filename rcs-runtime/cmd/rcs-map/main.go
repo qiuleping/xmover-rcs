@@ -103,6 +103,11 @@ func main() {
 			ManifestFormatVersion: cfg.ManifestFormatVersion,
 			SnapshotCacheEntries:  cfg.SnapshotCacheEntries,
 			CompileCacheEntries:   cfg.CompileCacheEntries,
+			PreviewSameLimit:      cfg.PreviewSameLimit,
+			PreviewCrossLimit:     cfg.PreviewCrossLimit,
+			PreviewBudget:         cfg.PreviewBudget,
+			Prewarm:               cfg.Prewarm,
+			PrewarmMaps:           cfg.PrewarmMaps,
 		}))
 	grpcListener, err := net.Listen("tcp", cfg.GRPCAddr)
 	if err != nil {
