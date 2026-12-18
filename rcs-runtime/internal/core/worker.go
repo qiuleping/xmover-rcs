@@ -16,6 +16,8 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -71,10 +73,15 @@ type WorkerConfig struct {
 	WorkflowID       string
 	WorkflowRevision string
 	WorkflowSource   []byte
-	Lua              rcsv1.LuaRuntimeClient
-	Robot            rcsv1.RobotAdapterClient
-	Periph           rcsv1.PeripheralAdapterClient
-	Logger           *slog.Logger
+	// MaintainInterval 是交通兜底维护周期（撤销超窗未放行预约、解除等待闭环）。
+	// 与调度轮询解耦：按周期触发，后台执行，不阻塞调度主循环。
+	MaintainInterval time.Duration
+	// MaintainTimeout 是单次兜底维护（一次撤销或一次死锁检测）的事务预算。
+	MaintainTimeout time.Duration
+	Lua             rcsv1.LuaRuntimeClient
+	Robot           rcsv1.RobotAdapterClient
+	Periph          rcsv1.PeripheralAdapterClient
+	Logger          *slog.Logger
 }
 
 // Worker 是站点调度与命令工作者：串行推进单站点调度、任务流程与命令下发。
@@ -86,6 +93,13 @@ type Worker struct {
 	workflow       *rcsv1.WorkflowRef
 	workflowDigest []byte
 	workflowLoaded bool
+
+	// maintainBusy 保证交通兜底维护单飞：上一轮未结束时跳过本次触发，
+	// 避免与调度主循环或自身并发写预约/等待图。nextMaintain 仅在 Run 的
+	// tick 协程内读写，无需加锁；maintainWG 用于停止时等待在途维护收尾。
+	maintainBusy atomic.Bool
+	maintainWG   sync.WaitGroup
+	nextMaintain time.Time
 
 	// typedOrderCache 缓存每台车是否接受类型化订单（30 秒），避免每个调度
 	// 周期都调用探测；无法确认能力时退回基础动作，保持旧车型可用。
@@ -112,6 +126,12 @@ func NewWorker(st *Store, sched *Scheduler, cfg WorkerConfig) (*Worker, error) {
 	}
 	if cfg.ResendAfter <= 0 {
 		cfg.ResendAfter = 2 * time.Second
+	}
+	if cfg.MaintainInterval <= 0 {
+		cfg.MaintainInterval = 5 * time.Second
+	}
+	if cfg.MaintainTimeout <= 0 {
+		cfg.MaintainTimeout = 3 * time.Second
 	}
 	if cfg.WorkflowID == "" {
 		cfg.WorkflowID = defaultWorkerWorkflowID
@@ -166,6 +186,8 @@ func (w *Worker) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			// 等待在途交通兜底维护收尾，避免关闭连接后仍有后台写事务。
+			w.maintainWG.Wait()
 			w.cfg.Logger.Info("core worker stopped", "siteId", w.cfg.SiteID)
 			return
 		case <-ticker.C:
@@ -175,12 +197,101 @@ func (w *Worker) Run(ctx context.Context) {
 }
 
 // tick 执行一轮调度与任务推进；单步失败记录日志并等待下一轮重试。
+// 交通兜底维护在独立协程按周期执行，不占用本轮调度时间。
 func (w *Worker) tick(ctx context.Context) {
 	if err := w.schedule(ctx); err != nil {
 		w.cfg.Logger.Warn("worker schedule failed", "siteId", w.cfg.SiteID, "error", err)
 	}
 	if err := w.driveTasks(ctx); err != nil {
 		w.cfg.Logger.Warn("worker drive failed", "siteId", w.cfg.SiteID, "error", err)
+	}
+	w.reconcileTrafficAsync(ctx)
+}
+
+// reconcileTrafficAsync 按周期触发交通兜底维护，单飞后台执行：
+// 到达周期且无在途维护时启动协程，避免阻塞调度主循环；上一轮未结束时跳过，
+// 防止重复撤销/重复解除与自身并发。
+func (w *Worker) reconcileTrafficAsync(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	now := time.Now()
+	if now.Before(w.nextMaintain) {
+		return
+	}
+	w.nextMaintain = now.Add(w.cfg.MaintainInterval)
+	if !w.maintainBusy.CompareAndSwap(false, true) {
+		return
+	}
+	w.maintainWG.Add(1)
+	go func() {
+		defer w.maintainWG.Done()
+		defer w.maintainBusy.Store(false)
+		w.reconcileTraffic(ctx)
+	}()
+}
+
+// reconcileTraffic 执行一轮站点交通兜底维护：
+//  1. 撤销超窗且无实占的未放行预约（等待超时回收）；
+//  2. 检测等待图闭环，撤销闭环内未放行预约并冻结不可解除的域。
+//
+// 两步各自使用独立超时预算，互不拖累；操作天然幂等（已释放预约/已清等待边不再命中），
+// 有实际动作或失败时写审计，空转不产生审计噪声。
+func (w *Worker) reconcileTraffic(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	revokeCtx, cancelRevoke := context.WithTimeout(ctx, w.cfg.MaintainTimeout)
+	revoked, err := w.st.RevokeExpiredReservations(revokeCtx, w.cfg.SiteID)
+	cancelRevoke()
+	if err != nil {
+		w.cfg.Logger.Warn("traffic revoke expired failed", "siteId", w.cfg.SiteID, "error", err)
+		w.auditMaintenance(ctx, "traffic.revoke_expired", auditOutcome(err),
+			map[string]any{"error": err.Error()})
+	} else if revoked > 0 {
+		w.cfg.Logger.Info("traffic expired reservations revoked", "siteId", w.cfg.SiteID,
+			"revoked", revoked)
+		w.auditMaintenance(ctx, "traffic.revoke_expired", auditResultOK,
+			map[string]any{"revoked": revoked})
+	}
+
+	resolveCtx, cancelResolve := context.WithTimeout(ctx, w.cfg.MaintainTimeout)
+	res, err := w.st.ResolveDeadlocks(resolveCtx, w.cfg.SiteID)
+	cancelResolve()
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		w.cfg.Logger.Warn("traffic deadlock resolve failed", "siteId", w.cfg.SiteID, "error", err)
+		w.auditMaintenance(ctx, "traffic.resolve_deadlocks", auditOutcome(err),
+			map[string]any{"error": err.Error()})
+		return
+	}
+	if len(res.Cycles) == 0 {
+		return
+	}
+	w.cfg.Logger.Warn("traffic deadlock resolved", "siteId", w.cfg.SiteID,
+		"cycles", len(res.Cycles), "revoked", len(res.Revoked), "frozenDomains", res.Frozen)
+	w.auditMaintenance(ctx, "traffic.resolve_deadlocks", auditResultOK, map[string]any{
+		"cycles": len(res.Cycles), "revokedReservations": len(res.Revoked),
+		"frozenDomains": res.Frozen,
+	})
+}
+
+// auditMaintenance 尽力而为地登记兜底维护审计（worker 上下文取消后仍落库）：
+// 失败仅记录日志，不影响调度主循环与下一次维护。
+func (w *Worker) auditMaintenance(ctx context.Context, action, result string, detail map[string]any) {
+	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	detailJSON := ""
+	if raw, err := json.Marshal(detail); err == nil {
+		detailJSON = string(raw)
+	}
+	if err := w.st.RecordAudit(auditCtx, w.cfg.SiteID, &rcsv1.AuditRecord{
+		RequestId: newID(), PrincipalId: "core:worker:" + w.cfg.SiteID,
+		Action: action, ObjectKey: w.cfg.SiteID, Result: result, Detail: detailJSON,
+	}); err != nil {
+		w.cfg.Logger.Warn("traffic maintenance audit failed", "action", action, "error", err)
 	}
 }
 
