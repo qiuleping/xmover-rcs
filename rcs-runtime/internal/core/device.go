@@ -229,7 +229,12 @@ func (s *Store) CheckCommandPermit(ctx context.Context, siteID string,
 		return nil, status.Error(codes.FailedPrecondition, "STALE_SESSION: 发送尝试属于旧会话代次")
 	}
 	// 处置状态必须仍可外发；已拒绝/终态/结果不明不再许可（此前读出字段未使用）。
+	// succeeded 表示命令已成功完成，按完成语义拒绝重发；其余关闭态走通用关闭错误。
 	if disposition != "committed" && disposition != "attempted" {
+		if disposition == cmdSucceeded {
+			return nil, status.Error(codes.FailedPrecondition,
+				"COMMAND_COMPLETED: 发送尝试处置状态 succeeded 不允许外发")
+		}
 		return nil, status.Errorf(codes.FailedPrecondition,
 			"COMMAND_CLOSED: 发送尝试处置状态 %s 不允许外发", disposition)
 	}
