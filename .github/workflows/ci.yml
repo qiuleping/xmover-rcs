@@ -37,6 +37,7 @@ jobs:
       - name: 安装 protoc 25.1 与 Go 生成插件
         run: |
           curl -sL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-x86_64.zip
+          mkdir -p "$HOME/tools"
           unzip -q /tmp/protoc.zip -d "$HOME/tools/protoc-25.1"
           echo "$HOME/tools/protoc-25.1/bin" >> "$GITHUB_PATH"
           go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.34.2
