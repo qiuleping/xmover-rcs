@@ -5,12 +5,7 @@
 // 因此本页用原型数据兜底并显式标注，行内写操作按 Q11 走「接口待接入」交互。
 
 import { FIXTURE_SOURCE, TASKS } from '../fixtures.js';
-import { openTaskControl } from '../actions.js';
-import { role } from '../state.js';
-import { can } from '../roles.js';
-import {
-  pageHead, card, taskStateBadge, apiPanel, sourceBanner, esc,
-} from '../ui.js';
+import { pageHead, card, taskStateBadge, apiPanel, sourceBanner, esc } from '../ui.js';
 
 export const meta = {
   group: '运营',
@@ -48,13 +43,11 @@ function filtered() {
   });
 }
 
-// actionButtons 生成行内写操作：Q11 任务控制走留桩交互，接管不在本版范围。
+// actionButtons 生成行内写操作：控制台任务控制路由不在 22 契约范围，统一置灰并标注待接入。
 function actionButtons(t) {
-  const r = role();
-  const controlOk = can(r, 'task.control');
+  const pending = '接口待接入（控制台任务控制路由不在 22 契约范围）';
   const btn = (act, label, cls = '') =>
-    `<button class="btn sm ${cls}" data-act="${act}" data-id="${t.taskId}"
-      ${controlOk ? '' : `disabled title="需要权限码 task.control"`}>${label}</button>`;
+    `<button class="btn sm ${cls}" disabled title="${esc(pending)}">${label}<span class="stub">待接入</span></button>`;
   const items = [];
   if (['TASK_RUNNING', 'TASK_ASSIGNED'].includes(t.state)) items.push(btn('PAUSE', '暂停'));
   if (t.state === 'TASK_PAUSED') items.push(btn('RESUME', '恢复'));
@@ -63,7 +56,7 @@ function actionButtons(t) {
     items.push(btn('CANCEL', '取消'));
   }
   if (['TASK_RECONCILING', 'TASK_FAILED'].includes(t.state)) {
-    items.push(`<button class="btn sm danger" disabled title="人工接管接口待接入（Q3/Q11 接管单契约未落地）">接管<span class="stub">待接入</span></button>`);
+    items.push(`<button class="btn sm danger" disabled title="${esc(pending)}">接管<span class="stub">待接入</span></button>`);
   }
   return items.join(' ') || '<span class="muted-2 tiny">—</span>';
 }
@@ -161,15 +154,9 @@ export async function mount(root) {
   q.addEventListener('input', update);
   [st, pr, so].forEach((el) => el.addEventListener('change', update));
 
-  // 行点击进详情；操作按钮阻止冒泡后打开控制弹窗。
+  // 行点击进详情；行内按钮均为置灰的待接入入口，不响应写操作。
   tbody.addEventListener('click', (e) => {
-    const actBtn = e.target.closest('[data-act]');
-    if (actBtn) {
-      e.stopPropagation();
-      const task = TASKS.find((t) => t.taskId === actBtn.getAttribute('data-id'));
-      if (task) openTaskControl(task, actBtn.getAttribute('data-act'));
-      return;
-    }
+    if (e.target.closest('button')) return;
     const row = e.target.closest('[data-task]');
     if (row) location.hash = `#/tasks/${encodeURIComponent(row.getAttribute('data-task'))}`;
   });

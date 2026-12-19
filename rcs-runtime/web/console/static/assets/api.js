@@ -26,23 +26,36 @@ export class ApiError extends Error {
   }
 }
 
-// explain 把 HTTP 状态映射为面向运维的中文说明（对齐 08 契约错误语义）。
-function explain(status, code) {
+// explain 把 HTTP 状态与稳定业务码映射为中文说明（22 契约 §2.3/§3.5/§4.8/§5.6/§6.9）。
+function explain(status, code, reason) {
+  const byReason = {
+    UNAUTHORIZED: 'UNAUTHORIZED：控制台令牌缺失或未登记（RCS_API_CONSOLE_TOKENS）',
+    SITE_ACCESS_DENIED: 'SITE_ACCESS_DENIED：令牌站点、路径站点或服务端站点不一致',
+    ROLE_ACCESS_DENIED: 'ROLE_ACCESS_DENIED：只读运维/策略角色不得调用控制台写方法',
+    ACTION_ACCESS_DENIED: 'ACTION_ACCESS_DENIED：缺少对应动作授权行（console_grants）',
+    CONSOLE_DISABLED: 'CONSOLE_DISABLED：未配置 RCS_API_CONSOLE_TOKENS，控制台路由整体关闭',
+    SITE_NOT_READY: 'SITE_NOT_READY：站点非生产/对账中/停写，控制台处置暂不可用',
+    NOT_PRODUCER: 'NOT_PRODUCER：本实例不持有生产租约，不提供控制台处置',
+    BACKPRESSURE: 'BACKPRESSURE：队列已满，请按 retryAfterMs 退避',
+    IDEMPOTENCY_CONFLICT: 'IDEMPOTENCY_CONFLICT：同 operationId 不同业务参数',
+    DEPENDENCY_UNAVAILABLE: 'DEPENDENCY_UNAVAILABLE：依赖服务不可用',
+  };
+  if (reason && byReason[reason]) return byReason[reason];
   switch (status) {
     case 401:
-      return 'UNAUTHORIZED：管理令牌缺失或未登记（RCS_API_ADMIN_TOKENS）';
+      return 'UNAUTHORIZED：控制台令牌缺失或未登记';
     case 403:
-      return 'SITE_ACCESS_DENIED：令牌站点与路径站点不符，或当前凭据无权访问该站点';
+      return 'SITE_ACCESS_DENIED / ACTION_ACCESS_DENIED：站点或动作授权不通过';
     case 404:
-      return 'NOT_FOUND：接口或对象不存在';
+      return 'NOT_FOUND：对象不存在、跨站点或已过保留期';
     case 409:
-      return 'CONFLICT：版本/激活冲突（如 EXPECTED_ACTIVE_MISMATCH）';
+      return 'CONFLICT：状态/版本/幂等冲突';
     case 422:
       return 'UNPROCESSABLE：契约校验未通过';
     case 429:
-      return 'RESOURCE_EXHAUSTED：请求过于频繁，请稍后重试';
+      return 'RESOURCE_EXHAUSTED：限频或队列满，请退避后重试';
     case 501:
-      return 'UNIMPLEMENTED：服务端未实现该方法（版本不一致）';
+      return 'UNIMPLEMENTED：核心版本过旧，未实现 ConsoleOps';
     case 503:
       return 'DEPENDENCY_UNAVAILABLE：依赖服务不可用（rcs-core / rcs-map / rcs-periph）';
     default:
@@ -91,7 +104,7 @@ export async function request(path, { query } = {}) {
     throw new ApiError({
       status: resp.status,
       code: body && body.code,
-      msg: (body && (body.msg || body.message)) || explain(resp.status, body && body.code),
+      msg: (body && (body.msg || body.message)) || explain(resp.status, body && body.code, body && body.reason),
       reason: body && body.reason,
       issues: body && body.issues,
       path: url,
@@ -103,7 +116,7 @@ export async function request(path, { query } = {}) {
   return body;
 }
 
-// 现有只读端点封装。
+// 现有只读端点封装（控制台令牌：RCS_API_CONSOLE_TOKENS）。
 export const api = {
   opsStatus: () => request('/ops/status'),
   outboxBacklog: () => request('/ops/outbox-backlog'),
@@ -112,4 +125,18 @@ export const api = {
   releases: (query) => request('/releases', { query }),
   release: (activationId) => request(`/releases/${encodeURIComponent(activationId)}`),
   policyConfig: (query) => request('/policy-config', { query }),
+};
+
+// 22 契约路由（后端实现中）：这里只声明路径与动作码，页面调用前会先判断是否已上线。
+// 上线后把对应方法改为 request(...) 即可，页面交互与字段无需改动。
+export const consoleApiPaths = {
+  callbackEvents: () => '/callback-events',
+  callbackEvent: (eventId) => `/callback-events/${encodeURIComponent(eventId)}`,
+  callbackResendPreview: (eventId) => `/callback-events/${encodeURIComponent(eventId)}/resend-preview`,
+  callbackResend: (eventId) => `/callback-events/${encodeURIComponent(eventId)}/resend`,
+  evidenceHandovers: () => '/evidence/handovers',
+  evidenceCommands: () => '/evidence/commands',
+  evidenceExports: () => '/evidence-exports',
+  dispatchReevaluations: () => '/dispatch-reevaluations',
+  dispatchReevaluation: (id) => `/dispatch-reevaluations/${encodeURIComponent(id)}`,
 };

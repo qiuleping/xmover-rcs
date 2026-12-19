@@ -125,49 +125,138 @@ export const TASKS = [
   },
 ];
 
-// 回传事件（Q9 单条重投的原型样本：原 ReqId / ReqTime / 报文保持不变）。
-export const OUTBOX_EVENTS = [
+// 回传事件（22 契约 §4.2 列表项与 §5.2 详情的契约桩数据）。
+// 字段严格对齐 CallbackEventView / CallbackEventDetail，不自造字段；
+// 接口上线前由页面标注「接口待接入 · 契约桩」。
+export const CALLBACK_EVENTS = [
   {
-    eventId: 'EVT-7784',
-    destinationId: 'WMS-01',
-    taskId: 'T-20261218-0007',
-    externalTaskId: 'TASK-20261218-0007',
-    type: 'statusChanged',
-    state: 'RETRY_SCHEDULED',
-    attempt: 2,
-    nextRetryAt: minutesAgo(-0.3),
-    httpStatus: 200,
-    error: 'IsSuccess=false · ErrorCode=4 业务拒绝：状态 unload 不被接受',
-    reqId: 'TASK-20261218-0007-a114',
-    reqTime: '2026-12-18T14:29:12+08:00',
-    payload: {
-      ReqId: 'TASK-20261218-0007-a114',
-      ClientId: '300001',
-      ReqTime: '2026-12-18T14:29:12',
-      Data: { Id: 'TASK-20261218-0007', Status: 'unload', Station: 'CONV-02', Layer: 2, VehicleId: 'XQE201-01', OpTime: '2026-12-18T14:29:12' },
-    },
+    eventId: 'evt-01J8Z3K4', destinationId: 'wms-primary', taskId: 'T-20261218-0007',
+    externalTaskId: 'WMS-20261218-0007', eventType: 'statusChanged',
+    status: 'NEEDS_REVIEW', deliveryAttempt: 5, manualResendCount: 0,
+    lastHttpStatus: 200, lastErrorCode: 'WMS_BUSINESS_REJECTED',
+    occurredAt: minutesAgo(6.4), nextAttemptAt: null,
+    payloadDigest: 'sha256:5f0c...9a1b', reqId: 'REQ-017',
+    reqTime: '2026-12-19T18:29:12+08:00', claimedBy: '',
   },
   {
-    eventId: 'EVT-7780',
-    destinationId: 'WMS-01',
-    taskId: 'T-20261218-0007',
-    externalTaskId: 'TASK-20261218-0007',
-    type: 'statusChanged',
-    state: 'NEEDS_REVIEW',
-    attempt: 8,
-    nextRetryAt: null,
-    httpStatus: 502,
-    error: '网关返回 502 Bad Gateway，连续 8 次失败；后续事件按序等待',
-    reqId: 'TASK-20261218-0007-8a02',
-    reqTime: '2026-12-18T13:58:04+08:00',
-    payload: {
-      ReqId: 'TASK-20261218-0007-8a02',
-      ClientId: '300001',
-      ReqTime: '2026-12-18T13:58:04',
-      Data: { Id: 'TASK-20261218-0007', Status: 'unload', Station: 'CONV-02', Layer: 2, VehicleId: 'XQE201-01', OpTime: '2026-12-18T13:58:04' },
-    },
+    eventId: 'evt-01J8Z3M9', destinationId: 'wms-primary', taskId: 'T-20261218-0008',
+    externalTaskId: 'WMS-20261218-0008', eventType: 'handover',
+    status: 'PENDING', deliveryAttempt: 2, manualResendCount: 1,
+    lastHttpStatus: 502, lastErrorCode: 'GATEWAY_BAD_GATEWAY',
+    occurredAt: minutesAgo(9.2), nextAttemptAt: minutesAgo(-0.3),
+    payloadDigest: 'sha256:7d21...40ce', reqId: 'REQ-018',
+    reqTime: '2026-12-19T18:26:04+08:00', claimedBy: '',
+  },
+  {
+    eventId: 'evt-01J8Z3N2', destinationId: 'wms-secondary', taskId: 'T-20261218-0007',
+    externalTaskId: 'WMS-20261218-0007', eventType: 'statusChanged',
+    status: 'DELIVERED', deliveryAttempt: 1, manualResendCount: 0,
+    lastHttpStatus: 200, lastErrorCode: '',
+    occurredAt: minutesAgo(14.1), nextAttemptAt: null,
+    payloadDigest: 'sha256:11aa...7b39', reqId: 'REQ-016',
+    reqTime: '2026-12-19T18:21:10+08:00', claimedBy: '',
   },
 ];
+
+// 回传事件详情（§5.2）：payload 为脱敏后的原报文，maskedFields 由服务端给出。
+export const CALLBACK_EVENT_DETAILS = {
+  'evt-01J8Z3K4': {
+    event: CALLBACK_EVENTS[0],
+    payload: {
+      reqId: 'REQ-017', reqTime: '2026-12-19T18:29:12+08:00', clientId: 'WMS-01',
+      taskId: 'T-20261218-0007', status: 'unload',
+    },
+    maskedFields: ['carrierNo', 'vehicleTokenRef'],
+  },
+  'evt-01J8Z3M9': {
+    event: CALLBACK_EVENTS[1],
+    payload: {
+      reqId: 'REQ-018', reqTime: '2026-12-19T18:26:04+08:00', clientId: 'WMS-01',
+      taskId: 'T-20261218-0008', status: 'unknown',
+    },
+    maskedFields: ['carrierNo'],
+  },
+  'evt-01J8Z3N2': {
+    event: CALLBACK_EVENTS[2],
+    payload: {
+      reqId: 'REQ-016', reqTime: '2026-12-19T18:21:10+08:00', clientId: 'WMS-01',
+      taskId: 'T-20261218-0007', status: 'load',
+    },
+    maskedFields: [],
+  },
+};
+
+// 交接证据（§5.2 HandoverEvidence）：carrierNosMasked 为服务端已脱敏值。
+export const HANDOVER_EVIDENCE = [
+  {
+    handoverId: 'ho-01J8Z4A1', taskId: 'T-20261218-0008', stepId: 'STEP-04',
+    loadId: 'TTV7-0004', fromPointId: 'F1-A/RACK-12', toPointId: 'F1-A/RACK-12',
+    outcome: 'NEEDS_RECONCILIATION', occurredAt: minutesAgo(6.6), confirmedLoadPointId: '',
+    reason: { code: 'HANDOVER_UNCONFIRMED', message: '目标工位未确认载荷' },
+    carrierNosMasked: ['AB****XY'],
+  },
+  {
+    handoverId: 'ho-01J8Z4A0', taskId: 'T-20261218-0008', stepId: 'STEP-03',
+    loadId: 'TTV7-0004', fromPointId: 'F1-A/PICK-04', toPointId: 'F1-A/PICK-04',
+    outcome: 'CONFIRMED', occurredAt: minutesAgo(18), confirmedLoadPointId: 'F1-A/PICK-04',
+    reason: null, carrierNosMasked: ['CD****ZW'],
+  },
+  {
+    handoverId: 'ho-01J8Z3K1', taskId: 'T-20261218-0007', stepId: 'STEP-03',
+    loadId: 'TTV7-0001', fromPointId: 'F1-A/PICK-01', toPointId: 'F1-A/PICK-01',
+    outcome: 'CONFIRMED', occurredAt: minutesAgo(5.4), confirmedLoadPointId: 'F1-A/PICK-01',
+    reason: null, carrierNosMasked: [],
+  },
+];
+
+// 命令执行证据（§5.2 CommandEvidence）。
+export const COMMAND_EVIDENCE = [
+  {
+    commandId: 'cmd-01J8Z4B7', taskId: 'T-20261218-0008', stepId: 'STEP-04', deviceId: 'XNA151-16-01',
+    attemptNo: 2, state: 'RESULT_UNKNOWN', sessionGeneration: '18',
+    orderId: 'ord-7f2a', orderUpdateId: 0, actionId: 'act-3',
+    sentAt: minutesAgo(9.1), lastEvidenceAt: minutesAgo(6.0),
+    reason: { code: 'EVIDENCE_STALE', message: '最近现场证据超过新鲜度窗口' },
+  },
+  {
+    commandId: 'cmd-01J8Z4B6', taskId: 'T-20261218-0008', stepId: 'STEP-04', deviceId: 'XNA151-16-01',
+    attemptNo: 1, state: 'REJECTED_BEFORE_SEND', sessionGeneration: '17',
+    orderId: 'ord-7f29', orderUpdateId: 0, actionId: 'act-2',
+    sentAt: minutesAgo(10.6), lastEvidenceAt: minutesAgo(10.6),
+    reason: { code: 'CAPABILITY_REJECTED', message: '能力校验失败：侧移高度参数超范围' },
+  },
+  {
+    commandId: 'cmd-01J8Z4B1', taskId: 'T-20261218-0007', stepId: 'STEP-04', deviceId: 'XQE201-01',
+    attemptNo: 1, state: 'ATTEMPTED', sessionGeneration: '31',
+    orderId: 'ord-3301', orderUpdateId: 1, actionId: '',
+    sentAt: minutesAgo(5.0), lastEvidenceAt: minutesAgo(0.2), reason: null,
+  },
+];
+
+// Q12 派发门禁复核（§6.2 状态响应）：契约桩展示 STILL_BLOCKED 与 6 项检查。
+export const DISPATCH_REEVALUATIONS = {
+  'rve-01J8Z6D3': {
+    reevaluationId: 'rve-01J8Z6D3',
+    state: 'STILL_BLOCKED',
+    target: { type: 'TASK', taskId: 'T-20261218-0008' },
+    taskVersion: '7',
+    requestedAt: minutesAgo(2.4),
+    startedAt: minutesAgo(2.3),
+    decidedAt: minutesAgo(2.3),
+    expiresAt: minutesAgo(-2.6),
+    nextEligibleAt: minutesAgo(-0.2),
+    gate: { code: 'DEVICE_STATE_STALE', detail: '车辆 XNA151-16-01 最新样本已 43 s，超过 30 s 新鲜度' },
+    checks: [
+      { check: 'EPOCH_LEASE', result: 'PASS', evidenceAt: minutesAgo(2.3), detail: '' },
+      { check: 'TASK_STATE', result: 'PASS', evidenceAt: minutesAgo(2.3), detail: '' },
+      { check: 'DEVICE_STATE', result: 'FAIL', evidenceAt: minutesAgo(6.0), detail: '样本超过 30 s' },
+      { check: 'RESOURCE_EVIDENCE', result: 'FAIL', evidenceAt: minutesAgo(6.0), detail: 'RACK-12 未知占用' },
+      { check: 'COMMAND_RESULT', result: 'PASS', evidenceAt: minutesAgo(2.3), detail: '' },
+      { check: 'HANDOVER_EVIDENCE', result: 'FAIL', evidenceAt: minutesAgo(6.6), detail: '交接 NEEDS_RECONCILIATION' },
+    ],
+  },
+};
+
 
 // 告警样本（无告警实体，仅用于查看骨架；页面标注「无后端支撑」）。
 export const ALARMS = [

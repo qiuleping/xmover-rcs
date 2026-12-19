@@ -117,7 +117,7 @@ function sidebar(key) {
       <div class="row"><span>站点</span><b class="mono">${esc(state.siteId || '未配置')}</b></div>
       <div class="row"><span>激活版本</span><b class="mono">${esc((state.health && state.health.activationId) || '—')}</b></div>
       <div class="row"><span>角色范围</span><b>${esc(r.scopeType)}${r.scopeId ? ` · ${esc(r.scopeId)}` : ''}</b></div>
-      <div class="row"><span>权限收敛</span><b>前端演示</b></div>
+      <div class="row"><span>权限收敛</span><b>前端演示 · 服务端按 console_grants</b></div>
       <div class="row mt6"><a href="#" data-settings>连接设置</a></div>
     </div>
   </aside>`;
@@ -162,14 +162,14 @@ function openSettings() {
   openDrawer({
     title: '连接设置（站点与访问令牌）',
     body: `
-      ${notice('', '凭据说明', '只读接口使用 <span class="mono">Authorization: Bearer &lt;token&gt;</span>，令牌须在 rcs-api 的 RCS_API_ADMIN_TOKENS 中登记，且登记站点必须等于下方站点 ID。令牌只保存在 sessionStorage，关闭标签页即清除。')}
+      ${notice('', '凭据说明', '只读与处置接口使用 <span class="mono">Authorization: Bearer &lt;token&gt;</span>，令牌须在 rcs-api 的 RCS_API_CONSOLE_TOKENS 中登记（22 契约 §3.1），登记站点必须等于下方站点 ID；管理令牌（RCS_API_ADMIN_TOKENS）与策略令牌会被控制台路由拒绝。令牌只保存在 sessionStorage，关闭标签页即清除。')}
       <div class="mt14 field">
         <label for="setSite">站点 ID（siteId）</label>
         <input class="input" id="setSite" value="${esc(state.siteId)}" placeholder="例如 site-a">
       </div>
       <div class="field">
-        <label for="setToken">管理令牌（Bearer）</label>
-        <input class="input" id="setToken" type="password" value="${esc(state.token)}" placeholder="RCS_API_ADMIN_TOKENS 中登记的令牌">
+        <label for="setToken">控制台令牌（Bearer）</label>
+        <input class="input" id="setToken" type="password" value="${esc(state.token)}" placeholder="RCS_API_CONSOLE_TOKENS 中登记的令牌">
       </div>
       <div class="row mt10">
         <button class="btn primary" data-save>保存并重新读取</button>
@@ -235,7 +235,7 @@ function bindShell(app) {
   if (sel) {
     sel.addEventListener('change', () => {
       savePrefs({ roleId: sel.value });
-      toast('已切换角色', `当前角色：${role().name} · 按钮按权限收敛（服务端暂未强制）`, 'ok');
+      toast('已切换角色', `当前角色：${role().name} · 按钮按动作码收敛（最终以服务端 console_grants 为准）`, 'ok');
       render();
     });
   }
@@ -274,8 +274,9 @@ function render() {
   const root = app.querySelector('#page-root');
   if (!can(r, meta.perm)) {
     root.innerHTML = `<div class="card"><div class="card-body">
-      ${notice('warn', `权限不足：需要权限码 ${esc(meta.perm)}（${esc(permLabel(meta.perm))}）`,
-        '当前角色在控制台侧被收敛；服务端目前只校验令牌站点，尚未映射人员权限码（设计说明 §5 / Q10 已定：站点级 + 动作级，区域过滤本版不做）。')}
+      ${notice('warn', `权限不足：需要动作码 ${esc(meta.perm)}（${esc(permLabel(meta.perm))}）`,
+        '控制台按钮按 22 契约 §3.2 的动作码收敛，服务端会在 rcs-core 的 console_grants 中校验 SITE 级授权行，'
+        + '缺失时返回 403 ACTION_ACCESS_DENIED；区域级（DOMAIN/AREA）授权行本期不参与鉴权。')}
       <div class="mt10"><button class="btn sm" data-go="#/overview">返回总览</button></div>
     </div></div>`;
   } else if (meta.needsCreds && !hasCredentials()) {

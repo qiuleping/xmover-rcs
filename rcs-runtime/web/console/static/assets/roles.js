@@ -28,6 +28,13 @@ export const PERMISSIONS = [
   { code: 'audit.read', label: '审计查看' },
   { code: 'system.read', label: '系统查看' },
   { code: 'system.manage', label: '系统管理' },
+  // 22 契约 §3.2 动作码：控制台处置的动作级授权键（与 06 §3 的能力并列，不互相包含）。
+  { code: 'callback.read', label: '回传事件查看' },
+  { code: 'callback.resend', label: '回传单条重投（含预览）' },
+  { code: 'evidence.read', label: '证据与交接查看' },
+  { code: 'evidence.export', label: '证据导出' },
+  { code: 'dispatch.reevaluate', label: '派发门禁申请复核' },
+  { code: 'dispatch.reevaluation.read', label: '派发门禁复核查看' },
 ];
 
 const ALL = PERMISSIONS.map((p) => p.code);
@@ -41,7 +48,8 @@ export const ROLES = [
     scopeType: 'site',
     scopeId: '',
     perms: ['dashboard.read', 'task.read', 'task.control', 'fleet.read', 'map.read',
-      'alarm.read', 'alarm.ack', 'takeover.request', 'report.read', 'ops.read'],
+      'alarm.read', 'alarm.ack', 'takeover.request', 'report.read', 'ops.read',
+      'callback.read', 'evidence.read', 'dispatch.reevaluate', 'dispatch.reevaluation.read'],
   },
   {
     roleId: 'ops',
@@ -51,7 +59,8 @@ export const ROLES = [
     scopeId: '',
     perms: ['dashboard.read', 'task.read', 'fleet.read', 'fleet.control', 'map.read',
       'alarm.read', 'alarm.ack', 'ops.read', 'outbox.retry', 'ops.diagnostics',
-      'audit.read', 'report.read', 'system.read'],
+      'audit.read', 'report.read', 'system.read',
+      'callback.read', 'callback.resend', 'evidence.read', 'evidence.export', 'dispatch.reevaluation.read'],
   },
   {
     roleId: 'field',
@@ -60,7 +69,7 @@ export const ROLES = [
     scopeType: 'area',
     scopeId: 'F1-B',
     perms: ['dashboard.read', 'task.read', 'fleet.read', 'alarm.read',
-      'takeover.request', 'takeover.confirm'],
+      'takeover.request', 'takeover.confirm', 'evidence.read', 'dispatch.reevaluation.read'],
   },
   {
     roleId: 'admin',
@@ -77,7 +86,8 @@ export const ROLES = [
     scopeType: 'site',
     scopeId: '',
     perms: ['dashboard.read', 'task.read', 'fleet.read', 'map.read', 'policy.read',
-      'alarm.read', 'report.read', 'system.read'],
+      'alarm.read', 'report.read', 'system.read',
+      'callback.read', 'evidence.read', 'dispatch.reevaluation.read'],
   },
 ];
 

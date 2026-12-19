@@ -51,7 +51,7 @@ function kpiSection(status) {
     kpi({ label: '失败', value: h.failedTasks ?? '—', meta: '需人工关注', tone: (h.failedTasks || 0) > 0 ? 'danger' : 'ok' }),
     kpi({ label: '冻结资源', value: h.frozenResources ?? '—', meta: '保护中的资源数', tone: (h.frozenResources || 0) > 0 ? 'warn' : '' }),
     kpi({ label: '回传未确认', value: h.outboxPending ?? '—', meta: 'Outbox 待确认事件', tone: (h.outboxPending || 0) > 0 ? 'warn' : '' }),
-    kpi({ label: '激活版本', value: h.activationId || '—', meta: h.activationState ? `状态 ${h.activationState}` : '版本状态未知' }),
+    kpi({ label: '激活版本', value: h.activationId || '—', meta: h.activationState ? `状态 ${h.activationState}` : '版本状态未知', small: true }),
   ];
   return `<div class="grid kpi">${cards.join('')}</div>`;
 }

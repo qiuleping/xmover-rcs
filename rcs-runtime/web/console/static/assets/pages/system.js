@@ -8,7 +8,6 @@
 import { api } from '../api.js';
 import { ROLES, PERMISSIONS, can } from '../roles.js';
 import { role } from '../state.js';
-import { openDispatchReeval } from '../actions.js';
 import {
   pageHead, card, table, kv, notice, apiPanel, sourceBanner, loadingState, errorState,
   bindRetry, esc, badge, gateBadge, emptyState, toast,
@@ -81,8 +80,6 @@ function renderHealth(status) {
 
 // ---------- D18 站点接管 ----------
 function takeoverBody() {
-  const r = role();
-  const canRequest = can(r, 'task.control');
   return `
     ${notice('warn', '生产控制面无读写接口',
       '生产模式、三重门禁（ingress/write/dispatch）、站点代次、隔离证据、降级授权、对账进度均无查询出口；'
@@ -106,10 +103,10 @@ function takeoverBody() {
           <div class="tiny muted-2 mt6">写动作需携带代次，由核心校验（08 §2）</div>
         </div></div>
       </div>
-      <div class="mt14 row">
-        <button class="btn sm primary" data-reeval ${canRequest ? '' : 'disabled title="需要权限码 task.control"'}>申请重新评估<span class="stub">接口待接入</span></button>
-        <span class="tiny muted-2">Q12：只可申请，不可直接放行；核心复核证据后决定</span>
-      </div>`,
+      <div class="mt14">${notice('', 'Q12 入口位置（契约 §6.10）',
+        '「申请重新评估」只在<strong>任务详情 · 派发门禁</strong>页签展示，且仅当任务处于门禁阻塞状态；'
+        + '本页不提供站点级门禁开关，避免让人以为可以绕过证据校验。'
+        + '<a href="#/tasks/T-20261218-0008">打开门禁阻塞任务 T-20261218-0008 →</a>')}</div>`,
     })}</div>
     <div class="grid two mt14">
       ${card({
@@ -147,10 +144,13 @@ function rbacBody() {
     rows: PERMISSIONS,
   });
   return `
-    ${notice('warn', '服务端尚未执行人员权限码',
-      'rcs-api 当前只校验「Bearer 令牌 → 站点」，内部服务证书只有 wms/map/robot/periph 四类角色；'
-      + '23 个权限码在服务端 0 映射，因此本页的角色切换只是<strong>前端演示</strong>，不构成访问控制。'
-      + 'Q10 已定稿：本期站点级 + 动作级，RBAC 模型预留 <span class="mono">scopeType/scopeId</span>，区域级数据过滤本版不做。')}
+    ${notice('warn', 'Q10 权限模型：站点级 + 动作级（22 §3）',
+      '令牌只区分 <span class="mono">RCS_API_CONSOLE_TOKENS</span>（控制台读+写，principal 前缀 console:）、'
+      + '<span class="mono">RCS_API_ADMIN_TOKENS</span>（地图/运维只读）与 <span class="mono">RCS_API_POLICY_ADMIN_TOKENS</span>（策略写）；'
+      + '控制台路由拒绝后两者。动作码授权行由迁移或运维脚本预置，本期<strong>不提供在线授权管理</strong>；'
+      + '<span class="mono">scope_type=SITE + scope_id=\'\'</span> 是唯一参与鉴权的组合，'
+      + '<span class="mono">DOMAIN/AREA</span> 行允许建但不会放宽权限，区域级数据过滤本版不做。'
+      + '本页角色矩阵仅用于前端演示按钮收敛，最终以服务端 403 ACTION_ACCESS_DENIED 为准。')}
     <div class="mt14">${card({
       title: '角色与数据范围（Q10）',
       right: `<span class="badge info">当前角色：${esc(current.name)}</span>`,
@@ -256,8 +256,6 @@ export async function mount(root, ctx) {
   }
 
   if (sub === 'takeover') {
-    const btn = root.querySelector('[data-reeval]');
-    if (btn) btn.addEventListener('click', () => openDispatchReeval({ gateState: 'UNKNOWN' }));
     root.addEventListener('click', (e) => {
       if (e.target.closest('button[disabled]')) toast('接口待接入', '该入口需后端路由，本版不发送请求', 'warn');
     });

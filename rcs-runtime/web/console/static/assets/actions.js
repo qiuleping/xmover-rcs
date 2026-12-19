@@ -1,31 +1,36 @@
-// 写操作交互（本版全部「接口留桩」）：Q9 回传重投、Q11 任务控制、Q12 派发门禁重新评估。
+// 控制台处置交互（Q9 回传重投、Q12 派发门禁复核）：严格按 22 契约的请求/响应字段，
+// 接口未上线前用契约桩数据 + 「接口待接入」标注，不自造字段、不发请求。
 //
-// 统一原则：
-//   1. 交互完整（必填原因、二次确认、scope 字段、原报文回显）；
-//   2. 绝不发请求——提交后只展示「接口待接入」弹窗与契约草案；
-//   3. 每次 stub 都显式写明「服务端未实现 / Q 编号」，避免被误当成已接通。
+// 契约要点：
+//   - Q9 先预览（POST .../callback-events/{eventId}/resend-preview）拿 confirmationToken，
+//     再提交（POST .../resend）；请求体只允许 operationId/destinationId/reason/
+//     confirmationToken/expectedDeliveryAttempt，禁止 payload、reqId、reqTime、批量字段；
+//   - Q12 只申请重新评估（POST .../dispatch-reevaluations），请求体 operationId、
+//     target{type,taskId}、expectedTaskVersion、reason、evidenceRefs[]；不能强制派发。
+//   - 审计主体由令牌派生（console:<hash>），请求体不出现 principalId/operator/scope。
 
-import { role, state } from './state.js';
+import { role } from './state.js';
 import { can } from './roles.js';
-import { openModal, closeModal, confirmDialog, stubWrite, notice, jsonBlock, esc, toast } from './ui.js';
-import { maskObject } from './masking.js';
+import {
+  openModal, closeModal, confirmDialog, stubWrite, notice, jsonBlock, esc, toast, table, badge,
+} from './ui.js';
+import { CALLBACK_EVENT_DETAILS } from './fixtures.js';
 
-// opID 生成本地操作流水号（接口接入后作为 operationId 幂等键）。
+// opID 生成本地幂等键（operationId 规则：1..128，[A-Za-z0-9._:-]）。
 function opID(prefix) {
   const rand = Math.random().toString(16).slice(2, 10);
   return `${prefix}-${Date.now().toString(36)}-${rand}`;
 }
 
-// scopeOf 返回 Q10 口径的 scope：站点级 + 动作级，角色带区域时透传 scopeId（本版仅预留）。
-function scopeOf() {
-  const r = role();
-  const siteId = state.siteId;
-  if (r.scopeType === 'site') return { scopeType: 'site', scopeId: siteId, siteLevel: true };
-  return { scopeType: r.scopeType, scopeId: r.scopeId || siteId, siteLevel: true };
+// requirePerm 校验动作码，无权限时提示（服务端将返回 403 ACTION_ACCESS_DENIED）。
+export function requirePerm(perm, action) {
+  if (can(role(), perm)) return true;
+  toast('权限不足', `${action} 需要动作码 <span class="mono">${esc(perm)}</span>；服务端将返回 403 ACTION_ACCESS_DENIED`, 'danger');
+  return false;
 }
 
-// openFormModal 打开带字段校验的表单弹窗；onSubmit 抛错则原地提示。
-export function openFormModal({ title, intro = '', fields, submitLabel = '提交', onSubmit, wide = false }) {
+// openFormModal 通用表单弹窗：字段配置见调用方；onSubmit 抛错则原地提示。
+function openFormModal({ title, intro = '', fields, submitLabel = '提交', onSubmit, wide = true }) {
   const renderField = (f) => {
     if (f.type === 'textarea') {
       return `<div class="field"><label for="f-${esc(f.id)}">${esc(f.label)}</label>
@@ -36,21 +41,15 @@ export function openFormModal({ title, intro = '', fields, submitLabel = '提交
       return `<label class="checkline"><input type="checkbox" id="f-${esc(f.id)}">
         <span>${f.label}${f.help ? `<div class="help">${f.help}</div>` : ''}</span></label>`;
     }
-    if (f.type === 'select') {
-      return `<div class="field"><label for="f-${esc(f.id)}">${esc(f.label)}</label>
-        <select class="select" id="f-${esc(f.id)}">${(f.options || []).map((o) =>
-          `<option value="${esc(o.value)}" ${o.value === f.value ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}</select>
-        ${f.help ? `<div class="help">${f.help}</div>` : ''}</div>`;
-    }
     return `<div class="field"><label for="f-${esc(f.id)}">${esc(f.label)}</label>
-      <input class="input" id="f-${esc(f.id)}" value="${esc(f.value || '')}" placeholder="${esc(f.placeholder || '')}">
+      <input class="input" id="f-${esc(f.id)}" value="${esc(f.value || '')}" placeholder="${esc(f.placeholder || '')}" ${f.readonly ? 'readonly' : ''}>
       ${f.help ? `<div class="help">${f.help}</div>` : ''}</div>`;
   };
 
-  const wrap = openModal({
+  return openModal({
     title,
     wide,
-    body: `${intro ? notice('', '操作说明', intro) : ''}
+    body: `${intro ? notice('', '契约口径', intro) : ''}
       <div class="mt14">${fields.map(renderField).join('')}</div>
       <div class="form-error" data-form-error></div>`,
     footer: `<button class="btn ghost" data-close>取消</button><button class="btn primary" data-submit>${esc(submitLabel)}</button>`,
@@ -64,179 +63,226 @@ export function openFormModal({ title, intro = '', fields, submitLabel = '提交
         });
         errBox.textContent = '';
         try {
-          await onSubmit(values, el);
+          await onSubmit(values);
         } catch (err) {
           errBox.textContent = err.message;
         }
       });
     },
   });
-  return wrap;
 }
 
-// requirePerm 校验权限码，无权限时提示并返回 false（服务端尚未强制，仅前端收敛）。
-export function requirePerm(perm, action) {
-  if (can(role(), perm)) return true;
-  toast('权限不足', `${action} 需要权限码 <span class="mono">${esc(perm)}</span>（前端演示，服务端未强制）`, 'danger');
-  return false;
+// previewOf 由契约桩事件构造 resend-preview 响应（字段与 §4.3 完全一致）。
+function previewOf(event) {
+  const resendable = event.status !== 'DELIVERED';
+  return {
+    eventId: event.eventId,
+    destinationId: event.destinationId,
+    taskId: event.taskId,
+    externalTaskId: event.externalTaskId,
+    eventType: event.eventType,
+    reqId: event.reqId,
+    reqTime: event.reqTime,
+    payloadDigest: event.payloadDigest,
+    currentStatus: event.status,
+    deliveryAttempt: event.deliveryAttempt,
+    manualResendCount: event.manualResendCount,
+    lastHttpStatus: event.lastHttpStatus,
+    lastErrorCode: event.lastErrorCode,
+    resendable,
+    blockReason: resendable ? '' : 'CALLBACK_ALREADY_DELIVERED: WMS 已确认，不重复入账',
+    blockingEventId: '',
+    // 令牌由服务端签发的契约桩占位，界面不展示可复制的伪造令牌。
+    confirmationToken: resendable ? '（预览返回的服务端签名令牌）' : '',
+    confirmationExpiresAt: resendable ? new Date(Date.now() + 5 * 60 * 1000).toISOString() : null,
+  };
 }
 
-// ---------- Q9：回传待修复单条重投 ----------
-// 幂等口径：复用原 ReqId / 原 ReqTime / 原报文，不生成新请求号。
-export function openOutboxRetry(event) {
-  if (!requirePerm('outbox.retry', '回传重投')) return;
-  if (event.state === 'DELIVERED') {
-    toast('无需重投', '该事件已 DELIVERED', 'warn');
+// ---------- Q9：回传单条重投（预览 → 原因 → 二次确认 → 提交） ----------
+export function openCallbackResend(event) {
+  if (!requirePerm('callback.resend', '回传重投')) return;
+  const preview = previewOf(event);
+
+  if (!preview.resendable) {
+    openModal({
+      title: `不可重投 · ${event.eventId}`,
+      body: `${notice('warn', '预览判定不可重投', `${esc(preview.blockReason)}（契约桩响应 resendable=false）`)}
+        ${jsonBlock(preview, { method: 'POST', label: `POST /api/v1/sites/{siteId}/callback-events/${preview.eventId}/resend-preview` })}`,
+      footer: '<button class="btn primary" data-close>知道了</button>',
+    });
     return;
   }
-  const maskedPayload = maskObject(event.payload);
+
   openFormModal({
-    title: `回传重投 · ${event.eventId}`,
-    wide: true,
-    intro: 'Q9 已定稿：允许运维/管理员对单条待修复事件人工重投；必填原因、二次确认、写审计，'
-      + '并复用原 <span class="mono">ReqId</span> / <span class="mono">ReqTime</span> / 原报文（不生成新请求号，避免 WMS 侧重复受理）。',
+    title: `回传重投预览 · ${event.eventId}`,
+    intro: 'Q9：先预览取得 confirmationToken（5 min、一次性），再提交重投；服务端始终读取 Outbox 原报文，'
+      + 'ReqId / ReqTime / ClientId 与首次投递完全一致，界面<strong>不提供报文编辑</strong>。',
     fields: [
       {
         id: 'reason',
-        label: '重投原因（必填，写入审计）',
+        label: '重投原因（必填，4..512 字符，写入审计）',
         type: 'textarea',
         rows: 3,
-        placeholder: '例如：WMS 网关已恢复，核对对账差异后重投该条 unload 状态回传',
+        help: '禁止写入令牌、密码或完整报文；审计 detail.reason 记录原文。',
       },
-      {
-        id: 'confirm',
-        label: '我已核对原始报文与 WMS 侧对账差异，确认复用原 ReqId 重投',
-        type: 'checkbox',
-        help: '重投不会修改报文内容，也不会跳过 WMS 侧幂等判定。',
-      },
+      { id: 'confirm', label: '我已核对预览摘要与 WMS 对账差异，确认使用服务端签发的确认令牌提交', type: 'checkbox' },
     ],
     submitLabel: '下一步：二次确认',
     onSubmit: async (values) => {
       if (values.reason.length < 4) throw new Error('请填写不少于 4 个字符的重投原因');
-      if (!values.confirm) throw new Error('请先勾选「已核对原始报文」确认项');
+      if (values.reason.length > 512) throw new Error('原因不得超过 512 字符');
+      if (!values.confirm) throw new Error('请先勾选确认项');
       closeModal();
-      const scope = scopeOf();
+
+      // 预览响应用表格呈现，避免把完整报文暴露在确认框里。
+      const previewTable = table({
+        compact: true,
+        columns: [
+          { label: '项', render: (r) => r[0] },
+          { label: '值', render: (r) => r[1] },
+        ],
+        rows: [
+          ['eventId', `<span class="mono">${esc(preview.eventId)}</span>`],
+          ['destinationId', `<span class="mono">${esc(preview.destinationId)}</span>`],
+          ['taskId / externalTaskId', `<span class="mono">${esc(preview.taskId)}</span> / ${esc(preview.externalTaskId)}`],
+          ['eventType', `<span class="mono">${esc(preview.eventType)}</span>`],
+          ['reqId / reqTime', `<span class="mono">${esc(preview.reqId)}</span> · ${esc(preview.reqTime)}`],
+          ['payloadDigest', `<span class="mono">${esc(preview.payloadDigest)}</span>`],
+          ['currentStatus', badge(preview.currentStatus, preview.currentStatus === 'NEEDS_REVIEW' ? 'danger' : 'info')],
+          ['deliveryAttempt / manualResendCount', `${esc(preview.deliveryAttempt)} / ${esc(preview.manualResendCount)}`],
+          ['lastHttpStatus / lastErrorCode', `${esc(preview.lastHttpStatus)} / ${esc(preview.lastErrorCode || '—')}`],
+          ['confirmationExpiresAt', `<span class="mono tiny">${esc(preview.confirmationExpiresAt)}</span>`],
+        ],
+      });
+
       const ok = await confirmDialog({
         title: '二次确认：重投该回传事件',
-        message: `将复用原 ReqId 重投 ${event.eventId}（目的端 ${event.destinationId}），并写入审计。`,
-        detail: `${jsonBlock({ eventId: event.eventId, ReqId: event.reqId, ReqTime: event.reqTime, reusePayload: true, reason: values.reason, ...scope },
-          { method: 'POST', label: `POST /api/v1/sites/{siteId}/outbox/${event.eventId}/retry` })}
-          ${jsonBlock(maskedPayload, { label: '原始报文（展示层已脱敏 Token/载具号）' })}`,
+        message: '提交后事件回到 PENDING，由回传工作者按原顺序投递；deliveryAttempt 不归零。',
+        detail: `${previewTable}
+          <div class="mt10">${jsonBlock({
+            operationId: '（提交时生成）', destinationId: event.destinationId, reason: values.reason,
+            confirmationToken: '（预览返回的 confirmationToken）', expectedDeliveryAttempt: event.deliveryAttempt,
+          }, { method: 'POST', label: `POST /api/v1/sites/{siteId}/callback-events/${event.eventId}/resend` })}</div>`,
         confirmText: '确认重投',
         tone: 'danger',
       });
       if (!ok) return;
+
       stubWrite({
         title: '接口待接入 · 回传重投',
-        contract: `POST /api/v1/sites/{siteId}/outbox/{eventId}/retry（Q9 契约）`,
+        contract: `POST /api/v1/sites/{siteId}/callback-events/${event.eventId}/resend`,
         payload: {
-          operationId: opID('retry'),
-          eventId: event.eventId,
+          operationId: opID('console'),
+          destinationId: event.destinationId,
           reason: values.reason,
-          reuse: { reqId: event.reqId, reqTime: event.reqTime, payload: event.payload },
-          ...scope,
+          confirmationToken: '（预览返回的 confirmationToken，前端不伪造）',
+          expectedDeliveryAttempt: event.deliveryAttempt,
         },
-        note: 'Q9 已定稿（单条重投、原因必填、二次确认、写审计、复用原 ReqId/ReqTime/报文），但 rcs-api 尚无该路由；'
-          + '后端落地后此处直接提交，服务端按原 ReqId 幂等受理。',
+        note: 'Q9 契约已定（22 §4.2/§4.4）：预览 → 确认令牌 → 提交返回 202 + resendId；接口未上线前不发送请求，'
+          + '上线后按 eventId 轮询 GET .../callback-events/{eventId} 直到 DELIVERED 或再次 NEEDS_REVIEW。',
         confirmed: true,
       });
     },
   });
 }
 
-// ---------- Q11：任务控制（管理路由契约已定，后端未实现） ----------
-export function openTaskControl(task, action) {
-  if (!requirePerm('task.control', '任务控制')) return;
-  const labels = {
-    PAUSE: '暂停任务', RESUME: '恢复任务', CANCEL: '取消任务',
-    CHANGE_PRIORITY: '调整优先级', ARCHIVE: '归档任务',
-  };
+// ---------- Q11：证据导出（POST .../evidence-exports，异步 202） ----------
+export function openEvidenceExport({ kind, filters, taskId }) {
+  if (!requirePerm('evidence.export', '证据导出')) return;
   openFormModal({
-    title: `${labels[action] || '任务控制'} · ${task.taskId}`,
-    intro: 'Q11 已定稿：控制台使用独立管理路由 <span class="mono">POST /tasks/{taskId}/control</span>，'
-      + '不复用 V2.13 五条 WMS 入口（其 PrincipalId=ClientId、条件固定为 WAIT_ONLY/ARCHIVE，审计主体属于 WMS）。',
+    title: '创建证据导出',
+    intro: 'Q11 §5.5：导出为异步任务，创建返回 202 + exportId（QUEUED），每 2 s 轮询状态，READY 后才可下载；'
+      + '导出与在线查询使用同一脱敏规则，并单独写创建/完成/下载审计。',
     fields: [
-      { id: 'reason', label: '操作原因（必填，写入审计）', type: 'textarea', rows: 3, placeholder: '例如：现场需要优先处理异常任务' },
-      ...(action === 'CHANGE_PRIORITY'
-        ? [{ id: 'priority', label: '目标优先级', type: 'select', value: 'TASK_PRIORITY_HIGH', options: [
-          { value: 'TASK_PRIORITY_HIGH', label: 'HIGH' },
-          { value: 'TASK_PRIORITY_NORMAL', label: 'NORMAL' },
-          { value: 'TASK_PRIORITY_LOW', label: 'LOW' },
-        ] }]
-        : []),
+      { id: 'format', label: '格式（format）', value: 'JSONL', readonly: true, help: '本期支持 JSONL / CSV；骨架固定 JSONL。' },
+      { id: 'reason', label: '导出原因（必填，写入审计）', type: 'textarea', rows: 3 },
+      { id: 'confirm', label: '我确认导出数据已按脱敏规则处理，且不会用于还原完整载具号', type: 'checkbox' },
+    ],
+    submitLabel: '创建导出',
+    onSubmit: async (values) => {
+      if (values.reason.length < 4) throw new Error('请填写不少于 4 个字符的导出原因');
+      if (!values.confirm) throw new Error('请勾选确认项');
+      closeModal();
+      stubWrite({
+        title: '接口待接入 · 证据导出',
+        contract: 'POST /api/v1/sites/{siteId}/evidence-exports',
+        payload: {
+          operationId: opID('export'),
+          kind,
+          format: 'JSONL',
+          filters: { ...filters, ...(taskId ? { taskId } : {}) },
+          reason: values.reason,
+        },
+        note: '契约 §5.5 已定义创建/状态/下载三段与导出状态机（QUEUED→RUNNING→READY/FAILED→EXPIRED）；'
+          + '后端未上线前不创建导出、不生成文件，也不发起下载。',
+        confirmed: true,
+      });
+    },
+  });
+}
+
+// ---------- Q12：派发门禁人工申请复核 ----------
+export function openDispatchReevaluation(task) {
+  if (!requirePerm('dispatch.reevaluate', '申请重新评估')) return;
+  openFormModal({
+    title: `申请重新评估派发门禁 · ${task.taskId}`,
+    intro: 'Q12 §6.2/§6.7：只能申请重新评估，不能强制派发、不能改写证据；'
+      + '复核由核心只读执行 6 项检查，<strong>evidenceRefs 仅作审计引用，不因引用存在而放行</strong>。',
+    fields: [
+      { id: 'taskVersion', label: 'expectedTaskVersion（当前任务版本，十进制字符串）', value: String(task.taskVersion), readonly: true },
+      { id: 'reason', label: '申请原因（必填）', type: 'textarea', rows: 3, help: '例如：现场确认 3 号路口无车，工单 INC-20261219-02' },
+      { id: 'refs', label: 'evidenceRefs（可选，逗号分隔的审计引用）', placeholder: 'photo://inc-20261219-02/1, workorder://INC-20261219-02' },
+      { id: 'confirm', label: '我已阅读 6 项门禁检查与「不可绕过证据校验」约束', type: 'checkbox' },
     ],
     submitLabel: '下一步：二次确认',
     onSubmit: async (values) => {
-      if (values.reason.length < 4) throw new Error('请填写不少于 4 个字符的操作原因');
+      if (values.reason.length < 4) throw new Error('请填写不少于 4 个字符的申请原因');
+      if (!values.confirm) throw new Error('请勾选确认项');
+      const refs = values.refs ? values.refs.split(',').map((x) => x.trim()).filter(Boolean) : [];
       closeModal();
-      const scope = scopeOf();
       const ok = await confirmDialog({
-        title: '二次确认：任务控制',
-        message: `${labels[action] || action} · ${task.taskId}（当前版本 v${task.taskVersion}，状态 ${task.state}）`,
+        title: '二次确认：申请重新评估',
+        message: '受理后返回 202 PENDING，核心异步复核；PENDING/RUNNING 期间不可重复申请。',
         detail: jsonBlock({
-          action, expectedTaskVersion: task.taskVersion, reason: values.reason,
-          ...(values.priority ? { newPriorityClass: values.priority } : {}), ...scope,
-        }, { method: 'POST', label: `POST /api/v1/sites/{siteId}/tasks/${task.taskId}/control` }),
-        confirmText: '确认提交',
+          operationId: '（提交时生成）',
+          target: { type: 'TASK', taskId: task.taskId },
+          expectedTaskVersion: String(task.taskVersion),
+          reason: values.reason,
+          evidenceRefs: refs,
+        }, { method: 'POST', label: 'POST /api/v1/sites/{siteId}/dispatch-reevaluations' }),
+        confirmText: '提交申请',
       });
       if (!ok) return;
       stubWrite({
-        title: '接口待接入 · 任务控制',
-        contract: `POST /api/v1/sites/{siteId}/tasks/${task.taskId}/control（Q11 契约）`,
+        title: '接口待接入 · 派发门禁复核',
+        contract: 'POST /api/v1/sites/{siteId}/dispatch-reevaluations',
         payload: {
-          operationId: opID('ctrl'),
-          action, expectedTaskVersion: task.taskVersion,
+          operationId: opID('reeval'),
+          target: { type: 'TASK', taskId: task.taskId },
+          expectedTaskVersion: String(task.taskVersion),
           reason: values.reason,
-          ...(values.priority ? { newPriorityClass: values.priority } : {}),
-          ...scope,
+          evidenceRefs: refs,
         },
-        note: 'Q11 已定稿：本期先出契约，后端尚未实现；接入后返回 OperationView 供本页回读，'
-          + '并落审计（principalId 为人员主体，非 WMS ClientId）。',
+        note: 'Q12 契约已定（22 §6）：受理返回 202 + reevaluationId(PENDING)，随后按 1 s/2 s 轮询 '
+          + 'GET .../dispatch-reevaluations/{reevaluationId} 读取 SATISFIED/STILL_BLOCKED/REJECTED 与 checks；'
+          + 'SATISFIED 只表示门禁通过，不代表已派发。',
         confirmed: true,
       });
     },
   });
 }
 
-// ---------- Q12：派发门禁「申请重新评估」 ----------
-export function openDispatchReeval({ gateState = 'CLOSED' } = {}) {
-  if (!requirePerm('task.control', '申请重新评估')) return;
-  openFormModal({
-    title: '派发门禁 · 申请重新评估',
-    intro: 'Q12 已定稿：门禁不提供直接放行开关；调度员/管理员只能提交「申请重新评估」，'
-      + '由 rcs-core 复核证据（隔离证据、对账进度、降级授权有效期）后决定是否放行，前端不可绕过证据校验。',
-    fields: [
-      {
-        id: 'evidence',
-        label: '证据引用（必填）',
-        placeholder: '例如：INCIDENT-20261219-02 / 隔离方式与确认人记录 ID',
-        help: '核心按该引用回查证据，缺失或过期将拒绝放行。',
-      },
-      { id: 'reason', label: '申请原因（必填，写入审计）', type: 'textarea', rows: 3, placeholder: '例如：现场已确认车辆停稳、通道清空，申请恢复派发' },
-      { id: 'confirm', label: '我确认已阅读门禁当前状态与证据要求', type: 'checkbox' },
-    ],
-    submitLabel: '提交申请',
-    onSubmit: async (values) => {
-      if (values.evidence.length < 3) throw new Error('请填写证据引用');
-      if (values.reason.length < 4) throw new Error('请填写不少于 4 个字符的申请原因');
-      if (!values.confirm) throw new Error('请勾选确认项');
-      closeModal();
-      const scope = scopeOf();
-      stubWrite({
-        title: '接口待接入 · 派发门禁重新评估',
-        contract: 'POST /api/v1/sites/{siteId}/production-gates/dispatch/reevaluate（Q12 生产控制面）',
-        payload: {
-          operationId: opID('reeval'),
-          gate: 'dispatch',
-          currentGateState: gateState,
-          evidenceRef: values.evidence,
-          reason: values.reason,
-          ...scope,
-        },
-        note: 'Q12 已定稿（rcs-api 代理核心与 PG 状态、核心复核后放行），但生产控制面读写接口尚未落地；'
-          + '当前不展示门禁开关状态，避免把模拟值当成真实门禁。',
-        confirmed: true,
-      });
-    },
-  });
+// 供页面展示 Q9 预览摘要（事件详情抽屉复用同一契约桩构造）。
+export function callbackPreviewOf(event) {
+  return previewOf(event);
+}
+
+// 事件详情（§5.2 CallbackEventDetail）取契约桩；缺样本时返回空。
+export function callbackDetailOf(eventId) {
+  return CALLBACK_EVENT_DETAILS[eventId] || null;
+}
+
+// 供页面展示未实现提示（任务控制等不在本契约范围的写入口）。
+export function notInContract(action) {
+  toast('接口待接入', `${esc(action)} 不在 22 契约范围，控制台管理路由待后端排期，本版不发送请求`, 'warn');
 }

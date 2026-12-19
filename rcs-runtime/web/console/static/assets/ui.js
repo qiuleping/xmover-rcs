@@ -104,10 +104,10 @@ export function card({ title = '', hint = '', right = '', body = '', flush = fal
   </section>`;
 }
 
-export function kpi({ label, value, meta = '', tone = '' }) {
+export function kpi({ label, value, meta = '', tone = '', small = false }) {
   return `<div class="card kpi-card ${tone}">
     <div class="k">${esc(label)}</div>
-    <div class="v">${esc(value)}</div>
+    <div class="v ${small ? 'small' : ''}">${esc(value)}</div>
     ${meta ? `<div class="meta">${meta}</div>` : ''}
   </div>`;
 }
@@ -170,7 +170,7 @@ export function errorState(err, extra = '') {
 export function needsCredentialsState() {
   return emptyState(
     '未配置站点与访问令牌',
-    '控制台只读页通过 rcs-api 的站点授权路由读取（Bearer 令牌需在 RCS_API_ADMIN_TOKENS 中登记，且令牌站点必须等于站点 ID）。',
+    '控制台路由使用 Bearer 令牌（RCS_API_CONSOLE_TOKENS 登记，22 契约 §3.1），令牌站点必须等于站点 ID；未配置时服务端返回 503 CONSOLE_DISABLED。',
     '<button class="btn primary" data-settings>打开连接设置</button>',
   );
 }
