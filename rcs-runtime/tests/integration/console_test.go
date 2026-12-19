@@ -138,9 +138,12 @@ func writeConsoleGates(t *testing.T, gateDir string, epoch uint64, bootID string
 		if err != nil {
 			t.Fatalf("编码门禁失败: %v", err)
 		}
-		path := filepath.Join(gateDir, name+".json")
-		if err := os.WriteFile(path, raw, 0o600); err != nil {
-			t.Fatalf("写门禁文件失败: %v", err)
+		// Checker 读取 <gate>.approved；同时保留 .json 供运行态排查与旧用例读取。
+		for _, suffix := range []string{".approved", ".json"} {
+			path := filepath.Join(gateDir, name+suffix)
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
+				t.Fatalf("写门禁文件失败: %v", err)
+			}
 		}
 	}
 }
