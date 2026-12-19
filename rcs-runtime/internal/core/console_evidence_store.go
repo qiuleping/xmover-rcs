@@ -82,6 +82,8 @@ func (s *Store) listCallbackEvents(ctx context.Context, siteID string, req *rcsv
 	}
 	defer rows.Close()
 	reply := &rcsv1.ListCallbackEventsReply{}
+	var lastAt time.Time
+	var lastID string
 	for rows.Next() {
 		var ev outboxEvent
 		if err := rows.Scan(&ev.EventKey, &ev.DestinationID, &ev.Payload, &ev.PayloadText,
@@ -91,11 +93,15 @@ func (s *Store) listCallbackEvents(ctx context.Context, siteID string, req *rcsv
 			return nil, err
 		}
 		if len(reply.Items) >= pageSize {
-			reply.NextPageToken = encodePageToken(ev.CreatedAt, ev.EventKey)
+			// 游标必须指向最后一条已返回记录，下一页才不会跳过当前多读的一条。
+			reply.NextPageToken = encodePageToken(lastAt, lastID)
 			break
 		}
 		reply.Items = append(reply.Items, callbackEventView(&ev))
+		lastAt, lastID = ev.CreatedAt, ev.EventKey
 	}
+	reply.PageSize = uint32(pageSize)
+	reply.HasMore = reply.NextPageToken != ""
 	return reply, rows.Err()
 }
 
@@ -151,6 +157,7 @@ func timeOf(t *time.Time) time.Time {
 // handoverRow 是交接明细行。
 type handoverRow struct {
 	HandoverID     string
+	CarrierNos     []string
 	TaskID         string
 	StepID         string
 	LoadID         string
@@ -190,6 +197,18 @@ func handoverOutcomeValue(name string) (int32, bool) {
 	}
 }
 
+// decodeCarrierNos 解析任务程序中的载具号数组（缺失/损坏返回空）。
+func decodeCarrierNos(raw []byte) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var carriers []string
+	if err := json.Unmarshal(raw, &carriers); err != nil {
+		return nil
+	}
+	return carriers
+}
+
 // listHandoverEvidence 分页查询交接明细（occurred_at 倒序、handover_id 倒序）。
 func (s *Store) listHandoverEvidence(ctx context.Context, siteID string, req *rcsv1.ListHandoverEvidenceRequest) (*rcsv1.ListHandoverEvidenceReply, error) {
 	pageSize := normalizePageSize(req.GetPageSize())
@@ -198,10 +217,10 @@ func (s *Store) listHandoverEvidence(ctx context.Context, siteID string, req *rc
 		return nil, err
 	}
 	args := []any{siteID}
-	where := "site_id=$1"
+	where := "h.site_id=$1"
 	if v := strings.TrimSpace(req.GetTaskId()); v != "" {
 		args = append(args, v)
-		where += " AND task_id=$" + itoa(len(args))
+		where += " AND h.task_id=$" + itoa(len(args))
 	}
 	if v := strings.TrimSpace(req.GetOutcome()); v != "" {
 		value, ok := handoverOutcomeValue(v)
@@ -209,44 +228,56 @@ func (s *Store) listHandoverEvidence(ctx context.Context, siteID string, req *rc
 			return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: outcome 非法")
 		}
 		args = append(args, value)
-		where += " AND outcome=$" + itoa(len(args))
+		where += " AND h.outcome=$" + itoa(len(args))
 	}
 	if req.GetFrom() != nil {
 		args = append(args, req.GetFrom().AsTime())
-		where += " AND occurred_at >= $" + itoa(len(args))
+		where += " AND h.occurred_at >= $" + itoa(len(args))
 	}
 	if req.GetTo() != nil {
 		args = append(args, req.GetTo().AsTime())
-		where += " AND occurred_at <= $" + itoa(len(args))
+		where += " AND h.occurred_at <= $" + itoa(len(args))
 	}
 	if page != nil {
 		args = append(args, page.At, page.ID)
-		where += " AND (occurred_at, handover_id) < ($" + itoa(len(args)-1) + ", $" + itoa(len(args)) + ")"
+		where += " AND (h.occurred_at, h.handover_id) < ($" + itoa(len(args)-1) + ", $" + itoa(len(args)) + ")"
 	}
 	args = append(args, pageSize+1)
 	rows, err := s.db.Query(ctx,
-		`SELECT handover_id, COALESCE(task_id,''), COALESCE(step_id,''), COALESCE(load_id,''),
-		        COALESCE(from_point_id,''), COALESCE(to_point_id,''), outcome, occurred_at,
-		        COALESCE(reason,'')
-		 FROM rcs_core.handovers WHERE `+where+`
-		 ORDER BY occurred_at DESC, handover_id DESC LIMIT $`+itoa(len(args)), args...)
+		`SELECT h.handover_id, COALESCE(h.task_id,''), COALESCE(h.step_id,''), COALESCE(h.load_id,''),
+		        COALESCE(h.from_point_id,''), COALESCE(h.to_point_id,''), h.outcome, h.occurred_at,
+		        COALESCE(h.reason,''),
+		        CASE WHEN h.outcome=1 THEN COALESCE(h.to_point_id,'') ELSE '' END,
+		        COALESCE(t.program->'carrierNos','[]'::jsonb)
+		 FROM rcs_core.handovers h
+		 LEFT JOIN rcs_core.tasks t ON t.task_id=h.task_id
+		 WHERE `+where+`
+		 ORDER BY h.occurred_at DESC, h.handover_id DESC LIMIT $`+itoa(len(args)), args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	reply := &rcsv1.ListHandoverEvidenceReply{}
+	var lastAt time.Time
+	var lastID string
 	for rows.Next() {
 		var row handoverRow
+		var carrierJSON []byte
 		if err := rows.Scan(&row.HandoverID, &row.TaskID, &row.StepID, &row.LoadID,
-			&row.FromPointID, &row.ToPointID, &row.Outcome, &row.OccurredAt, &row.Reason); err != nil {
+			&row.FromPointID, &row.ToPointID, &row.Outcome, &row.OccurredAt, &row.Reason,
+			&row.ConfirmedPoint, &carrierJSON); err != nil {
 			return nil, err
 		}
+		row.CarrierNos = decodeCarrierNos(carrierJSON)
 		if len(reply.Items) >= pageSize {
-			reply.NextPageToken = encodePageToken(row.OccurredAt, row.HandoverID)
+			reply.NextPageToken = encodePageToken(lastAt, lastID)
 			break
 		}
 		reply.Items = append(reply.Items, handoverEvidence(&row))
+		lastAt, lastID = row.OccurredAt, row.HandoverID
 	}
+	reply.PageSize = uint32(pageSize)
+	reply.HasMore = reply.NextPageToken != ""
 	return reply, rows.Err()
 }
 
@@ -263,6 +294,9 @@ func handoverEvidence(row *handoverRow) *rcsv1.HandoverEvidence {
 		OccurredAt:           timestamppb.New(row.OccurredAt),
 		ConfirmedLoadPointId: row.ConfirmedPoint,
 	}
+	for _, carrier := range row.CarrierNos {
+		view.CarrierNosMasked = append(view.CarrierNosMasked, maskCarrierNo(carrier))
+	}
 	if row.Reason != "" {
 		view.Reason = &rcsv1.Issue{Message: row.Reason}
 	}
@@ -272,19 +306,26 @@ func handoverEvidence(row *handoverRow) *rcsv1.HandoverEvidence {
 // getHandoverEvidence 读取单条交接并附关联命令/回传事件引用。
 func (s *Store) getHandoverEvidence(ctx context.Context, siteID, handoverID string) (*rcsv1.HandoverEvidence, error) {
 	var row handoverRow
+	var carrierJSON []byte
 	err := s.db.QueryRow(ctx,
-		`SELECT handover_id, COALESCE(task_id,''), COALESCE(step_id,''), COALESCE(load_id,''),
-		        COALESCE(from_point_id,''), COALESCE(to_point_id,''), outcome, occurred_at,
-		        COALESCE(reason,'')
-		 FROM rcs_core.handovers WHERE site_id=$1 AND handover_id=$2`,
+		`SELECT h.handover_id, COALESCE(h.task_id,''), COALESCE(h.step_id,''), COALESCE(h.load_id,''),
+		        COALESCE(h.from_point_id,''), COALESCE(h.to_point_id,''), h.outcome, h.occurred_at,
+		        COALESCE(h.reason,''),
+		        CASE WHEN h.outcome=1 THEN COALESCE(h.to_point_id,'') ELSE '' END,
+		        COALESCE(t.program->'carrierNos','[]'::jsonb)
+		 FROM rcs_core.handovers h
+		 LEFT JOIN rcs_core.tasks t ON t.task_id=h.task_id
+		 WHERE h.site_id=$1 AND h.handover_id=$2`,
 		siteID, handoverID).Scan(&row.HandoverID, &row.TaskID, &row.StepID, &row.LoadID,
-		&row.FromPointID, &row.ToPointID, &row.Outcome, &row.OccurredAt, &row.Reason)
+		&row.FromPointID, &row.ToPointID, &row.Outcome, &row.OccurredAt, &row.Reason,
+		&row.ConfirmedPoint, &carrierJSON)
 	if err == store.ErrNoRows {
 		return nil, status.Error(codes.NotFound, "HANDOVER_NOT_FOUND")
 	}
 	if err != nil {
 		return nil, err
 	}
+	row.CarrierNos = decodeCarrierNos(carrierJSON)
 	view := handoverEvidence(&row)
 	if row.TaskID != "" {
 		view.RelatedCommandIds = s.relatedIDs(ctx,
@@ -398,6 +439,8 @@ func (s *Store) listCommandEvidence(ctx context.Context, siteID string, req *rcs
 	}
 	defer rows.Close()
 	reply := &rcsv1.ListCommandEvidenceReply{}
+	var lastAt time.Time
+	var lastID string
 	for rows.Next() {
 		var row commandRow
 		if err := rows.Scan(&row.AttemptID, &row.CommandID, &row.TaskID, &row.StepID,
@@ -406,11 +449,14 @@ func (s *Store) listCommandEvidence(ctx context.Context, siteID string, req *rcs
 			return nil, err
 		}
 		if len(reply.Items) >= pageSize {
-			reply.NextPageToken = encodePageToken(row.SentAt, row.AttemptID)
+			reply.NextPageToken = encodePageToken(lastAt, lastID)
 			break
 		}
 		reply.Items = append(reply.Items, commandEvidence(&row))
+		lastAt, lastID = row.SentAt, row.AttemptID
 	}
+	reply.PageSize = uint32(pageSize)
+	reply.HasMore = reply.NextPageToken != ""
 	return reply, rows.Err()
 }
 

@@ -450,9 +450,6 @@ func (s *Service) ListCallbackEvents(ctx context.Context,
 		return nil, consoleHAError(err)
 	}
 	rep, err := s.store.listCallbackEvents(ctx, s.siteID, req)
-	if rep != nil {
-		rep.MaskedFields = []string{"carrierNo", "vehicleTokenRef"}
-	}
 	return rep, wrapStoreErr(err, "回传事件查询")
 }
 
@@ -505,7 +502,13 @@ func (s *Service) ListHandoverEvidence(ctx context.Context,
 	}
 	rep, err := s.store.listHandoverEvidence(ctx, s.siteID, req)
 	if rep != nil {
-		rep.MaskedFields = []string{"carrierNo"}
+		// maskedFields 按本次结果实际发生的脱敏计算（无载具号则为空）。
+		for _, item := range rep.GetItems() {
+			if len(item.GetCarrierNosMasked()) > 0 {
+				rep.MaskedFields = []string{"carrierNos"}
+				break
+			}
+		}
 	}
 	return rep, wrapStoreErr(err, "交接证据查询")
 }
@@ -547,9 +550,6 @@ func (s *Service) ListCommandEvidence(ctx context.Context,
 		return nil, err
 	}
 	rep, err := s.store.listCommandEvidence(ctx, s.siteID, req)
-	if rep != nil {
-		rep.MaskedFields = []string{"vehicleTokenRef"}
-	}
 	return rep, wrapStoreErr(err, "命令证据查询")
 }
 
@@ -817,6 +817,12 @@ func (s *Service) DownloadEvidenceExport(req *rcsv1.DownloadEvidenceExportReques
 	if row.State != "READY" || len(row.Artifact) == 0 ||
 		(row.ExpiresAt != nil && row.ExpiresAt.Before(time.Now().UTC())) {
 		return consoleError(codes.NotFound, "EXPORT_NOT_FOUND", "导出制品不可用", nil)
+	}
+	// 下载前校验制品完整性，损坏时拒绝下发（22 契约 §5.5）。
+	actual := "sha256:" + hex.EncodeToString(sha256Bytes(row.Artifact))
+	if row.SHA256 == "" || !strings.EqualFold(actual, row.SHA256) {
+		return consoleError(codes.Internal, "ARTIFACT_DIGEST_MISMATCH",
+			"导出制品校验失败，请重新导出", nil)
 	}
 	const chunkSize = 1 << 20
 	for offset := 0; offset < len(row.Artifact); offset += chunkSize {
