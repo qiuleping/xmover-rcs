@@ -703,7 +703,7 @@ func (g *HAGuard) Authorize(ctx context.Context, op, actor string) error {
 
 // isOutboxOp 判断是否为已提交 Outbox 的投递操作。
 func isOutboxOp(op string) bool {
-	return op == ha.OpOutboxClaim || op == ha.OpOutboxConfirm
+	return op == ha.OpOutboxClaim || op == ha.OpOutboxConfirm || op == ha.OpConsoleResend
 }
 
 // recordDenial 记录门禁拒绝事件（尽力而为，不改变业务错误）。
@@ -796,7 +796,8 @@ func (g *HAGuard) ActivateProduction(ctx context.Context, actor, tier string) er
 // gateForOp 把操作映射到门禁文件（20 §4.3/§14.3）；只读查询不要求门禁。
 func gateForOp(op string) string {
 	switch op {
-	case ha.OpQuery:
+	case ha.OpQuery, ha.OpConsoleRead, ha.OpConsoleExport:
+		// 只读查询与导出不要求 HA 门禁文件，只要求生产状态与租约。
 		return ""
 	case ha.OpIngressAccept, ha.OpSessionRegister, ha.OpObservation:
 		return ha.GateIngress

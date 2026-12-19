@@ -45,6 +45,12 @@ const (
 	OpOutboxClaim     = "outbox.claim"     // Outbox 领取（已提交结果投递）
 	OpOutboxConfirm   = "outbox.confirm"   // Outbox 投递确认
 	OpActivate        = "release.activate" // 发布激活
+	// 控制台处置（22 契约 Q9–Q12）：读、重投、导出与复核分别判定，
+	// 避免把写能力混入只读查询，也避免停写期误放行复核。
+	OpConsoleRead       = "console.read"       // 证据/回传只读查询
+	OpConsoleResend     = "console.resend"     // 回传单条重投（已提交结果的投递）
+	OpConsoleExport     = "console.export"     // 证据导出（数据外带）
+	OpConsoleReevaluate = "console.reevaluate" // 派发门禁人工复核
 )
 
 // 降级授权动作名（scope.allowedActions）：授权显式列出允许的关键动作。
@@ -116,8 +122,12 @@ func actionForOp(op string) string {
 		return ActionOutbox
 	case OpObservation, OpSessionRegister:
 		return ActionObserve
-	case OpQuery:
+	case OpQuery, OpConsoleRead, OpConsoleExport:
 		return ActionQuery
+	case OpConsoleResend:
+		return ActionOutbox
+	case OpConsoleReevaluate:
+		return ActionDispatch
 	}
 	return ""
 }
@@ -201,7 +211,8 @@ func ValidProtectionTierForMode(mode, tier string) bool {
 func ValidOp(op string) bool {
 	switch op {
 	case OpQuery, OpObservation, OpSessionRegister, OpIngressAccept,
-		OpDispatch, OpOutboxClaim, OpOutboxConfirm, OpActivate:
+		OpDispatch, OpOutboxClaim, OpOutboxConfirm, OpActivate,
+		OpConsoleRead, OpConsoleResend, OpConsoleExport, OpConsoleReevaluate:
 		return true
 	}
 	return false
@@ -279,7 +290,9 @@ func Allow(d Decision, op string) error {
 
 	case ModeWritePaused:
 		switch op {
-		case OpObservation, OpSessionRegister, OpOutboxClaim, OpOutboxConfirm:
+		case OpObservation, OpSessionRegister, OpOutboxClaim, OpOutboxConfirm,
+			OpConsoleRead, OpConsoleResend, OpConsoleExport:
+			// 22 契约 §1.4：停写期证据查询、导出与单条重投仍可用（只读或已提交结果投递）。
 			return nil
 		default:
 			return Deny(CodeWritePaused, "站点处于 WRITE_PAUSED，拒绝 %s", op)

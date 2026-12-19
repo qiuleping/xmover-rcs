@@ -49,6 +49,8 @@ func main() {
 	ops := rcsv1.NewOpsStatusClient(coreConn)
 	// 20 提案：策略配置生产入口客户端（写/读核心 PolicyAdmin）。
 	policyAdmin := rcsv1.NewPolicyAdminClient(coreConn)
+	// 22 契约：控制台处置客户端（Q9–Q12，独立令牌集，不复用运维/策略令牌）。
+	consoleOps := rcsv1.NewConsoleOpsClient(coreConn)
 
 	// D16/D17 管理路由：配置 rcs-map 地址时连接并挂载授权管理路由与地图编辑器界面；
 	// 配置 rcs-periph 地址时挂载运维诊断路由。
@@ -77,7 +79,8 @@ func main() {
 		periphClient = rcsv1.NewPeripheralAdapterClient(periphConn)
 		logger.Info("ops diagnostics routes enabled", "periphAddr", cfg.PeriphAddr)
 	}
-	admin := api.NewAdminHandler(cfg, mapClient, ops, periphClient, policyAdmin, logger)
+	admin := api.NewAdminHandlerWithConsole(cfg, mapClient, ops, periphClient, policyAdmin,
+		consoleOps, logger)
 	root.Handle("/api/", admin)
 	root.Handle("/ui/", admin)
 	logger.Info("map editor ui mode", "mode", cfg.MapUI)

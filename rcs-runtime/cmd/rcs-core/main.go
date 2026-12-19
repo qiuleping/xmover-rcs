@@ -110,6 +110,8 @@ func main() {
 	rcsv1.RegisterDeviceEventsServer(grpcServer, svc)
 	rcsv1.RegisterOpsStatusServer(grpcServer, svc)
 	rcsv1.RegisterPolicyAdminServer(grpcServer, svc)
+	// 22 契约：控制台处置服务（Q9 重投、Q11 证据与导出、Q12 派发复核）。
+	rcsv1.RegisterConsoleOpsServer(grpcServer, svc)
 	logger.Info("rcs-core listening", "address", listener.Addr().String())
 
 	// 生产调度与命令工作者：配置 rcs-lua 地址后启动；机器人/外设地址可选，
@@ -141,6 +143,15 @@ func main() {
 		logger.Warn("core worker disabled: RCS_LUA_ADDR not configured")
 	}
 
+	// 控制台异步工作者：证据导出与派发门禁复核（只读既有证据，不写业务列）。
+	consoleWorker := core.NewConsoleWorker(st, siteID, logger)
+	consoleCtx, consoleCancel := context.WithCancel(context.Background())
+	consoleDone := make(chan struct{})
+	go func() {
+		defer close(consoleDone)
+		consoleWorker.Run(consoleCtx)
+	}()
+
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	go func() {
@@ -151,6 +162,8 @@ func main() {
 	}()
 	<-stop
 	logger.Info("rcs-core stopping")
+	consoleCancel()
+	<-consoleDone
 	workerCancel()
 	if workerStarted {
 		select {

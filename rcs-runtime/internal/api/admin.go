@@ -35,12 +35,13 @@ const maxAdminBody = 64 << 20
 // AdminHandler 承载地图管理路由与运维只读路由（D16 管理界面，D17 运维接口）：
 // 鉴权、MapRelease 代理、OpsStatus/诊断代理与错误映射。
 type AdminHandler struct {
-	cfg          Config
-	mapClient    rcsv1.MapReleaseClient
-	opsClient    rcsv1.OpsStatusClient
-	periphClient rcsv1.PeripheralAdapterClient
-	policyClient rcsv1.PolicyAdminClient
-	logger       *slog.Logger
+	cfg           Config
+	mapClient     rcsv1.MapReleaseClient
+	opsClient     rcsv1.OpsStatusClient
+	periphClient  rcsv1.PeripheralAdapterClient
+	policyClient  rcsv1.PolicyAdminClient
+	consoleClient rcsv1.ConsoleOpsClient
+	logger        *slog.Logger
 	// epoch 从 ingress 门禁读站点代次（发布激活等写操作携带，D18）。
 	epoch ha.EpochSource
 }
@@ -50,8 +51,18 @@ type AdminHandler struct {
 func NewAdminHandler(cfg Config, mapClient rcsv1.MapReleaseClient,
 	opsClient rcsv1.OpsStatusClient, periphClient rcsv1.PeripheralAdapterClient,
 	policyClient rcsv1.PolicyAdminClient, logger *slog.Logger) http.Handler {
+	return NewAdminHandlerWithConsole(cfg, mapClient, opsClient, periphClient, policyClient, nil, logger)
+}
+
+// NewAdminHandlerWithConsole 额外挂载控制台处置路由（22 契约 Q9–Q12）。
+// 控制台路由只依赖 consoleClient，不依赖 rcs-map 是否配置。
+func NewAdminHandlerWithConsole(cfg Config, mapClient rcsv1.MapReleaseClient,
+	opsClient rcsv1.OpsStatusClient, periphClient rcsv1.PeripheralAdapterClient,
+	policyClient rcsv1.PolicyAdminClient, consoleClient rcsv1.ConsoleOpsClient,
+	logger *slog.Logger) http.Handler {
 	h := &AdminHandler{cfg: cfg, mapClient: mapClient, opsClient: opsClient,
-		periphClient: periphClient, policyClient: policyClient, logger: logger}
+		periphClient: periphClient, policyClient: policyClient,
+		consoleClient: consoleClient, logger: logger}
 	if cfg.HAGateDir != "" {
 		h.epoch = ha.NewGateEpochSource(cfg.HAGateDir, ha.GateIngress)
 	}
@@ -81,6 +92,8 @@ func NewAdminHandler(cfg Config, mapClient rcsv1.MapReleaseClient,
 	// 策略配置生产入口（20 提案 §11）：写入/移除与按版本读取（独立策略令牌鉴权）。
 	mux.HandleFunc("PUT /api/v1/sites/{siteId}/policy-configs/{kind}", h.setPolicyConfig)
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/policy-config", h.getPolicyConfig)
+	// 控制台处置路由（22 契约 Q9–Q12）：只接受 RCS_API_CONSOLE_TOKENS。
+	h.registerConsoleRoutes(mux)
 	// 地图编辑器静态界面（D16 前端；D16-2 增加 RCS_MAP_UI 三态开关）。
 	// legacy：旧 /ui/ 单页，/ui/next/ 明确 404；new：两条路径均指向 Vue 产物；
 	// both：旧单页与新入口并存。
@@ -469,10 +482,18 @@ func (h *AdminHandler) writeJSON(w http.ResponseWriter, httpStatus int, msg prot
 
 // writeErr 把 MapRelease 错误映射为 HTTP 状态与 code/msg 信封（08契约 §8）。
 func (h *AdminHandler) writeErr(w http.ResponseWriter, err error) {
+	requestID := strings.TrimSpace(w.Header().Get("X-Request-Id"))
+	if requestID == "" {
+		requestID = adminRequestID()
+		w.Header().Set("X-Request-Id", requestID)
+	}
 	st, ok := status.FromError(err)
 	if !ok {
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"code":"INTERNAL","msg":"管理服务不可用"}`))
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": "INTERNAL", "msg": "管理服务不可用", "requestId": requestID,
+		})
 		return
 	}
 	httpStatus := http.StatusInternalServerError
@@ -502,23 +523,73 @@ func (h *AdminHandler) writeErr(w http.ResponseWriter, err error) {
 		// 退避提示：预算恢复后按同一业务键重试（不半途改用新修订）。
 		w.Header().Set("Retry-After", "1")
 	}
-	// 错误信封：code/msg 保持既有形状；策略错误额外透传 ErrorDetail 的稳定原因码
-	// 与校验问题（20 提案 §7.2）。
-	envelope := map[string]any{"code": st.Code().String(), "msg": st.Message()}
+	// 错误信封：code/msg 保持既有形状，统一附 requestId（同时保留
+	// X-Request-Id 响应头）；策略错误额外透传 ErrorDetail 的稳定原因码与
+	// 校验问题（20 提案 §7.2，22 契约 §7.5）。
+	reason := ""
+	envelope := map[string]any{
+		"code": st.Code().String(), "msg": st.Message(), "requestId": requestID,
+	}
 	for _, d := range st.Details() {
 		detail, ok := d.(*rcsv1.ErrorDetail)
 		if !ok {
 			continue
 		}
 		if detail.GetReason() != "" {
-			envelope["reason"] = detail.GetReason()
+			reason = detail.GetReason()
+			envelope["reason"] = reason
 		}
 		if len(detail.GetIssues()) > 0 {
 			envelope["issues"] = detail.GetIssues()
 		}
+		// 22 契约 §2.3/§7.5：透传可重试提示，并同步 Retry-After 响应头。
+		if detail.RetryAfterMs != nil {
+			envelope["retryAfterMs"] = detail.GetRetryAfterMs()
+			seconds := (detail.GetRetryAfterMs() + 999) / 1000
+			if seconds < 1 {
+				seconds = 1
+			}
+			w.Header().Set("Retry-After", strconv.FormatUint(uint64(seconds), 10))
+		}
+	}
+	// 503 必须带稳定 reason，且 msg 只给可对外说明，不透出内部地址/端口。
+	if st.Code() == codes.Unavailable || st.Code() == codes.DeadlineExceeded {
+		if reason == "" {
+			reason = "DEPENDENCY_UNAVAILABLE"
+		}
+		envelope["reason"] = reason
+		envelope["msg"] = safeUnavailableMessage(reason)
+	}
+	// 5xx 统一不透出底层连接串等内部细节。
+	if st.Code() == codes.Internal || st.Code() == codes.DataLoss {
+		if reason == "" {
+			reason = "INTERNAL_ERROR"
+		}
+		envelope["reason"] = reason
+		envelope["msg"] = "服务内部错误，请联系运维并提供 requestId"
+		if reason == "ARTIFACT_DIGEST_MISMATCH" {
+			// 制品被篡改或写入不完整：提示重新导出，不影响其他内部错误文案。
+			envelope["msg"] = "导出制品校验失败，请重新导出"
+		}
 	}
 	w.WriteHeader(httpStatus)
 	_ = json.NewEncoder(w).Encode(envelope)
+}
+
+// safeUnavailableMessage 返回可对外的 503 说明，避免透出 gRPC 地址/端口。
+func safeUnavailableMessage(reason string) string {
+	switch reason {
+	case "SITE_NOT_READY":
+		return "站点当前状态暂不可用，请稍后重试"
+	case "NOT_PRODUCER":
+		return "当前节点不是生产节点，请稍后重试"
+	case "CONSOLE_DISABLED":
+		return "控制台能力未启用"
+	case "DEPENDENCY_UNAVAILABLE":
+		return "依赖服务暂不可用，请稍后重试"
+	default:
+		return "服务暂不可用，请稍后重试"
+	}
 }
 
 // ---------- 策略配置生产入口（20 提案 §8/§11） ----------

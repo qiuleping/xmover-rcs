@@ -24,6 +24,7 @@ type Service struct {
 	rcsv1.UnimplementedDeviceEventsServer
 	rcsv1.UnimplementedOpsStatusServer
 	rcsv1.UnimplementedPolicyAdminServer
+	rcsv1.UnimplementedConsoleOpsServer
 	store  *Store
 	siteID string
 	logger *slog.Logger
@@ -62,6 +63,7 @@ const (
 	roleMap    = "map"    // rcs-map（发布激活）
 	roleRobot  = "robot"  // rcs-vda5050（机器人适配器）
 	rolePeriph = "periph" // rcs-periph（外设适配器）
+	roleOps    = "ops"    // 只读运维直连（控制台读方法允许）
 )
 
 // discardWriter 丢弃日志输出的空写入器（缺省日志器用）。
