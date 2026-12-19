@@ -12,6 +12,7 @@ package hatest
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -48,7 +49,10 @@ func activateWithEpochFence(t *testing.T, h *harness) {
 
 // TestD18_12CommitResponseLost 验证响应丢失重试与接管晋升后的恰好一次语义。
 func TestD18_12CommitResponseLost(t *testing.T) {
-	h := newHarness(t, "site-d18-12", "boot-a")
+	// 站点名按次唯一：栅栏拒绝台账有 30 秒进程内去重，重复运行（-count>1）
+	// 复用站点名会让第二次的台账断言被去重吞掉。
+	siteID := fmt.Sprintf("site-d18-12-%d", time.Now().UnixNano())
+	h := newHarness(t, siteID, "boot-a")
 	activateWithEpochFence(t, h)
 	ctx := context.Background()
 	ep := epoch(1)

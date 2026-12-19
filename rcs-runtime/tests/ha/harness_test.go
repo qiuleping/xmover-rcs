@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,13 +43,25 @@ type harness struct {
 	release  rcsv1.ReleaseActivationClient
 }
 
+// storeURLWithPool 为测试连接串追加连接池上限：pgxpool 默认容量为
+// max(4, CPU 数)，而并发用例（如 D18-06 的 8 路代次分配）在事务内还可能
+// 再向池申请连接，容量不足时会在持有 advisory 锁的事务里等待空闲连接而自锁。
+// 夹具统一放大到 16，使并发度只受被测逻辑限制，不因池容量产生假死。
+func storeURLWithPool(raw string, maxConns int) string {
+	sep := "?"
+	if strings.Contains(raw, "?") {
+		sep = "&"
+	}
+	return fmt.Sprintf("%s%spool_max_conns=%d", raw, sep, maxConns)
+}
+
 // newHarness 建一次性库、跑真实迁移并启动启用 HA 的核心服务（bufconn）。
 func newHarness(t *testing.T, siteID, bootID string) *harness {
 	t.Helper()
 	url := newTestDB(t, testPGURL(t))
 	conn := mustConn(t, url)
 	applyMigrations(t, conn)
-	store, err := core.NewStore(context.Background(), url)
+	store, err := core.NewStore(context.Background(), storeURLWithPool(url, 16))
 	if err != nil {
 		t.Fatalf("创建存储失败: %v", err)
 	}
