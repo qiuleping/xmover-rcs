@@ -1147,3 +1147,151 @@ var OpsStatus_ServiceDesc = grpc.ServiceDesc{
 	Streams:  []grpc.StreamDesc{},
 	Metadata: "rcs/v1/core.proto",
 }
+
+const (
+	PolicyAdmin_SetPolicyConfig_FullMethodName = "/rcs.v1.PolicyAdmin/SetPolicyConfig"
+	PolicyAdmin_GetPolicyConfig_FullMethodName = "/rcs.v1.PolicyAdmin/GetPolicyConfig"
+)
+
+// PolicyAdminClient is the client API for PolicyAdmin service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// 策略配置生产入口（rcs-core 实现，20 提案）：写方法使用独立角色白名单，
+// 不复用 OpsStatus 的只读运维身份。写入按 policyRevision 生成站点完整快照，
+// operationId 幂等、expectedRevision 乐观并发、成功写入与审计同事务。
+type PolicyAdminClient interface {
+	SetPolicyConfig(ctx context.Context, in *SetPolicyConfigRequest, opts ...grpc.CallOption) (*SetPolicyConfigReply, error)
+	GetPolicyConfig(ctx context.Context, in *GetPolicyConfigRequest, opts ...grpc.CallOption) (*PolicyConfigView, error)
+}
+
+type policyAdminClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewPolicyAdminClient(cc grpc.ClientConnInterface) PolicyAdminClient {
+	return &policyAdminClient{cc}
+}
+
+func (c *policyAdminClient) SetPolicyConfig(ctx context.Context, in *SetPolicyConfigRequest, opts ...grpc.CallOption) (*SetPolicyConfigReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetPolicyConfigReply)
+	err := c.cc.Invoke(ctx, PolicyAdmin_SetPolicyConfig_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *policyAdminClient) GetPolicyConfig(ctx context.Context, in *GetPolicyConfigRequest, opts ...grpc.CallOption) (*PolicyConfigView, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PolicyConfigView)
+	err := c.cc.Invoke(ctx, PolicyAdmin_GetPolicyConfig_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// PolicyAdminServer is the server API for PolicyAdmin service.
+// All implementations must embed UnimplementedPolicyAdminServer
+// for forward compatibility.
+//
+// 策略配置生产入口（rcs-core 实现，20 提案）：写方法使用独立角色白名单，
+// 不复用 OpsStatus 的只读运维身份。写入按 policyRevision 生成站点完整快照，
+// operationId 幂等、expectedRevision 乐观并发、成功写入与审计同事务。
+type PolicyAdminServer interface {
+	SetPolicyConfig(context.Context, *SetPolicyConfigRequest) (*SetPolicyConfigReply, error)
+	GetPolicyConfig(context.Context, *GetPolicyConfigRequest) (*PolicyConfigView, error)
+	mustEmbedUnimplementedPolicyAdminServer()
+}
+
+// UnimplementedPolicyAdminServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedPolicyAdminServer struct{}
+
+func (UnimplementedPolicyAdminServer) SetPolicyConfig(context.Context, *SetPolicyConfigRequest) (*SetPolicyConfigReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetPolicyConfig not implemented")
+}
+func (UnimplementedPolicyAdminServer) GetPolicyConfig(context.Context, *GetPolicyConfigRequest) (*PolicyConfigView, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetPolicyConfig not implemented")
+}
+func (UnimplementedPolicyAdminServer) mustEmbedUnimplementedPolicyAdminServer() {}
+func (UnimplementedPolicyAdminServer) testEmbeddedByValue()                     {}
+
+// UnsafePolicyAdminServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to PolicyAdminServer will
+// result in compilation errors.
+type UnsafePolicyAdminServer interface {
+	mustEmbedUnimplementedPolicyAdminServer()
+}
+
+func RegisterPolicyAdminServer(s grpc.ServiceRegistrar, srv PolicyAdminServer) {
+	// If the following call panics, it indicates UnimplementedPolicyAdminServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&PolicyAdmin_ServiceDesc, srv)
+}
+
+func _PolicyAdmin_SetPolicyConfig_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetPolicyConfigRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PolicyAdminServer).SetPolicyConfig(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PolicyAdmin_SetPolicyConfig_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PolicyAdminServer).SetPolicyConfig(ctx, req.(*SetPolicyConfigRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _PolicyAdmin_GetPolicyConfig_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetPolicyConfigRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PolicyAdminServer).GetPolicyConfig(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PolicyAdmin_GetPolicyConfig_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PolicyAdminServer).GetPolicyConfig(ctx, req.(*GetPolicyConfigRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// PolicyAdmin_ServiceDesc is the grpc.ServiceDesc for PolicyAdmin service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var PolicyAdmin_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "rcs.v1.PolicyAdmin",
+	HandlerType: (*PolicyAdminServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "SetPolicyConfig",
+			Handler:    _PolicyAdmin_SetPolicyConfig_Handler,
+		},
+		{
+			MethodName: "GetPolicyConfig",
+			Handler:    _PolicyAdmin_GetPolicyConfig_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
+	Metadata: "rcs/v1/core.proto",
+}

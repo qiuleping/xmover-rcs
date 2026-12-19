@@ -27,14 +27,14 @@ import (
 	"rcs.local/runtime/internal/store/postgres"
 )
 
-// testPGURL 返回测试管理连接串（指向可建库的实例），未设置 RCS_TEST_PG_URL 时跳过。
+// testPGURL 返回测试管理连接串（指向可建库的实例）：优先使用 RCS_TEST_PG_URL，
+// 未设置时启动进程内 PostgreSQL（embedded-postgres），两者都不可用才跳过。
 func testPGURL(t *testing.T) string {
 	t.Helper()
-	url := os.Getenv("RCS_TEST_PG_URL")
-	if url == "" {
-		t.Skip("未设置 RCS_TEST_PG_URL，跳过数据库集成测试")
+	if url := os.Getenv("RCS_TEST_PG_URL"); url != "" {
+		return url
 	}
-	return url
+	return embeddedPGURL(t)
 }
 
 // newTestDB 用管理连接创建一次性临时库并返回其连接串，测试结束自动清理。

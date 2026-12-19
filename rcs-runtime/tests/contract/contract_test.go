@@ -158,6 +158,15 @@ func TestFieldNumbers(t *testing.T) {
 		{&rcsv1.PreviewRouteReply{}, "headingRad", 10},
 		{&rcsv1.ReleaseSummary{}, "draftRevision", 9},
 		{&rcsv1.DraftDiffReply{}, "nextPageToken", 9},
+		// 20 提案：策略配置字段编号（冻结，不复用既有消息字段）。
+		{&rcsv1.SetPolicyConfigRequest{}, "operationId", 3},
+		{&rcsv1.SetPolicyConfigRequest{}, "kind", 4},
+		{&rcsv1.SetPolicyConfigRequest{}, "expectedRevision", 13},
+		{&rcsv1.SetPolicyConfigRequest{}, "remove", 14},
+		{&rcsv1.SetPolicyConfigReply{}, "policyRevision", 1},
+		{&rcsv1.SetPolicyConfigReply{}, "disposition", 2},
+		{&rcsv1.PolicyConfigView{}, "latestRevision", 2},
+		{&rcsv1.PolicyKindConfig{}, "inherited", 10},
 	}
 	for _, c := range cases {
 		field := c.msg.ProtoReflect().Descriptor().Fields().ByName(protoreflect.Name(c.field))
@@ -192,6 +201,9 @@ func TestServiceMethodNames(t *testing.T) {
 		{rcsv1.MapRelease_GetDraftDiff_FullMethodName, "/rcs.v1.MapRelease/GetDraftDiff"},
 		{rcsv1.MapRelease_ListReleases_FullMethodName, "/rcs.v1.MapRelease/ListReleases"},
 		{rcsv1.LuaRuntime_EvaluateNextStep_FullMethodName, "/rcs.v1.LuaRuntime/EvaluateNextStep"},
+		// 20 提案：策略配置生产入口独立服务（写方法与会话只读运维身份分离）。
+		{rcsv1.PolicyAdmin_SetPolicyConfig_FullMethodName, "/rcs.v1.PolicyAdmin/SetPolicyConfig"},
+		{rcsv1.PolicyAdmin_GetPolicyConfig_FullMethodName, "/rcs.v1.PolicyAdmin/GetPolicyConfig"},
 	}
 	for _, c := range cases {
 		if c.got != c.want {

@@ -193,6 +193,46 @@ func TestAssignmentBatchOptimal(t *testing.T) {
 	}
 }
 
+// TestAssignmentGreedyStable 同分车辆颠倒输入顺序候选次序一致（可重复计算）。
+func TestAssignmentGreedyStable(t *testing.T) {
+	g := NewGreedyAssignment()
+	mk := func(taskOrder []string) contract.AssignmentResult {
+		tasks := make([]*contract.TaskState, 0, len(taskOrder))
+		for _, id := range taskOrder {
+			tasks = append(tasks, &contract.TaskState{TaskID: id, Priority: rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL})
+		}
+		in := contract.AssignmentInput{
+			Tasks: tasks,
+			Candidates: map[string][]string{
+				"T1": {"V1", "V2"}, "T2": {"V1", "V2"},
+			},
+			Costs: map[string]map[string]time.Duration{
+				"T1": {"V1": time.Second, "V2": time.Second},
+				"T2": {"V1": time.Second, "V2": time.Second},
+			},
+			Params: contract.AssignmentParams{MaxCandidatesPerTask: 8},
+			Now:    time.Now(),
+		}
+		res, err := g.Assign(context.Background(), in)
+		if err != nil {
+			t.Fatalf("贪心分配失败: %v", err)
+		}
+		return res
+	}
+	r1 := mk([]string{"T1", "T2"})
+	r2 := mk([]string{"T2", "T1"})
+	key := func(r contract.AssignmentResult) string {
+		out := ""
+		for _, a := range r.Assignments {
+			out += a.TaskID + "->" + a.VehicleID + ";"
+		}
+		return out
+	}
+	if key(r1) != key(r2) {
+		t.Fatalf("输入顺序颠倒候选次序应一致: %s vs %s", key(r1), key(r2))
+	}
+}
+
 // TestAssignmentPriorityHighFirst 高优先级先分配：HIGH=1 必须先于 NORMAL=2，
 // 只有一台候选车时 NORMAL 任务应保持未分配（proto 优先级枚举与核心 SQL 均为升序）。
 func TestAssignmentPriorityHighFirst(t *testing.T) {
@@ -231,43 +271,14 @@ func TestAssignmentPriorityHighFirst(t *testing.T) {
 	}
 }
 
-// TestAssignmentGreedyStable 同分车辆颠倒输入顺序候选次序一致（可重复计算）。
-func TestAssignmentGreedyStable(t *testing.T) {
-	g := NewGreedyAssignment()
-	mk := func(taskOrder []string) contract.AssignmentResult {
-		tasks := make([]*contract.TaskState, 0, len(taskOrder))
-		for _, id := range taskOrder {
-			tasks = append(tasks, &contract.TaskState{TaskID: id, Priority: rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL})
-		}
-		in := contract.AssignmentInput{
-			Tasks: tasks,
-			Candidates: map[string][]string{
-				"T1": {"V1", "V2"}, "T2": {"V1", "V2"},
-			},
-			Costs: map[string]map[string]time.Duration{
-				"T1": {"V1": time.Second, "V2": time.Second},
-				"T2": {"V1": time.Second, "V2": time.Second},
-			},
-			Params: contract.AssignmentParams{MaxCandidatesPerTask: 8},
-			Now:    time.Now(),
-		}
-		res, err := g.Assign(context.Background(), in)
-		if err != nil {
-			t.Fatalf("贪心分配失败: %v", err)
-		}
-		return res
-	}
-	r1 := mk([]string{"T1", "T2"})
-	r2 := mk([]string{"T2", "T1"})
-	key := func(r contract.AssignmentResult) string {
-		out := ""
-		for _, a := range r.Assignments {
-			out += a.TaskID + "->" + a.VehicleID + ";"
-		}
-		return out
-	}
-	if key(r1) != key(r2) {
-		t.Fatalf("输入顺序颠倒候选次序应一致: %s vs %s", key(r1), key(r2))
+// TestTrafficPriorityHighFirst 交通请求排序与 proto 一致：HIGH=1 先于 NORMAL=2。
+func TestTrafficPriorityHighFirst(t *testing.T) {
+	got := orderRequests(contract.TrafficInput{Requests: []*contract.TrafficRequest{
+		{TaskID: "T-normal", Priority: int32(rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL)},
+		{TaskID: "T-high", Priority: int32(rcsv1.TaskPriorityClass_TASK_PRIORITY_HIGH)},
+	}})
+	if len(got) != 2 || got[0].TaskID != "T-high" {
+		t.Fatalf("交通请求应高优先级在前，实际 %+v", got)
 	}
 }
 
@@ -320,17 +331,6 @@ func TestRouteAStarBlocked(t *testing.T) {
 	})
 	if err != nil || len(res2.Routes) == 0 || res2.Routes[0].Edges[0].EdgeID != "e1" {
 		t.Fatalf("未封路应走最短边 e1: %v %+v", err, res2)
-	}
-}
-
-// TestTrafficPriorityHighFirst 交通请求排序与 proto 一致：HIGH=1 先于 NORMAL=2。
-func TestTrafficPriorityHighFirst(t *testing.T) {
-	got := orderRequests(contract.TrafficInput{Requests: []*contract.TrafficRequest{
-		{TaskID: "T-normal", Priority: int32(rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL)},
-		{TaskID: "T-high", Priority: int32(rcsv1.TaskPriorityClass_TASK_PRIORITY_HIGH)},
-	}})
-	if len(got) != 2 || got[0].TaskID != "T-high" {
-		t.Fatalf("交通请求应高优先级在前，实际 %+v", got)
 	}
 }
 

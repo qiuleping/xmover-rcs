@@ -23,6 +23,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 )
@@ -37,6 +38,7 @@ type AdminHandler struct {
 	mapClient    rcsv1.MapReleaseClient
 	opsClient    rcsv1.OpsStatusClient
 	periphClient rcsv1.PeripheralAdapterClient
+	policyClient rcsv1.PolicyAdminClient
 	logger       *slog.Logger
 }
 
@@ -44,9 +46,9 @@ type AdminHandler struct {
 // 越权审计登记与运维查询，periphClient 配置后启用诊断路由）。
 func NewAdminHandler(cfg Config, mapClient rcsv1.MapReleaseClient,
 	opsClient rcsv1.OpsStatusClient, periphClient rcsv1.PeripheralAdapterClient,
-	logger *slog.Logger) http.Handler {
+	policyClient rcsv1.PolicyAdminClient, logger *slog.Logger) http.Handler {
 	h := &AdminHandler{cfg: cfg, mapClient: mapClient, opsClient: opsClient,
-		periphClient: periphClient, logger: logger}
+		periphClient: periphClient, policyClient: policyClient, logger: logger}
 	mux := http.NewServeMux()
 	// 草稿与发布（08契约 §5 路由表）。
 	mux.HandleFunc("POST /api/v1/sites/{siteId}/map-drafts", h.createDraft)
@@ -70,6 +72,9 @@ func NewAdminHandler(cfg Config, mapClient rcsv1.MapReleaseClient,
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/ops/outbox-backlog", h.opsOutboxBacklog)
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/ops/diagnostics", h.opsDiagnostics)
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/ops/audit", h.opsAudit)
+	// 策略配置生产入口（20 提案 §11）：写入/移除与按版本读取（独立策略令牌鉴权）。
+	mux.HandleFunc("PUT /api/v1/sites/{siteId}/policy-configs/{kind}", h.setPolicyConfig)
+	mux.HandleFunc("GET /api/v1/sites/{siteId}/policy-config", h.getPolicyConfig)
 	// 地图编辑器静态界面（D16 前端；D16-2 增加 RCS_MAP_UI 三态开关）。
 	// legacy：旧 /ui/ 单页，/ui/next/ 明确 404；new：两条路径均指向 Vue 产物；
 	// both：旧单页与新入口并存。
@@ -486,10 +491,252 @@ func (h *AdminHandler) writeErr(w http.ResponseWriter, err error) {
 		// 退避提示：预算恢复后按同一业务键重试（不半途改用新修订）。
 		w.Header().Set("Retry-After", "1")
 	}
+	// 错误信封：code/msg 保持既有形状；策略错误额外透传 ErrorDetail 的稳定原因码
+	// 与校验问题（20 提案 §7.2）。
+	envelope := map[string]any{"code": st.Code().String(), "msg": st.Message()}
+	for _, d := range st.Details() {
+		detail, ok := d.(*rcsv1.ErrorDetail)
+		if !ok {
+			continue
+		}
+		if detail.GetReason() != "" {
+			envelope["reason"] = detail.GetReason()
+		}
+		if len(detail.GetIssues()) > 0 {
+			envelope["issues"] = detail.GetIssues()
+		}
+	}
 	w.WriteHeader(httpStatus)
-	_ = json.NewEncoder(w).Encode(map[string]string{
-		"code": st.Code().String(), "msg": st.Message(),
+	_ = json.NewEncoder(w).Encode(envelope)
+}
+
+// ---------- 策略配置生产入口（20 提案 §8/§11） ----------
+
+// authorizePolicy 校验策略路由令牌：写路由只接受 RCS_API_POLICY_ADMIN_TOKENS，
+// 读路由接受策略令牌或只读运维令牌。未配置策略入口按依赖不可用返回。
+func (h *AdminHandler) authorizePolicy(r *http.Request, siteID string, write bool) (string, error) {
+	if h.policyClient == nil {
+		h.recordDeniedAudit(r, siteID, "", "error:POLICY_ADMIN_DISABLED")
+		return "", status.Error(codes.Unavailable, "POLICY_ADMIN_DISABLED: 未配置策略管理入口")
+	}
+	// 未配置策略写令牌时写路由整体不可用（不得回退到只读运维令牌）。
+	if write && len(h.cfg.PolicyAdminTokens) == 0 {
+		h.recordDeniedAudit(r, siteID, "", "error:POLICY_ADMIN_DISABLED")
+		return "", status.Error(codes.Unavailable, "POLICY_ADMIN_DISABLED: 未配置策略写令牌")
+	}
+	if !write && len(h.cfg.PolicyAdminTokens) == 0 && len(h.cfg.AdminTokens) == 0 {
+		h.recordDeniedAudit(r, siteID, "", "error:POLICY_ADMIN_DISABLED")
+		return "", status.Error(codes.Unavailable, "POLICY_ADMIN_DISABLED: 未配置策略读取令牌")
+	}
+	if siteID != h.cfg.SiteID {
+		h.recordDeniedAudit(r, siteID, "", "denied:SITE_ACCESS_DENIED")
+		return "", status.Error(codes.PermissionDenied, "SITE_ACCESS_DENIED: 路径站点与网关站点不符")
+	}
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, "Bearer ") {
+		h.recordDeniedAudit(r, siteID, "", "denied:UNAUTHORIZED")
+		return "", status.Error(codes.Unauthenticated, "UNAUTHORIZED: 缺少管理令牌")
+	}
+	token := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	if registered, ok := h.cfg.PolicyAdminTokens[token]; ok {
+		if registered != siteID {
+			h.recordDeniedAudit(r, siteID, operatorID(token), "denied:FORBIDDEN")
+			return "", status.Error(codes.PermissionDenied, "FORBIDDEN: 令牌站点与路径站点不符")
+		}
+		return token, nil
+	}
+	// 只读运维令牌：可读不可写。
+	if opsSite, isOps := h.cfg.AdminTokens[token]; isOps {
+		if write {
+			h.recordDeniedAudit(r, siteID, operatorID(token), "denied:FORBIDDEN")
+			return "", status.Error(codes.PermissionDenied,
+				"FORBIDDEN: 只读运维令牌不得写入策略配置")
+		}
+		if opsSite != siteID {
+			h.recordDeniedAudit(r, siteID, operatorID(token), "denied:FORBIDDEN")
+			return "", status.Error(codes.PermissionDenied, "FORBIDDEN: 令牌站点与路径站点不符")
+		}
+		return token, nil
+	}
+	h.recordDeniedAudit(r, siteID, operatorID(token), "denied:UNAUTHORIZED")
+	return "", status.Error(codes.Unauthenticated, "UNAUTHORIZED: 管理令牌未登记")
+}
+
+// policyWriteReply 是策略写入响应：disposition 输出 created/replayed（20 提案 R4）。
+type policyWriteReply struct {
+	SiteID         string `json:"siteId"`
+	PolicyRevision uint64 `json:"policyRevision"`
+	Disposition    string `json:"disposition"`
+}
+
+// policyConfigViewJSON 是策略读取响应的 JSON 形状：版本号为十进制数字。
+type policyConfigViewJSON struct {
+	PolicyRevision uint64                 `json:"policyRevision"`
+	LatestRevision uint64                 `json:"latestRevision"`
+	Configs        []policyKindConfigJSON `json:"configs"`
+}
+
+// policyKindConfigJSON 是单条策略配置的 JSON 形状。
+type policyKindConfigJSON struct {
+	Kind                          string         `json:"kind"`
+	DomainID                      string         `json:"domainId"`
+	PolicyID                      string         `json:"policyId"`
+	ImplementationVersion         string         `json:"implementationVersion"`
+	InterfaceVersion              string         `json:"interfaceVersion"`
+	FallbackPolicyID              string         `json:"fallbackPolicyId"`
+	FallbackImplementationVersion string         `json:"fallbackImplementationVersion"`
+	Parameters                    map[string]any `json:"parameters"`
+	Enabled                       bool           `json:"enabled"`
+	Inherited                     bool           `json:"inherited"`
+}
+
+// setPolicyConfig 写入/移除策略配置：PUT /api/v1/sites/{siteId}/policy-configs/{kind}。
+// kind 只取路径（忽略 body 同名字段）；operationId 为幂等键。
+func (h *AdminHandler) setPolicyConfig(w http.ResponseWriter, r *http.Request) {
+	siteID := r.PathValue("siteId")
+	token, err := h.authorizePolicy(r, siteID, true)
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	reqCtx, actor := h.reqContext(siteID, token, r)
+	body, err := readBody(w, r)
+	if err != nil {
+		h.writeErr(w, status.Error(codes.InvalidArgument, "INVALID_REQUEST: "+err.Error()))
+		return
+	}
+	var in struct {
+		OperationID                   string         `json:"operationId"`
+		DomainID                      string         `json:"domainId"`
+		PolicyID                      string         `json:"policyId"`
+		ImplementationVersion         string         `json:"implementationVersion"`
+		InterfaceVersion              string         `json:"interfaceVersion"`
+		FallbackPolicyID              string         `json:"fallbackPolicyId"`
+		FallbackImplementationVersion string         `json:"fallbackImplementationVersion"`
+		Parameters                    map[string]any `json:"parameters"`
+		Enabled                       *bool          `json:"enabled"`
+		ExpectedRevision              *uint64        `json:"expectedRevision"`
+		Remove                        bool           `json:"remove"`
+	}
+	if err := json.Unmarshal(body, &in); err != nil {
+		h.writeErr(w, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 请求体解析失败"))
+		return
+	}
+	req := &rcsv1.SetPolicyConfigRequest{
+		Context: reqCtx, Actor: actor, OperationId: in.OperationID,
+		Kind: r.PathValue("kind"), DomainId: in.DomainID, PolicyId: in.PolicyID,
+		ImplementationVersion:         in.ImplementationVersion,
+		InterfaceVersion:              in.InterfaceVersion,
+		FallbackPolicyId:              in.FallbackPolicyID,
+		FallbackImplementationVersion: in.FallbackImplementationVersion,
+		ExpectedRevision:              in.ExpectedRevision,
+		Remove:                        in.Remove,
+	}
+	// enabled 为必填（remove=true 忽略）：缺省不按 false 落库，避免误停用主策略。
+	if !in.Remove {
+		if in.Enabled == nil {
+			h.writeErr(w, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少 enabled"))
+			return
+		}
+		req.Enabled = *in.Enabled
+	}
+	if len(in.Parameters) > 0 {
+		params, err := structpb.NewStruct(in.Parameters)
+		if err != nil {
+			h.writeErr(w, status.Error(codes.InvalidArgument,
+				"INVALID_PARAMS: 参数解析失败: "+err.Error()))
+			return
+		}
+		req.Parameters = params
+	}
+	reply, err := h.policyClient.SetPolicyConfig(r.Context(), req)
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	h.logger.Info("admin policy config saved", "siteId", siteID, "kind", req.GetKind(),
+		"revision", reply.GetPolicyRevision(), "disposition", reply.GetDisposition().String())
+	h.writeRawJSON(w, http.StatusOK, policyWriteReply{
+		SiteID: siteID, PolicyRevision: reply.GetPolicyRevision(),
+		Disposition: policyDisposition(reply.GetDisposition()),
 	})
+}
+
+// getPolicyConfig 按版本读取策略配置：GET /api/v1/sites/{siteId}/policy-config。
+func (h *AdminHandler) getPolicyConfig(w http.ResponseWriter, r *http.Request) {
+	siteID := r.PathValue("siteId")
+	token, err := h.authorizePolicy(r, siteID, false)
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	reqCtx, _ := h.reqContext(siteID, token, r)
+	revision, err := parseUintQuery(r, "revision")
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	view, err := h.policyClient.GetPolicyConfig(r.Context(), &rcsv1.GetPolicyConfigRequest{
+		Context: reqCtx, DomainId: r.URL.Query().Get("domainId"), Revision: revision,
+	})
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	reply := policyConfigViewJSON{
+		PolicyRevision: view.GetPolicyRevision(), LatestRevision: view.GetLatestRevision(),
+		Configs: make([]policyKindConfigJSON, 0, len(view.GetConfigs())),
+	}
+	for _, c := range view.GetConfigs() {
+		reply.Configs = append(reply.Configs, policyKindConfigJSON{
+			Kind: c.GetKind(), DomainID: c.GetDomainId(), PolicyID: c.GetPolicyId(),
+			ImplementationVersion:         c.GetImplementationVersion(),
+			InterfaceVersion:              c.GetInterfaceVersion(),
+			FallbackPolicyID:              c.GetFallbackPolicyId(),
+			FallbackImplementationVersion: c.GetFallbackImplementationVersion(),
+			Parameters:                    c.GetParameters().AsMap(),
+			Enabled:                       c.GetEnabled(), Inherited: c.GetInherited(),
+		})
+	}
+	h.writeRawJSON(w, http.StatusOK, reply)
+}
+
+// policyDisposition 把 proto 枚举映射为 HTTP 输出键（created/replayed）。
+func policyDisposition(d rcsv1.SubmissionDisposition) string {
+	switch d {
+	case rcsv1.SubmissionDisposition_SUBMISSION_CREATED:
+		return "created"
+	case rcsv1.SubmissionDisposition_SUBMISSION_REPLAYED:
+		return "replayed"
+	default:
+		return "unspecified"
+	}
+}
+
+// parseUintQuery 解析无符号十进制查询参数（缺省 0）。
+func parseUintQuery(r *http.Request, key string) (uint64, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get(key))
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return 0, status.Error(codes.InvalidArgument, "INVALID_REQUEST: "+key+" 非法")
+	}
+	return v, nil
+}
+
+// writeRawJSON 以 encoding/json 编码响应（策略路由需要十进制版本号与自定义键名，
+// 不使用 protojson 的 64 位字符串映射）。
+func (h *AdminHandler) writeRawJSON(w http.ResponseWriter, httpStatus int, v any) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		h.writeErr(w, status.Error(codes.Internal, "INTERNAL_ERROR: 响应编码失败"))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(httpStatus)
+	_, _ = w.Write(raw)
 }
 
 // mapEditorUI 提供地图编辑器静态界面（D16 前端单页，源码见 ui_html.go）。

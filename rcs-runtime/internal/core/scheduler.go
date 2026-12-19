@@ -1235,7 +1235,6 @@ func (sc *Scheduler) scheduleTraffic(ctx context.Context, snap *Snapshot, cfg *p
 }
 
 // commitGrant 提交单个首段进入许可（版本/容量竞争 → retry，13 §4.2 丢弃旧候选重算）。
-// g 为 nil 表示车辆已在目标站点，只需提交车辆唯一分配，不写资源预约。
 func (sc *Scheduler) commitGrant(ctx context.Context, snap *Snapshot, domainID, taskID, vehicleID string,
 	g *SegmentGrant, dr *DomainResult) {
 	t := snap.Tasks[taskID]
