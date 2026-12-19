@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# 22 契约 Q10：幂等初始化控制台动作授权（console_grants）。
+#
+# 用法：
+#   RCS_SITE_ID=site-prod ./scripts/seed-console-grants.sh ops-console
+#   RCS_SITE_ID=site-prod ./scripts/seed-console-grants.sh dispatch-console \
+#       dispatch.reevaluate dispatch.reevaluation.read
+#
+# 缺省授予六类动作码；重复执行只更新 enabled/granted_by，不产生重复行。
+# 令牌本身由 RCS_API_CONSOLE_TOKENS 注入，本脚本不读取、不打印任何令牌。
+set -euo pipefail
+
+RUNTIME_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PG_URL="${RCS_PG_URL:-postgres://rcs:rcs-dev-secret@127.0.0.1:15432/rcs}"
+SITE_ID="${RCS_SITE_ID:-}"
+PRINCIPAL="${1:-${RCS_CONSOLE_PRINCIPAL:-}}"
+shift || true
+GRANTED_BY="${RCS_CONSOLE_GRANTED_BY:-console-bootstrap}"
+
+DEFAULT_ACTIONS=(
+  callback.read
+  callback.resend
+  evidence.read
+  evidence.export
+  dispatch.reevaluation.read
+  dispatch.reevaluate
+)
+ALLOWED_ACTIONS="${DEFAULT_ACTIONS[*]}"
+
+if [[ -z "$SITE_ID" ]]; then
+  echo "缺少 RCS_SITE_ID（站点 ID）" >&2
+  exit 2
+fi
+if [[ -z "$PRINCIPAL" ]]; then
+  echo "用法: RCS_SITE_ID=<site> $0 <principal> [action...]" >&2
+  exit 2
+fi
+
+ACTIONS=("$@")
+if [[ ${#ACTIONS[@]} -eq 0 ]]; then
+  ACTIONS=("${DEFAULT_ACTIONS[@]}")
+fi
+for action in "${ACTIONS[@]}"; do
+  case " $ALLOWED_ACTIONS " in
+    *" $action "*) ;;
+    *)
+      echo "非法动作码: $action（允许: $ALLOWED_ACTIONS）" >&2
+      exit 2
+      ;;
+  esac
+done
+
+ACTIONS_CSV="$(IFS=,; echo "${ACTIONS[*]}")"
+
+run_psql() {
+  if command -v psql >/dev/null 2>&1; then
+    psql "$PG_URL" -v ON_ERROR_STOP=1 \
+      -v site="$SITE_ID" -v principal="$PRINCIPAL" \
+      -v actions="$ACTIONS_CSV" -v granted_by="$GRANTED_BY"
+    return
+  fi
+  # 无本地 psql 时回退到开发编排的 PostgreSQL 容器（生产请直接提供 psql）。
+  docker compose -f "$RUNTIME_ROOT/deploy/compose.dev.yaml" exec -T postgres \
+    psql -U rcs -d rcs -v ON_ERROR_STOP=1 \
+    -v site="$SITE_ID" -v principal="$PRINCIPAL" \
+    -v actions="$ACTIONS_CSV" -v granted_by="$GRANTED_BY"
+}
+
+echo "== 授权站点 $SITE_ID 主体 $PRINCIPAL: $ACTIONS_CSV =="
+run_psql <<'SQL'
+INSERT INTO rcs_core.console_grants
+    (grant_id, site_id, principal_id, action, scope_type, scope_id, enabled, granted_by)
+SELECT 'cg-' || md5(:'site' || ':' || :'principal' || ':' || action_name),
+       :'site', :'principal', action_name, 'SITE', '', true, :'granted_by'
+FROM unnest(string_to_array(:'actions', ',')) AS actions(action_name)
+WHERE action_name <> ''
+ON CONFLICT (site_id, principal_id, action, scope_type, scope_id)
+DO UPDATE SET enabled=true, granted_by=excluded.granted_by, updated_at=now();
+
+SELECT action, enabled, granted_by, updated_at
+FROM rcs_core.console_grants
+WHERE site_id=:'site' AND principal_id=:'principal'
+  AND scope_type='SITE' AND scope_id=''
+ORDER BY action;
+SQL
+echo "授权初始化完成（幂等）"

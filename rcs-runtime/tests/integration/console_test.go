@@ -300,7 +300,7 @@ func TestConsoleOrderConflict(t *testing.T) {
 	h := newConsoleHarness(t)
 	ctx := context.Background()
 	principal := "console:test"
-	h.seedGrant(t, principal, "callback.resend")
+	h.seedGrant(t, principal, "callback.resend", "callback.read")
 	now := time.Now().UTC()
 	h.seedCallbackEvent(t, "evt-new", "wms-1", "T-9", 6, "delivered", now.Add(-time.Minute))
 	h.seedCallbackEvent(t, "evt-old", "wms-1", "T-9", 5, "review", now.Add(-2*time.Minute))
@@ -323,6 +323,131 @@ func TestConsoleOrderConflict(t *testing.T) {
 	})
 	if status.Code(err) != codes.Aborted || !strings.Contains(err.Error(), "CALLBACK_ORDER_CONFLICT") {
 		t.Fatalf("确认应 Aborted/CALLBACK_ORDER_CONFLICT，实际 %v", err)
+	}
+
+	// 分页字段：cursor + pageSize + hasMore 必须可用（限制 1 条）。
+	firstPage, err := h.console.ListCallbackEvents(ctx, &rcsv1.ListCallbackEventsRequest{
+		Context: reqCtx, Actor: actor, PageSize: 1,
+	})
+	if err != nil {
+		t.Fatalf("分页查询失败: %v", err)
+	}
+	if len(firstPage.GetItems()) != 1 || firstPage.GetPageSize() != 1 ||
+		!firstPage.GetHasMore() || firstPage.GetNextPageToken() == "" {
+		t.Fatalf("首页分页字段不符: %+v", firstPage)
+	}
+	secondPage, err := h.console.ListCallbackEvents(ctx, &rcsv1.ListCallbackEventsRequest{
+		Context: reqCtx, Actor: actor, PageSize: 1, PageToken: firstPage.GetNextPageToken(),
+	})
+	if err != nil {
+		t.Fatalf("第二页查询失败: %v", err)
+	}
+	if len(secondPage.GetItems()) != 1 || secondPage.GetHasMore() {
+		t.Fatalf("第二页应为最后一条且 hasMore=false: %+v", secondPage)
+	}
+}
+
+// TestConsoleReevaluationGateEvidence 覆盖新增门禁：资源合法持有者与前序交接。
+func TestConsoleReevaluationGateEvidence(t *testing.T) {
+	h := newConsoleHarness(t)
+	ctx := context.Background()
+	principal := "console:test"
+	h.seedGrant(t, principal, "dispatch.reevaluate", "dispatch.reevaluation.read")
+	for _, taskID := range []string{"T-60", "T-61", "T-62"} {
+		h.seedTask(t, taskID, 5)
+		if _, err := h.conn.Exec(ctx,
+			`UPDATE rcs_core.tasks SET wms_vehicle_id='veh-1' WHERE task_id=$1`, taskID); err != nil {
+			t.Fatalf("绑定任务车辆失败: %v", err)
+		}
+	}
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.device_sessions
+		 (device_id, site_id, session_generation, connection_id) VALUES ('veh-1',$1,1,'conn-1')
+		 ON CONFLICT (device_id) DO NOTHING`, consoleSite); err != nil {
+		t.Fatalf("写设备会话失败: %v", err)
+	}
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.device_states
+		 (device_id, site_id, session_generation, snapshot_seq, snapshot, updated_at)
+		 VALUES ('veh-1',$1,1,1,'{}'::jsonb,now())
+		 ON CONFLICT (device_id) DO UPDATE SET updated_at=now()`, consoleSite); err != nil {
+		t.Fatalf("写设备快照失败: %v", err)
+	}
+	reservations := []struct{ id, task, resource, vehicle string }{
+		{"res-60", "T-60", "R-60", "veh-1"},
+		{"res-61", "T-61", "R-61", "veh-other"},
+		{"res-62", "T-62", "R-62", "veh-1"},
+	}
+	for _, item := range reservations {
+		if _, err := h.conn.Exec(ctx,
+			`INSERT INTO rcs_core.resource_reservations
+			 (reservation_id, site_id, domain_id, physical_resource_id, conflict_group_id,
+			  task_id, vehicle_id, window_start, window_end, state)
+			 VALUES ($1,$2,'d1',$3,'cg-1',$4,$5,now()-interval '1 minute',
+			         now()+interval '1 hour','RESERVED')`,
+			item.id, consoleSite, item.resource, item.task, item.vehicle); err != nil {
+			t.Fatalf("写资源预约失败: %v", err)
+		}
+	}
+	handovers := []struct {
+		id, task, step string
+		outcome        int
+		offset         time.Duration
+	}{
+		{"ho-60", "T-60", "S-1", 1, -10 * time.Second},
+		{"ho-61", "T-61", "S-1", 1, -10 * time.Second},
+		{"ho-62a", "T-62", "S-1", 2, -20 * time.Second},
+		{"ho-62b", "T-62", "S-2", 1, -10 * time.Second},
+	}
+	for _, item := range handovers {
+		if _, err := h.conn.Exec(ctx,
+			`INSERT INTO rcs_core.handovers
+			 (handover_id, site_id, task_id, step_id, load_id, from_point_id, to_point_id,
+			  outcome, occurred_at)
+			 VALUES ($1,$2,$3,$4,'L-1','P-1','P-2',$5,$6)`,
+			item.id, consoleSite, item.task, item.step, item.outcome,
+			time.Now().UTC().Add(item.offset)); err != nil {
+			t.Fatalf("写交接失败: %v", err)
+		}
+	}
+	reqCtx := consoleContext(1)
+	actor := consoleActor(principal)
+	ids := make(map[string]string)
+	for i, taskID := range []string{"T-60", "T-61", "T-62"} {
+		reply, err := h.console.RequestDispatchReevaluation(ctx,
+			&rcsv1.RequestDispatchReevaluationRequest{
+				Context: reqCtx, Actor: actor, OperationId: fmt.Sprintf("rve-gate-%d", i),
+				TargetType: "TASK", TaskId: taskID, Reason: "门禁证据复核",
+			})
+		if err != nil {
+			t.Fatalf("受理 %s 复核失败: %v", taskID, err)
+		}
+		ids[taskID] = reply.GetReevaluationId()
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := h.worker.RunOnce(ctx); err != nil {
+			t.Fatalf("异步复核失败: %v", err)
+		}
+	}
+	get := func(taskID string) *rcsv1.DispatchReevaluationView {
+		view, err := h.console.GetDispatchReevaluation(ctx, &rcsv1.GetDispatchReevaluationRequest{
+			Context: reqCtx, Actor: actor, ReevaluationId: ids[taskID],
+		})
+		if err != nil {
+			t.Fatalf("查询 %s 复核失败: %v", taskID, err)
+		}
+		return view
+	}
+	if view := get("T-60"); view.GetState() != "SATISFIED" {
+		t.Fatalf("资源/前序交接证据齐全应 SATISFIED: %+v", view)
+	}
+	if view := get("T-61"); view.GetState() != "STILL_BLOCKED" ||
+		view.GetGate().GetCode() != "RESOURCE_OWNER_MISMATCH" {
+		t.Fatalf("预约持有者不一致应 STILL_BLOCKED/RESOURCE_OWNER_MISMATCH: %+v", view)
+	}
+	if view := get("T-62"); view.GetState() != "STILL_BLOCKED" ||
+		view.GetGate().GetCode() != "HANDOVER_PRIOR_UNCONFIRMED" {
+		t.Fatalf("前序交接未确认应 STILL_BLOCKED/HANDOVER_PRIOR_UNCONFIRMED: %+v", view)
 	}
 }
 
@@ -688,8 +813,13 @@ func TestConsoleExportAudit(t *testing.T) {
 	h := newConsoleHarness(t)
 	ctx := context.Background()
 	principal := "console:test"
-	h.seedGrant(t, principal, "evidence.export")
+	h.seedGrant(t, principal, "evidence.read", "evidence.export")
 	h.seedTask(t, "T-11", 3)
+	if _, err := h.conn.Exec(ctx,
+		`UPDATE rcs_core.tasks SET program='{"carrierNos":["ABCD1234","XY9876"]}'::jsonb
+		 WHERE task_id='T-11'`); err != nil {
+		t.Fatalf("写任务载具失败: %v", err)
+	}
 	for i, oc := range []struct {
 		id      string
 		outcome int
@@ -737,6 +867,30 @@ func TestConsoleExportAudit(t *testing.T) {
 	if view.GetState() != "READY" || view.GetRowCount() != 2 || view.GetSha256() == "" {
 		t.Fatalf("导出应 READY 且 2 行: %+v", view)
 	}
+	// 交接证据字段必须是真实值：确认点取交接落点，载具号来自任务且已掩码。
+	handovers, err := h.console.ListHandoverEvidence(ctx, &rcsv1.ListHandoverEvidenceRequest{
+		Context: reqCtx, Actor: actor, TaskId: "T-11", PageSize: 10,
+	})
+	if err != nil {
+		t.Fatalf("交接证据查询失败: %v", err)
+	}
+	var confirmed *rcsv1.HandoverEvidence
+	for _, item := range handovers.GetItems() {
+		if item.GetHandoverId() == "ho-1" {
+			confirmed = item
+		}
+	}
+	if confirmed == nil || confirmed.GetConfirmedLoadPointId() != "P-2" {
+		t.Fatalf("确认交接应返回真实 confirmedLoadPointId: %+v", confirmed)
+	}
+	if len(confirmed.GetCarrierNosMasked()) != 2 ||
+		confirmed.GetCarrierNosMasked()[0] != "AB****34" ||
+		confirmed.GetCarrierNosMasked()[1] != "XY****76" {
+		t.Fatalf("载具号掩码不符: %+v", confirmed.GetCarrierNosMasked())
+	}
+	if !containsString(handovers.GetMaskedFields(), "carrierNos") {
+		t.Fatalf("maskedFields 应按实际脱敏标记 carrierNos: %v", handovers.GetMaskedFields())
+	}
 	stream, err := h.console.DownloadEvidenceExport(ctx, &rcsv1.DownloadEvidenceExportRequest{
 		Context: reqCtx, Actor: actor, ExportId: created.GetExportId(),
 	})
@@ -754,8 +908,13 @@ func TestConsoleExportAudit(t *testing.T) {
 		}
 		data = append(data, chunk.GetData()...)
 	}
-	if strings.Count(string(data), "\n") != 2 || !strings.Contains(string(data), `"handoverId":"ho-1"`) {
+	handoverJSONL := string(data)
+	if strings.Count(handoverJSONL, "\n") != 2 || !strings.Contains(handoverJSONL, `"handoverId":"ho-1"`) {
 		t.Fatalf("JSONL 内容不符: %s", data)
+	}
+	if !strings.Contains(handoverJSONL, `"confirmedLoadPointId":"P-2"`) ||
+		!strings.Contains(handoverJSONL, `"carrierNosMasked":["AB****34","XY****76"]`) {
+		t.Fatalf("导出应包含真实确认点与掩码载具号: %s", handoverJSONL)
 	}
 	for _, action := range []string{"evidence.export", "evidence.export.completed", "evidence.export.download"} {
 		var n int
@@ -767,6 +926,21 @@ func TestConsoleExportAudit(t *testing.T) {
 		if n == 0 {
 			t.Fatalf("缺少审计动作 %s", action)
 		}
+	}
+	// 制品被篡改时下载必须校验 sha256 并拒绝。
+	if _, err := h.conn.Exec(ctx,
+		`UPDATE rcs_core.evidence_exports SET artifact='corrupted' WHERE export_id=$1`,
+		created.GetExportId()); err != nil {
+		t.Fatalf("篡改制品失败: %v", err)
+	}
+	badStream, err := h.console.DownloadEvidenceExport(ctx, &rcsv1.DownloadEvidenceExportRequest{
+		Context: reqCtx, Actor: actor, ExportId: created.GetExportId(),
+	})
+	if err == nil {
+		_, err = badStream.Recv()
+	}
+	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "ARTIFACT_DIGEST_MISMATCH") {
+		t.Fatalf("损坏制品应拒绝下载，实际 %v", err)
 	}
 }
 

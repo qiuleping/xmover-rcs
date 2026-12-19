@@ -290,6 +290,15 @@ func parseConsoleTimestamp(raw, key string) (*timestamppb.Timestamp, error) {
 	return timestamppb.New(t.UTC()), nil
 }
 
+// consolePageSizeFromQuery 读取分页大小，兼容 pageSize 与 limit 两种参数名。
+func consolePageSizeFromQuery(r *http.Request) (uint32, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get("pageSize"))
+	if raw == "" {
+		raw = strings.TrimSpace(r.URL.Query().Get("limit"))
+	}
+	return parseConsolePageSize(raw)
+}
+
 // parseConsolePageSize 解析分页大小。
 func parseConsolePageSize(raw string) (uint32, error) {
 	raw = strings.TrimSpace(raw)
@@ -394,7 +403,7 @@ func (h *AdminHandler) consoleListCallbackEvents(w http.ResponseWriter, r *http.
 		h.writeErr(w, err)
 		return
 	}
-	pageSize, err := parseConsolePageSize(r.URL.Query().Get("pageSize"))
+	pageSize, err := consolePageSizeFromQuery(r)
 	if err != nil {
 		h.writeErr(w, err)
 		return
@@ -452,7 +461,7 @@ func (h *AdminHandler) consoleListHandovers(w http.ResponseWriter, r *http.Reque
 		h.writeErr(w, err)
 		return
 	}
-	pageSize, err := parseConsolePageSize(r.URL.Query().Get("pageSize"))
+	pageSize, err := consolePageSizeFromQuery(r)
 	if err != nil {
 		h.writeErr(w, err)
 		return
@@ -505,7 +514,7 @@ func (h *AdminHandler) consoleListCommands(w http.ResponseWriter, r *http.Reques
 		h.writeErr(w, err)
 		return
 	}
-	pageSize, err := parseConsolePageSize(r.URL.Query().Get("pageSize"))
+	pageSize, err := consolePageSizeFromQuery(r)
 	if err != nil {
 		h.writeErr(w, err)
 		return

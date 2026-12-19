@@ -122,6 +122,7 @@ var handoverExportSchema = map[string]any{
 	"outcome":              nil,
 	"occurredAt":           nil,
 	"confirmedLoadPointId": nil,
+	"carrierNosMasked":     []any{nil},
 	"reason":               nil,
 }
 

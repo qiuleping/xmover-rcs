@@ -528,6 +528,7 @@ func (h *AdminHandler) writeErr(w http.ResponseWriter, err error) {
 	// 错误信封：code/msg 保持既有形状，统一附 requestId（同时保留
 	// X-Request-Id 响应头）；策略错误额外透传 ErrorDetail 的稳定原因码与
 	// 校验问题（20 提案 §7.2，22 契约 §7.5）。
+	reason := ""
 	envelope := map[string]any{
 		"code": st.Code().String(), "msg": st.Message(), "requestId": requestID,
 	}
@@ -537,7 +538,8 @@ func (h *AdminHandler) writeErr(w http.ResponseWriter, err error) {
 			continue
 		}
 		if detail.GetReason() != "" {
-			envelope["reason"] = detail.GetReason()
+			reason = detail.GetReason()
+			envelope["reason"] = reason
 		}
 		if len(detail.GetIssues()) > 0 {
 			envelope["issues"] = detail.GetIssues()
@@ -552,8 +554,40 @@ func (h *AdminHandler) writeErr(w http.ResponseWriter, err error) {
 			w.Header().Set("Retry-After", strconv.FormatUint(uint64(seconds), 10))
 		}
 	}
+	// 503 必须带稳定 reason，且 msg 只给可对外说明，不透出内部地址/端口。
+	if st.Code() == codes.Unavailable || st.Code() == codes.DeadlineExceeded {
+		if reason == "" {
+			reason = "DEPENDENCY_UNAVAILABLE"
+		}
+		envelope["reason"] = reason
+		envelope["msg"] = safeUnavailableMessage(reason)
+	}
+	// 5xx 统一不透出底层连接串等内部细节。
+	if st.Code() == codes.Internal || st.Code() == codes.DataLoss {
+		if reason == "" {
+			reason = "INTERNAL_ERROR"
+		}
+		envelope["reason"] = reason
+		envelope["msg"] = "服务内部错误，请联系运维并提供 requestId"
+	}
 	w.WriteHeader(httpStatus)
 	_ = json.NewEncoder(w).Encode(envelope)
+}
+
+// safeUnavailableMessage 返回可对外的 503 说明，避免透出 gRPC 地址/端口。
+func safeUnavailableMessage(reason string) string {
+	switch reason {
+	case "SITE_NOT_READY":
+		return "站点当前状态暂不可用，请稍后重试"
+	case "NOT_PRODUCER":
+		return "当前节点不是生产节点，请稍后重试"
+	case "CONSOLE_DISABLED":
+		return "控制台能力未启用"
+	case "DEPENDENCY_UNAVAILABLE":
+		return "依赖服务暂不可用，请稍后重试"
+	default:
+		return "服务暂不可用，请稍后重试"
+	}
 }
 
 // ---------- 策略配置生产入口（20 提案 §8/§11） ----------

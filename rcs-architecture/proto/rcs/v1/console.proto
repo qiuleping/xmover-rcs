@@ -129,6 +129,8 @@ message ListCallbackEventsReply {
   string nextPageToken = 2;
   uint32 totalCount = 3;        // 0 = 未统计
   repeated string maskedFields = 4;
+  uint32 pageSize = 5;          // 本次生效分页大小（limit 别名归一后）
+  bool hasMore = 6;             // 是否还有下一页（等价 nextPageToken 非空）
 }
 
 message GetCallbackEventRequest {
@@ -175,6 +177,8 @@ message ListHandoverEvidenceReply {
   string nextPageToken = 2;
   uint32 totalCount = 3;        // 0 = 未统计
   repeated string maskedFields = 4;
+  uint32 pageSize = 5;
+  bool hasMore = 6;
 }
 
 message GetHandoverEvidenceRequest {
@@ -215,6 +219,8 @@ message ListCommandEvidenceReply {
   string nextPageToken = 2;
   uint32 totalCount = 3;        // 0 = 未统计
   repeated string maskedFields = 4;
+  uint32 pageSize = 5;
+  bool hasMore = 6;
 }
 
 message CreateEvidenceExportRequest {

@@ -200,22 +200,26 @@ func exportTimeRange(filters evidenceExportFilters) (time.Time, time.Time, error
 func (w *ConsoleWorker) handoverExportRecords(ctx context.Context,
 	filters evidenceExportFilters, from, to time.Time) ([]map[string]any, error) {
 	args := []any{w.siteID, from, to}
-	where := "site_id=$1 AND occurred_at >= $2 AND occurred_at <= $3"
+	where := "h.site_id=$1 AND h.occurred_at >= $2 AND h.occurred_at <= $3"
 	if filters.TaskID != "" {
 		args = append(args, filters.TaskID)
-		where += " AND task_id=$" + itoa(len(args))
+		where += " AND h.task_id=$" + itoa(len(args))
 	}
 	if filters.Outcome != "" {
 		value, _ := handoverOutcomeValue(filters.Outcome)
 		args = append(args, value)
-		where += " AND outcome=$" + itoa(len(args))
+		where += " AND h.outcome=$" + itoa(len(args))
 	}
 	rows, err := w.store.db.Query(ctx,
-		`SELECT handover_id, COALESCE(task_id,''), COALESCE(step_id,''), COALESCE(load_id,''),
-		        COALESCE(from_point_id,''), COALESCE(to_point_id,''), outcome, occurred_at,
-		        COALESCE(reason,'')
-		 FROM rcs_core.handovers WHERE `+where+`
-		 ORDER BY occurred_at DESC, handover_id DESC LIMIT $`+itoa(len(args)+1),
+		`SELECT h.handover_id, COALESCE(h.task_id,''), COALESCE(h.step_id,''), COALESCE(h.load_id,''),
+		        COALESCE(h.from_point_id,''), COALESCE(h.to_point_id,''), h.outcome, h.occurred_at,
+		        COALESCE(h.reason,''),
+		        CASE WHEN h.outcome=1 THEN COALESCE(h.to_point_id,'') ELSE '' END,
+		        COALESCE(t.program->'carrierNos','[]'::jsonb)
+		 FROM rcs_core.handovers h
+		 LEFT JOIN rcs_core.tasks t ON t.task_id=h.task_id
+		 WHERE `+where+`
+		 ORDER BY h.occurred_at DESC, h.handover_id DESC LIMIT $`+itoa(len(args)+1),
 		append(args, consoleExportMaxRows+1)...)
 	if err != nil {
 		return nil, err
@@ -224,16 +228,24 @@ func (w *ConsoleWorker) handoverExportRecords(ctx context.Context,
 	var out []map[string]any
 	for rows.Next() {
 		var row handoverRow
+		var carrierJSON []byte
 		if err := rows.Scan(&row.HandoverID, &row.TaskID, &row.StepID, &row.LoadID,
-			&row.FromPointID, &row.ToPointID, &row.Outcome, &row.OccurredAt, &row.Reason); err != nil {
+			&row.FromPointID, &row.ToPointID, &row.Outcome, &row.OccurredAt, &row.Reason,
+			&row.ConfirmedPoint, &carrierJSON); err != nil {
 			return nil, err
+		}
+		row.CarrierNos = decodeCarrierNos(carrierJSON)
+		maskedCarriers := make([]any, 0, len(row.CarrierNos))
+		for _, carrier := range row.CarrierNos {
+			maskedCarriers = append(maskedCarriers, maskCarrierNo(carrier))
 		}
 		record := map[string]any{
 			"handoverId": row.HandoverID, "taskId": row.TaskID, "stepId": row.StepID,
 			"loadId": row.LoadID, "fromPointId": row.FromPointID, "toPointId": row.ToPointID,
 			"outcome":              handoverOutcomeName(row.Outcome),
 			"occurredAt":           row.OccurredAt.UTC().Format(time.RFC3339),
-			"confirmedLoadPointId": row.ConfirmedPoint, "reason": row.Reason,
+			"confirmedLoadPointId": row.ConfirmedPoint,
+			"carrierNosMasked":     maskedCarriers, "reason": row.Reason,
 		}
 		out = append(out, whitelistRecord(record, handoverExportSchema))
 		if len(out) > consoleExportMaxRows {
@@ -382,7 +394,7 @@ func exportCSVHeaders(kind string) []string {
 	switch kind {
 	case "HANDOVER":
 		return []string{"handoverId", "taskId", "stepId", "loadId", "fromPointId", "toPointId",
-			"outcome", "occurredAt", "confirmedLoadPointId", "reason"}
+			"outcome", "occurredAt", "confirmedLoadPointId", "carrierNosMasked", "reason"}
 	case "COMMAND":
 		return []string{"commandId", "taskId", "stepId", "deviceId", "attemptNo", "state",
 			"sessionGeneration", "orderId", "orderUpdateId", "actionId", "sentAt", "lastEvidenceAt"}
@@ -510,8 +522,10 @@ func (w *ConsoleWorker) decideReevaluation(ctx context.Context, id string) error
 		w.checkTaskState(ctx, row),
 		w.checkDeviceState(ctx, row),
 		w.checkResourceEvidence(ctx, row),
+		w.checkResourceOwnership(ctx, row),
 		w.checkCommandResult(ctx, row),
 		w.checkHandoverEvidence(ctx, row),
+		w.checkHandoverSequence(ctx, row),
 	}
 	state, gateCode, gateDetail := decideGate(checks)
 	var nextEligible *time.Time
@@ -702,6 +716,113 @@ func (w *ConsoleWorker) checkResourceEvidence(ctx context.Context, row *reevalua
 			"读取预约证据失败", time.Now())
 	}
 	return gateCheck("RESOURCE_EVIDENCE", "PASS", "", "", time.Now())
+}
+
+// checkResourceOwnership 校验任务活跃资源预约的合法持有者：预约必须归属本任务，
+// 且车辆与任务当前车辆一致；证据缺失时返回 UNKNOWN（最终 STILL_BLOCKED）。
+func (w *ConsoleWorker) checkResourceOwnership(ctx context.Context, row *reevaluationRow) *gateCheckRecord {
+	rows, err := w.store.db.Query(ctx,
+		`SELECT physical_resource_id, COALESCE(vehicle_id,''), state
+		 FROM rcs_core.resource_reservations
+		 WHERE site_id=$1 AND task_id=$2
+		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED') AND released_at IS NULL
+		 ORDER BY physical_resource_id`, w.siteID, row.TargetID)
+	if err != nil {
+		return gateCheck("RESOURCE_OWNERSHIP", "UNKNOWN", "RESOURCE_OWNER_UNKNOWN",
+			"读取资源预约失败", time.Now())
+	}
+	defer rows.Close()
+	taskVehicle := w.store.taskVehicle(ctx, w.siteID, row.TargetID)
+	found := false
+	for rows.Next() {
+		found = true
+		var resourceID, vehicleID, state string
+		if err := rows.Scan(&resourceID, &vehicleID, &state); err != nil {
+			return gateCheck("RESOURCE_OWNERSHIP", "UNKNOWN", "RESOURCE_OWNER_UNKNOWN",
+				"解析资源预约失败", time.Now())
+		}
+		if vehicleID == "" || taskVehicle == "" {
+			return gateCheck("RESOURCE_OWNERSHIP", "UNKNOWN", "RESOURCE_OWNER_UNKNOWN",
+				"资源 "+resourceID+" 缺少持有车辆证据", time.Now())
+		}
+		if vehicleID != taskVehicle {
+			return gateCheck("RESOURCE_OWNERSHIP", "FAIL", "RESOURCE_OWNER_MISMATCH",
+				"资源 "+resourceID+" 由 "+vehicleID+" 持有，任务车辆为 "+taskVehicle, time.Now())
+		}
+		var occupancyDevice, occupancy string
+		err := w.store.db.QueryRow(ctx,
+			`SELECT device_id, occupancy FROM rcs_core.device_occupancy
+			 WHERE site_id=$1 AND physical_resource_id=$2`,
+			w.siteID, resourceID).Scan(&occupancyDevice, &occupancy)
+		if err == nil && occupancy == "occupied" && occupancyDevice != vehicleID {
+			return gateCheck("RESOURCE_OWNERSHIP", "FAIL", "RESOURCE_OWNER_MISMATCH",
+				"资源 "+resourceID+" 实占车辆 "+occupancyDevice+" 与预约车辆不一致", time.Now())
+		}
+		if err != nil && err != store.ErrNoRows {
+			return gateCheck("RESOURCE_OWNERSHIP", "UNKNOWN", "RESOURCE_OWNER_UNKNOWN",
+				"读取资源实占失败", time.Now())
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return gateCheck("RESOURCE_OWNERSHIP", "UNKNOWN", "RESOURCE_OWNER_UNKNOWN",
+			"读取资源预约失败", time.Now())
+	}
+	if !found {
+		return gateCheck("RESOURCE_OWNERSHIP", "UNKNOWN", "RESOURCE_OWNER_MISSING",
+			"无本任务资源持有证据", time.Now())
+	}
+	return gateCheck("RESOURCE_OWNERSHIP", "PASS", "", "", time.Now())
+}
+
+// checkHandoverSequence 校验前序交接已确认：按步骤取最新交接，除当前最后
+// 一个步骤外必须为 CONFIRMED；无交接记录按证据缺失处理。
+func (w *ConsoleWorker) checkHandoverSequence(ctx context.Context, row *reevaluationRow) *gateCheckRecord {
+	rows, err := w.store.db.Query(ctx,
+		`SELECT COALESCE(NULLIF(step_id,''), handover_id), outcome, occurred_at
+		 FROM rcs_core.handovers
+		 WHERE site_id=$1 AND task_id=$2
+		 ORDER BY occurred_at, handover_id`, w.siteID, row.TargetID)
+	if err != nil {
+		return gateCheck("HANDOVER_SEQUENCE", "UNKNOWN", "HANDOVER_PRIOR_MISSING",
+			"读取交接记录失败", time.Now())
+	}
+	defer rows.Close()
+	type stepHandover struct {
+		outcome    int32
+		occurredAt time.Time
+	}
+	latest := make(map[string]stepHandover)
+	var lastStep string
+	for rows.Next() {
+		var step string
+		var outcome int32
+		var occurredAt time.Time
+		if err := rows.Scan(&step, &outcome, &occurredAt); err != nil {
+			return gateCheck("HANDOVER_SEQUENCE", "UNKNOWN", "HANDOVER_PRIOR_MISSING",
+				"解析交接记录失败", time.Now())
+		}
+		latest[step] = stepHandover{outcome: outcome, occurredAt: occurredAt}
+		lastStep = step
+	}
+	if err := rows.Err(); err != nil {
+		return gateCheck("HANDOVER_SEQUENCE", "UNKNOWN", "HANDOVER_PRIOR_MISSING",
+			"读取交接记录失败", time.Now())
+	}
+	if len(latest) == 0 {
+		return gateCheck("HANDOVER_SEQUENCE", "UNKNOWN", "HANDOVER_PRIOR_MISSING",
+			"无可核验的前序交接记录", time.Now())
+	}
+	for step, handover := range latest {
+		if step == lastStep {
+			continue
+		}
+		if handover.outcome != 1 {
+			return gateCheck("HANDOVER_SEQUENCE", "FAIL", "HANDOVER_PRIOR_UNCONFIRMED",
+				"前序步骤 "+step+" 交接未确认（"+handoverOutcomeName(handover.outcome)+"）",
+				handover.occurredAt)
+		}
+	}
+	return gateCheck("HANDOVER_SEQUENCE", "PASS", "", "", time.Now())
 }
 
 // checkCommandResult 校验任务无 RESULT_UNKNOWN 的在途命令。
