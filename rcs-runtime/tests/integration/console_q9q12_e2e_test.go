@@ -289,6 +289,39 @@ func (h *consoleE2E) startWMSWorker(t *testing.T, statusURL string) {
 	go worker.Run(ctx)
 }
 
+// exportAndDownload 创建导出、异步生成、等待 READY 并下载制品。
+func (h *consoleE2E) exportAndDownload(t *testing.T, operationID, kind, tag string,
+	filters map[string]any) []byte {
+	t.Helper()
+	status, _, body := h.request(http.MethodPost,
+		"/api/v1/sites/"+consoleSite+"/evidence-exports",
+		"console-ok", tag+"-create", map[string]any{
+			"operationId": operationID, "kind": kind, "format": "JSONL",
+			"reason": "未知字段白名单端到端验证", "filters": filters,
+		})
+	requireHTTP(t, status, http.StatusAccepted, body, tag+" 创建导出")
+	exportID, _ := decodeObject(t, body)["exportId"].(string)
+	if exportID == "" {
+		t.Fatalf("%s 创建导出缺少 exportId: %s", tag, body)
+	}
+	if _, err := h.worker.RunOnce(context.Background()); err != nil {
+		t.Fatalf("%s 生成导出失败: %v", tag, err)
+	}
+	if !waitFor(t, 10*time.Second, func() bool {
+		st, _, raw := h.request(http.MethodGet,
+			"/api/v1/sites/"+consoleSite+"/evidence-exports/"+exportID,
+			"console-ok", tag+"-poll", nil)
+		return st == http.StatusOK && decodeObject(t, raw)["state"] == "READY"
+	}) {
+		t.Fatalf("%s 导出未就绪", tag)
+	}
+	status, _, artifact := h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/evidence-exports/"+exportID+"/download",
+		"console-ok", tag+"-download", nil)
+	requireHTTP(t, status, http.StatusOK, artifact, tag+" 下载导出")
+	return artifact
+}
+
 // countAudit 统计符合条件的成功审计条数。
 func (h *consoleE2E) countAudit(t *testing.T, action, requestID, objectKey string) int {
 	t.Helper()
@@ -393,6 +426,27 @@ func requireHTTP(t *testing.T, got, want int, body []byte, step string) {
 // int32Value 返回 int32 指针。
 func int32Value(v int32) *int32 { return &v }
 
+// wmsFractionDigits 返回 ReqTime 小数秒位数（无小数返回 0）。
+func wmsFractionDigits(t *testing.T, value any) int {
+	t.Helper()
+	text, ok := value.(string)
+	if !ok {
+		t.Fatalf("ReqTime 不是字符串: %v", value)
+	}
+	dot := strings.IndexByte(text, '.')
+	if dot < 0 {
+		return 0
+	}
+	count := 0
+	for _, r := range text[dot+1:] {
+		if r < '0' || r > '9' {
+			break
+		}
+		count++
+	}
+	return count
+}
+
 // snapshot 返回 WMS 已收请求的快照（并发安全）。
 func (f *fakeWMS) snapshot() []map[string]any {
 	f.mu.Lock()
@@ -411,7 +465,8 @@ func TestConsoleQ9ResendEndToEnd(t *testing.T) {
 	h.seedGrant(t, consoleE2EPrincipal, "callback.read", "callback.resend")
 	h.seedTask(t, "T-RESEND", 5, 1, "")
 
-	occurred := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	// 毫秒以下使用 9 位纳秒，验证预览与实发都截断为最多 7 位小数秒。
+	occurred := time.Date(2026, 12, 19, 10, 0, 0, 123456789, time.UTC)
 	payload := e2eStatusPayload(t, "evt-resend", "T-RESEND", occurred,
 		rcsv1.WmsTaskStatus_WAIT, "V-E2E")
 	h.seedOutbox(t, outboxSeed{
@@ -447,10 +502,13 @@ func TestConsoleQ9ResendEndToEnd(t *testing.T) {
 	if preview["reqId"] != "evt-resend" {
 		t.Fatalf("Q9 预览应复用原 ReqId: %s", body)
 	}
-	// V2.13 约定：预览 ReqTime 与回传实际投递格式一致（UTC、无时区后缀）。
+	// V2.13 约定：预览 ReqTime 与回传实际投递逐字节一致（UTC、无时区后缀、最多 7 位小数秒）。
 	wmsReqTime := occurred.UTC().Format("2006-01-02T15:04:05.9999999")
 	if preview["reqTime"] != wmsReqTime {
 		t.Fatalf("Q9 预览 ReqTime=%v，期望 %s", preview["reqTime"], wmsReqTime)
+	}
+	if strings.Contains(fmt.Sprint(preview["reqTime"]), "Z") {
+		t.Fatalf("Q9 预览 ReqTime 不应带 Z 后缀: %v", preview["reqTime"])
 	}
 	if preview["status"] != "NEEDS_REVIEW" {
 		t.Fatalf("Q9 预览应展示待处置状态: %s", body)
@@ -515,8 +573,12 @@ func TestConsoleQ9ResendEndToEnd(t *testing.T) {
 	if req["ReqId"] != "evt-resend" {
 		t.Fatalf("WMS 收到 ReqId=%v，期望原 ReqId evt-resend", req["ReqId"])
 	}
-	if req["ReqTime"] != wmsReqTime {
-		t.Fatalf("WMS 收到 ReqTime=%v，期望原 ReqTime %s", req["ReqTime"], wmsReqTime)
+	if req["ReqTime"] != wmsReqTime || req["ReqTime"] != preview["reqTime"] {
+		t.Fatalf("WMS 收到 ReqTime=%v，预览 %v，期望逐字节一致 %s",
+			req["ReqTime"], preview["reqTime"], wmsReqTime)
+	}
+	if digits := wmsFractionDigits(t, req["ReqTime"]); digits > 7 {
+		t.Fatalf("WMS 收到 ReqTime 小数秒 %d 位，超过 7 位: %v", digits, req["ReqTime"])
 	}
 	if req["ClientId"] != "RCS-01" {
 		t.Fatalf("WMS 收到 ClientId=%v，期望 RCS-01", req["ClientId"])
@@ -936,7 +998,7 @@ func TestConsoleQ11ExportConcurrentBurst(t *testing.T) {
 	close(start)
 	wg.Wait()
 
-	accepted := 0
+	accepted, rejected := 0, 0
 	for _, result := range results {
 		if result.err != nil {
 			t.Fatalf("并发请求 %d 失败: %v", result.index, result.err)
@@ -945,6 +1007,7 @@ func TestConsoleQ11ExportConcurrentBurst(t *testing.T) {
 		case http.StatusAccepted:
 			accepted++
 		case http.StatusTooManyRequests:
+			rejected++
 			if !strings.Contains(string(result.body), "BACKPRESSURE") {
 				t.Fatalf("并发请求 %d 429 原因不符: %s", result.index, result.body)
 			}
@@ -958,8 +1021,9 @@ func TestConsoleQ11ExportConcurrentBurst(t *testing.T) {
 		 WHERE site_id=$1 AND state IN ('QUEUED','RUNNING')`, consoleSite).Scan(&active); err != nil {
 		t.Fatalf("查询活跃导出失败: %v", err)
 	}
-	if accepted > 2 || active > 2 {
-		t.Fatalf("Q11 并发导出超过上限 2：受理 %d 个，活跃 %d 个", accepted, active)
+	if accepted != 2 || rejected != 1 || active != 2 {
+		t.Fatalf("Q11 并发突发行数不符：受理 %d、拒绝 %d、活跃 %d（期望 2/1/2）",
+			accepted, rejected, active)
 	}
 }
 
@@ -978,21 +1042,50 @@ func TestConsoleQ12GateReevaluation(t *testing.T) {
 		t.Fatalf("读取任务更新时间失败: %v", err)
 	}
 
-	// 强制字段拒绝：force / override 均不得被受理。
-	for _, field := range []string{"force", "override"} {
+	// 强制字段拒绝：顶层与嵌套对象中的 force / override 都必须返回
+	// PAYLOAD_OVERRIDE_FORBIDDEN，不能被静默忽略。
+	forbiddenBodies := []struct {
+		name string
+		body map[string]any
+	}{
+		{"force-top", map[string]any{
+			"operationId": "rve-forbidden-force-top",
+			"target":      map[string]any{"type": "TASK", "taskId": "T-GATE"},
+			"reason":      "顶层 force 应被拒绝",
+			"force":       true,
+		}},
+		{"override-top", map[string]any{
+			"operationId": "rve-forbidden-override-top",
+			"target":      map[string]any{"type": "TASK", "taskId": "T-GATE"},
+			"reason":      "顶层 override 应被拒绝",
+			"override":    true,
+		}},
+		{"force-nested-target", map[string]any{
+			"operationId": "rve-forbidden-force-nested",
+			"target": map[string]any{
+				"type": "TASK", "taskId": "T-GATE", "force": true,
+			},
+			"reason": "嵌套 force 应被拒绝",
+		}},
+		{"override-nested-target", map[string]any{
+			"operationId": "rve-forbidden-override-nested",
+			"target": map[string]any{
+				"type": "TASK", "taskId": "T-GATE", "override": true,
+			},
+			"reason": "嵌套 override 应被拒绝",
+		}},
+	}
+	for _, tc := range forbiddenBodies {
 		status, _, body := h.request(http.MethodPost,
 			"/api/v1/sites/"+consoleSite+"/dispatch-reevaluations",
-			"console-ok", "req-q12-"+field, map[string]any{
-				"operationId": "rve-forbidden-" + field,
-				"target":      map[string]any{"type": "TASK", "taskId": "T-GATE"},
-				"reason":      "强制字段应被拒绝",
-				field:         true,
-			})
+			"console-ok", "req-q12-"+tc.name, tc.body)
 		if status != http.StatusBadRequest {
-			t.Fatalf("Q12 %s 字段应 400，实际 %d %s", field, status, body)
+			t.Fatalf("Q12 %s 应 400，实际 %d %s", tc.name, status, body)
 		}
 		reason, _ := decodeObject(t, body)["reason"].(string)
-		t.Logf("Q12 %s 字段拒绝原因: %s", field, reason)
+		if reason != "PAYLOAD_OVERRIDE_FORBIDDEN" {
+			t.Fatalf("Q12 %s 应 PAYLOAD_OVERRIDE_FORBIDDEN，实际 %s（%s）", tc.name, reason, body)
+		}
 	}
 
 	// 六项门禁全通过。
@@ -1238,5 +1331,133 @@ func TestConsoleWritePausedAvailability(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("停写期 Q12 不应落复核记录，实际 %d 条", count)
+	}
+}
+
+// TestConsoleQ11UnknownFieldsDroppedEndToEnd 覆盖 F3：回传事件与命令证据中的
+// unknownTop/unknownNested/deepUnknown/unknownArray 在详情、CALLBACK 导出、
+// COMMAND 导出中都必须消失，同时契约字段与载具号/令牌引用掩码保留。
+func TestConsoleQ11UnknownFieldsDroppedEndToEnd(t *testing.T) {
+	h := newConsoleE2E(t, false)
+	ctx := context.Background()
+	h.seedGrant(t, consoleE2EPrincipal,
+		"callback.read", "evidence.read", "evidence.export")
+	occurred := time.Now().UTC().Truncate(time.Second)
+
+	payload, err := json.Marshal(map[string]any{
+		"eventId": "evt-f3", "siteId": consoleSite, "taskId": "T-F3",
+		"externalTaskId": "EXT-T-F3", "taskVersion": 3,
+		"occurredAt": occurred.Format(time.RFC3339),
+		"statusChanged": map[string]any{
+			"taskId": "T-F3", "externalTaskId": "EXT-T-F3", "state": "TASK_READY",
+			"reason": map[string]any{
+				"code": "OK", "message": "ok",
+				"deepUnknown": map[string]any{"b": "deep-value"},
+			},
+			"blockedByTaskIds": []any{"T-2", map[string]any{"unknownArray": true}},
+			"carrierNo":        "ABCD1234",
+			"carrierNos":       []any{"XY9876"},
+			"vehicleTokenRef":  "vehicle-raw-value",
+			"deviceTokenRef":   "device-raw-value",
+			"unknownNested":    map[string]any{"inner": "nested-value"},
+			"unknownArray":     []any{map[string]any{"inner": "array-value"}},
+		},
+		"unknownTop":   map[string]any{"inner": "top-value"},
+		"unknownArray": []any{"array-top-value"},
+		"deepUnknown":  map[string]any{"a": map[string]any{"b": "deep-top-value"}},
+	})
+	if err != nil {
+		t.Fatalf("编码 F3 回传快照失败: %v", err)
+	}
+	h.seedOutbox(t, outboxSeed{
+		eventKey: "evt-f3", taskID: "T-F3", version: 3, status: "delivered",
+		attempt: 1, payload: payload, createdAt: occurred,
+	})
+
+	forbidden := []string{
+		"unknownTop", "unknownNested", "deepUnknown", "unknownArray",
+		"nestedUnknown", "top-value", "nested-value", "array-value",
+		"array-top-value", "deep-top-value", "deep-value",
+		"vehicle-raw-value", "device-raw-value",
+	}
+	required := []string{
+		`"eventId":"evt-f3"`, `"taskId":"T-F3"`, `"externalTaskId":"EXT-T-F3"`,
+		`"taskVersion":3`, `"state":"TASK_READY"`, `"code":"OK"`, `"message":"ok"`,
+		`"blockedByTaskIds":["T-2"]`, `"carrierNo":"AB****34"`,
+		`"carrierNos":["XY****76"]`, `"vehicleTokenRef":"****"`,
+		`"deviceTokenRef":"****"`,
+	}
+	assertPayload := func(scene, text string) {
+		t.Helper()
+		for _, key := range forbidden {
+			if strings.Contains(text, key) {
+				t.Fatalf("%s 不应出现未知字段/原值 %q: %s", scene, key, text)
+			}
+		}
+		for _, want := range required {
+			if !strings.Contains(text, want) {
+				t.Fatalf("%s 应保留契约字段 %q: %s", scene, want, text)
+			}
+		}
+	}
+
+	// 1) 事件详情。
+	status, _, body := h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/callback-events/evt-f3",
+		"console-ok", "req-f3-detail", nil)
+	requireHTTP(t, status, http.StatusOK, body, "F3 事件详情")
+	detail := decodeObject(t, body)
+	payloadJSON, _ := detail["payloadJson"].(string)
+	assertPayload("F3 事件详情", payloadJSON)
+
+	// 2) CALLBACK 导出。
+	callbackNDJSON := string(h.exportAndDownload(t, "exp-f3-callback", "CALLBACK", "req-f3-callback", nil))
+	assertPayload("F3 CALLBACK 导出", callbackNDJSON)
+
+	// 3) 命令证据：protocol_ref 同时塞入四种未知字段，详情不得带出。
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.send_attempts
+		 (attempt_id, site_id, device_id, session_generation, command_id, attempt_no,
+		  task_id, step_id, protocol_ref, disposition, sent_at)
+		 VALUES ('att-f3',$1,'dev-f3',1,'cmd-f3',1,'T-F3','S-1',$2,'committed',now())`,
+		consoleSite, []byte(`{"orderId":"O-F3","orderUpdateId":2,"actionId":"A-F3",
+		 "unknownTop":{"inner":"cmd-top-value"},
+		 "unknownNested":{"inner":"cmd-nested-value"},
+		 "deepUnknown":{"a":{"b":"cmd-deep-value"}},
+		 "unknownArray":[{"inner":"cmd-array-value"}]}`)); err != nil {
+		t.Fatalf("写 F3 命令证据失败: %v", err)
+	}
+	status, _, body = h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/evidence/commands?deviceId=dev-f3",
+		"console-ok", "req-f3-command-detail", nil)
+	requireHTTP(t, status, http.StatusOK, body, "F3 命令证据详情")
+	commandDetail := string(body)
+	for _, key := range []string{"unknownTop", "unknownNested", "deepUnknown", "unknownArray",
+		"cmd-top-value", "cmd-nested-value", "cmd-deep-value", "cmd-array-value"} {
+		if strings.Contains(commandDetail, key) {
+			t.Fatalf("F3 命令证据详情不应出现未知字段/原值 %q: %s", key, commandDetail)
+		}
+	}
+	for _, want := range []string{`"commandId":"cmd-f3"`, `"orderId":"O-F3"`,
+		`"orderUpdateId":2`, `"actionId":"A-F3"`} {
+		if !strings.Contains(commandDetail, want) {
+			t.Fatalf("F3 命令证据详情应保留契约字段 %q: %s", want, commandDetail)
+		}
+	}
+
+	// 4) COMMAND 导出。
+	commandNDJSON := string(h.exportAndDownload(t, "exp-f3-command", "COMMAND", "req-f3-command",
+		map[string]any{"deviceId": "dev-f3"}))
+	for _, key := range []string{"unknownTop", "unknownNested", "deepUnknown", "unknownArray",
+		"cmd-top-value", "cmd-nested-value", "cmd-deep-value", "cmd-array-value"} {
+		if strings.Contains(commandNDJSON, key) {
+			t.Fatalf("F3 COMMAND 导出不应出现未知字段/原值 %q: %s", key, commandNDJSON)
+		}
+	}
+	for _, want := range []string{`"commandId":"cmd-f3"`, `"orderId":"O-F3"`,
+		`"orderUpdateId":2`, `"actionId":"A-F3"`} {
+		if !strings.Contains(commandNDJSON, want) {
+			t.Fatalf("F3 COMMAND 导出应保留契约字段 %q: %s", want, commandNDJSON)
+		}
 	}
 }
