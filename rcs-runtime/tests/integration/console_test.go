@@ -944,6 +944,86 @@ func TestConsoleExportAudit(t *testing.T) {
 	}
 }
 
+// TestConsoleDownloadHTTPDigestMismatch 覆盖 HTTP 流式下载的摘要预检：正常制品
+// 先发 200 并输出内容；摘要不一致必须在写响应头前拒绝，返回非 200 错误信封
+// （reason=ARTIFACT_DIGEST_MISMATCH 且带 requestId），不得出现 200 空响应。
+func TestConsoleDownloadHTTPDigestMismatch(t *testing.T) {
+	h := newConsoleHarness(t)
+	ctx := context.Background()
+	token := "console-token"
+	principal := consoleTestPrincipal(token)
+	h.seedGrant(t, principal, "evidence.read", "evidence.export")
+	h.seedTask(t, "T-30", 3)
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.handovers
+		 (handover_id, site_id, task_id, step_id, load_id, from_point_id, to_point_id,
+		  outcome, occurred_at, reason)
+		 VALUES ('ho-http',$1,'T-30','S-1','LOAD-1','P-1','P-2',1,now(),'完成')`,
+		consoleSite); err != nil {
+		t.Fatalf("写交接失败: %v", err)
+	}
+	reqCtx := consoleContext(1)
+	actor := consoleActor(principal)
+	created, err := h.console.CreateEvidenceExport(ctx, &rcsv1.CreateEvidenceExportRequest{
+		Context: reqCtx, Actor: actor, OperationId: "exp-http-1", Kind: "HANDOVER",
+		Format: "JSONL", Reason: "下载完整性验证",
+	})
+	if err != nil {
+		t.Fatalf("创建导出失败: %v", err)
+	}
+	if _, err := h.worker.RunOnce(ctx); err != nil {
+		t.Fatalf("异步处理失败: %v", err)
+	}
+	handler := api.NewAdminHandlerWithConsole(api.Config{
+		SiteID: consoleSite, ConsoleTokens: map[string]api.ConsoleCredential{
+			token: {SiteID: consoleSite},
+		},
+	}, nil, h.ops, nil, nil, h.console, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	download := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/sites/"+consoleSite+
+			"/evidence-exports/"+created.GetExportId()+"/download", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+	okRec := download()
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("正常制品应 200，实际 %d %s", okRec.Code, okRec.Body.String())
+	}
+	if okRec.Body.Len() == 0 || !strings.Contains(okRec.Body.String(), `"handoverId":"ho-http"`) {
+		t.Fatalf("正常制品应有内容，实际 %q", okRec.Body.String())
+	}
+	if cd := okRec.Header().Get("Content-Disposition"); !strings.Contains(cd, ".ndjson") {
+		t.Fatalf("应带 Content-Disposition 下载名，实际 %q", cd)
+	}
+	// 制品被篡改：HTTP 层必须先判定摘要再写响应头。
+	if _, err := h.conn.Exec(ctx,
+		`UPDATE rcs_core.evidence_exports SET artifact='corrupted' WHERE export_id=$1`,
+		created.GetExportId()); err != nil {
+		t.Fatalf("篡改制品失败: %v", err)
+	}
+	badRec := download()
+	if badRec.Code == http.StatusOK {
+		t.Fatalf("摘要不一致不得返回 200，实际 %d %q", badRec.Code, badRec.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(badRec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("错误响应应为 JSON 信封，实际 %q: %v", badRec.Body.String(), err)
+	}
+	if body["reason"] != "ARTIFACT_DIGEST_MISMATCH" {
+		t.Fatalf("错误信封 reason 应为 ARTIFACT_DIGEST_MISMATCH，实际 %v", body["reason"])
+	}
+	if id, _ := body["requestId"].(string); id == "" ||
+		badRec.Header().Get("X-Request-Id") == "" {
+		t.Fatalf("错误信封与响应头都应带 requestId，实际 %v / %q",
+			body["requestId"], badRec.Header().Get("X-Request-Id"))
+	}
+	if !strings.Contains(badRec.Body.String(), "导出制品校验失败") {
+		t.Fatalf("错误说明应可对外，实际 %q", badRec.Body.String())
+	}
+}
+
 // TestConsoleWritePaused 覆盖 WRITE_PAUSED 下 Q9/Q11 可用而 Q12 503。
 func TestConsoleWritePaused(t *testing.T) {
 	dir := t.TempDir()
