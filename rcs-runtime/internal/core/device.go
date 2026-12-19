@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/ha"
 	"rcs.local/runtime/internal/store"
 )
 
@@ -70,15 +71,31 @@ func (s *Store) GetDeviceSessionPeer(ctx context.Context, siteID, deviceID strin
 // StartDeviceSession 登记设备会话：重放同一连接幂等返回原会话；
 // 新连接通过比较版本取得新代次；旧代次登记拒绝（08契约 §4）。
 // peerPrincipal/peerRole 为调用方传输身份（Q04 设备组绑定，明文调用为空）。
-func (s *Store) StartDeviceSession(ctx context.Context, siteID, deviceID, connectionID,
-	profileRevision string, expectedGeneration uint64, peerPrincipal, peerRole string) (*rcsv1.StartDeviceSessionReply, error) {
+// D18：会话登记校验站点代次（缺失按站点策略 observe/enforce）与 dispatch 门禁。
+func (s *Store) StartDeviceSession(ctx context.Context, siteID string, reqEpoch *uint64,
+	deviceID, connectionID, profileRevision string, expectedGeneration uint64,
+	peerPrincipal, peerRole string) (*rcsv1.StartDeviceSessionReply, error) {
 	if deviceID == "" || connectionID == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少设备或连接标识")
+	}
+	var err error
+	if ctx, err = s.checkRequest(ctx, siteID, reqEpoch, ha.OpSessionRegister, "device:"+deviceID); err != nil {
+		return nil, err
 	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
+	// D18：写入事务内复核站点代次与生产租约。
+	if err := s.recheckEpochTx(ctx, tx, siteID); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+	if err := s.requireLeaseTx(ctx, tx, siteID); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var cur int64
@@ -97,8 +114,9 @@ func (s *Store) StartDeviceSession(ctx context.Context, siteID, deviceID, connec
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO rcs_core.device_sessions
 			 (device_id, site_id, session_generation, connection_id, device_profile_revision,
-			  peer_principal, peer_role)
-			 VALUES ($1,$2,1,$3,$4,$5,$6)`,
+			  peer_principal, peer_role, session_epoch)
+			 VALUES ($1,$2,1,$3,$4,$5,$6,
+			         COALESCE((SELECT epoch FROM rcs_core.current_site_epoch WHERE site_id=$2),1))`,
 			deviceID, siteID, connectionID, nullableString(profileRevision),
 			nullableString(peerPrincipal), nullableString(peerRole)); err != nil {
 			return nil, err
@@ -135,7 +153,9 @@ func (s *Store) StartDeviceSession(ctx context.Context, siteID, deviceID, connec
 		`UPDATE rcs_core.device_sessions
 		 SET session_generation=$3, connection_id=$4, device_profile_revision=$5,
 		     peer_principal=$6, peer_role=$7,
-		     frozen=false, frozen_reason=NULL, frozen_at=NULL, updated_at=now()
+		     frozen=false, frozen_reason=NULL, frozen_at=NULL,
+		     session_epoch=COALESCE((SELECT epoch FROM rcs_core.current_site_epoch WHERE site_id=$2),1),
+		     updated_at=now()
 		 WHERE device_id=$1 AND site_id=$2`,
 		deviceID, siteID, next, connectionID, nullableString(profileRevision),
 		nullableString(peerPrincipal), nullableString(peerRole)); err != nil {
@@ -173,10 +193,22 @@ func (s *Store) CheckCommandPermit(ctx context.Context, siteID string,
 	if deviceID == "" || commandID == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少设备或命令")
 	}
+	// D18：发令许可校验站点代次与 dispatch 门禁/生产状态（停写期拒绝新许可）。
+	var err error
+	if ctx, err = s.checkRequest(ctx, siteID, req.GetContext().DispatchEpoch,
+		ha.OpDispatch, "device:"+deviceID); err != nil {
+		return nil, err
+	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
+	// D18：写入事务内复核站点代次。
+	if err := s.recheckEpochTx(ctx, tx, siteID); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// 1. 锁会话行：换会话与许可判定串行（同一事务内比较当前代次与冻结状态）。
@@ -392,11 +424,22 @@ func (s *Store) ReportControlEvent(ctx context.Context, siteID string,
 	if deviceID == "" || eventID == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少设备或事件 ID")
 	}
-
+	// D18：可靠控制事件属于现场观测，校验代次后只要求观测门禁（不要求生产租约）。
+	var err error
+	if ctx, err = s.checkRequest(ctx, siteID, req.GetContext().DispatchEpoch,
+		ha.OpObservation, "device:"+deviceID); err != nil {
+		return nil, err
+	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
+	// D18：写入事务内复核站点代次。
+	if err := s.recheckEpochTx(ctx, tx, siteID); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// 会话代次校验：锁定会话行后比较；旧代次回执拒绝（旧会话消息不能推进现场状态）。
@@ -487,8 +530,10 @@ func (s *Store) ReportControlEvent(ctx context.Context, siteID string,
 	observedAt := req.GetObservedAt().AsTime()
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO rcs_core.control_events
-		 (event_id, site_id, device_id, session_generation, control_seq, kind, evidence, observed_at)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+		 (event_id, site_id, device_id, session_generation, control_seq, kind, evidence,
+		  observed_at, site_epoch)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,
+		         COALESCE((SELECT epoch FROM rcs_core.current_site_epoch WHERE site_id=$2),1))`,
 		eventID, siteID, deviceID, req.GetSession().GetSessionGeneration(),
 		req.GetControlSeq(), kind, evidence, observedAt); err != nil {
 		return nil, err
@@ -721,6 +766,12 @@ func (s *Store) ReportDeviceState(ctx context.Context, siteID string,
 	if deviceID == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少设备")
 	}
+	// D18：状态快照属于现场观测，校验代次与观测门禁（停写期仍可保存观测）。
+	var err error
+	if ctx, err = s.checkRequest(ctx, siteID, req.GetContext().DispatchEpoch,
+		ha.OpObservation, "device:"+deviceID); err != nil {
+		return nil, err
+	}
 	gen, err := s.currentGeneration(ctx, deviceID, siteID)
 	if err != nil {
 		return nil, err
@@ -737,6 +788,12 @@ func (s *Store) ReportDeviceState(ctx context.Context, siteID string,
 	if err != nil {
 		return nil, err
 	}
+	// D18：写入事务内复核站点代次。
+	if err := s.recheckEpochTx(ctx, tx, siteID); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+
 	defer func() { _ = tx.Rollback(ctx) }()
 	var storedSeq int64
 	err = tx.QueryRow(ctx,
@@ -784,6 +841,7 @@ type SendAttemptInput struct {
 	StepIteration     uint32
 	ProtocolRef       *rcsv1.ProtocolCommandRef
 	ExpiresAt         *time.Time
+	DispatchEpoch     *uint64 // 站点代次（发令许可与写入前复核）
 }
 
 // RegisterSendAttempt 登记命令发送尝试（同命令同尝试号幂等），
@@ -791,6 +849,12 @@ type SendAttemptInput struct {
 func (s *Store) RegisterSendAttempt(ctx context.Context, in *SendAttemptInput) (*rcsv1.SendCommandReply, error) {
 	if in.CommandID == "" || in.DeviceID == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少命令或设备")
+	}
+	// D18：发令写入前校验站点代次与 dispatch 门禁（与 CheckCommandPermit 同源）。
+	var err error
+	if ctx, err = s.checkRequest(ctx, in.SiteID, in.DispatchEpoch,
+		ha.OpDispatch, "device:"+in.DeviceID); err != nil {
+		return nil, err
 	}
 	protocolRef, err := json.Marshal(in.ProtocolRef)
 	if err != nil {
@@ -800,6 +864,16 @@ func (s *Store) RegisterSendAttempt(ctx context.Context, in *SendAttemptInput) (
 	if err != nil {
 		return nil, err
 	}
+	// D18：写入事务内复核站点代次与生产租约。
+	if err := s.recheckEpochTx(ctx, tx, in.SiteID); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+	if err := s.requireLeaseTx(ctx, tx, in.SiteID); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// 幂等：同命令同尝试号已登记 → 返回已有。
@@ -827,8 +901,9 @@ func (s *Store) RegisterSendAttempt(ctx context.Context, in *SendAttemptInput) (
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO rcs_core.send_attempts
 		 (attempt_id, site_id, device_id, session_generation, command_id, attempt_no,
-		  task_id, step_id, protocol_ref, disposition, sent_at, expires_at)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'committed',now(),$10)`,
+		  task_id, step_id, protocol_ref, disposition, sent_at, expires_at, site_epoch)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'committed',now(),$10,
+		         COALESCE((SELECT epoch FROM rcs_core.current_site_epoch WHERE site_id=$2),1))`,
 		newID(), in.SiteID, in.DeviceID, in.SessionGeneration, in.CommandID, in.AttemptNo,
 		nullableString(in.TaskID), nullableString(in.StepKey), protocolRef, expiresAt); err != nil {
 		return nil, err

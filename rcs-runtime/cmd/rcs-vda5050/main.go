@@ -88,6 +88,8 @@ func main() {
 		reporters := make(map[string]*devicecore.Reporter, len(cfg.Vehicles))
 		for _, v := range cfg.Vehicles {
 			reporters[v.ID] = devicecore.NewReporter(coreClient, cfg.SiteID, v.ID, base, "vda5050:"+v.Protocol)
+			// D18：配置 HA 门禁目录时，会话与证据上报携带 dispatch 门禁声明的站点代次。
+			reporters[v.ID].SetGateEpochSource(os.Getenv("RCS_HA_GATE_DIR"))
 		}
 		go runDeviceReporter(ctx, svc, reporters, cfg.SiteID, logger)
 		logger.Info("core device reporter started", "devices", len(reporters))
