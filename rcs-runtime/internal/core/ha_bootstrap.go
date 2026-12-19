@@ -102,6 +102,8 @@ func (g *HAGuard) Bootstrap(ctx context.Context, promotionKey string) (Bootstrap
 		}
 		result.Epoch = current
 	}
+	// 记录本进程权威代次：后续关键写入事务内以该代次与库内当前代次比对。
+	g.setEpoch(result.Epoch)
 
 	lease, err := g.store.AcquireProductionLease(ctx, LeaseAcquireInput{
 		SiteID: g.cfg.SiteID, BootID: g.bootID, NodeID: g.cfg.NodeID,
@@ -220,12 +222,4 @@ func (g *HAGuard) RunLeaseRenewal(ctx context.Context) {
 			return
 		}
 	}
-}
-
-// DispatchApproved 汇总判断当前是否可启动调度/发令工作者（门禁 + 生产状态）。
-func (g *HAGuard) DispatchApproved(ctx context.Context) bool {
-	if !g.Enabled() {
-		return true
-	}
-	return g.Authorize(ctx, ha.OpDispatch, "rcs-core") == nil
 }

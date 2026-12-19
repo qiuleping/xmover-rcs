@@ -41,6 +41,16 @@ func (s *Store) AssignTaskFromGrant(ctx context.Context, siteID, taskID, vehicle
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// R1：调度推进任务也属于关键写入，先复核租约与站点代次栅栏（与提交入口
+	// 同锁序：都在业务行锁之前），并取已校验代次作为写值（S1）。
+	if err := s.requireLeaseTx(ctx, tx, siteID); err != nil {
+		return err
+	}
+	epoch, denial, err := s.resolveEpochFenceTx(ctx, tx, siteID, nil, commitOpDispatch)
+	if err != nil {
+		return s.failCommitFence(ctx, tx, denial, err)
+	}
+
 	r, err := lockWorkerTask(ctx, tx, siteID, taskID)
 	if err != nil {
 		return err
@@ -88,13 +98,16 @@ func (s *Store) AssignTaskFromGrant(ctx context.Context, siteID, taskID, vehicle
 	}
 	newVersion := r.version + 1
 	opTime := time.Now().UTC()
+	// 任务投影同时记录已校验站点代次（S1）：不再依赖列默认 1，
+	// 接管对账按代次区分切换前后的任务投影。
 	if _, err := tx.Exec(ctx,
 		`UPDATE rcs_core.tasks
 		 SET state=$1, task_version=$2, wms_state='dispatch',
-		     wms_station=$3, wms_layer=$4, wms_vehicle_id=$5, wms_op_time=$6, updated_at=now()
+		     wms_station=$3, wms_layer=$4, wms_vehicle_id=$5, wms_op_time=$6,
+		     site_epoch=$9, updated_at=now()
 		 WHERE task_id=$7 AND site_id=$8`,
 		int32(rcsv1.TaskState_TASK_ASSIGNED), newVersion, station, layer, vehicleID, opTime,
-		taskID, siteID); err != nil {
+		taskID, siteID, epoch); err != nil {
 		return err
 	}
 	ws := wmsStatusFor("dispatch", &station, &layer, &vehicleID, &opTime)
