@@ -201,7 +201,9 @@ func (s *Store) EnsureSiteEpoch(ctx context.Context, siteID string, ev EpochEvid
 	current := uint64(epoch)
 	if !allocated {
 		// 同一 timeline 幂等命中：返回站点当前代次（可能是更高代次）。
-		if v, _, err := s.CurrentSiteEpoch(ctx, siteID); err == nil {
+		// 必须在同一事务内读取：此时事务已持有 allocate_site_epoch 的 advisory lock，
+		// 再经连接池取第二条连接会在并发分配占满池时自锁（固定用 tx 复用连接）。
+		if v, _, err := currentSiteEpochQ(ctx, tx, siteID); err == nil {
 			current = v
 		}
 	}
