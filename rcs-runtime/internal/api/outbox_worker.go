@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/ha"
 )
 
 // CallbackConfig 是 WMS 回传配置：状态回调必填，资源控制回调按站点开关启用。
@@ -23,6 +24,7 @@ type CallbackConfig struct {
 	ResourceURL        string // /external/v2.0/resource/ctrl 回调地址
 	ClientID           string // 回传报文 ClientId（RCS 身份）
 	EnableResourceCtrl bool   // 可选资源控制回传开关
+	HAGateDir          string // D18 HA 门禁目录（投递请求携带站点代次）
 }
 
 // OutboxWorker 回传工作者：领取核心 Outbox 事件、构造 V2.13 回调并确认投递。
@@ -33,12 +35,13 @@ type OutboxWorker struct {
 	logger     *slog.Logger
 	workerID   string
 	httpClient *http.Client
+	epoch      ha.EpochSource
 }
 
 // NewOutboxWorker 构造回传工作者；回调超时与连接池按站点配置。
 func NewOutboxWorker(core rcsv1.CallbackOutboxClient, config CallbackConfig, logger *slog.Logger) *OutboxWorker {
 	host, _ := os.Hostname()
-	return &OutboxWorker{
+	worker := &OutboxWorker{
 		core:     core,
 		config:   config,
 		logger:   logger,
@@ -48,6 +51,20 @@ func NewOutboxWorker(core rcsv1.CallbackOutboxClient, config CallbackConfig, log
 			Transport: http.DefaultTransport,
 		},
 	}
+	if config.HAGateDir != "" {
+		// 投递属于生产角色义务：代次取自 dispatch 门禁，供核心校验领取/确认代次。
+		worker.epoch = ha.NewGateEpochSource(config.HAGateDir, ha.GateDispatch)
+	}
+	return worker
+}
+
+// requestContext 构造投递请求上下文并携带 dispatch 门禁声明的站点代次。
+func (w *OutboxWorker) requestContext() *rcsv1.RequestContext {
+	reqCtx := &rcsv1.RequestContext{SiteId: w.config.SiteID}
+	if w.epoch != nil {
+		reqCtx.DispatchEpoch = w.epoch()
+	}
+	return reqCtx
 }
 
 // Run 循环领取并投递事件，直到上下文取消。
@@ -60,7 +77,7 @@ func (w *OutboxWorker) Run(ctx context.Context) {
 		default:
 		}
 		reply, err := w.core.ClaimEvents(ctx, &rcsv1.ClaimEventsRequest{
-			Context:       &rcsv1.RequestContext{SiteId: w.config.SiteID},
+			Context:       w.requestContext(),
 			ClaimId:       fmt.Sprintf("claim-%d", time.Now().UnixNano()),
 			WorkerId:      w.workerID,
 			DestinationId: w.config.SiteID,
@@ -163,7 +180,7 @@ func (w *OutboxWorker) deliverOne(ctx context.Context, claimed *rcsv1.ClaimedEve
 func (w *OutboxWorker) record(ctx context.Context, claimed *rcsv1.ClaimedEvent,
 	outcome rcsv1.RecordDeliveryRequest_Outcome, reason string) {
 	reply, err := w.core.RecordDelivery(ctx, &rcsv1.RecordDeliveryRequest{
-		Context:    &rcsv1.RequestContext{SiteId: w.config.SiteID},
+		Context:    w.requestContext(),
 		WorkerId:   w.workerID,
 		EventId:    claimed.GetEvent().GetEventId(),
 		LeaseToken: claimed.GetLeaseToken(),

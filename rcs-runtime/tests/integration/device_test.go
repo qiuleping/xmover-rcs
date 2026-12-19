@@ -124,7 +124,7 @@ func TestCommandPermitAndReceipt(t *testing.T) {
 	taskID := rep.GetTask().GetTaskId()
 
 	// 会话登记。
-	if _, err := store.StartDeviceSession(ctx, "site-a", "AGV-1", "conn-1", "sim.v1", 0, "", ""); err != nil {
+	if _, err := store.StartDeviceSession(ctx, "site-a", nil, "AGV-1", "conn-1", "sim.v1", 0, "", ""); err != nil {
 		t.Fatalf("会话登记失败: %v", err)
 	}
 
@@ -290,7 +290,7 @@ func TestCommandPermitAndReceipt(t *testing.T) {
 		t.Fatalf("登记第二个发送尝试失败: %v", err)
 	}
 	// 会话推进后，旧代次回执拒绝（旧回执无法覆盖当前结果）。
-	if _, err := store.StartDeviceSession(ctx, "site-a", "AGV-1", "conn-2", "sim.v1", 1, "", ""); err != nil {
+	if _, err := store.StartDeviceSession(ctx, "site-a", nil, "AGV-1", "conn-2", "sim.v1", 1, "", ""); err != nil {
 		t.Fatalf("新会话登记失败: %v", err)
 	}
 	if _, err := store.ReportControlEvent(ctx, "site-a", &rcsv1.ReportControlEventRequest{
@@ -309,7 +309,7 @@ func TestCommandPermitAndReceipt(t *testing.T) {
 func TestControlEventSeqAndOccupancy(t *testing.T) {
 	ctx := context.Background()
 	_, store, testURL := startCoreEvents(t, "site-a")
-	if _, err := store.StartDeviceSession(ctx, "site-a", "LIFT-1", "conn-1", "sim.v1", 0, "", ""); err != nil {
+	if _, err := store.StartDeviceSession(ctx, "site-a", nil, "LIFT-1", "conn-1", "sim.v1", 0, "", ""); err != nil {
 		t.Fatalf("会话登记失败: %v", err)
 	}
 	occ := func(eventID string, seq uint64, state rcsv1.OccupancyState) (*rcsv1.ReportControlEventReply, error) {
@@ -472,7 +472,7 @@ func TestCommandPermitAuthoritativeGuards(t *testing.T) {
 		t.Fatalf("受理任务失败: %v", err)
 	}
 	taskID := rep.GetTask().GetTaskId()
-	if _, err := store.StartDeviceSession(ctx, "site-a", "AGV-1", "conn-1", "sim.v1", 0, "", ""); err != nil {
+	if _, err := store.StartDeviceSession(ctx, "site-a", nil, "AGV-1", "conn-1", "sim.v1", 0, "", ""); err != nil {
 		t.Fatalf("会话登记失败: %v", err)
 	}
 	// 车辆登记：控制版本 2、归属调度域 D1（active）。
@@ -649,7 +649,7 @@ func TestCommandPermitAuthoritativeGuards(t *testing.T) {
 	}
 
 	// 7. 序号缺口持久冻结：新设备 AGV-2 缺口后许可拒绝；新会话解除冻结但旧代次尝试拒绝。
-	if _, err := store.StartDeviceSession(ctx, "site-a", "AGV-2", "conn-1", "sim.v1", 0, "", ""); err != nil {
+	if _, err := store.StartDeviceSession(ctx, "site-a", nil, "AGV-2", "conn-1", "sim.v1", 0, "", ""); err != nil {
 		t.Fatalf("AGV-2 会话登记失败: %v", err)
 	}
 	commitAction("pick3", 2, "")
@@ -689,7 +689,7 @@ func TestCommandPermitAuthoritativeGuards(t *testing.T) {
 		t.Fatalf("冻结期间证据上报应允许: %v", err)
 	}
 	// 新会话（重连）解除冻结；旧代次发送尝试仍拒绝，新代次尝试允许。
-	if _, err := store.StartDeviceSession(ctx, "site-a", "AGV-2", "conn-2", "sim.v1", 1, "", ""); err != nil {
+	if _, err := store.StartDeviceSession(ctx, "site-a", nil, "AGV-2", "conn-2", "sim.v1", 1, "", ""); err != nil {
 		t.Fatalf("AGV-2 新会话失败: %v", err)
 	}
 	if _, err := permit("AGV-2", 2, "CMD-G3", 0); status.Code(err) != codes.FailedPrecondition ||
@@ -708,7 +708,7 @@ func TestCommandPermitAuthoritativeGuards(t *testing.T) {
 func TestOccupancyVersionAndTimeProtection(t *testing.T) {
 	ctx := context.Background()
 	_, store, testURL := startCoreEvents(t, "site-a")
-	if _, err := store.StartDeviceSession(ctx, "site-a", "LIFT-1", "conn-1", "sim.v1", 0, "", ""); err != nil {
+	if _, err := store.StartDeviceSession(ctx, "site-a", nil, "LIFT-1", "conn-1", "sim.v1", 0, "", ""); err != nil {
 		t.Fatalf("会话登记失败: %v", err)
 	}
 	conn := pgxMustConn(t, testURL)

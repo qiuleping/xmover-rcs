@@ -91,7 +91,7 @@ func newFakeRobotAdapter(t *testing.T, store *core.Store, siteID, deviceID,
 	if err != nil {
 		t.Fatalf("读取会话失败: %v", err)
 	}
-	rep, err := store.StartDeviceSession(ctx, siteID, deviceID, connectionID, "fake.v1",
+	rep, err := store.StartDeviceSession(ctx, siteID, nil, deviceID, connectionID, "fake.v1",
 		cur.GetSessionGeneration(), "", "")
 	if err != nil {
 		t.Fatalf("登记会话失败: %v", err)

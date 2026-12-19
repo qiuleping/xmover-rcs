@@ -26,6 +26,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/ha"
 )
 
 // maxAdminBody 限制管理路由请求体大小（地图文档含完整路网与库位）。
@@ -40,6 +41,8 @@ type AdminHandler struct {
 	periphClient rcsv1.PeripheralAdapterClient
 	policyClient rcsv1.PolicyAdminClient
 	logger       *slog.Logger
+	// epoch 从 ingress 门禁读站点代次（发布激活等写操作携带，D18）。
+	epoch ha.EpochSource
 }
 
 // NewAdminHandler 组装管理路由（rcs-map 未配置时返回依赖不可用；opsClient 用于
@@ -49,6 +52,9 @@ func NewAdminHandler(cfg Config, mapClient rcsv1.MapReleaseClient,
 	policyClient rcsv1.PolicyAdminClient, logger *slog.Logger) http.Handler {
 	h := &AdminHandler{cfg: cfg, mapClient: mapClient, opsClient: opsClient,
 		periphClient: periphClient, policyClient: policyClient, logger: logger}
+	if cfg.HAGateDir != "" {
+		h.epoch = ha.NewGateEpochSource(cfg.HAGateDir, ha.GateIngress)
+	}
 	mux := http.NewServeMux()
 	// 草稿与发布（08契约 §5 路由表）。
 	mux.HandleFunc("POST /api/v1/sites/{siteId}/map-drafts", h.createDraft)
@@ -160,7 +166,12 @@ func (h *AdminHandler) reqContext(siteID, token string, r *http.Request) (*rcsv1
 	if requestID == "" {
 		requestID = adminRequestID()
 	}
-	return &rcsv1.RequestContext{SiteId: siteID, RequestId: requestID},
+	reqCtx := &rcsv1.RequestContext{SiteId: siteID, RequestId: requestID}
+	if h.epoch != nil {
+		// D18：发布激活等写操作按 ingress 门禁声明的站点代次提交。
+		reqCtx.DispatchEpoch = h.epoch()
+	}
+	return reqCtx,
 		&rcsv1.BusinessActor{PrincipalId: operatorID(token)}
 }
 

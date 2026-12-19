@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/ha"
 )
 
 // Reporter 是单个设备的面向上报器：维护核心会话代次、快照序号与事件序号。
@@ -27,12 +28,17 @@ type Reporter struct {
 	connectionBase  string
 	profileRevision string
 	now             func() time.Time
+	// epoch 提供当前站点代次（D18）：会话登记与证据上报携带 dispatchEpoch，
+	// 未配置 HA 门禁时为 nil，请求不携带代次。
+	epoch func() *uint64
 
 	mu           sync.Mutex
 	connectionID string
 	generation   uint64
 	lastSnapSeq  uint64
 	fullReported bool
+	lastEpoch    uint64
+	epochSeen    bool
 	controlSeq   uint64
 	pending      *pendingControl
 	reported     map[string]bool
@@ -292,7 +298,40 @@ func (r *Reporter) flushPending(ctx context.Context) error {
 	return nil
 }
 
-// reqCtx 构造统一请求上下文（站点隔离与追踪）。
+// SetDispatchEpochProvider 设置站点代次来源（D18，供 rcs-core 校验会话与证据代次）。
+func (r *Reporter) SetDispatchEpochProvider(fn func() *uint64) {
+	r.epoch = fn
+}
+
+// SetGateEpochSource 从 HA dispatch 门禁目录读取站点代次（目录为空时不设置）。
+func (r *Reporter) SetGateEpochSource(gateDir string) {
+	if strings.TrimSpace(gateDir) == "" {
+		return
+	}
+	r.epoch = ha.NewGateEpochSource(gateDir, ha.GateDispatch)
+}
+
+// reqCtx 构造统一请求上下文（站点隔离与追踪），配置代次来源时携带 dispatchEpoch。
+// 站点代次变化意味着旧会话作废（20 §5.2）：本地下次上报前重新登记会话并强制
+// 全量快照，重建位姿、载荷、模式与活跃协议命令基线。
 func (r *Reporter) reqCtx(requestID string) *rcsv1.RequestContext {
-	return &rcsv1.RequestContext{SiteId: r.siteID, RequestId: requestID}
+	reqCtx := &rcsv1.RequestContext{SiteId: r.siteID, RequestId: requestID}
+	if r.epoch == nil {
+		return reqCtx
+	}
+	epoch := r.epoch()
+	reqCtx.DispatchEpoch = epoch
+	if epoch == nil {
+		return reqCtx
+	}
+	r.mu.Lock()
+	if r.epochSeen && r.lastEpoch != *epoch {
+		// 代次推进：清空会话代次与全量基线，下一轮 ReportSnapshot 重新登记会话。
+		r.generation = 0
+		r.fullReported = false
+	}
+	r.lastEpoch = *epoch
+	r.epochSeen = true
+	r.mu.Unlock()
+	return reqCtx
 }

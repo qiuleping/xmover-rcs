@@ -47,7 +47,7 @@ func TestOrderSequenceStateMachine(t *testing.T) {
 	conn := pgxMustConn(t, testURL)
 	seedBindingIntent(t, testURL, "site-a", "TASK-SEQ", "cmd-seq-1")
 
-	rep, err := store.StartDeviceSession(ctx, "site-a", "V-1", "conn-seq", "fake.v1", 0, "", "")
+	rep, err := store.StartDeviceSession(ctx, "site-a", nil, "V-1", "conn-seq", "fake.v1", 0, "", "")
 	if err != nil {
 		t.Fatalf("登记会话失败: %v", err)
 	}
