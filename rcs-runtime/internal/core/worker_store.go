@@ -88,10 +88,14 @@ func (s *Store) AssignTaskFromGrant(ctx context.Context, siteID, taskID, vehicle
 	}
 	newVersion := r.version + 1
 	opTime := time.Now().UTC()
+	// 任务投影同时记录站点代次（D18 加固）：调度推进不再依赖列默认 1，
+	// 接管对账按代次区分切换前后的任务投影。
 	if _, err := tx.Exec(ctx,
 		`UPDATE rcs_core.tasks
 		 SET state=$1, task_version=$2, wms_state='dispatch',
-		     wms_station=$3, wms_layer=$4, wms_vehicle_id=$5, wms_op_time=$6, updated_at=now()
+		     wms_station=$3, wms_layer=$4, wms_vehicle_id=$5, wms_op_time=$6,
+		     site_epoch=COALESCE((SELECT epoch FROM rcs_core.current_site_epoch WHERE site_id=$8),1),
+		     updated_at=now()
 		 WHERE task_id=$7 AND site_id=$8`,
 		int32(rcsv1.TaskState_TASK_ASSIGNED), newVersion, station, layer, vehicleID, opTime,
 		taskID, siteID); err != nil {

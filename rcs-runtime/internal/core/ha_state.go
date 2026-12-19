@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -557,6 +558,10 @@ type HAGuard struct {
 	gates  *ha.Checker
 	logger *slog.Logger
 	bootID string
+	// epoch 是本进程启动接管时确认的权威站点代次：提交事务内与库内
+	// current_site_epoch 比对，新主晋升后旧进程仍持旧代次即为脑裂证据
+	// （D18 加固，20 §3.4：不能只信本地库与入口值）。
+	epoch atomic.Uint64
 }
 
 // NewHAGuard 构造 HA 门禁运行时并解析当前 boot_id。
@@ -581,6 +586,23 @@ func NewHAGuard(store *Store, cfg HAConfig, logger *slog.Logger) *HAGuard {
 
 // Enabled 返回是否启用严格 HA 判定。
 func (g *HAGuard) Enabled() bool { return g != nil && g.cfg.Enabled }
+
+// CurrentEpoch 返回本进程在启动接管时确认的权威站点代次（D18 加固）。
+// 未启用 HA 或代次尚未确认（备库/待命/证据不可用）时 ok=false。
+func (g *HAGuard) CurrentEpoch() (uint64, bool) {
+	if !g.Enabled() {
+		return 0, false
+	}
+	e := g.epoch.Load()
+	return e, e != 0
+}
+
+// setEpoch 记录本进程权威代次（仅 Bootstrap 分配/读取成功与生产开放时调用）。
+func (g *HAGuard) setEpoch(epoch uint64) {
+	if epoch != 0 {
+		g.epoch.Store(epoch)
+	}
+}
 
 // BootID 返回本进程使用的启动标识。
 func (g *HAGuard) BootID() string { return g.bootID }
@@ -736,6 +758,8 @@ func (g *HAGuard) ActivateProduction(ctx context.Context, actor, tier string) er
 		return status.Errorf(codes.FailedPrecondition,
 			"SITE_NOT_READY: 当前模式 %s 不允许开放生产", view.State.Mode)
 	}
+	// 开放生产前刷新本进程权威代次：接管脚本可能在启动后才补分配代次。
+	g.setEpoch(view.Epoch)
 	// 两个门禁都必须通过：入口已恢复不代表派发已批准。
 	if _, err := g.gates.Check(ha.GateIngress, g.cfg.SiteID, &view.Epoch); err != nil {
 		return denialStatus(err)
