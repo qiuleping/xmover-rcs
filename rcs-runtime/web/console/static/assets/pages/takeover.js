@@ -82,7 +82,7 @@ export function render(ctx) {
       { status: 'grpc', path: 'TaskControl.ControlTask(PAUSE/RESUME)', note: '接管前置的任务暂停/恢复仅内部 gRPC' },
       { status: 'grpc', path: 'DeviceEvents.ReportControlEvent', note: '模式与故障证据上报仅内部 gRPC' },
       { status: 'none', path: 'POST /api/v1/sites/{siteId}/takeovers', note: '接管单创建/确认/恢复待建，本页为原型兜底' },
-      { status: 'doc', path: 'POST /api/v1/sites/{siteId}/tasks/{taskId}/control', note: 'Q11 契约已定；接管流程本版不接写操作' },
+      { status: 'none', path: 'POST /api/v1/sites/{siteId}/tasks/{taskId}/control', note: '契约未覆盖（Q11 仅证据与导出，不含任务控制）；接管流程本版不接写操作' },
     ], { note: '职责分离：调度员发起（takeover.request）与现场负责人确认（takeover.confirm）在界面上分离，服务端尚未强制。' })}`;
 }
 

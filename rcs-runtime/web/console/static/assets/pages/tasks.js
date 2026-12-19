@@ -132,7 +132,7 @@ export function render() {
     ${apiPanel([
       { status: 'none', path: 'GET /api/v1/sites/{siteId}/tasks', note: '列表/分页/筛选接口待建（§7.1 第 1 条），本页为原型兜底' },
       { status: 'grpc', path: 'TaskControl.GetTask', note: '仅按 ID 查询，且只有内部 gRPC，浏览器不可直连' },
-      { status: 'doc', path: 'POST /api/v1/sites/{siteId}/tasks/{taskId}/control', note: '契约未覆盖（Q11 仅证据与导出，不含任务控制）；行内控制按钮仅做交互留桩' },
+      { status: 'none', path: 'POST /api/v1/sites/{siteId}/tasks/{taskId}/control', note: '契约未覆盖（Q11 仅证据与导出，不含任务控制）；行内控制按钮仅做交互留桩' },
       { status: 'wms', path: 'POST /ep/rcs/v2.0/task/{cancel,priority,clear}', note: 'WMS 专用入口（PrincipalId=ClientId、固定 WAIT_ONLY/ARCHIVE），控制台不得调用' },
     ])}`;
 }
