@@ -670,6 +670,14 @@ func (h *AdminHandler) consoleDownloadExport(w http.ResponseWriter, r *http.Requ
 		h.writeErr(w, err)
 		return
 	}
+	// 核心在发送任何数据前完成制品读取与 SHA-256 预检，摘要不一致会作为首个
+	// Recv 错误返回。必须先预读首块再写响应头，否则客户端只会收到 200 空响应，
+	// 看不到 ARTIFACT_DIGEST_MISMATCH。
+	first, err := stream.Recv()
+	if err != nil && !errors.Is(err, io.EOF) {
+		h.writeErr(w, err)
+		return
+	}
 	contentType := "application/x-ndjson"
 	filename := exportID + ".ndjson"
 	if strings.EqualFold(view.GetFormat(), "CSV") {
@@ -682,21 +690,18 @@ func (h *AdminHandler) consoleDownloadExport(w http.ResponseWriter, r *http.Requ
 	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
-	for {
-		chunk, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			h.logger.Warn("console export stream failed", "exportId", exportID, "error", err)
-			return
-		}
-		if _, err := w.Write(chunk.GetData()); err != nil {
+	// 首块已确认成功，落盘后再继续拉剩余分片；此后不再改变状态码。
+	for err == nil {
+		if _, werr := w.Write(first.GetData()); werr != nil {
 			return
 		}
 		if flusher != nil {
 			flusher.Flush()
 		}
+		first, err = stream.Recv()
+	}
+	if !errors.Is(err, io.EOF) {
+		h.logger.Warn("console export stream failed", "exportId", exportID, "error", err)
 	}
 }
 

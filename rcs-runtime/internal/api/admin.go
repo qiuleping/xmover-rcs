@@ -567,6 +567,10 @@ func (h *AdminHandler) writeErr(w http.ResponseWriter, err error) {
 		}
 		envelope["reason"] = reason
 		envelope["msg"] = "服务内部错误，请联系运维并提供 requestId"
+		if reason == "ARTIFACT_DIGEST_MISMATCH" {
+			// 制品被篡改或写入不完整：提示重新导出，不影响其他内部错误文案。
+			envelope["msg"] = "导出制品校验失败，请重新导出"
+		}
 	}
 	w.WriteHeader(httpStatus)
 	_ = json.NewEncoder(w).Encode(envelope)
