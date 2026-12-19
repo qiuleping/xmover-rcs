@@ -39,6 +39,15 @@ func TestHAGuardCurrentEpoch(t *testing.T) {
 	if epoch, _ := guard.CurrentEpoch(); epoch != 3 {
 		t.Fatalf("零值不得覆盖已确认代次，实际 %d", epoch)
 	}
+	// R2：代次只增不减，回退值一律忽略。
+	guard.setEpoch(2)
+	if epoch, _ := guard.CurrentEpoch(); epoch != 3 {
+		t.Fatalf("回退代次不得覆盖已确认代次，实际 %d", epoch)
+	}
+	guard.setEpoch(5)
+	if epoch, _ := guard.CurrentEpoch(); epoch != 5 {
+		t.Fatalf("更大代次应更新，实际 %d", epoch)
+	}
 }
 
 // TestAuthoritativeEpochInjection D18-HARDEN-02：协调器注入 guard 代次；

@@ -200,12 +200,13 @@ func (s *Store) CommitFirstSegment(ctx context.Context, in *CommitIntent) (*Comm
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// 0. D18 加固：事务内站点代次栅栏 + 生产租约复核（旧主/丢租约立即拒绝，
-	// 业务行零写入）。栅栏用 HAGuard 的权威代次，不依赖本地库与入口值。
-	if err := s.requireEpochFenceTx(ctx, tx, in.SiteID, in.SiteEpoch); err != nil {
+	// 0. D18 加固：先复核生产租约（能判 NOT_PRODUCER 就先返回），再做事务内
+	// 站点代次栅栏；两者都在业务行锁之前，失败即零业务写入。
+	if err := s.requireLeaseTx(ctx, tx, in.SiteID); err != nil {
 		return nil, err
 	}
-	if err := s.requireLeaseTx(ctx, tx, in.SiteID); err != nil {
+	siteEpoch, err := s.resolveEpochFenceTx(ctx, tx, in.SiteID, in.SiteEpoch, commitOpDispatch)
+	if err != nil {
 		return nil, err
 	}
 
@@ -374,18 +375,17 @@ func (s *Store) CommitFirstSegment(ctx context.Context, in *CommitIntent) (*Comm
 			}
 		}
 		// 写预约（RESERVED 预扣容量，可释放）并推进父行版本（旧令牌失效）。
-		// 预约显式记录站点代次（D18 加固）：不再依赖列默认 1，对账可按代次追溯。
+		// 预约显式记录已校验的站点代次（S1：写值来自栅栏返回值，不再重读视图）。
 		reservationID := newID()
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO rcs_core.resource_reservations
 			 (reservation_id, site_id, domain_id, physical_resource_id, conflict_group_id,
 			  task_id, vehicle_id, capacity_unit, window_start, window_end, wait_point_id,
 			  state, authorization_version, site_epoch)
-			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'RESERVED',$12,
-			         COALESCE((SELECT epoch FROM rcs_core.current_site_epoch WHERE site_id=$2),1))`,
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'RESERVED',$12,$13)`,
 			reservationID, in.SiteID, in.DomainID, g.ResourceID, g.ConflictGroupID,
 			in.TaskID, in.VehicleID, g.CapacityUnit, g.WindowStart, g.WindowEnd,
-			nullableString(g.WaitPointID), newVer); err != nil {
+			nullableString(g.WaitPointID), newVer, siteEpoch); err != nil {
 			return nil, err
 		}
 		res.ReservationIDs = append(res.ReservationIDs, reservationID)
@@ -402,13 +402,12 @@ func (s *Store) CommitFirstSegment(ctx context.Context, in *CommitIntent) (*Comm
 	res.AlreadyCommitted = allAlready
 
 	// 6. 车辆唯一分配（同一事务原子提交单元：车辆 + 首段资源）。
-	// 车辆归属写入显式记录站点代次（D18 加固），不再依赖默认 1。
+	// 车辆归属写入已校验的站点代次（S1），不再依赖默认 1。
 	if _, err := tx.Exec(ctx,
-		`UPDATE rcs_core.vehicles SET assigned_task_id=$3,
-		        site_epoch=COALESCE((SELECT epoch FROM rcs_core.current_site_epoch WHERE site_id=$2),1),
-		        updated_at=now()
+		`UPDATE rcs_core.vehicles
+		 SET assigned_task_id=$3, site_epoch=$4, updated_at=now()
 		 WHERE vehicle_id=$1 AND site_id=$2`,
-		in.VehicleID, in.SiteID, in.TaskID); err != nil {
+		in.VehicleID, in.SiteID, in.TaskID, siteEpoch); err != nil {
 		return nil, err
 	}
 
@@ -469,11 +468,12 @@ func (s *Store) CommitChargingReservation(ctx context.Context, in *ChargingInten
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// 0. D18 加固：补电提交同样在事务内做代次栅栏与租约复核。
-	if err := s.requireEpochFenceTx(ctx, tx, in.SiteID, in.SiteEpoch); err != nil {
+	// 0. D18 加固：补电提交同样先复核租约，再做事务内代次栅栏。
+	if err := s.requireLeaseTx(ctx, tx, in.SiteID); err != nil {
 		return nil, err
 	}
-	if err := s.requireLeaseTx(ctx, tx, in.SiteID); err != nil {
+	siteEpoch, err := s.resolveEpochFenceTx(ctx, tx, in.SiteID, in.SiteEpoch, commitOpCharging)
+	if err != nil {
 		return nil, err
 	}
 
@@ -584,11 +584,10 @@ func (s *Store) CommitChargingReservation(ctx context.Context, in *ChargingInten
 			 (reservation_id, site_id, domain_id, physical_resource_id, conflict_group_id,
 			  vehicle_id, capacity_unit, window_start, window_end, wait_point_id, state,
 			  authorization_version, site_epoch)
-			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'RESERVED',$11,
-			         COALESCE((SELECT epoch FROM rcs_core.current_site_epoch WHERE site_id=$2),1))`,
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'RESERVED',$11,$12)`,
 			reservationID, in.SiteID, in.DomainID, g.ResourceID, g.ConflictGroupID,
 			in.VehicleID, g.CapacityUnit, g.WindowStart, g.WindowEnd,
-			nullableString(g.WaitPointID), newVer); err != nil {
+			nullableString(g.WaitPointID), newVer, siteEpoch); err != nil {
 			return nil, err
 		}
 		res.ReservationIDs = append(res.ReservationIDs, reservationID)

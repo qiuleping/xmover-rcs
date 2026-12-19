@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"rcs.local/runtime/internal/core"
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 )
@@ -153,6 +156,11 @@ func TestHACommitEpochFence(t *testing.T) {
 	ctx := context.Background()
 	f := newHardenFence(t, "site-hard-2", 2, 2)
 
+	// 晋升前先完成一次正常提交，供 R1（AssignTaskFromGrant 栅栏）回归。
+	if _, err := f.coord.Submit(ctx, f.intent(t, f.taskIDs[0], vehicleID(0), 0)); err != nil {
+		t.Fatalf("晋升前提交应放行: %v", err)
+	}
+
 	// 时间线推进：模拟新主接管后在共享库分配下一代次。
 	ev, err := f.store.ReadPGEpochEvidence(ctx, "")
 	if err != nil {
@@ -166,6 +174,11 @@ func TestHACommitEpochFence(t *testing.T) {
 	}
 	if promoted.Epoch != f.epoch+1 {
 		t.Fatalf("晋升后代次应为 %d，实际 %d", f.epoch+1, promoted.Epoch)
+	}
+	// R1：调度推进任务同样被事务内栅栏拦截。
+	if err := f.store.AssignTaskFromGrant(ctx, f.siteID, f.taskIDs[0], vehicleID(0)); err == nil ||
+		!strings.Contains(err.Error(), "STALE_EPOCH") {
+		t.Fatalf("晋升后任务推进应 STALE_EPOCH，实际 %v", err)
 	}
 
 	// 意图显式携带与本进程不一致的代次：直接拒绝。
@@ -196,6 +209,10 @@ func TestHACommitEpochFence(t *testing.T) {
 	if assigned != nil {
 		t.Fatalf("栅栏拒绝不得建立车辆分配，实际 %v", *assigned)
 	}
+	// R3：STALE_EPOCH 拒绝补写 site-epoch 门禁台账。
+	if n := fenceDenyEvents(t, f.url, f.siteID, "dispatch.commit"); n == 0 {
+		t.Fatal("STALE_EPOCH 拒绝应补写 ha_gate_events")
+	}
 }
 
 // TestHACommitLeaseLost D18-HARDEN-05：租约过期后提交在事务内返回 LEASE_EXPIRED，
@@ -214,6 +231,122 @@ func TestHACommitLeaseLost(t *testing.T) {
 	}
 	if n := activeReservationsOfTask(t, f.url, f.taskIDs[0]); n != 0 {
 		t.Fatalf("租约过期不得写预约，实际 %d", n)
+	}
+}
+
+// fenceDenyEvents 统计提交栅栏拒绝台账条数（R3）。
+func fenceDenyEvents(t *testing.T, testURL, siteID, operation string) int {
+	t.Helper()
+	var n int
+	if err := pgxMustConn(t, testURL).QueryRow(context.Background(),
+		`SELECT count(*) FROM rcs_core.ha_gate_events
+		 WHERE site_id=$1 AND gate='site-epoch' AND operation=$2 AND decision='deny'`,
+		siteID, operation).Scan(&n); err != nil {
+		t.Fatalf("统计栅栏拒绝台账失败: %v", err)
+	}
+	return n
+}
+
+// TestHAChargingCommitWritesSiteEpoch S6：补电提交常驻路径同样携带已校验代次，
+// 预约落 site_epoch 且不绑定任务。
+func TestHAChargingCommitWritesSiteEpoch(t *testing.T) {
+	ctx := context.Background()
+	f := newHardenFence(t, "site-hard-5", 0, 1)
+	snap, err := f.store.BuildSnapshot(ctx, f.siteID, nil)
+	if err != nil {
+		t.Fatalf("构建快照失败: %v", err)
+	}
+	now := time.Now().UTC()
+	charger := snap.Vehicles[vehicleID(0)]
+	if charger == nil {
+		t.Fatalf("快照缺少车辆 %s", vehicleID(0))
+	}
+	res, err := f.coord.SubmitCharging(ctx, &core.ChargingIntent{
+		SiteID: f.siteID, DomainID: "dom-h", VehicleID: vehicleID(0),
+		ExpectedOwnershipVersion: charger.OwnershipVersion,
+		VehicleMode:              int32(rcsv1.DeviceSnapshot_AUTOMATIC), VehicleObservedAt: now,
+		DispatchEpoch: snap.DispatchEpoch,
+		Grants: []core.SegmentGrant{{
+			ResourceID: "charger-h0", ConflictGroupID: "cg-ch", CapacityUnit: 1,
+			WindowStart: now, WindowEnd: now.Add(10 * time.Minute),
+			ExpectedCapacity: 1,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("补电提交应放行: %v", err)
+	}
+	if len(res.ReservationIDs) != 1 {
+		t.Fatalf("应写入一份补电预约，实际 %v", res.ReservationIDs)
+	}
+	if got := siteEpochOf(t, f.url, "resource_reservations", "reservation_id",
+		res.ReservationIDs[0]); got != f.epoch {
+		t.Fatalf("补电预约 site_epoch=%d，期望 %d", got, f.epoch)
+	}
+	var taskID *string
+	if err := pgxMustConn(t, f.url).QueryRow(ctx,
+		`SELECT task_id FROM rcs_core.resource_reservations WHERE reservation_id=$1`,
+		res.ReservationIDs[0]).Scan(&taskID); err != nil {
+		t.Fatalf("查询补电预约失败: %v", err)
+	}
+	if taskID != nil {
+		t.Fatalf("补电预约不应绑定任务，实际 %v", *taskID)
+	}
+}
+
+// TestHACommitFailClosed S6：HA 启用但代次未确认（无 Bootstrap）时提交 fail-closed，
+// 返回 UNAVAILABLE/503 的 EPOCH_STATE_UNAVAILABLE，并补写拒绝台账（R3）。
+func TestHACommitFailClosed(t *testing.T) {
+	ctx := context.Background()
+	store, _, testURL := startScheduler(t, "site-hard-6")
+	seedDomain(t, testURL, "site-hard-6", "dom-h")
+	seedVehicle(t, testURL, "site-hard-6", vehicleID(0), "dom-h", "agv")
+	seedGraphEdge(t, testURL, "site-hard-6", "E-H0", nodeID(0), stationID(0),
+		30, resourceID(0), "cg-h0", waitPointID(0), 1)
+	reportAutoVehicle(t, store, "site-hard-6", vehicleID(0), nodeID(0))
+	created := submitTaskAt(t, store, "site-hard-6", "T-H0", stationID(0))
+
+	guard := core.NewHAGuard(store, core.HAConfig{
+		Enabled: true, Mode: "active", SiteID: "site-hard-6", GateDir: t.TempDir(),
+		BootID: "boot-hard", NodeID: "node-hard", LeaseTTL: time.Minute, Heartbeat: time.Second,
+	}, nil)
+	// 未执行 Bootstrap：guard 代次未确认，但租约有效（先判租约可放行）。
+	if _, err := store.AcquireProductionLease(ctx, core.LeaseAcquireInput{
+		SiteID: "site-hard-6", BootID: "boot-hard", NodeID: "node-hard",
+		TTL: time.Minute, ProtectionTier: "ASYNC_WAL",
+	}); err != nil {
+		t.Fatalf("取得生产租约失败: %v", err)
+	}
+	guard.Attach()
+	f := &hardenFence{store: store, guard: guard, coord: core.NewCommitCoordinator(store, 1),
+		siteID: "site-hard-6", taskIDs: []string{created}, url: testURL}
+	_, err := f.coord.Submit(ctx, f.intent(t, created, vehicleID(0), 0))
+	if err == nil || !strings.Contains(err.Error(), "EPOCH_STATE_UNAVAILABLE") {
+		t.Fatalf("代次未确认应 fail-closed，实际 %v", err)
+	}
+	if code := status.Code(err); code != codes.Unavailable {
+		t.Fatalf("EPOCH_STATE_UNAVAILABLE 应为 UNAVAILABLE，实际 %v", code)
+	}
+	if n := fenceDenyEvents(t, testURL, "site-hard-6", "dispatch.commit"); n == 0 {
+		t.Fatal("栅栏拒绝应补写 ha_gate_events")
+	}
+}
+
+// TestHACommitNotProducer S6：租约被其他 boot 持有时先返回 NOT_PRODUCER（409）。
+func TestHACommitNotProducer(t *testing.T) {
+	ctx := context.Background()
+	f := newHardenFence(t, "site-hard-7", 1, 1)
+	if _, err := pgxMustConn(t, f.url).Exec(ctx,
+		`UPDATE rcs_core.site_production_lease
+		 SET holder_instance='boot-other', expires_at=now()+interval '1 minute'
+		 WHERE site_id=$1`, f.siteID); err != nil {
+		t.Fatalf("转移租约持有者失败: %v", err)
+	}
+	_, err := f.coord.Submit(ctx, f.intent(t, f.taskIDs[0], vehicleID(0), 0))
+	if err == nil || !strings.Contains(err.Error(), "NOT_PRODUCER") {
+		t.Fatalf("租约他人持有应 NOT_PRODUCER，实际 %v", err)
+	}
+	if code := status.Code(err); code != codes.FailedPrecondition {
+		t.Fatalf("NOT_PRODUCER 应为 FAILED_PRECONDITION，实际 %v", code)
 	}
 }
 

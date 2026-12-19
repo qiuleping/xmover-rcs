@@ -597,10 +597,20 @@ func (g *HAGuard) CurrentEpoch() (uint64, bool) {
 	return e, e != 0
 }
 
-// setEpoch 记录本进程权威代次（仅 Bootstrap 分配/读取成功与生产开放时调用）。
+// setEpoch 记录本进程权威代次：只增不减（R2），零值与回退一律忽略，避免
+// 误把旧代次写回缓存而放宽栅栏。
 func (g *HAGuard) setEpoch(epoch uint64) {
-	if epoch != 0 {
-		g.epoch.Store(epoch)
+	if epoch == 0 {
+		return
+	}
+	for {
+		current := g.epoch.Load()
+		if epoch <= current {
+			return
+		}
+		if g.epoch.CompareAndSwap(current, epoch) {
+			return
+		}
 	}
 }
 
@@ -758,8 +768,6 @@ func (g *HAGuard) ActivateProduction(ctx context.Context, actor, tier string) er
 		return status.Errorf(codes.FailedPrecondition,
 			"SITE_NOT_READY: 当前模式 %s 不允许开放生产", view.State.Mode)
 	}
-	// 开放生产前刷新本进程权威代次：接管脚本可能在启动后才补分配代次。
-	g.setEpoch(view.Epoch)
 	// 两个门禁都必须通过：入口已恢复不代表派发已批准。
 	if _, err := g.gates.Check(ha.GateIngress, g.cfg.SiteID, &view.Epoch); err != nil {
 		return denialStatus(err)
@@ -775,6 +783,8 @@ func (g *HAGuard) ActivateProduction(ctx context.Context, actor, tier string) er
 		return status.Error(codes.FailedPrecondition,
 			"NOT_PRODUCER: 未持有有效生产租约，不能开放生产")
 	}
+	// R2：租约与门禁校验通过后才刷新权威代次（只增不减），避免失败路径放宽栅栏。
+	g.setEpoch(view.Epoch)
 	_, err = g.store.SetProductionState(ctx, ProductionStateInput{
 		SiteID: g.cfg.SiteID, Mode: ha.ModeActiveSync, ProtectionLevel: tier,
 		Reason: "接入对账、双门禁与业务探针通过", Actor: actor,

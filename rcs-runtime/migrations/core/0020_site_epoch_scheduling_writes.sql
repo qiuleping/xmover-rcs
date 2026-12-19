@@ -7,8 +7,12 @@
 --
 -- 兼容与回滚：
 --   * 只加列、带 NOT NULL DEFAULT 1：存量行回填为 1（历史数据不追溯），
---     旧版本进程不写该列时继续走默认值，向前向后兼容；
---   * 回滚：DROP COLUMN site_epoch（不改变任何业务语义与索引）。
+--     旧版本进程不写该列时继续走默认值；发布顺序必须是“先迁移、再换二进制”，
+--     否则新二进制在迁移前写 site_epoch 会因缺列失败；
+--   * 回滚：DROP COLUMN site_epoch（不改变任何业务语义与索引）；手工回滚后
+--     还需删除 rcs_meta.schema_migrations 中 domain='core' 且
+--     name='0020_site_epoch_scheduling_writes.sql' 的记录，否则重新迁移会因
+--     已登记而跳过。
 ALTER TABLE rcs_core.vehicles
     ADD COLUMN site_epoch bigint NOT NULL DEFAULT 1;
 
