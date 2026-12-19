@@ -233,6 +233,55 @@ func TestAssignmentGreedyStable(t *testing.T) {
 	}
 }
 
+// TestAssignmentPriorityHighFirst 高优先级先分配：HIGH=1 必须先于 NORMAL=2，
+// 只有一台候选车时 NORMAL 任务应保持未分配（proto 优先级枚举与核心 SQL 均为升序）。
+func TestAssignmentPriorityHighFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pol  contract.AssignmentPolicy
+	}{
+		{name: "greedy", pol: NewGreedyAssignment()},
+		{name: "batch", pol: NewBatchAssignment()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := contract.AssignmentInput{
+				Tasks: []*contract.TaskState{
+					{TaskID: "T-normal", Priority: rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL},
+					{TaskID: "T-high", Priority: rcsv1.TaskPriorityClass_TASK_PRIORITY_HIGH},
+				},
+				Candidates: map[string][]string{
+					"T-normal": {"V1"},
+					"T-high":   {"V1"},
+				},
+				Costs: map[string]map[string]time.Duration{
+					"T-normal": {"V1": time.Second},
+					"T-high":   {"V1": time.Second},
+				},
+				Params: contract.AssignmentParams{MaxCandidatesPerTask: 8},
+				Now:    time.Now(),
+			}
+			res, err := tc.pol.Assign(context.Background(), in)
+			if err != nil {
+				t.Fatalf("分配失败: %v", err)
+			}
+			if len(res.Assignments) != 1 || res.Assignments[0].TaskID != "T-high" {
+				t.Fatalf("应只分配高优先级任务 T-high，实际 %+v", res.Assignments)
+			}
+		})
+	}
+}
+
+// TestTrafficPriorityHighFirst 交通请求排序与 proto 一致：HIGH=1 先于 NORMAL=2。
+func TestTrafficPriorityHighFirst(t *testing.T) {
+	got := orderRequests(contract.TrafficInput{Requests: []*contract.TrafficRequest{
+		{TaskID: "T-normal", Priority: int32(rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL)},
+		{TaskID: "T-high", Priority: int32(rcsv1.TaskPriorityClass_TASK_PRIORITY_HIGH)},
+	}})
+	if len(got) != 2 || got[0].TaskID != "T-high" {
+		t.Fatalf("交通请求应高优先级在前，实际 %+v", got)
+	}
+}
+
 // testSnapshot 构造一个两节点两通道的小快照（路径测试用）。
 func testSnapshot(t *testing.T) *contract.Snapshot {
 	t.Helper()
@@ -282,6 +331,38 @@ func TestRouteAStarBlocked(t *testing.T) {
 	})
 	if err != nil || len(res2.Routes) == 0 || res2.Routes[0].Edges[0].EdgeID != "e1" {
 		t.Fatalf("未封路应走最短边 e1: %v %+v", err, res2)
+	}
+}
+
+// TestRouteSameNodeCompletes 起点即目标时返回 0 代价空路线，而不是“无可行路径”。
+// 覆盖 Dijkstra 与 A* 两个实现，避免车辆原地接同工位任务时反复重试到超时。
+func TestRouteSameNodeCompletes(t *testing.T) {
+	snap := testSnapshot(t)
+	v := &contract.VehicleState{VehicleID: "V1", PositionNode: "N-A", MachineType: "agv"}
+	for _, tc := range []struct {
+		name string
+		pol  contract.RoutePlanner
+	}{
+		{name: "dijkstra", pol: NewDijkstraRoute()},
+		{name: "astar", pol: NewAStarRoute()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := tc.pol.Plan(context.Background(), contract.RouteInput{
+				Snapshot: snap, Vehicle: v, GoalNode: "N-A", MachineType: "agv", K: 2, Now: time.Now(),
+			})
+			if err != nil {
+				t.Fatalf("同节点路径失败: %v", err)
+			}
+			if res.Reason != "" {
+				t.Fatalf("同节点不应返回无解原因: %s", res.Reason)
+			}
+			if len(res.Routes) != 1 {
+				t.Fatalf("同节点应返回一条空路线，实际 %d 条", len(res.Routes))
+			}
+			if len(res.Routes[0].Edges) != 0 || res.Routes[0].Cost != 0 {
+				t.Fatalf("同节点路线应为 0 代价空边集，实际 %+v", res.Routes[0])
+			}
+		})
 	}
 }
 

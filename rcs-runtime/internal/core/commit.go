@@ -33,6 +33,9 @@ type CommitIntent struct {
 	DispatchEpoch            uint64
 	SnapshotID               string
 	Grants                   []SegmentGrant
+	// NoMovement 表示车辆已在任务首动作站点，无需移动段；允许 Grants 为空，
+	// 事务内只原子建立车辆唯一分配，不写资源预约。
+	NoMovement bool
 }
 
 // CommitResult 是提交结果。
@@ -169,10 +172,15 @@ func (c *CommitCoordinator) SubmitCharging(ctx context.Context, in *ChargingInte
 }
 
 // CommitFirstSegment 事务内提交首段进入许可（固定锁序复核，13 §4.3）。
+// NoMovement 且无 Grants 时表示车辆已在首动作站点，只提交车辆唯一分配；
+// 其余情况必须至少包含一个首段许可。
 // 幂等：同任务同资源同窗口的 RESERVED 预约已存在时复用（恢复重放，动作只生效一次）。
 func (s *Store) CommitFirstSegment(ctx context.Context, in *CommitIntent) (*CommitResult, error) {
-	if in == nil || in.TaskID == "" || in.VehicleID == "" || len(in.Grants) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 提交意图缺少任务、车辆或首段")
+	if in == nil || in.TaskID == "" || in.VehicleID == "" {
+		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 提交意图缺少任务或车辆")
+	}
+	if len(in.Grants) == 0 && !in.NoMovement {
+		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 提交意图缺少首段")
 	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {

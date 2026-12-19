@@ -20,13 +20,13 @@ type GreedyAssignment struct{}
 // NewGreedyAssignment 构造贪心分配基线。
 func NewGreedyAssignment() *GreedyAssignment { return &GreedyAssignment{} }
 
-// Assign 按业务优先级降序逐任务取最小代价候选车辆（同分按车辆 ID 稳定排序）。
+// Assign 按业务优先级升序逐任务取最小代价候选车辆（HIGH=1 先于 NORMAL=2；同分按车辆 ID 稳定排序）。
 func (g *GreedyAssignment) Assign(ctx context.Context, in contract.AssignmentInput) (contract.AssignmentResult, error) {
 	res := contract.AssignmentResult{}
 	tasks := append([]*contract.TaskState(nil), in.Tasks...)
 	sort.SliceStable(tasks, func(i, j int) bool {
 		if tasks[i].Priority != tasks[j].Priority {
-			return tasks[i].Priority > tasks[j].Priority
+			return tasks[i].Priority < tasks[j].Priority
 		}
 		return tasks[i].TaskID < tasks[j].TaskID
 	})
@@ -74,24 +74,26 @@ type BatchAssignment struct{}
 // NewBatchAssignment 构造批量匹配主策略。
 func NewBatchAssignment() *BatchAssignment { return &BatchAssignment{} }
 
-// Assign 在同层任务集合上求解最小费用最大匹配（任务与车辆容量 1）。
+// Assign 在同层任务集合上求解最小费用最大匹配（任务与车辆容量 1；同层按 HIGH=1 优先）。
 func (b *BatchAssignment) Assign(ctx context.Context, in contract.AssignmentInput) (contract.AssignmentResult, error) {
 	res := contract.AssignmentResult{}
 	tasks := append([]*contract.TaskState(nil), in.Tasks...)
 	sort.SliceStable(tasks, func(i, j int) bool {
 		if tasks[i].Priority != tasks[j].Priority {
-			return tasks[i].Priority > tasks[j].Priority
+			return tasks[i].Priority < tasks[j].Priority
 		}
 		return tasks[i].TaskID < tasks[j].TaskID
 	})
-	// 按业务优先级分层：同层求解最小费用最大流。
+	// 按业务优先级分层：同层求解最小费用最大流；高优先级层已占用的车辆
+	// 不再进入低优先级层，避免同一车辆被跨层重复匹配。
+	usedVeh := make(map[string]bool)
 	for i := 0; i < len(tasks); {
 		j := i
 		for j < len(tasks) && tasks[j].Priority == tasks[i].Priority {
 			j++
 		}
 		layer := tasks[i:j]
-		if err := b.assignLayer(ctx, in, layer, &res); err != nil {
+		if err := b.assignLayer(ctx, in, layer, usedVeh, &res); err != nil {
 			return res, err
 		}
 		i = j
@@ -99,18 +101,20 @@ func (b *BatchAssignment) Assign(ctx context.Context, in contract.AssignmentInpu
 	return res, nil
 }
 
-// assignLayer 为同层任务求解最小费用最大匹配。
+// assignLayer 为同层任务求解最小费用最大匹配；usedVeh 记录高优先级层已占用车辆。
 func (b *BatchAssignment) assignLayer(ctx context.Context, in contract.AssignmentInput,
-	layer []*contract.TaskState, res *contract.AssignmentResult) error {
+	layer []*contract.TaskState, usedVeh map[string]bool, res *contract.AssignmentResult) error {
 	taskIDs := make([]string, 0, len(layer))
 	for _, t := range layer {
 		taskIDs = append(taskIDs, t.TaskID)
 	}
-	// 候选车辆并集（稳定排序）。
+	// 候选车辆并集（排除高优先级层已占用车辆，稳定排序）。
 	vehSet := make(map[string]bool)
 	for _, t := range layer {
 		for _, vid := range in.Candidates[t.TaskID] {
-			vehSet[vid] = true
+			if !usedVeh[vid] {
+				vehSet[vid] = true
+			}
 		}
 	}
 	vehicleIDs := make([]string, 0, len(vehSet))
@@ -129,7 +133,6 @@ func (b *BatchAssignment) assignLayer(ctx context.Context, in contract.Assignmen
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	assignedVeh := make(map[string]bool)
 	for _, taskID := range taskIDs {
 		vid, ok := matching[taskID]
 		if !ok {
@@ -138,10 +141,10 @@ func (b *BatchAssignment) assignLayer(ctx context.Context, in contract.Assignmen
 			})
 			continue
 		}
-		// 备选：同任务未选中的候选车辆（稳定排序，至多 2）。
+		// 备选：同任务未选中的候选车辆（排除本次及高优先级层已占用，稳定排序，至多 2）。
 		alts := make([]string, 0, 2)
 		for _, c := range in.Candidates[taskID] {
-			if c != vid && !assignedVeh[c] {
+			if c != vid && !usedVeh[c] {
 				alts = append(alts, c)
 			}
 		}
@@ -154,7 +157,7 @@ func (b *BatchAssignment) assignLayer(ctx context.Context, in contract.Assignmen
 			EstimatedCost:       in.Costs[taskID][vid],
 			AlternativeVehicles: alts,
 		})
-		assignedVeh[vid] = true
+		usedVeh[vid] = true
 	}
 	res.TotalCost += total
 	return nil
