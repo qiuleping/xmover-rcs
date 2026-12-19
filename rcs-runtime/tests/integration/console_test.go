@@ -189,6 +189,13 @@ func (h *consoleHarness) seedCallbackEvent(t *testing.T, eventKey, destination, 
 	if err != nil {
 		t.Fatalf("编码事件失败: %v", err)
 	}
+	h.seedRawCallbackEvent(t, eventKey, destination, taskID, version, status, occurredAt, payload)
+}
+
+// seedRawCallbackEvent 写入指定原始负载的 Outbox 回传事件（用于白名单用例）。
+func (h *consoleHarness) seedRawCallbackEvent(t *testing.T, eventKey, destination, taskID string,
+	version int64, status string, occurredAt time.Time, payload []byte) {
+	t.Helper()
 	if _, err := h.conn.Exec(context.Background(),
 		`INSERT INTO rcs_core.outbox
 		 (site_id, destination_id, event_key, task_id, projection_version, payload, status, created_at)
@@ -525,6 +532,152 @@ func TestConsoleReevaluationDecision(t *testing.T) {
 	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "TASK_STATE_CONFLICT") {
 		t.Fatalf("终态任务应 409/TASK_STATE_CONFLICT，实际 %v", err)
 	}
+}
+
+// TestConsoleEvidenceNestedWhitelist 覆盖详情与导出的递归白名单：
+// 顶层/深层/数组内未知字段都必须丢弃，契约字段与掩码字段必须保留。
+func TestConsoleEvidenceNestedWhitelist(t *testing.T) {
+	h := newConsoleHarness(t)
+	ctx := context.Background()
+	principal := "console:test"
+	h.seedGrant(t, principal, "callback.read", "evidence.read", "evidence.export")
+	occurred := time.Now().UTC()
+	payload := []byte(fmt.Sprintf(`{
+		"eventId":"evt-whitelist","siteId":"%s","taskId":"T-50","externalTaskId":"EXT-T-50",
+		"taskVersion":"1","occurredAt":"%s",
+		"statusChanged":{"taskId":"T-50","state":"TASK_READY",
+			"reason":{"code":"OK","message":"ok","deepUnknown":{"secret":"x"}},
+			"blockedByTaskIds":["T-2",{"unknownArray":true}],
+			"carrierNos":["ABCD1234"],
+			"unknownNested":{"password":"p"}},
+		"unknownTop":{"nestedUnknown":1}
+	}`, consoleSite, occurred.Format(time.RFC3339Nano)))
+	h.seedRawCallbackEvent(t, "evt-whitelist", "wms-1", "T-50", 1, "review", occurred, payload)
+
+	reqCtx := consoleContext(1)
+	actor := consoleActor(principal)
+	detail, err := h.console.GetCallbackEvent(ctx, &rcsv1.GetCallbackEventRequest{
+		Context: reqCtx, Actor: actor, EventId: "evt-whitelist",
+	})
+	if err != nil {
+		t.Fatalf("查询事件详情失败: %v", err)
+	}
+	assertWhitelistedPayload(t, detail.GetPayloadJson(), "详情")
+	if !containsString(detail.GetMaskedFields(), "carrierNos") {
+		t.Fatalf("详情应标记 carrierNos 已脱敏: %v", detail.GetMaskedFields())
+	}
+
+	created, err := h.console.CreateEvidenceExport(ctx, &rcsv1.CreateEvidenceExportRequest{
+		Context: reqCtx, Actor: actor, OperationId: "exp-whitelist", Kind: "CALLBACK",
+		Format: "JSONL", Reason: "白名单回归取证",
+	})
+	if err != nil {
+		t.Fatalf("创建导出失败: %v", err)
+	}
+	if _, err := h.worker.RunOnce(ctx); err != nil {
+		t.Fatalf("异步导出失败: %v", err)
+	}
+	stream, err := h.console.DownloadEvidenceExport(ctx, &rcsv1.DownloadEvidenceExportRequest{
+		Context: reqCtx, Actor: actor, ExportId: created.GetExportId(),
+	})
+	if err != nil {
+		t.Fatalf("下载导出失败: %v", err)
+	}
+	var data []byte
+	for {
+		chunk, err := stream.Recv()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("下载流失败: %v", err)
+		}
+		data = append(data, chunk.GetData()...)
+	}
+	ndjson := string(data)
+	assertWhitelistedPayload(t, ndjson, "导出")
+	if !strings.Contains(ndjson, `"eventId":"evt-whitelist"`) ||
+		!strings.Contains(ndjson, `"destinationId":"wms-1"`) {
+		t.Fatalf("导出应保留契约字段: %s", ndjson)
+	}
+
+	// 命令证据：protocol_ref 中的未知嵌套字段不得出现在导出 ndjson。
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.send_attempts
+		 (attempt_id, site_id, device_id, session_generation, command_id, attempt_no,
+		  task_id, step_id, protocol_ref, disposition, sent_at)
+		 VALUES ('att-1',$1,'dev-1',1,'cmd-1',1,'T-50','S-1',$2,'committed',now())`,
+		consoleSite, []byte(`{"orderId":"O-1","orderUpdateId":2,"actionId":"A-1",
+			"unknownNested":{"secret":"x"},"deepUnknown":{"a":1}}`)); err != nil {
+		t.Fatalf("写命令证据失败: %v", err)
+	}
+	cmdExport, err := h.console.CreateEvidenceExport(ctx, &rcsv1.CreateEvidenceExportRequest{
+		Context: reqCtx, Actor: actor, OperationId: "exp-whitelist-cmd", Kind: "COMMAND",
+		Format: "JSONL", Reason: "命令证据白名单取证",
+	})
+	if err != nil {
+		t.Fatalf("创建命令导出失败: %v", err)
+	}
+	if _, err := h.worker.RunOnce(ctx); err != nil {
+		t.Fatalf("异步命令导出失败: %v", err)
+	}
+	cmdStream, err := h.console.DownloadEvidenceExport(ctx, &rcsv1.DownloadEvidenceExportRequest{
+		Context: reqCtx, Actor: actor, ExportId: cmdExport.GetExportId(),
+	})
+	if err != nil {
+		t.Fatalf("下载命令导出失败: %v", err)
+	}
+	var cmdData []byte
+	for {
+		chunk, err := cmdStream.Recv()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("命令导出流失败: %v", err)
+		}
+		cmdData = append(cmdData, chunk.GetData()...)
+	}
+	cmdNDJSON := string(cmdData)
+	for _, forbidden := range []string{"unknownNested", "deepUnknown", "secret"} {
+		if strings.Contains(cmdNDJSON, forbidden) {
+			t.Fatalf("命令导出不应出现未知字段 %q: %s", forbidden, cmdNDJSON)
+		}
+	}
+	for _, required := range []string{`"commandId":"cmd-1"`, `"orderId":"O-1"`,
+		`"orderUpdateId":2`, `"actionId":"A-1"`} {
+		if !strings.Contains(cmdNDJSON, required) {
+			t.Fatalf("命令导出应保留契约字段 %q: %s", required, cmdNDJSON)
+		}
+	}
+}
+
+// assertWhitelistedPayload 断言未知嵌套字段全部消失且契约字段/掩码保留。
+func assertWhitelistedPayload(t *testing.T, text, scene string) {
+	t.Helper()
+	for _, forbidden := range []string{"unknownNested", "unknownTop", "nestedUnknown",
+		"deepUnknown", "unknownArray", "password"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("%s不应出现未知字段 %q: %s", scene, forbidden, text)
+		}
+	}
+	for _, required := range []string{`"taskId":"T-50"`, `"state":"TASK_READY"`,
+		`"code":"OK"`, `"message":"ok"`, `"blockedByTaskIds":["T-2"]`,
+		`"carrierNos":["AB****34"]`} {
+		if !strings.Contains(text, required) {
+			t.Fatalf("%s应保留契约字段 %q: %s", scene, required, text)
+		}
+	}
+}
+
+// containsString 判断字符串切片是否包含目标值。
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
 }
 
 // TestConsoleExportAudit 覆盖导出生成、下载与三段审计。

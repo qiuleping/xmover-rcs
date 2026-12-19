@@ -258,3 +258,7 @@ Linux CI 定义见 [.github/workflows/ci.yml](../.github/workflows/ci.yml)（Q09
 ### 2026-12-19 端到端缺陷修复
 
 针对端到端测试的 1 个 P0 与 3 个契约偏差修复：**导出并发上限**在 `CreateEvidenceExport` 事务内先取站点级 `pg_advisory_xact_lock(hashtext('rcs-console-export:'||siteId))`，把 `count(*)` 与 `INSERT` 放进同一临界区，第三个并发请求稳定返回 `429 BACKPRESSURE`。**禁止字段**检查改为在严格解码前递归遍历请求 JSON，`force/override/clearUnknown/markFree/skipEvidence/payload` 在顶层或任意嵌套层均返回 `400 PAYLOAD_OVERRIDE_FORBIDDEN`。**预览 ReqTime** 与回传工作者统一走 [internal/platform/wms_time.go](internal/platform/wms_time.go) 的 V2.13 格式（UTC、无时区后缀、最多 7 位小数秒），预览值即 WMS 实际收到值。**回归用例**新增 `TestConsoleExportConcurrencyLimit`（3 并发仅 2 受理、库内活跃导出恰 2）、嵌套 `target.force` 400 断言、预览 ReqTime 与实发格式一致断言。`gofmt`、`go vet ./...`、`go test ./...`（真 PG 集成 + e2e + HA）、`go build ./...`、`scripts/check-generated.sh` 全部通过。
+
+### 2026-12-19 F3 证据白名单收口
+
+证据详情与导出从“只过滤凭据键”升级为按已知结构递归白名单：[console_mask.go](internal/core/console_mask.go) 为 `CallbackEvent`/`TaskView`/`HandoverResult`/`Issue`/`VersionSet`/资源命令及三类导出记录定义 schema，未知嵌套字段（含数组元素内）直接丢弃；凭据字段始终省略、令牌引用 `****`、载具号前 2 后 2，契约字段不因白名单遗漏。新增真库用例 `TestConsoleEvidenceNestedWhitelist`（详情与 CALLBACK/COMMAND 导出 ndjson 均不出现 `unknownNested`/`deepUnknown`/数组内未知对象，同时保留 `taskId/state/reason/blockedByTaskIds/carrierNos` 掩码与命令 `orderId/orderUpdateId/actionId`）及纯函数白名单单测。`gofmt`、`go vet ./...`、`go test ./...`、`go build ./...`、`scripts/check-generated.sh` 全部通过。
