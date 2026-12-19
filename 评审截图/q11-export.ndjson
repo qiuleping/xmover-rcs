@@ -1,0 +1,2 @@
+{"confirmedLoadPointId":"","fromPointId":"SP-08","handoverId":"HO-EVID-2","loadId":"PLT-EVID-02","occurredAt":"2026-12-19T13:18:58Z","outcome":"NEEDS_RECONCILIATION","reason":"目标工位未确认载荷","stepId":"STEP-04","taskId":"T-EVID","toPointId":"SP-09"}
+{"confirmedLoadPointId":"","fromPointId":"SP-01","handoverId":"HO-EVID-1","loadId":"PLT-EVID-01","occurredAt":"2026-12-19T13:13:58Z","outcome":"CONFIRMED","reason":"","stepId":"STEP-03","taskId":"T-EVID","toPointId":"SP-08"}
