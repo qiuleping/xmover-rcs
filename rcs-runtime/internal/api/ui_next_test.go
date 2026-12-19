@@ -14,7 +14,7 @@ import (
 
 // newMapUITestHandler 构造仅用于界面路由的处理器（不依赖外部 gRPC 客户端）。
 func newMapUITestHandler(mode string) http.Handler {
-	return NewAdminHandler(Config{SiteID: "site-a", MapUI: mode}, nil, nil, nil,
+	return NewAdminHandler(Config{SiteID: "site-a", MapUI: mode}, nil, nil, nil, nil,
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 }
 

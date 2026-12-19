@@ -13,7 +13,8 @@ import (
 )
 
 // Service 是 rcs-core 的 TaskControl、CallbackOutbox、ReleaseActivation、
-// DeviceEvents 与 OpsStatus gRPC 实现（D05/D06/D09/D13，D17 运维审计）。
+// DeviceEvents、OpsStatus 与 PolicyAdmin gRPC 实现（D05/D06/D09/D13，D17 运维
+// 审计，20 策略配置生产入口）。
 // 站点隔离：请求 context.siteId 必须等于本服务站点，越权拒绝并记录审计。
 type Service struct {
 	rcsv1.UnimplementedTaskControlServer
@@ -21,6 +22,7 @@ type Service struct {
 	rcsv1.UnimplementedReleaseActivationServer
 	rcsv1.UnimplementedDeviceEventsServer
 	rcsv1.UnimplementedOpsStatusServer
+	rcsv1.UnimplementedPolicyAdminServer
 	store  *Store
 	siteID string
 	logger *slog.Logger
