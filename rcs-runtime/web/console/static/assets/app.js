@@ -168,8 +168,13 @@ function openSettings() {
         <input class="input" id="setSite" value="${esc(state.siteId)}" placeholder="例如 site-a">
       </div>
       <div class="field">
-        <label for="setToken">控制台令牌（Bearer）</label>
-        <input class="input" id="setToken" type="password" value="${esc(state.token)}" placeholder="RCS_API_CONSOLE_TOKENS 中登记的令牌">
+        <label for="setToken">控制台令牌（RCS_API_CONSOLE_TOKENS）</label>
+        <input class="input" id="setToken" type="password" value="${esc(state.token)}" placeholder="devtoken（登记格式 token:siteId:principal）">
+      </div>
+      <div class="field">
+        <label for="setOpsToken">运维只读令牌（RCS_API_ADMIN_TOKENS，可选）</label>
+        <input class="input" id="setOpsToken" type="password" value="${esc(state.opsToken)}" placeholder="用于 /ops、/releases、/policy-config">
+        <div class="help">控制台处置路由与既有运维只读路由使用不同令牌；只填控制台令牌时，运维只读页会返回 401。</div>
       </div>
       <div class="row mt10">
         <button class="btn primary" data-save>保存并重新读取</button>
@@ -181,15 +186,16 @@ function openSettings() {
     onMount: (wrap) => {
       const siteEl = wrap.querySelector('#setSite');
       const tokenEl = wrap.querySelector('#setToken');
+      const opsEl = wrap.querySelector('#setOpsToken');
       wrap.querySelector('[data-save]').addEventListener('click', () => {
-        savePrefs({ siteId: siteEl.value.trim(), token: tokenEl.value.trim() });
+        savePrefs({ siteId: siteEl.value.trim(), token: tokenEl.value.trim(), opsToken: opsEl.value.trim() });
         closeDrawer();
         toast('已保存连接设置', '正在用新凭据重新读取运行状态…', 'ok');
         refreshRuntime();
         render();
       });
       wrap.querySelector('[data-test]').addEventListener('click', async () => {
-        savePrefs({ siteId: siteEl.value.trim(), token: tokenEl.value.trim() });
+        savePrefs({ siteId: siteEl.value.trim(), token: tokenEl.value.trim(), opsToken: opsEl.value.trim() });
         try {
           const status = await api.opsStatus();
           setHealth({ health: status.health, deps: status.dependencies || [] });

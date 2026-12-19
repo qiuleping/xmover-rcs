@@ -154,15 +154,20 @@ export function emptyState(title, desc = '', action = '') {
     ${action ? `<div class="mt10">${action}</div>` : ''}</div>`;
 }
 
-// errorState 渲染接口错误：状态码/错误码/路径 + 重试入口（重试按钮由页面绑定）。
+// errorState 渲染接口错误：状态码/错误码/requestId/路径 + 重试入口。
 export function errorState(err, extra = '') {
   const status = err && err.status ? `HTTP ${err.status}` : '未发出请求';
   const code = err && err.code ? err.code : '';
+  const reason = err && err.reason ? err.reason : '';
+  const requestId = err && err.requestId ? err.requestId : '';
   const path = err && err.path ? err.path : '';
+  const retry = err && err.retryAfterMs ? `建议 ${err.retryAfterMs} ms 后重试` : '';
   return `<div class="state error">
     <div class="title">读取失败 · ${esc(err && err.message ? err.message : '未知错误')}</div>
-    <div class="desc">${esc(status)}${code ? ` · ${esc(code)}` : ''}${extra ? ` · ${esc(extra)}` : ''}</div>
+    <div class="desc">${esc(status)}${code ? ` · ${esc(code)}` : ''}${reason ? ` · ${esc(reason)}` : ''}${extra ? ` · ${esc(extra)}` : ''}</div>
+    ${requestId ? `<div class="desc mono tiny">requestId: ${esc(requestId)}</div>` : ''}
     ${path ? `<div class="desc mono tiny">${esc(path)}</div>` : ''}
+    ${retry ? `<div class="desc tiny" style="color:var(--warn)">${esc(retry)}</div>` : ''}
     <div class="mt10"><button class="btn sm" data-retry>重试</button></div>
   </div>`;
 }

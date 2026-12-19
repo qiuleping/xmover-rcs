@@ -1,26 +1,24 @@
-// WMS 接入与回传：只读骨架 + Q9 单条重投（预览 → 原因 → 二次确认 → 提交留桩）。
+// WMS 接入与回传：回传事件列表/详情/重投对接 ConsoleOps（22 契约 Q9）。
 //
-// 契约（22 §4/§5）：GET .../callback-events 列表、GET .../callback-events/{eventId} 详情、
-// POST .../callback-events/{eventId}/resend-preview 预览、POST .../resend 提交（202）。
-// 动作码：callback.read / callback.resend。接口未上线前用契约桩数据并标注「接口待接入」。
+// 真实接口：GET /callback-events、GET /callback-events/{eventId}、
+// POST resend-preview / resend；积压聚合仍用 /ops/outbox-backlog。
+// 失败时展示 errorState（含 requestId）。
 
-import { api } from '../api.js';
-import { CALLBACK_EVENTS, CALLBACK_EVENT_DETAILS } from '../fixtures.js';
+import { api, consoleApi } from '../api.js';
 import { openCallbackResend } from '../actions.js';
 import { role } from '../state.js';
 import { can } from '../roles.js';
 import {
   pageHead, card, table, kv, notice, apiPanel, sourceBanner, loadingState, errorState,
-  bindRetry, esc, badge, emptyState, jsonBlock, openDrawer,
+  bindRetry, esc, badge, emptyState, jsonBlock, openDrawer, toast,
 } from '../ui.js';
-import { maskObject } from '../masking.js';
 
 export const meta = {
   group: '运营',
   title: 'WMS 接入与回传',
-  subtitle: '对接自检、回传事件与单条重投；重投接口尚未上线，本版按 22 契约做交互并留桩。',
+  subtitle: '对接自检、回传事件与单条重投（Q9）；重投复用原报文并按顺序投递。',
   perm: 'ops.read',
-  mock: true,
+  mock: false,
 };
 
 const TABS = [
@@ -37,11 +35,13 @@ function fmtAge(ms) {
   return `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}m`;
 }
 
-// statusTone 按契约状态机给回传状态上色。
+function fmtTime(v) {
+  if (!v) return '—';
+  return new Date(v).toLocaleString('zh-CN', { hour12: false });
+}
+
 function statusTone(status) {
-  return {
-    PENDING: 'info', CLAIMED: 'violet', NEEDS_REVIEW: 'danger', DELIVERED: 'ok',
-  }[status] || '';
+  return { PENDING: 'info', CLAIMED: 'violet', NEEDS_REVIEW: 'danger', DELIVERED: 'ok' }[status] || '';
 }
 
 function inboundTab() {
@@ -72,15 +72,14 @@ function inboundTab() {
       title: '客户端登记与接入自检',
       hint: '无读取接口',
       body: emptyState('接入自检项无法读取',
-        '客户端登记（RCS_WMS_CLIENT_ID）、来源地址、时区、回调端点、去重保留期只存在于进程环境变量，'
-        + '没有 HTTP 读取出口（设计说明 §7.1 第 14 条）；本页不臆造配置值。',
+        '客户端登记、来源地址、时区、回调端点、去重保留期只存在于进程环境变量，没有 HTTP 读取出口（设计说明 §7.1 第 14 条）。',
         '<a class="btn sm" href="#/system/services">查看依赖与健康</a>'),
     })}</div>`;
 }
 
-function eventsTable() {
+function eventsTable(items) {
   const resendOk = can(role(), 'callback.resend');
-  const rows = CALLBACK_EVENTS.map((e) => `<tr>
+  const rows = items.map((e) => `<tr>
     <td><div class="mono">${esc(e.eventId)}</div><div class="tiny muted-2 mono">${esc(e.taskId)}</div></td>
     <td class="tiny">${esc(e.destinationId)}</td>
     <td class="tiny">${esc(e.eventType)}</td>
@@ -89,30 +88,36 @@ function eventsTable() {
     <td class="num">${esc(e.manualResendCount)}</td>
     <td class="mono tiny">${esc(e.reqId)}</td>
     <td class="tiny">${esc(e.lastErrorCode || '—')}</td>
+    <td class="tiny mono">${esc(fmtTime(e.occurredAt))}</td>
     <td class="nowrap">
       <button class="btn sm ghost" data-view="${esc(e.eventId)}">详情</button>
       <button class="btn sm" data-resend="${esc(e.eventId)}"
-        ${resendOk && e.status !== 'DELIVERED' ? '' : `disabled title="${resendOk ? 'DELIVERED 为终态，不可重投' : '需要动作码 callback.resend'}"`}>重投<span class="stub">待接入</span></button>
+        ${resendOk && e.status !== 'DELIVERED' ? '' : `disabled title="${resendOk ? 'DELIVERED 为终态，不可重投' : '需要动作码 callback.resend'}"`}>重投</button>
     </td>
   </tr>`).join('');
   return `<div class="table-wrap"><table class="data">
-    <thead><tr><th>事件 / 任务</th><th>目的端</th><th>类型</th><th>状态</th><th>投递尝试</th><th>人工重投</th><th>ReqId</th><th>最近错误码</th><th>操作</th></tr></thead>
-    <tbody>${rows}</tbody></table></div>`;
+    <thead><tr><th>事件 / 任务</th><th>目的端</th><th>类型</th><th>状态</th><th>投递尝试</th><th>人工重投</th><th>ReqId</th><th>最近错误码</th><th>发生时间</th><th>操作</th></tr></thead>
+    <tbody>${rows || `<tr><td class="empty-row" colspan="10">当前筛选条件下没有回传事件<div class="tiny muted-2 mt6">可切换状态筛选；DELIVERED 事件不可重投</div></td></tr>`}</tbody></table></div>`;
 }
 
 function outboxTab() {
   return `
     ${notice('', 'Q9 口径（22 §4）',
-      '单条重投：先预览取得一次性 confirmationToken（5 min），填原因并二次确认后提交；'
-      + '服务端复用原 <span class="mono">ReqId</span> / <span class="mono">ReqTime</span> / 原报文快照，'
-      + '禁止批量、禁止编辑报文、API 不直连 WMS。')}
+      '单条重投：预览取得一次性 confirmationToken（5 min），填原因后提交；'
+      + '服务端复用原 <span class="mono">ReqId</span> / <span class="mono">ReqTime</span> / 原报文快照，禁止批量与报文改写。')}
     <div class="mt14" data-backlog>${loadingState('正在读取回传积压…')}</div>
     <div class="mt14">${card({
-      title: '回传事件（契约桩）',
-      hint: 'GET .../callback-events · callback.read',
-      body: `${eventsTable()}<div class="tiny muted-2" style="padding:8px 4px">
-        列表/详情/预览/提交均未上线，本表为按 22 契约字段构造的桩数据；详情中的 payload 已脱敏。</div>`,
-      flush: true,
+      title: '回传事件',
+      hint: 'GET /callback-events · callback.read',
+      right: `<select class="select" id="cbStatus">
+        <option value="">全部状态</option>
+        <option value="PENDING">PENDING</option>
+        <option value="CLAIMED">CLAIMED</option>
+        <option value="NEEDS_REVIEW">NEEDS_REVIEW</option>
+        <option value="DELIVERED">DELIVERED</option>
+      </select>
+      <button class="btn sm" id="cbRefresh">刷新</button>`,
+      body: '<div data-events>' + loadingState('正在读取回传事件…') + '</div>',
     })}</div>`;
 }
 
@@ -153,28 +158,32 @@ export function render(ctx) {
   const body = sub === 'outbox' ? outboxTab() : sub === 'config' ? configTab() : inboundTab();
   return `
     ${pageHead(meta.title, meta.subtitle, actions)}
-    ${sub === 'outbox' ? sourceBanner('mock', '积压聚合来自 /ops/outbox-backlog（真实）；回传事件为 22 契约桩数据。') : ''}
+    ${sub === 'outbox' ? sourceBanner('live', '积压与回传事件均来自 rcs-api 真实接口（ConsoleOps）。') : ''}
     <div class="mt14">${body}</div>
     ${apiPanel([
-      { status: 'existing', path: 'GET /api/v1/sites/{siteId}/ops/outbox-backlog', note: '回传积压聚合（真实读取）' },
+      { status: 'existing', path: 'GET /api/v1/sites/{siteId}/ops/outbox-backlog', note: '回传积压聚合（真实）' },
+      { status: 'existing', path: 'GET /api/v1/sites/{siteId}/callback-events', note: 'Q9 列表（callback.read，真实）' },
+      { status: 'existing', path: 'GET /api/v1/sites/{siteId}/callback-events/{eventId}', note: 'Q9 详情与脱敏报文（真实）' },
+      { status: 'existing', path: 'POST .../callback-events/{eventId}/resend-preview', note: 'Q9 预览与一次性确认令牌（真实）' },
+      { status: 'existing', path: 'POST .../callback-events/{eventId}/resend', note: 'Q9 提交重投，202 + resendId（真实）' },
       { status: 'existing', path: 'POST /ep/rcs/v2.0/task*', note: '五条入站路由；仅 WMS 入口，控制台不得调用' },
-      { status: 'doc', path: 'GET /api/v1/sites/{siteId}/callback-events', note: 'Q9 契约（callback.read），后端实现中' },
-      { status: 'doc', path: 'POST .../callback-events/{eventId}/resend-preview', note: 'Q9 预览（callback.resend），签发一次性确认令牌' },
-      { status: 'doc', path: 'POST .../callback-events/{eventId}/resend', note: 'Q9 提交重投（callback.resend），202 + resendId' },
       { status: 'none', path: 'GET /api/v1/sites/{siteId}/wms/sources', note: '接入配置只读接口待建' },
-    ], { note: '控制台路由只接受 RCS_API_CONSOLE_TOKENS；RCS_API_ADMIN_TOKENS / POLICY_ADMIN_TOKENS 会被拒绝。' })}`;
+    ], { note: '控制台路由只接受 RCS_API_CONSOLE_TOKENS；管理/策略令牌会被 401 拒绝。' })}`;
 }
 
 export async function mount(root, ctx) {
   if ((ctx.sub || 'inbound') !== 'outbox') return;
-  const slot = root.querySelector('[data-backlog]');
 
-  const load = async () => {
-    slot.innerHTML = loadingState('正在读取 /ops/outbox-backlog…');
+  const backlogSlot = root.querySelector('[data-backlog]');
+  const eventsSlot = root.querySelector('[data-events]');
+  const statusSel = root.querySelector('#cbStatus');
+
+  const loadBacklog = async () => {
+    backlogSlot.innerHTML = loadingState('正在读取 /ops/outbox-backlog…');
     try {
       const backlog = await api.outboxBacklog();
       const rows = backlog.destinations || [];
-      slot.innerHTML = card({
+      backlogSlot.innerHTML = card({
         title: '回传积压（真实接口）',
         hint: 'GET /ops/outbox-backlog',
         body: `<div class="row mb10" style="gap:18px">
@@ -196,41 +205,83 @@ export async function mount(root, ctx) {
           })}`,
       });
     } catch (err) {
-      slot.innerHTML = `<div class="card"><div class="card-body">${errorState(err, '回传积压读取失败')}</div></div>`;
-      bindRetry(slot, load);
+      backlogSlot.innerHTML = `<div class="card"><div class="card-body">${errorState(err, '回传积压读取失败')}</div></div>`;
+      bindRetry(backlogSlot, loadBacklog);
     }
   };
-  await load();
 
-  root.addEventListener('click', (e) => {
+  const loadEvents = async () => {
+    eventsSlot.innerHTML = loadingState('正在读取 /callback-events…');
+    try {
+      const reply = await consoleApi.callbackEvents({ status: statusSel.value, pageSize: 50 });
+      const items = reply.items || [];
+      eventsSlot.innerHTML = `${items.length ? '' : notice('', '没有匹配事件', '可清空状态筛选；接口返回 totalCount 为 0 时仅表示未统计。')}
+        ${eventsTable(items)}
+        <div class="tiny muted-2" style="padding:8px 4px">
+          ${reply.nextPageToken ? '还有下一页（pageToken 分页待列表组件完善） · ' : ''}
+          maskedFields：${(reply.maskedFields || []).map((f) => `<span class="mono">${esc(f)}</span>`).join('、') || '无'}
+        </div>`;
+    } catch (err) {
+      eventsSlot.innerHTML = errorState(err, '回传事件读取失败（callback.read）');
+      bindRetry(eventsSlot, loadEvents);
+    }
+  };
+
+  statusSel.addEventListener('change', loadEvents);
+  root.querySelector('#cbRefresh').addEventListener('click', () => { loadEvents(); loadBacklog(); });
+
+  await Promise.all([loadBacklog(), loadEvents()]);
+
+  // 事件行交互：详情走真实接口，重投走 Q9 预览/提交，完成后刷新列表与积压。
+  root.addEventListener('click', async (e) => {
     const viewBtn = e.target.closest('[data-view]');
     if (viewBtn) {
-      const detail = CALLBACK_EVENT_DETAILS[viewBtn.getAttribute('data-view')];
-      if (!detail) return;
-      openDrawer({
-        title: `回传事件详情 · ${detail.event.eventId}`,
-        body: `${notice('', '只读 · 契约桩', 'GET .../callback-events/{eventId}?includePayload=true（callback.read）；payload 为服务端脱敏后的原报文。')}
-          <div class="mt10">${kv([
-            ['eventId', `<span class="mono">${esc(detail.event.eventId)}</span>`],
-            ['destinationId', `<span class="mono">${esc(detail.event.destinationId)}</span>`],
-            ['taskId / externalTaskId', `<span class="mono">${esc(detail.event.taskId)}</span> / ${esc(detail.event.externalTaskId)}`],
-            ['eventType', `<span class="mono">${esc(detail.event.eventType)}</span>`],
-            ['status', badge(detail.event.status, statusTone(detail.event.status))],
-            ['reqId / reqTime', `<span class="mono">${esc(detail.event.reqId)}</span> · ${esc(detail.event.reqTime)}`],
-            ['payloadDigest', `<span class="mono">${esc(detail.event.payloadDigest)}</span>`],
-            ['deliveryAttempt / manualResendCount', `${esc(detail.event.deliveryAttempt)} / ${esc(detail.event.manualResendCount)}`],
-            ['lastHttpStatus / lastErrorCode', `${esc(detail.event.lastHttpStatus)} / ${esc(detail.event.lastErrorCode || '—')}`],
-            ['maskedFields', detail.maskedFields.length ? detail.maskedFields.map((f) => `<span class="mono tiny">${esc(f)}</span>`).join('、') : '无'],
-          ])}</div>
-          <div class="mt14">${jsonBlock(maskObject(detail.payload), { label: '脱敏后的原报文（payload）', note: '未知字段由服务端丢弃，只返回白名单字段' })}</div>
-          <div class="mt14">${notice('warn', '不可编辑报文', '重投复用该报文快照；请求体出现 payload/reqId/reqTime/eventIds 等字段会被 400 PAYLOAD_OVERRIDE_FORBIDDEN 拒绝。')}</div>`,
-      });
+      const eventId = viewBtn.getAttribute('data-view');
+      openDrawer({ title: `回传事件详情 · ${eventId}`, body: loadingState('正在读取事件详情…') });
+      try {
+        const detail = await consoleApi.callbackEvent(eventId);
+        const ev = detail.event || {};
+        let payload = null;
+        if (detail.payloadJson) {
+          try { payload = JSON.parse(detail.payloadJson); } catch { payload = null; }
+        }
+        const body = document.querySelector('.drawer-body');
+        if (!body) return;
+        body.innerHTML = `${kv([
+          ['eventId', `<span class="mono">${esc(ev.eventId)}</span>`],
+          ['destinationId', `<span class="mono">${esc(ev.destinationId)}</span>`],
+          ['taskId / externalTaskId', `<span class="mono">${esc(ev.taskId)}</span> / ${esc(ev.externalTaskId)}`],
+          ['eventType', `<span class="mono">${esc(ev.eventType)}</span>`],
+          ['status', badge(ev.status, statusTone(ev.status))],
+          ['reqId / reqTime', `<span class="mono">${esc(ev.reqId)}</span> · ${esc(ev.reqTime)}`],
+          ['payloadDigest', `<span class="mono">${esc(ev.payloadDigest)}</span>`],
+          ['deliveryAttempt / manualResendCount', `${esc(ev.deliveryAttempt)} / ${esc(ev.manualResendCount)}`],
+          ['lastHttpStatus / lastErrorCode', `${esc(ev.lastHttpStatus ?? '—')} / ${esc(ev.lastErrorCode || '—')}`],
+          ['claimedBy', `<span class="mono tiny">${esc(ev.claimedBy || '—')}</span>`],
+          ['maskedFields', (detail.maskedFields || []).map((f) => `<span class="mono tiny">${esc(f)}</span>`).join('、') || '无'],
+        ])}
+        <div class="mt14">${payload ? jsonBlock(payload, { label: '脱敏后的原报文（payloadJson）' }) : notice('warn', '未返回报文', 'payloadJson 为空或 includePayload=false。')}</div>
+        <div class="mt14">${notice('warn', '不可编辑报文', '重投复用该报文快照；请求体出现 payload/reqId/reqTime/eventIds/batch 会被 400 PAYLOAD_OVERRIDE_FORBIDDEN 拒绝。')}</div>`;
+      } catch (err) {
+        const body = document.querySelector('.drawer-body');
+        if (body) body.innerHTML = errorState(err, '事件详情读取失败');
+      }
       return;
     }
     const resendBtn = e.target.closest('[data-resend]');
     if (resendBtn) {
-      const evt = CALLBACK_EVENTS.find((x) => x.eventId === resendBtn.getAttribute('data-resend'));
-      if (evt) openCallbackResend(evt);
+      if (resendBtn.disabled) {
+        toast('不可重投', 'DELIVERED 为终态，或当前角色缺少 callback.resend', 'warn');
+        return;
+      }
+      const eventId = resendBtn.getAttribute('data-resend');
+      // 预览需要目的地，从当前表格行文本无法可靠取值，故先取详情再打开预览。
+      try {
+        const detail = await consoleApi.callbackEvent(eventId);
+        openCallbackResend(detail.event || { eventId }, () => { loadEvents(); loadBacklog(); });
+      } catch (err) {
+        toast('读取事件失败', esc(err.message), 'danger');
+      }
     }
   });
 }

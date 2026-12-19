@@ -18,6 +18,9 @@ const prefs = readPrefs();
 export const state = {
   siteId: prefs.siteId || '',
   token: prefs.token || '',
+  // 既有运维只读路由（/ops、/releases、/policy-config）只接受 RCS_API_ADMIN_TOKENS；
+  // 控制台处置路由只接受 RCS_API_CONSOLE_TOKENS，两者分离。
+  opsToken: prefs.opsToken || '',
   roleId: prefs.roleId || 'dispatcher',
   theme: prefs.theme || 'dark',
   // 最近一次读取的运行态摘要（顶栏与侧栏徽标用；失败时保留旧值并标注 stale）。
@@ -43,7 +46,7 @@ export function emit() {
 // savePrefs 持久化会话级偏好（令牌只在 sessionStorage）。
 export function savePrefs(patch = {}) {
   Object.assign(state, patch);
-  const out = { siteId: state.siteId, token: state.token, roleId: state.roleId, theme: state.theme };
+  const out = { siteId: state.siteId, token: state.token, opsToken: state.opsToken, roleId: state.roleId, theme: state.theme };
   try {
     sessionStorage.setItem(KEY, JSON.stringify(out));
   } catch {

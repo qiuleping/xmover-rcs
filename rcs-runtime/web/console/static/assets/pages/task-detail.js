@@ -1,20 +1,17 @@
-// 任务详情：任务全生命周期单一事实页（只读骨架）。
+// 任务详情：任务全生命周期单一事实页。
 //
 // 任务/步骤字段仍无 HTTP 聚合出口（设计说明 §7.1），用原型样本兜底并标注；
-// Q11 证据与交接、Q12 派发门禁复核按 22 契约的字段与状态机展示：
-//   - 交接：handoverId/taskId/stepId/loadId/fromPointId/toPointId/outcome/occurredAt/
-//     confirmedLoadPointId/reason/carrierNosMasked；
-//   - 命令：commandId/taskId/stepId/deviceId/attemptNo/state/sessionGeneration/
-//     orderId/orderUpdateId/actionId/sentAt/lastEvidenceAt/reason；
-//   - 脱敏：carrierNos 保留前 2 后 2，loadId 等业务键不脱敏，凭据不返回。
+// Q11 交接/命令证据与 Q12 派发门禁复核对接 ConsoleOps 真实接口（22 契约），
+// 列表返回的 maskedFields 与页面展示一致，凭据不返回、载具号保留前 2 后 2。
 
-import { TASKS, FIXTURE_SOURCE, HANDOVER_EVIDENCE, COMMAND_EVIDENCE, DISPATCH_REEVALUATIONS } from '../fixtures.js';
+import { TASKS, FIXTURE_SOURCE } from '../fixtures.js';
+import { consoleApi } from '../api.js';
 import { openEvidenceExport, openDispatchReevaluation, notInContract } from '../actions.js';
 import { role } from '../state.js';
 import { can } from '../roles.js';
 import {
   pageHead, card, kv, table, tabs, notice, apiPanel, sourceBanner, emptyState, esc,
-  taskStateBadge, outcomeBadge, handoffBadge, jsonBlock, badge,
+  taskStateBadge, outcomeBadge, handoffBadge, badge, loadingState, errorState, bindRetry,
 } from '../ui.js';
 
 export const meta = {
@@ -34,7 +31,7 @@ function fmtTime(iso) {
 
 const TABS = [
   { key: 'summary', label: '概要' },
-  { key: 'steps', label: '步骤与命令' },
+  { key: 'steps', label: '步骤' },
   { key: 'evidence', label: '交接与证据' },
   { key: 'gate', label: '派发门禁' },
   { key: 'callback', label: '回传事件' },
@@ -81,7 +78,7 @@ function summaryTab(t) {
         ['loadId', `<span class="mono">${esc(t.load.loadId)}</span>`],
         ['loadType', esc(t.load.loadType)],
         ['massKg', esc(t.load.massKg)],
-      ]) + '<div class="tiny muted-2 mt10">按 Q11 §5.3，loadId 属业务键<strong>不脱敏</strong>，载具号（carrierNos）才脱敏。</div>',
+      ]) + '<div class="tiny muted-2 mt10">按 Q11 §5.3，loadId 属业务键不脱敏；载具号（carrierNos）才脱敏。</div>',
     })}
     ${card({
       title: '调度域与交接（只读）',
@@ -110,136 +107,53 @@ function stepsTab(t) {
     ],
     rows: t.steps,
   });
-  const cmds = COMMAND_EVIDENCE.filter((c) => c.taskId === t.taskId);
-  const cmdRows = table({
-    compact: true,
-    columns: [
-      { label: 'commandId', key: 'commandId', cls: 'mono tiny' },
-      { label: '尝试', cls: 'num', render: (c) => `#${esc(c.attemptNo)}` },
-      { label: '设备', cls: 'mono tiny', key: 'deviceId' },
-      { label: 'state', render: (c) => badge(c.state, c.state === 'RESULT_UNKNOWN' ? 'danger' : c.state === 'ATTEMPTED' ? 'info' : 'warn') },
-      { label: 'sessionGeneration', cls: 'mono tiny', key: 'sessionGeneration' },
-      { label: 'order / action', render: (c) => `<span class="mono tiny">${esc(c.orderId)}#${esc(c.orderUpdateId)}</span><div class="tiny muted-2">${esc(c.actionId || '—')}</div>` },
-      { label: 'sentAt / lastEvidenceAt', render: (c) => `<span class="tiny mono">${esc(fmtTime(c.sentAt))}</span><div class="tiny muted-2 mono">${esc(fmtTime(c.lastEvidenceAt))}</div>` },
-      { label: 'reason', cls: 'tiny', render: (c) => esc(c.reason ? `${c.reason.code}: ${c.reason.message}` : '—') },
-    ],
-    rows: cmds,
-    empty: '该任务暂无命令证据',
-    emptyDesc: '命令证据走 Q11 evidence/commands；接口未上线前展示契约桩样本。',
-  });
-  return `<div class="grid" style="grid-template-columns:1fr">
-    ${card({ title: '步骤', hint: '步骤表无查询出口，字段来自原型样本', body: stepRows, flush: true })}
-    <div></div>
-    ${card({ title: '命令执行证据（契约桩）', hint: 'GET .../evidence/commands', body: cmdRows, flush: true })}
-  </div>`;
+  return card({ title: '步骤', hint: '步骤表无查询出口，字段来自原型样本；命令证据见「交接与证据」', body: stepRows, flush: true });
 }
 
-// evidenceTab：Q11 交接与命令证据只读 + 服务端 maskedFields 提示 + 异步导出。
+// evidenceTab：Q11 只读容器；数据由 mount 调用 /evidence/handovers 与 /evidence/commands 填充。
 function evidenceTab(t) {
-  const handovers = HANDOVER_EVIDENCE.filter((h) => h.taskId === t.taskId);
-  const maskedFields = [...new Set(handovers.flatMap((h) => (h.carrierNosMasked.length ? ['carrierNos'] : [])))];
-  const handoverRows = table({
-    compact: true,
-    columns: [
-      { label: 'handoverId', key: 'handoverId', cls: 'mono tiny' },
-      { label: 'stepId', key: 'stepId', cls: 'mono tiny' },
-      { label: 'loadId（不脱敏）', render: (h) => `<span class="mono tiny">${esc(h.loadId)}</span>` },
-      { label: '起止点', render: (h) => `<span class="mono tiny">${esc(h.fromPointId)} → ${esc(h.toPointId)}</span>` },
-      { label: 'outcome', render: (h) => outcomeBadge(h.outcome) },
-      { label: 'occurredAt', render: (h) => `<span class="tiny mono">${esc(fmtTime(h.occurredAt))}</span>` },
-      { label: '确认点', cls: 'mono tiny', render: (h) => esc(h.confirmedLoadPointId || '—') },
-      { label: 'reason', cls: 'tiny', render: (h) => esc(h.reason ? `${h.reason.code}: ${h.reason.message}` : '—') },
-      { label: '载具号（已脱敏）', cls: 'mono tiny', render: (h) => esc(h.carrierNosMasked.join('、') || '—') },
-    ],
-    rows: handovers,
-    empty: '该任务暂无交接记录',
-  });
-  const cmds = COMMAND_EVIDENCE.filter((c) => c.taskId === t.taskId);
-  const cmdRows = table({
-    compact: true,
-    columns: [
-      { label: 'commandId', key: 'commandId', cls: 'mono tiny' },
-      { label: 'stepId', key: 'stepId', cls: 'mono tiny' },
-      { label: 'deviceId', key: 'deviceId', cls: 'mono tiny' },
-      { label: 'attemptNo', cls: 'num', render: (c) => `#${esc(c.attemptNo)}` },
-      { label: 'state', render: (c) => badge(c.state, c.state === 'RESULT_UNKNOWN' ? 'danger' : c.state === 'ATTEMPTED' ? 'info' : 'warn') },
-      { label: 'sessionGeneration', cls: 'mono tiny', key: 'sessionGeneration' },
-      { label: 'sentAt', render: (c) => `<span class="tiny mono">${esc(fmtTime(c.sentAt))}</span>` },
-      { label: 'lastEvidenceAt', render: (c) => `<span class="tiny mono">${esc(fmtTime(c.lastEvidenceAt))}</span>` },
-      { label: 'reason', cls: 'tiny', render: (c) => esc(c.reason ? `${c.reason.code}: ${c.reason.message}` : '—') },
-    ],
-    rows: cmds,
-  });
   return `
     ${notice('', 'Q11 只读与脱敏口径',
       '证据与交接明细只读；按站点鉴权（令牌站点 = 路径 siteId）；凭据永不返回，令牌引用只回末 4 位，'
-      + `载具号保留前 2 后 2。服务端以 maskedFields 标注已脱敏字段（契约桩：${maskedFields.join('、') || '无'}）。`
-      + '列表按服务端分页，前端不跨站点合并数据。')}
+      + '载具号保留前 2 后 2。列表响应带 maskedFields，页面不二次加工原始值。')}
     <div class="mt14">${card({
       title: '交接明细（HandoverEvidence）',
-      hint: 'GET /evidence/handovers?taskId=',
-      right: `<button class="btn sm" data-export-handover>导出交接<span class="stub">记审计</span></button>`,
-      body: handoverRows,
-      flush: true,
+      hint: `GET /evidence/handovers?taskId=${esc(t.taskId)}`,
+      right: '<button class="btn sm" data-export-handover>导出交接（记审计）</button>',
+      body: `<div data-handover-slot>${loadingState('切换到此页签后加载…')}</div>`,
     })}</div>
     <div class="mt14">${card({
       title: '命令执行证据（CommandEvidence）',
-      hint: 'GET /evidence/commands?taskId=',
-      right: '<button class="btn sm" data-export-command>导出命令证据<span class="stub">记审计</span></button>',
-      body: cmdRows,
-      flush: true,
-    })}</div>
-    <div class="mt14">${card({
-      title: '导出状态（契约桩示例）',
-      hint: 'POST .../evidence-exports → 202 QUEUED',
-      body: `<div class="row" style="flex-wrap:wrap;gap:10px">
-          ${badge('QUEUED', 'info')}<span class="tiny muted-2">每 2 s 轮询状态；READY 后才显示下载（下载校验 X-Content-Sha256）。</span>
-        </div>
-        <div class="mt10">${jsonBlock({
-          exportId: 'exp-01J8Z5C9', operationId: 'export-20261219-01', disposition: 'created',
-          state: 'QUEUED', kind: 'HANDOVER', format: 'JSONL',
-          filtersDigest: 'sha256:9be1...77c0', createdAt: '2026-12-19T18:40:00Z', expiresAt: '2026-12-20T18:40:00Z',
-        }, { method: 'POST', label: 'POST /api/v1/sites/{siteId}/evidence-exports' })}</div>`,
+      hint: `GET /evidence/commands?taskId=${esc(t.taskId)}`,
+      right: '<button class="btn sm" data-export-command>导出命令证据（记审计）</button>',
+      body: `<div data-command-slot>${loadingState('切换到此页签后加载…')}</div>`,
     })}</div>`;
 }
 
-// gateTab：Q12 派发门禁只读展示 + 申请复核（仅在门禁阻塞状态展示申请入口）。
+// gateTab：Q12 说明与申请入口；复核结果由 actions 弹窗轮询展示。
 function gateTab(t) {
-  const reeval = DISPATCH_REEVALUATIONS['rve-01J8Z6D3'];
-  const blocked = ['TASK_RECONCILING', 'TASK_FAILED', 'TASK_WAITING_DEPENDENCY'].includes(t.state);
+  const blocked = t.fallback ? true : ['TASK_RECONCILING', 'TASK_FAILED', 'TASK_WAITING_DEPENDENCY'].includes(t.state);
   const canApply = can(role(), 'dispatch.reevaluate');
-  const checks = table({
-    compact: true,
-    columns: [
-      { label: '检查码', key: 'check', cls: 'mono tiny' },
-      { label: '结果', render: (c) => badge(c.result, c.result === 'PASS' ? 'ok' : c.result === 'FAIL' ? 'danger' : 'warn') },
-      { label: 'evidenceAt', render: (c) => `<span class="tiny mono">${esc(fmtTime(c.evidenceAt))}</span>` },
-      { label: '说明', cls: 'tiny', render: (c) => esc(c.detail || '—') },
-    ],
-    rows: reeval.checks,
-  });
   return `
     ${notice('warn', 'Q12：人工只能申请重新评估，不能绕过证据校验',
-      '复核由核心只读执行 6 项检查（EPOCH_LEASE / TASK_STATE / DEVICE_STATE / RESOURCE_EVIDENCE / COMMAND_RESULT / HANDOVER_EVIDENCE）；'
+      '核心只读执行 6 项检查（EPOCH_LEASE / TASK_STATE / DEVICE_STATE / RESOURCE_EVIDENCE / COMMAND_RESULT / HANDOVER_EVIDENCE）；'
       + 'evidenceRefs 仅作审计引用，不作为放行依据；SATISFIED 只表示门禁通过，不代表已派发。')}
     <div class="mt14">${card({
-      title: '当前门禁摘要（契约桩）',
-      hint: 'GET .../dispatch-reevaluations/{reevaluationId}',
+      title: '派发门禁复核',
+      hint: 'POST /dispatch-reevaluations · dispatch.reevaluate',
       right: blocked
-        ? `<button class="btn sm primary" data-reeval ${canApply ? '' : 'disabled title="需要动作码 dispatch.reevaluate"'}>申请重新评估<span class="stub">接口待接入</span></button>`
+        ? `<button class="btn sm primary" data-reeval ${canApply ? '' : 'disabled title="需要动作码 dispatch.reevaluate"'}>申请重新评估</button>`
         : '<span class="tiny muted-2">任务非门禁阻塞状态</span>',
-      body: kv([
-        ['reevaluationId', `<span class="mono">${esc(reeval.reevaluationId)}</span>`],
-        ['state', badge(reeval.state, 'danger')],
-        ['target', `<span class="mono">${esc(reeval.target.type)} · ${esc(reeval.target.taskId)}</span>`],
-        ['taskVersion', `<span class="mono">${esc(reeval.taskVersion)}</span>`],
-        ['gate.code', `<span class="mono">${esc(reeval.gate.code)}</span>`],
-        ['gate.detail', esc(reeval.gate.detail)],
-        ['requestedAt / decidedAt', `${esc(fmtTime(reeval.requestedAt))} / ${esc(fmtTime(reeval.decidedAt))}`],
-        ['nextEligibleAt', `<span class="mono">${esc(fmtTime(reeval.nextEligibleAt))}</span>`],
-      ]),
+      body: `${emptyState('当前门禁摘要不可直接查询',
+        '契约只提供按 reevaluationId 查询复核结果，没有按 taskId 读取当前门禁的接口；点击「申请重新评估」提交后，'
+        + '响应会返回 gate/checks，页面按 2 s 轮询该 reevaluationId 直到 SATISFIED / STILL_BLOCKED / REJECTED。',
+        '')}
+        <div class="mt10">${kv([
+          ['target', `<span class="mono">TASK · ${esc(t.taskId)}</span>`],
+          ['expectedTaskVersion', `<span class="mono">${esc(t.taskVersion)}</span>`],
+          ['证据新鲜度/隔离证据', '<span class="tiny muted-2">由核心在复核时读取，前端不伪造</span>'],
+        ])}</div>`,
     })}</div>
-    <div class="mt14">${card({ title: '逐项检查结果（checks）', body: checks, flush: true })}</div>
     <div class="mt14">${notice('', '状态机（契约 §6.5）',
       '<span class="mono">PENDING → RUNNING → SATISFIED / STILL_BLOCKED / REJECTED / FAILED</span>；'
       + 'PENDING 超 5 min 转 EXPIRED；STILL_BLOCKED 后按 nextEligibleAt 冷却（默认 30 s）才可再申请。')}</div>`;
@@ -259,42 +173,71 @@ function callbackTab(t) {
     ],
     rows: t.callbacks,
     empty: '该任务暂无回传事件',
-    emptyDesc: '回传事件明细走 Q9 callback-events 接口（契约已定义，后端实现中）。',
+    emptyDesc: '回传事件按任务查询走 GET /callback-events?taskId=（Q9，真实接口）。',
   });
   return `${card({
     title: '回传事件与投递',
-    hint: 'GET .../callback-events?taskId=',
-    right: '<a class="btn sm" href="#/wms/outbox">去回传处置</a>',
+    hint: '原型样本；Q9 列表见「WMS 接入与回传」',
+    right: `<a class="btn sm" href="#/wms/outbox">去回传处置</a>`,
     body: rows,
     flush: true,
   })}`;
 }
 
+// fallbackTask 为无任务查询接口时的最小外壳：仅承载 taskId，证据/门禁页签走真实接口。
+function fallbackTask(taskId) {
+  return {
+    taskId,
+    externalTaskId: taskId,
+    sourceId: '—',
+    batchId: '',
+    priorityClass: '—',
+    taskVersion: 0,
+    state: 'TASK_STATE_UNSPECIFIED',
+    currentStepId: '—',
+    wmsStatus: { state: '—', externalStationCode: '—', layer: '—' },
+    reason: null,
+    blockedByTaskIds: [],
+    createdAt: null,
+    updatedAt: null,
+    dueAt: null,
+    vehicleId: '',
+    machineType: '',
+    versions: {
+      releaseId: '—', mapRevision: '—', domainRevision: '—',
+      deviceProfileRevision: '—', workflowRevision: '—', policyRevision: '—',
+    },
+    load: { loadId: '—', loadType: '—', massKg: '' },
+    steps: [],
+    callbacks: [],
+    handoff: {
+      handoffId: '—', state: 'STATE_UNSPECIFIED', fromDomainId: '—', toDomainId: '—',
+      controlVersion: '—', preparedAt: null, committedAt: null,
+    },
+    fallback: true,
+  };
+}
+
 export function render(ctx) {
-  const task = TASKS.find((t) => t.taskId === ctx.taskId);
-  if (!task) {
-    return `${pageHead('任务详情', `taskId = ${ctx.taskId || '（缺失）'}`)}
-      <div class="card"><div class="card-body">
-        ${emptyState('未找到该任务样本',
-          '任务详情聚合接口尚无 HTTP 出口，本版只内置两条原型兜底样本（T-20261218-0007 / T-20261218-0008）。',
-          '<a class="btn sm" href="#/tasks">返回任务列表</a>')}
-      </div></div>`;
-  }
+  const task = TASKS.find((t) => t.taskId === ctx.taskId) || fallbackTask(ctx.taskId || '（缺失）');
+  const isFallback = Boolean(task.fallback);
 
   const actions = [
-    `<button class="btn sm" disabled title="控制台任务控制路由不在 22 契约范围">暂停/恢复<span class="stub">待接入</span></button>`,
-    `<button class="btn sm danger" disabled title="人工接管流程接口待落地">发起接管<span class="stub">待接入</span></button>`,
+    '<button class="btn sm" disabled title="控制台任务控制路由不在 22 契约范围">暂停/恢复<span class="stub">待接入</span></button>',
+    '<button class="btn sm danger" disabled title="人工接管流程接口待落地">发起接管<span class="stub">待接入</span></button>',
     '<a class="btn sm ghost" href="#/tasks">返回列表</a>',
   ].join('');
 
   return `
-    ${pageHead(`${task.externalTaskId} · 任务详情`, `${task.taskId} · 版本 v${task.taskVersion} · 更新 ${fmtTime(task.updatedAt)}`, actions)}
-    ${sourceBanner('mock', FIXTURE_SOURCE.note)}
+    ${pageHead(`${task.externalTaskId} · 任务详情`, `${task.taskId} · 版本 ${task.taskVersion ? `v${task.taskVersion}` : '未知'} · 更新 ${fmtTime(task.updatedAt)}`, actions)}
+    ${isFallback
+      ? sourceBanner('mock', '任务基础字段无 HTTP 聚合接口（沿用 §7.1 缺口），本页只按 taskId 加载真实证据与门禁；缺失字段显示 —。')
+      : sourceBanner('mock', `${FIXTURE_SOURCE.note} 交接、命令证据与门禁复核来自真实接口。`)}
     <div class="mt14">
       <div class="row mb10" style="flex-wrap:wrap;gap:10px">
         ${taskStateBadge(task.state)}
         <span class="badge mono">wms ${esc(task.wmsStatus.state)}</span>
-        <span class="badge mono">${esc(task.vehicleId)}</span>
+        <span class="badge mono">${esc(task.vehicleId || '—')}</span>
         ${task.reason ? `<span class="badge danger mono">${esc(task.reason.code)}</span>` : ''}
       </div>
       ${tabs(TABS, 'summary')}
@@ -306,33 +249,107 @@ export function render(ctx) {
     </div>
     ${apiPanel([
       { status: 'grpc', path: 'TaskControl.GetTask', note: '任务视图仅内部 gRPC；详情聚合接口待建' },
-      { status: 'doc', path: 'GET /api/v1/sites/{siteId}/evidence/handovers', note: 'Q11 契约已定（evidence.read），后端实现中' },
-      { status: 'doc', path: 'GET /api/v1/sites/{siteId}/evidence/commands', note: 'Q11 契约已定（evidence.read），后端实现中' },
-      { status: 'doc', path: 'POST /api/v1/sites/{siteId}/evidence-exports', note: 'Q11 异步导出（evidence.export），创建/状态/下载' },
-      { status: 'doc', path: 'POST /api/v1/sites/{siteId}/dispatch-reevaluations', note: 'Q12 申请复核（dispatch.reevaluate），受理 202' },
+      { status: 'existing', path: 'GET /api/v1/sites/{siteId}/evidence/handovers', note: 'Q11 交接明细（真实，evidence.read）' },
+      { status: 'existing', path: 'GET /api/v1/sites/{siteId}/evidence/commands', note: 'Q11 命令证据（真实，evidence.read）' },
+      { status: 'existing', path: 'POST /api/v1/sites/{siteId}/evidence-exports', note: 'Q11 异步导出（真实，evidence.export）' },
+      { status: 'existing', path: 'POST /api/v1/sites/{siteId}/dispatch-reevaluations', note: 'Q12 申请复核（真实，dispatch.reevaluate）' },
       { status: 'none', path: 'POST /api/v1/sites/{siteId}/tasks/{taskId}/control', note: '控制台任务控制路由不在 22 契约范围，待后端排期' },
     ], { note: 'Q11 脱敏规则：凭据不返回、令牌引用只回末 4 位、载具号保留前 2 后 2；loadId 等业务键不脱敏。' })}`;
 }
 
+// loadEvidence 并行读取交接与命令证据并填充页签容器。
+async function loadEvidence(root, taskId) {
+  const hSlot = root.querySelector('[data-handover-slot]');
+  const cSlot = root.querySelector('[data-command-slot]');
+
+  const loadHandovers = async () => {
+    if (!hSlot) return;
+    hSlot.innerHTML = loadingState('正在读取交接明细…');
+    try {
+      const reply = await consoleApi.handovers({ taskId, pageSize: 50 });
+      const items = reply.items || [];
+      hSlot.innerHTML = `${table({
+        compact: true,
+        columns: [
+          { label: 'handoverId', key: 'handoverId', cls: 'mono tiny' },
+          { label: 'stepId', key: 'stepId', cls: 'mono tiny' },
+          { label: 'loadId（不脱敏）', render: (h) => `<span class="mono tiny">${esc(h.loadId)}</span>` },
+          { label: '起止点', render: (h) => `<span class="mono tiny">${esc(h.fromPointId)} → ${esc(h.toPointId)}</span>` },
+          { label: 'outcome', render: (h) => outcomeBadge(h.outcome) },
+          { label: 'occurredAt', render: (h) => `<span class="tiny mono">${esc(fmtTime(h.occurredAt))}</span>` },
+          { label: '确认点', cls: 'mono tiny', render: (h) => esc(h.confirmedLoadPointId || '—') },
+          { label: 'reason', cls: 'tiny', render: (h) => esc(h.reason ? [h.reason.code, h.reason.message].filter(Boolean).join(': ') : '—') },
+          { label: '载具号（已脱敏）', cls: 'mono tiny', render: (h) => esc((h.carrierNosMasked || []).join('、') || '—') },
+        ],
+        rows: items,
+        empty: '该任务暂无交接记录',
+        emptyDesc: '可能尚未发生交接，或任务 ID 与执行域不一致。',
+      })}
+      <div class="tiny muted-2" style="padding:6px 4px">maskedFields：${(reply.maskedFields || []).map((f) => `<span class="mono">${esc(f)}</span>`).join('、') || '无'}${reply.nextPageToken ? ' · 还有下一页' : ''}</div>`;
+    } catch (err) {
+      hSlot.innerHTML = errorState(err, '交接明细读取失败（evidence.read）');
+      bindRetry(hSlot, loadHandovers);
+    }
+  };
+
+  const loadCommands = async () => {
+    if (!cSlot) return;
+    cSlot.innerHTML = loadingState('正在读取命令证据…');
+    try {
+      const reply = await consoleApi.commands({ taskId, pageSize: 50 });
+      const items = reply.items || [];
+      cSlot.innerHTML = `${table({
+        compact: true,
+        columns: [
+          { label: 'commandId', key: 'commandId', cls: 'mono tiny' },
+          { label: 'stepId', key: 'stepId', cls: 'mono tiny' },
+          { label: 'deviceId', key: 'deviceId', cls: 'mono tiny' },
+          { label: 'attemptNo', cls: 'num', render: (c) => `#${esc(c.attemptNo)}` },
+          { label: 'state', render: (c) => badge(c.state, c.state === 'RESULT_UNKNOWN' ? 'danger' : c.state === 'ATTEMPTED' ? 'info' : 'warn') },
+          { label: 'sessionGeneration', cls: 'mono tiny', key: 'sessionGeneration' },
+          { label: 'order / action', render: (c) => `<span class="mono tiny">${esc(c.orderId || '—')}#${esc(c.orderUpdateId ?? '')}</span><div class="tiny muted-2">${esc(c.actionId || '')}</div>` },
+          { label: 'sentAt', render: (c) => `<span class="tiny mono">${esc(fmtTime(c.sentAt))}</span>` },
+          { label: 'lastEvidenceAt', render: (c) => `<span class="tiny mono">${esc(fmtTime(c.lastEvidenceAt))}</span>` },
+          { label: 'reason', cls: 'tiny', render: (c) => esc(c.reason ? `${c.reason.code}: ${c.reason.message}` : '—') },
+        ],
+        rows: items,
+        empty: '该任务暂无命令证据',
+        emptyDesc: '命令意图与执行证据由核心 D13 落库；无记录时检查 taskId/deviceId。',
+      })}
+      <div class="tiny muted-2" style="padding:6px 4px">maskedFields：${(reply.maskedFields || []).map((f) => `<span class="mono">${esc(f)}</span>`).join('、') || '无'}${reply.nextPageToken ? ' · 还有下一页' : ''}</div>`;
+    } catch (err) {
+      cSlot.innerHTML = errorState(err, '命令证据读取失败（evidence.read）');
+      bindRetry(cSlot, loadCommands);
+    }
+  };
+
+  await Promise.all([loadHandovers(), loadCommands()]);
+}
+
 export async function mount(root, ctx) {
-  const tabEls = root.querySelectorAll('[data-tab]');
-  tabEls.forEach((btn) => {
+  let evidenceLoaded = false;
+  // 无任务查询接口时用最小外壳承载 taskId，保证证据/门禁页签可查。
+  const task = TASKS.find((t) => t.taskId === ctx.taskId) || fallbackTask(ctx.taskId);
+
+  root.querySelectorAll('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const key = btn.getAttribute('data-tab');
       root.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('active', b === btn));
       root.querySelectorAll('[data-tab-body]').forEach((body) => {
         body.hidden = body.getAttribute('data-tab-body') !== key;
       });
+      if (key === 'evidence' && !evidenceLoaded && task) {
+        evidenceLoaded = true;
+        loadEvidence(root, task.taskId);
+      }
     });
   });
-
-  const task = TASKS.find((t) => t.taskId === ctx.taskId);
 
   const handoverExport = root.querySelector('[data-export-handover]');
   if (handoverExport) {
     handoverExport.addEventListener('click', () => {
       if (!task) return;
-      openEvidenceExport({ kind: 'HANDOVER', taskId: task.taskId, filters: { outcome: 'NEEDS_RECONCILIATION' } });
+      openEvidenceExport({ kind: 'HANDOVER', taskId: task.taskId, filters: {} });
     });
   }
   const commandExport = root.querySelector('[data-export-command]');
@@ -352,7 +369,6 @@ export async function mount(root, ctx) {
   root.addEventListener('click', (e) => {
     const btn = e.target.closest('button[disabled]');
     if (!btn) return;
-    if (btn.hasAttribute('data-reeval')) return;
     notInContract(btn.textContent.replace('待接入', '').trim());
   });
 }

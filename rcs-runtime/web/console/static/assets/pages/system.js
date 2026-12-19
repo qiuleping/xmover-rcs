@@ -81,9 +81,9 @@ function renderHealth(status) {
 // ---------- D18 站点接管 ----------
 function takeoverBody() {
   return `
-    ${notice('warn', '生产控制面无读写接口',
+    ${notice('warn', '生产控制面只读状态仍无接口',
       '生产模式、三重门禁（ingress/write/dispatch）、站点代次、隔离证据、降级授权、对账进度均无查询出口；'
-      + '本页<strong>不显示模拟门禁值</strong>，状态一律标「未知」，避免把占位数据当成真实门禁。')}
+      + 'Q12「申请重新评估」已接入（仅任务详情 · 派发门禁页签），本页不显示模拟门禁值，状态一律标「未知」。')}
     <div class="mt14">${card({
       title: '生产模式与门禁（状态未知）',
       body: `<div class="grid three">
