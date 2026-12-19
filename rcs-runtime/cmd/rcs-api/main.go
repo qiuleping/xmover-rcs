@@ -80,6 +80,8 @@ func main() {
 	admin := api.NewAdminHandler(cfg, mapClient, ops, periphClient, policyAdmin, logger)
 	root.Handle("/api/", admin)
 	root.Handle("/ui/", admin)
+	// 调度运营工作台（控制台骨架）静态外壳，页面数据由浏览器经 /api/ 只读路由读取。
+	root.Handle("/console/", admin)
 	logger.Info("map editor ui mode", "mode", cfg.MapUI)
 
 	// 回传工作者：状态回调地址与 RCS 身份配置齐备时启动（独立于入站 handler）。

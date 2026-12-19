@@ -1,0 +1,136 @@
+// 角色、权限码与导航配置（对应设计说明 §5；Q10 口径：站点级 + 动作级，
+// 区域级数据过滤本版不做，但保留 scopeType/scopeId 字段供后续契约使用）。
+//
+// 重要：这里的权限收敛只作用于前端展示，服务端当前只校验「Bearer 令牌 → 站点」，
+// 没有任何人员权限码映射（设计说明 §5）。界面在角色切换处常驻该说明，避免误判。
+
+export const PERMISSIONS = [
+  { code: 'dashboard.read', label: '总览查看' },
+  { code: 'task.read', label: '任务查看' },
+  { code: 'task.control', label: '任务控制' },
+  { code: 'task.archive', label: '任务归档' },
+  { code: 'fleet.read', label: '车辆/设施查看' },
+  { code: 'fleet.control', label: '设施控制' },
+  { code: 'map.read', label: '地图查看' },
+  { code: 'map.edit', label: '地图编辑' },
+  { code: 'map.publish', label: '地图发布' },
+  { code: 'map.rollback', label: '地图回退' },
+  { code: 'policy.read', label: '策略查看' },
+  { code: 'policy.publish', label: '策略发布' },
+  { code: 'alarm.read', label: '告警查看' },
+  { code: 'alarm.ack', label: '告警确认' },
+  { code: 'takeover.request', label: '发起接管' },
+  { code: 'takeover.confirm', label: '现场确认' },
+  { code: 'report.read', label: '报表查看' },
+  { code: 'ops.read', label: '运维查看' },
+  { code: 'outbox.retry', label: '回传重投' },
+  { code: 'ops.diagnostics', label: '诊断查询' },
+  { code: 'audit.read', label: '审计查看' },
+  { code: 'system.read', label: '系统查看' },
+  { code: 'system.manage', label: '系统管理' },
+];
+
+const ALL = PERMISSIONS.map((p) => p.code);
+
+// scopeType/scopeId 为 Q10 预留：本期只有 site，区域级过滤不实现。
+export const ROLES = [
+  {
+    roleId: 'dispatcher',
+    name: '调度员',
+    desc: '当班调度：查看态势、控制任务、发起接管',
+    scopeType: 'site',
+    scopeId: '',
+    perms: ['dashboard.read', 'task.read', 'task.control', 'fleet.read', 'map.read',
+      'alarm.read', 'alarm.ack', 'takeover.request', 'report.read', 'ops.read'],
+  },
+  {
+    roleId: 'ops',
+    name: '运维',
+    desc: '运维值班：链路与服务健康、诊断、回传积压、设备门禁',
+    scopeType: 'site',
+    scopeId: '',
+    perms: ['dashboard.read', 'task.read', 'fleet.read', 'fleet.control', 'map.read',
+      'alarm.read', 'alarm.ack', 'ops.read', 'outbox.retry', 'ops.diagnostics',
+      'audit.read', 'report.read', 'system.read'],
+  },
+  {
+    roleId: 'field',
+    name: '现场负责人',
+    desc: '现场处置：确认接管、模式与载荷核对、恢复确认',
+    scopeType: 'area',
+    scopeId: 'F1-B',
+    perms: ['dashboard.read', 'task.read', 'fleet.read', 'alarm.read',
+      'takeover.request', 'takeover.confirm'],
+  },
+  {
+    roleId: 'admin',
+    name: '管理员',
+    desc: '站点管理员：地图发布/回退、策略发布、权限与审计',
+    scopeType: 'site',
+    scopeId: '',
+    perms: ALL,
+  },
+  {
+    roleId: 'viewer',
+    name: '只读访客',
+    desc: '评审/审计只读',
+    scopeType: 'site',
+    scopeId: '',
+    perms: ['dashboard.read', 'task.read', 'fleet.read', 'map.read', 'policy.read',
+      'alarm.read', 'report.read', 'system.read'],
+  },
+];
+
+// 导航分组与页面权限：perm 缺省表示只做骨架、无数据依赖。
+export const NAV = [
+  {
+    group: '态势',
+    items: [{ key: 'overview', label: '总览 · 实时态势', hash: '#/overview', perm: 'dashboard.read' }],
+  },
+  {
+    group: '运营',
+    items: [
+      { key: 'tasks', label: '任务管理', hash: '#/tasks', perm: 'task.read', badge: 'task' },
+      { key: 'wms', label: 'WMS 接入与回传', hash: '#/wms', perm: 'ops.read', badge: 'outbox' },
+      { key: 'alarms', label: '告警与事件', hash: '#/alarms', perm: 'alarm.read', badge: 'alarm' },
+      { key: 'takeover', label: '人工接管', hash: '#/takeover', perm: 'takeover.request', badge: 'takeover' },
+    ],
+  },
+  {
+    group: '资产',
+    items: [
+      { key: 'fleet/vehicles', label: '车辆监控', hash: '#/fleet/vehicles', perm: 'fleet.read' },
+      { key: 'fleet/facilities', label: '设施监控', hash: '#/fleet/facilities', perm: 'fleet.read' },
+      { key: 'fleet/resources', label: '资源与交通', hash: '#/fleet/resources', perm: 'fleet.read' },
+    ],
+  },
+  {
+    group: '配置',
+    items: [
+      { key: 'maps', label: '地图与版本发布', hash: '#/maps', perm: 'map.read' },
+      { key: 'policy', label: '调度策略与参数', hash: '#/policy', perm: 'policy.read' },
+    ],
+  },
+  {
+    group: '治理',
+    items: [
+      { key: 'reports', label: '报表与统计', hash: '#/reports', perm: 'report.read' },
+      { key: 'system', label: '系统与权限', hash: '#/system', perm: 'system.read' },
+    ],
+  },
+];
+
+// role() 返回当前角色对象（未匹配时回退调度员）。
+export function roleById(roleId) {
+  return ROLES.find((r) => r.roleId === roleId) || ROLES[0];
+}
+
+// can 判断角色是否具备权限码。
+export function can(role, perm) {
+  return !perm || role.perms.includes(perm);
+}
+
+// permLabel 返回权限码的可读名称（按钮提示用）。
+export function permLabel(perm) {
+  return (PERMISSIONS.find((p) => p.code === perm) || {}).label || perm;
+}
