@@ -35,12 +35,13 @@ const maxAdminBody = 64 << 20
 // AdminHandler 承载地图管理路由与运维只读路由（D16 管理界面，D17 运维接口）：
 // 鉴权、MapRelease 代理、OpsStatus/诊断代理与错误映射。
 type AdminHandler struct {
-	cfg          Config
-	mapClient    rcsv1.MapReleaseClient
-	opsClient    rcsv1.OpsStatusClient
-	periphClient rcsv1.PeripheralAdapterClient
-	policyClient rcsv1.PolicyAdminClient
-	logger       *slog.Logger
+	cfg           Config
+	mapClient     rcsv1.MapReleaseClient
+	opsClient     rcsv1.OpsStatusClient
+	periphClient  rcsv1.PeripheralAdapterClient
+	policyClient  rcsv1.PolicyAdminClient
+	consoleClient rcsv1.ConsoleOpsClient
+	logger        *slog.Logger
 	// epoch 从 ingress 门禁读站点代次（发布激活等写操作携带，D18）。
 	epoch ha.EpochSource
 }
@@ -50,8 +51,18 @@ type AdminHandler struct {
 func NewAdminHandler(cfg Config, mapClient rcsv1.MapReleaseClient,
 	opsClient rcsv1.OpsStatusClient, periphClient rcsv1.PeripheralAdapterClient,
 	policyClient rcsv1.PolicyAdminClient, logger *slog.Logger) http.Handler {
+	return NewAdminHandlerWithConsole(cfg, mapClient, opsClient, periphClient, policyClient, nil, logger)
+}
+
+// NewAdminHandlerWithConsole 额外挂载控制台处置路由（22 契约 Q9–Q12）。
+// 控制台路由只依赖 consoleClient，不依赖 rcs-map 是否配置。
+func NewAdminHandlerWithConsole(cfg Config, mapClient rcsv1.MapReleaseClient,
+	opsClient rcsv1.OpsStatusClient, periphClient rcsv1.PeripheralAdapterClient,
+	policyClient rcsv1.PolicyAdminClient, consoleClient rcsv1.ConsoleOpsClient,
+	logger *slog.Logger) http.Handler {
 	h := &AdminHandler{cfg: cfg, mapClient: mapClient, opsClient: opsClient,
-		periphClient: periphClient, policyClient: policyClient, logger: logger}
+		periphClient: periphClient, policyClient: policyClient,
+		consoleClient: consoleClient, logger: logger}
 	if cfg.HAGateDir != "" {
 		h.epoch = ha.NewGateEpochSource(cfg.HAGateDir, ha.GateIngress)
 	}
@@ -81,6 +92,8 @@ func NewAdminHandler(cfg Config, mapClient rcsv1.MapReleaseClient,
 	// 策略配置生产入口（20 提案 §11）：写入/移除与按版本读取（独立策略令牌鉴权）。
 	mux.HandleFunc("PUT /api/v1/sites/{siteId}/policy-configs/{kind}", h.setPolicyConfig)
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/policy-config", h.getPolicyConfig)
+	// 控制台处置路由（22 契约 Q9–Q12）：只接受 RCS_API_CONSOLE_TOKENS。
+	h.registerConsoleRoutes(mux)
 	// 地图编辑器静态界面（D16 前端；D16-2 增加 RCS_MAP_UI 三态开关）。
 	// legacy：旧 /ui/ 单页，/ui/next/ 明确 404；new：两条路径均指向 Vue 产物；
 	// both：旧单页与新入口并存。
@@ -515,6 +528,15 @@ func (h *AdminHandler) writeErr(w http.ResponseWriter, err error) {
 		}
 		if len(detail.GetIssues()) > 0 {
 			envelope["issues"] = detail.GetIssues()
+		}
+		// 22 契约 §2.3/§7.5：透传可重试提示，并同步 Retry-After 响应头。
+		if detail.RetryAfterMs != nil {
+			envelope["retryAfterMs"] = detail.GetRetryAfterMs()
+			seconds := (detail.GetRetryAfterMs() + 999) / 1000
+			if seconds < 1 {
+				seconds = 1
+			}
+			w.Header().Set("Retry-After", strconv.FormatUint(uint64(seconds), 10))
 		}
 	}
 	w.WriteHeader(httpStatus)

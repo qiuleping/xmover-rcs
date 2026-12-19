@@ -251,8 +251,9 @@ func (s *Store) RecordDelivery(ctx context.Context, siteID string, reqEpoch *uin
 	case rcsv1.RecordDeliveryRequest_ACKNOWLEDGED:
 		if _, err := tx.Exec(ctx,
 			`UPDATE rcs_core.outbox
-			 SET status='delivered', lease_token=NULL, lease_expires_at=NULL, retry_at=NULL
-			 WHERE event_key=$1`, eventID); err != nil {
+			 SET status='delivered', lease_token=NULL, lease_expires_at=NULL, retry_at=NULL,
+			     last_http_status=NULLIF($2,0), last_error_code=NULLIF($3,'')
+			 WHERE event_key=$1`, eventID, httpStatus, reason); err != nil {
 			return nil, err
 		}
 		reply = &rcsv1.RecordDeliveryReply{State: rcsv1.RecordDeliveryReply_DELIVERED}
@@ -260,8 +261,10 @@ func (s *Store) RecordDelivery(ctx context.Context, siteID string, reqEpoch *uin
 	case rcsv1.RecordDeliveryRequest_PERMANENT_FAILURE:
 		// 转待处置：保留事件供对账与人工复核。
 		if _, err := tx.Exec(ctx,
-			`UPDATE rcs_core.outbox SET status='review', lease_token=NULL, lease_expires_at=NULL
-			 WHERE event_key=$1`, eventID); err != nil {
+			`UPDATE rcs_core.outbox
+			 SET status='review', lease_token=NULL, lease_expires_at=NULL,
+			     last_http_status=NULLIF($2,0), last_error_code=NULLIF($3,'')
+			 WHERE event_key=$1`, eventID, httpStatus, reason); err != nil {
 			return nil, err
 		}
 		reply = &rcsv1.RecordDeliveryReply{State: rcsv1.RecordDeliveryReply_NEEDS_REVIEW}
@@ -270,8 +273,10 @@ func (s *Store) RecordDelivery(ctx context.Context, siteID string, reqEpoch *uin
 		// 超过重试上限转待处置，否则按尝试次数退避后重新投递。
 		if attempt >= maxRetryAttempt {
 			if _, err := tx.Exec(ctx,
-				`UPDATE rcs_core.outbox SET status='review', lease_token=NULL, lease_expires_at=NULL
-				 WHERE event_key=$1`, eventID); err != nil {
+				`UPDATE rcs_core.outbox
+				 SET status='review', lease_token=NULL, lease_expires_at=NULL,
+				     last_http_status=NULLIF($2,0), last_error_code=NULLIF($3,'')
+				 WHERE event_key=$1`, eventID, httpStatus, reason); err != nil {
 				return nil, err
 			}
 			reply = &rcsv1.RecordDeliveryReply{State: rcsv1.RecordDeliveryReply_NEEDS_REVIEW}
@@ -280,8 +285,9 @@ func (s *Store) RecordDelivery(ctx context.Context, siteID string, reqEpoch *uin
 			next := time.Now().UTC().Add(backoff)
 			if _, err := tx.Exec(ctx,
 				`UPDATE rcs_core.outbox
-				 SET status='pending', lease_token=NULL, lease_expires_at=NULL, retry_at=$1
-				 WHERE event_key=$2`, next, eventID); err != nil {
+				 SET status='pending', lease_token=NULL, lease_expires_at=NULL, retry_at=$1,
+				     last_http_status=NULLIF($2,0), last_error_code=NULLIF($3,'')
+				 WHERE event_key=$4`, next, httpStatus, reason, eventID); err != nil {
 				return nil, err
 			}
 			reply = &rcsv1.RecordDeliveryReply{

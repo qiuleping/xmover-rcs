@@ -22,6 +22,7 @@ type Config struct {
 	MapAddr             string            // rcs-map gRPC 地址（配置后启用地图管理路由）
 	AdminTokens         map[string]string // 管理令牌 → 站点（Bearer 鉴权，08契约 §5）
 	PolicyAdminTokens   map[string]string // 策略写令牌 → 站点（独立于只读运维令牌，20 提案 §8.2）
+	ConsoleTokens       map[string]string // 控制台令牌 → 站点（22 契约 Q10，独立于运维/策略令牌）
 	PeriphAddr          string            // rcs-periph gRPC 地址（配置后启用运维诊断路由，D17）
 	MapUI               string            // 地图编辑器界面模式：legacy/new/both（D16-2，默认 legacy）
 	HAGateDir           string            // D18 HA 门禁目录（配置后入站请求携带站点代次）
@@ -102,6 +103,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	// 策略写令牌登记：独立于只读运维令牌，未配置时策略写路由 503
 	// （20 提案 §8.2，不得回退到 RCS_API_ADMIN_TOKENS）。
 	cfg.PolicyAdminTokens = parseAdminTokens(getenv("RCS_API_POLICY_ADMIN_TOKENS"))
+	// 控制台处置令牌登记（22 契约 §3.1）：未配置时控制台路由 503 CONSOLE_DISABLED，
+	// 不回退到运维或策略令牌集。
+	cfg.ConsoleTokens = parseAdminTokens(getenv("RCS_API_CONSOLE_TOKENS"))
 	return cfg, nil
 }
 
