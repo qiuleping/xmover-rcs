@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -33,6 +34,7 @@ import (
 	"rcs.local/runtime/internal/core"
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 	"rcs.local/runtime/internal/ha"
+	"rcs.local/runtime/internal/platform"
 )
 
 const consoleSite = "site-console"
@@ -56,7 +58,7 @@ func newConsoleHarness(t *testing.T) *consoleHarness {
 	conn := pgxMustConn(t, url)
 	applyRealMigrations(t, conn)
 	ctx := context.Background()
-	store, err := core.NewStore(ctx, url)
+	store, err := core.NewStore(ctx, consoleStoreURL(url))
 	if err != nil {
 		t.Fatalf("创建存储失败: %v", err)
 	}
@@ -215,7 +217,8 @@ func TestConsoleResendIdempotentAndConflicts(t *testing.T) {
 	ctx := context.Background()
 	principal := "console:test"
 	h.seedGrant(t, principal, "callback.read", "callback.resend")
-	h.seedCallbackEvent(t, "evt-1", "wms-1", "T-1", 5, "review", time.Now().UTC())
+	occurred := time.Date(2026, 12, 19, 10, 20, 30, 123456789, time.UTC)
+	h.seedCallbackEvent(t, "evt-1", "wms-1", "T-1", 5, "review", occurred)
 
 	reqCtx := consoleContext(1)
 	actor := consoleActor(principal)
@@ -230,6 +233,10 @@ func TestConsoleResendIdempotentAndConflicts(t *testing.T) {
 	}
 	if preview.GetReqId() != "evt-1" || preview.GetPayloadDigest() == "" {
 		t.Fatalf("预览应复用原 ReqId 与报文摘要: %+v", preview)
+	}
+	if want := platform.FormatWMSReqTime(occurred); preview.GetReqTime() != want ||
+		strings.Contains(preview.GetReqTime(), "Z") {
+		t.Fatalf("预览 ReqTime 必须与实际投递格式一致，期望 %q 实际 %q", want, preview.GetReqTime())
 	}
 
 	attempt := uint32(0)
@@ -334,7 +341,7 @@ func TestConsolePermissionDenied(t *testing.T) {
 	// HTTP 层：控制台令牌但无授权 → 403；运维令牌不登记 → 401。
 	okPrincipal := consoleTestPrincipal("ok-token")
 	h.seedGrant(t, okPrincipal, "callback.read")
-	h.seedGrant(t, "alice", "callback.read")
+	h.seedGrant(t, "alice", "callback.read", "dispatch.reevaluate")
 	handler := api.NewAdminHandlerWithConsole(api.Config{
 		SiteID: consoleSite, ConsoleTokens: map[string]api.ConsoleCredential{
 			"console-token": {SiteID: consoleSite},
@@ -383,7 +390,80 @@ func TestConsolePermissionDenied(t *testing.T) {
 	if namedDenied == 0 {
 		t.Fatalf("拒绝审计应写配置主体名 bob")
 	}
+	// 禁止字段在嵌套层也必须以 PAYLOAD_OVERRIDE_FORBIDDEN 拒绝。
+	body := `{"operationId":"rve-http","target":{"type":"TASK","taskId":"T-1","force":true},"reason":"人工复核"}`
+	req := httptest.NewRequest(http.MethodPost,
+		"/api/v1/sites/"+consoleSite+"/dispatch-reevaluations", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer named-token")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest ||
+		!strings.Contains(rec.Body.String(), "PAYLOAD_OVERRIDE_FORBIDDEN") {
+		t.Fatalf("嵌套 force 应 400/PAYLOAD_OVERRIDE_FORBIDDEN，实际 %d %s",
+			rec.Code, rec.Body.String())
+	}
 }
+
+// consoleStoreURL 提高连接池上限，避免并发用例被默认池大小限流。
+func consoleStoreURL(raw string) string {
+	separator := "?"
+	if strings.Contains(raw, "?") {
+		separator = "&"
+	}
+	return raw + separator + "pool_max_conns=16"
+}
+
+// TestConsoleExportConcurrencyLimit 回归单站点导出并发上限（计数 + 插入串行化）。
+func TestConsoleExportConcurrencyLimit(t *testing.T) {
+	h := newConsoleHarness(t)
+	ctx := context.Background()
+	principal := "console:test"
+	h.seedGrant(t, principal, "evidence.export")
+
+	const parallel = 3
+	start := make(chan struct{})
+	results := make(chan error, parallel)
+	for i := 0; i < parallel; i++ {
+		go func(index int) {
+			<-start
+			_, err := h.console.CreateEvidenceExport(ctx, &rcsv1.CreateEvidenceExportRequest{
+				Context: consoleContext(1), Actor: consoleActor(principal),
+				OperationId: fmt.Sprintf("exp-concurrent-%d", index), Kind: "CALLBACK",
+				Format: "JSONL", Reason: "并发上限回归",
+			})
+			results <- err
+		}(i)
+	}
+	close(start)
+	accepted, throttled := 0, 0
+	for i := 0; i < parallel; i++ {
+		err := <-results
+		if err == nil {
+			accepted++
+			continue
+		}
+		if status.Code(err) == codes.ResourceExhausted &&
+			strings.Contains(err.Error(), "BACKPRESSURE") {
+			throttled++
+			continue
+		}
+		t.Fatalf("并发导出出现非预期错误: %v", err)
+	}
+	if accepted != consoleConcurrentExports || throttled != parallel-consoleConcurrentExports {
+		t.Fatalf("并发上限失效: accepted=%d throttled=%d", accepted, throttled)
+	}
+	var active int
+	if err := h.conn.QueryRow(ctx,
+		`SELECT count(*) FROM rcs_core.evidence_exports
+		 WHERE site_id=$1 AND state IN ('QUEUED','RUNNING')`, consoleSite).Scan(&active); err != nil {
+		t.Fatalf("查询活跃导出失败: %v", err)
+	}
+	if active != consoleConcurrentExports {
+		t.Fatalf("活跃导出应=%d，实际 %d", consoleConcurrentExports, active)
+	}
+}
+
+const consoleConcurrentExports = 2
 
 // consoleTestPrincipal 复刻 rcs-api 的令牌派生身份（sha256 前 8 字节）。
 func consoleTestPrincipal(token string) string {
@@ -589,7 +669,7 @@ func newConsoleHAHarnessWithGateDir(t *testing.T, bootID, gateDir string) *conso
 	conn := pgxMustConn(t, url)
 	applyRealMigrations(t, conn)
 	ctx := context.Background()
-	store, err := core.NewStore(ctx, url)
+	store, err := core.NewStore(ctx, consoleStoreURL(url))
 	if err != nil {
 		t.Fatalf("创建存储失败: %v", err)
 	}

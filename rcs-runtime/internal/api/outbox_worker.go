@@ -15,6 +15,7 @@ import (
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 	"rcs.local/runtime/internal/ha"
+	"rcs.local/runtime/internal/platform"
 )
 
 // CallbackConfig 是 WMS 回传配置：状态回调必填，资源控制回调按站点开关启用。
@@ -112,7 +113,7 @@ func (w *OutboxWorker) deliverOne(ctx context.Context, claimed *rcsv1.ClaimedEve
 	event := claimed.GetEvent()
 	// 回传 ReqId 由事件稳定标识派生，重投沿用原值（09WMS对接架构 §4）。
 	reqID := event.GetEventId()
-	reqTime := event.GetOccurredAt().AsTime().UTC().Format("2006-01-02T15:04:05.9999999")
+	reqTime := platform.FormatWMSReqTime(event.GetOccurredAt().AsTime())
 
 	var url string
 	var body any

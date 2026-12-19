@@ -18,6 +18,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/platform"
 	"rcs.local/runtime/internal/store"
 )
 
@@ -169,6 +170,7 @@ type callbackEventMeta struct {
 	ExternalTaskID string
 	EventType      string
 	OccurredAt     time.Time
+	ReqTime        string // 与回传工作者同格式的原始 ReqTime（UTC、无时区）
 }
 
 // parseCallbackEvent 解析事件快照（负载不可解析时返回零值，不阻断查询）。
@@ -183,6 +185,8 @@ func parseCallbackEvent(ev *outboxEvent) callbackEventMeta {
 	if ce.GetOccurredAt() != nil {
 		meta.OccurredAt = ce.GetOccurredAt().AsTime()
 	}
+	// 实际投递直接使用事件 occurredAt；缺失时 AsTime 为零值纪元，预览保持一致。
+	meta.ReqTime = platform.FormatWMSReqTime(ce.GetOccurredAt().AsTime())
 	switch p := ce.GetPayload().(type) {
 	case *rcsv1.CallbackEvent_StatusChanged:
 		meta.EventType = "statusChanged"
