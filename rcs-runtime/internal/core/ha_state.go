@@ -187,12 +187,12 @@ func (s *Store) GrantDegradedAuthorization(ctx context.Context,
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO rcs_core.degradation_grants
 		 (grant_id, site_id, epoch, timeline_id, scope, reason, requested_by,
-		  approved_by, ticket, granted_at, expires_at, state, evidence)
+		  approved_by, ticket, granted_at, expires_at, state, evidence, protection_level)
 		 VALUES ($1,$2,$3,$4,$5,$6,$7,
-		         ARRAY(SELECT jsonb_array_elements_text($8::jsonb)),$9,$10,$11,'active',$12)`,
+		         ARRAY(SELECT jsonb_array_elements_text($8::jsonb)),$9,$10,$11,'active',$12,$13)`,
 		in.GrantID, in.SiteID, snap.Epoch, int64(snap.TimelineID), scopeJSON,
 		in.Reason, nullableString(requestedBy), approvedJSON, nullableString(in.Ticket),
-		now, expiresAt, evidenceJSON); err != nil {
+		now, expiresAt, evidenceJSON, protection); err != nil {
 		return nil, err
 	}
 	epoch := snap.Epoch
@@ -954,7 +954,7 @@ func queryDegradedGrant(ctx context.Context, q store.Querier,
 	grant, err := scanDegradedGrant(q.QueryRow(ctx,
 		`SELECT grant_id, site_id, epoch, timeline_id, scope, reason, requested_by,
 		        array_to_string(approved_by, ','), coalesce(ticket,''),
-		        granted_at, expires_at, revoked_at, state, evidence
+		        granted_at, expires_at, revoked_at, state, evidence, protection_level
 		 FROM rcs_core.degradation_grants WHERE grant_id=$1`, grantID))
 	if err == store.ErrNoRows {
 		return nil, false, nil
@@ -971,7 +971,7 @@ func queryLatestDegradedGrant(ctx context.Context, q store.Querier,
 	grant, err := scanDegradedGrant(q.QueryRow(ctx,
 		`SELECT grant_id, site_id, epoch, timeline_id, scope, reason, requested_by,
 		        array_to_string(approved_by, ','), coalesce(ticket,''),
-		        granted_at, expires_at, revoked_at, state, evidence
+		        granted_at, expires_at, revoked_at, state, evidence, protection_level
 		 FROM rcs_core.degradation_grants WHERE site_id=$1
 		 ORDER BY expires_at DESC LIMIT 1`, siteID))
 	if err == store.ErrNoRows {
@@ -989,7 +989,7 @@ func queryLatestActiveDegradedGrant(ctx context.Context, q store.Querier,
 	grant, err := scanDegradedGrant(q.QueryRow(ctx,
 		`SELECT grant_id, site_id, epoch, timeline_id, scope, reason, requested_by,
 		        array_to_string(approved_by, ','), coalesce(ticket,''),
-		        granted_at, expires_at, revoked_at, state, evidence
+		        granted_at, expires_at, revoked_at, state, evidence, protection_level
 		 FROM rcs_core.degradation_grants
 		 WHERE site_id=$1 AND state='active' AND expires_at > $2
 		 ORDER BY expires_at DESC LIMIT 1`, siteID, now))
@@ -1042,7 +1042,8 @@ func scanDegradedGrant(row store.Row) (*DegradedGrant, error) {
 	)
 	if err := row.Scan(&grant.GrantID, &grant.SiteID, &epoch, &timeline, &scopeRaw,
 		&grant.Reason, &grant.RequestedBy, &approved, &grant.Ticket,
-		&grant.GrantedAt, &grant.ExpiresAt, &revoked, &grant.State, &evidence); err != nil {
+		&grant.GrantedAt, &grant.ExpiresAt, &revoked, &grant.State, &evidence,
+		&grant.ProtectionLevel); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal(scopeRaw, &grant.Scope)
