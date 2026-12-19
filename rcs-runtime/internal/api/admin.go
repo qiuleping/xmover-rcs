@@ -92,6 +92,8 @@ func NewAdminHandlerWithConsole(cfg Config, mapClient rcsv1.MapReleaseClient,
 	// 策略配置生产入口（20 提案 §11）：写入/移除与按版本读取（独立策略令牌鉴权）。
 	mux.HandleFunc("PUT /api/v1/sites/{siteId}/policy-configs/{kind}", h.setPolicyConfig)
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/policy-config", h.getPolicyConfig)
+	// 调度运营工作台（控制台骨架，嵌入页；/console/ 只提供静态外壳，数据走 /api/）。
+	mux.Handle("GET /console/", newConsoleUIHandler())
 	// 控制台处置路由（22 契约 Q9–Q12）：只接受 RCS_API_CONSOLE_TOKENS。
 	h.registerConsoleRoutes(mux)
 	// 地图编辑器静态界面（D16 前端；D16-2 增加 RCS_MAP_UI 三态开关）。
