@@ -963,7 +963,7 @@ func TestConsoleQ11ExportConcurrentBurst(t *testing.T) {
 	}
 }
 
-// TestConsoleQ12GateReevaluation 覆盖 Q12 六项门禁全通过返回 SATISFIED 且任务
+// TestConsoleQ12GateReevaluation 覆盖 Q12 门禁检查项全通过返回 SATISFIED 且任务
 // 仍为 TASK_PAUSED 不被自动恢复；设备未知返回 STILL_BLOCKED；force/override 被拒。
 func TestConsoleQ12GateReevaluation(t *testing.T) {
 	h := newConsoleE2E(t, true)
@@ -971,6 +971,24 @@ func TestConsoleQ12GateReevaluation(t *testing.T) {
 	h.seedGrant(t, consoleE2EPrincipal, "dispatch.reevaluate", "dispatch.reevaluation.read")
 	h.seedTask(t, "T-GATE", 6, 3, "V-GATE")
 	h.seedDevice(t, "V-GATE", "T-GATE", 7)
+	// 资源持有证据：预约归属本任务且持有车辆与任务车辆一致（RESOURCE_OWNERSHIP）。
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.resource_reservations
+		 (reservation_id, site_id, domain_id, physical_resource_id, conflict_group_id,
+		  task_id, vehicle_id, window_start, window_end, state)
+		 VALUES ('res-gate-1',$1,'dom-e2e','P-GATE','cg-gate','T-GATE','V-GATE',
+		         now() - interval '1 minute', now() + interval '10 minutes', 'RESERVED')`,
+		consoleSite); err != nil {
+		t.Fatalf("写资源预约失败: %v", err)
+	}
+	// 前序交接证据：单步 CONFIRMED 交接，满足 HANDOVER_SEQUENCE 的前序确认要求。
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.handovers
+		 (handover_id, site_id, task_id, step_id, load_id, from_point_id, to_point_id, outcome, occurred_at)
+		 VALUES ('hov-gate-1',$1,'T-GATE','s1','L-GATE','P-A','P-GATE',1,now())`,
+		consoleSite); err != nil {
+		t.Fatalf("写交接证据失败: %v", err)
+	}
 	var updatedBefore string
 	if err := h.conn.QueryRow(ctx,
 		`SELECT updated_at::text FROM rcs_core.tasks WHERE site_id=$1 AND task_id='T-GATE'`,
@@ -995,14 +1013,14 @@ func TestConsoleQ12GateReevaluation(t *testing.T) {
 		t.Logf("Q12 %s 字段拒绝原因: %s", field, reason)
 	}
 
-	// 六项门禁全通过。
+	// 门禁检查项全通过。
 	status, _, body := h.request(http.MethodPost,
 		"/api/v1/sites/"+consoleSite+"/dispatch-reevaluations",
 		"console-ok", "req-q12-gate-create", map[string]any{
 			"operationId":         "rve-gate-1",
 			"target":              map[string]any{"type": "TASK", "taskId": "T-GATE"},
 			"expectedTaskVersion": "3",
-			"reason":              "六项门禁复核验证",
+			"reason":              "门禁检查项复核验证",
 			"evidenceRefs":        []string{"evt-gate-1"},
 		})
 	requireHTTP(t, status, http.StatusAccepted, body, "Q12 受理复核")
@@ -1020,15 +1038,17 @@ func TestConsoleQ12GateReevaluation(t *testing.T) {
 	requireHTTP(t, status, http.StatusOK, body, "Q12 查询复核")
 	decided := decodeObject(t, body)
 	if decided["state"] != "SATISFIED" {
-		t.Fatalf("Q12 六项通过应 SATISFIED: %s", body)
+		t.Fatalf("Q12 检查项全通过应 SATISFIED: %s", body)
 	}
 	checks, _ := decided["checks"].([]any)
-	if len(checks) != 6 {
-		t.Fatalf("Q12 应返回六项检查: %s", body)
+	// 后端当前执行 8 项检查（含 RESOURCE_OWNERSHIP / HANDOVER_SEQUENCE）。
+	if len(checks) != 8 {
+		t.Fatalf("Q12 应返回 8 项检查: %s", body)
 	}
 	wantChecks := map[string]bool{
 		"EPOCH_LEASE": false, "TASK_STATE": false, "DEVICE_STATE": false,
-		"RESOURCE_EVIDENCE": false, "COMMAND_RESULT": false, "HANDOVER_EVIDENCE": false,
+		"RESOURCE_EVIDENCE": false, "RESOURCE_OWNERSHIP": false,
+		"COMMAND_RESULT": false, "HANDOVER_EVIDENCE": false, "HANDOVER_SEQUENCE": false,
 	}
 	for _, item := range checks {
 		check, _ := item.(map[string]any)

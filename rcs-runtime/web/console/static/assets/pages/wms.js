@@ -218,7 +218,7 @@ export async function mount(root, ctx) {
       eventsSlot.innerHTML = `${items.length ? '' : notice('', '没有匹配事件', '可清空状态筛选；接口返回 totalCount 为 0 时仅表示未统计。')}
         ${eventsTable(items)}
         <div class="tiny muted-2" style="padding:8px 4px">
-          ${reply.nextPageToken ? '还有下一页（pageToken 分页待列表组件完善） · ' : ''}
+          本页 ${items.length} 条${reply.pageSize ? ` · pageSize=${esc(reply.pageSize)}` : ''}${reply.hasMore ? ' · 还有下一页（本列表未提供翻页控件，可用状态筛选缩小范围）' : ' · 已到末页'} ·
           maskedFields：${(reply.maskedFields || []).map((f) => `<span class="mono">${esc(f)}</span>`).join('、') || '无'}
         </div>`;
     } catch (err) {

@@ -181,7 +181,7 @@ function gateTab(t) {
         : '';
   return `
     ${notice('warn', 'Q12：人工只能申请重新评估，不能绕过证据校验',
-      '核心只读执行 6 项检查（EPOCH_LEASE / TASK_STATE / DEVICE_STATE / RESOURCE_EVIDENCE / COMMAND_RESULT / HANDOVER_EVIDENCE）；'
+      '核心只读执行固定检查项（含 RESOURCE_OWNERSHIP / HANDOVER_SEQUENCE），检查码与结果以响应 checks 为准，前端只展示、不复算门禁结论；'
       + 'evidenceRefs 仅作审计引用，不作为放行依据；SATISFIED 只表示门禁通过，不代表已派发。')}
     <div class="mt14">${card({
       title: '派发门禁复核',
@@ -308,20 +308,22 @@ function newPageState() {
   return { tokens: [''], idx: 0 };
 }
 
-// pagerHtml 渲染游标分页控件；下一页按钮仅在服务端返回 nextPageToken 时可用。
-function pagerHtml({ state, count, nextPageToken, totalCount }) {
+// pagerHtml 渲染游标分页控件；下一页以服务端 hasMore 为准（缺省回退 nextPageToken）。
+function pagerHtml({ state, count, nextPageToken, hasMore, pageSize, totalCount }) {
   const cur = state.tokens[state.idx] || '';
+  const canNext = hasMore !== undefined ? Boolean(hasMore) : Boolean(nextPageToken);
   return `<div class="row" style="gap:10px;flex-wrap:wrap;padding:8px 4px;align-items:center">
     <button class="btn sm ghost" data-page-prev ${state.idx > 0 ? '' : 'disabled'}>上一页</button>
-    <span class="tiny muted-2">第 ${state.idx + 1} 页 · 本页 ${count} 条${totalCount ? ` · totalCount ${totalCount}` : ''}</span>
-    <button class="btn sm ghost" data-page-next ${nextPageToken ? '' : 'disabled'}>下一页</button>
-    <span class="mono tiny muted-2">pageSize=${EVIDENCE_PAGE_SIZE}${cur ? ` · pageToken=${esc(cur)}` : ''}</span>
+    <span class="tiny muted-2">第 ${state.idx + 1} 页 · 本页 ${count} 条${totalCount ? ` · totalCount ${totalCount}` : ''}${canNext ? ' · 还有下一页' : ' · 已到末页'}</span>
+    <button class="btn sm ghost" data-page-next ${canNext ? '' : 'disabled'}>下一页</button>
+    <span class="mono tiny muted-2">pageSize=${esc(pageSize || EVIDENCE_PAGE_SIZE)}${cur ? ` · pageToken=${esc(cur)}` : ''}</span>
   </div>`;
 }
 
 // bindPager 绑定上一页/下一页：下一页把新游标压栈，上一页回退索引。
-function bindPager(pager, { state, nextPageToken, reload }) {
+function bindPager(pager, { state, nextPageToken, hasMore, reload }) {
   if (!pager) return;
+  const canNext = hasMore !== undefined ? Boolean(hasMore) : Boolean(nextPageToken);
   const prev = pager.querySelector('[data-page-prev]');
   const next = pager.querySelector('[data-page-next]');
   if (prev) {
@@ -333,13 +335,19 @@ function bindPager(pager, { state, nextPageToken, reload }) {
   }
   if (next) {
     next.addEventListener('click', () => {
-      if (!nextPageToken) return;
+      if (!canNext || !nextPageToken) return;
       state.tokens = state.tokens.slice(0, state.idx + 1);
       state.tokens.push(nextPageToken);
       state.idx += 1;
       reload();
     });
   }
+}
+
+// hasCarrierMask 判断服务端 maskedFields 是否声明载具号脱敏（契约值为 carrierNos，
+// 兼容历史的 carrierNo）；页面据此决定是否渲染载具号列，不在前端写死。
+function hasCarrierMask(maskedFields) {
+  return (maskedFields || []).some((f) => /^carriernos?$/i.test(String(f)));
 }
 
 // maskedNote 展示服务端声明的脱敏字段；页面据此决定脱敏列，不在前端硬编码。
@@ -362,17 +370,17 @@ async function openHandoverDetail(handoverId) {
       ['fromPointId → toPointId', `<span class="mono">${esc(h.fromPointId)} → ${esc(h.toPointId)}</span>`],
       ['confirmedLoadPointId', h.confirmedLoadPointId
         ? `<span class="mono">${esc(h.confirmedLoadPointId)}</span>`
-        : '<span class="muted-2">服务端未返回该字段</span>'],
+        : '<span class="muted-2">—（仅 CONFIRMED 交接回填）</span>'],
       ['outcome', outcomeBadge(h.outcome)],
       ['occurredAt', `<span class="mono tiny">${esc(fmtTime(h.occurredAt))}</span>`],
       ['reason', esc(h.reason ? [h.reason.code, h.reason.message].filter(Boolean).join(': ') : '—')],
       ['carrierNosMasked', (h.carrierNosMasked || []).length
         ? (h.carrierNosMasked || []).map((v) => `<span class="mono tiny">${esc(v)}</span>`).join('、')
-        : '<span class="muted-2">服务端未返回该字段</span>'],
+        : '<span class="muted-2">—（任务程序无 carrierNos 时不脱敏）</span>'],
       ['relatedCommandIds', (h.relatedCommandIds || []).map((v) => `<span class="mono tiny">${esc(v)}</span>`).join('、') || '—'],
       ['relatedEventIds', (h.relatedEventIds || []).map((v) => `<span class="mono tiny">${esc(v)}</span>`).join('、') || '—'],
     ])}
-    <div class="mt14">${notice('', '字段口径', '值直接取服务端响应；confirmedLoadPointId / carrierNosMasked 为空表示后端尚未回填，页面不补造。脱敏由服务端完成，前端不还原原始值。')}</div>`;
+    <div class="mt14">${notice('', '字段口径', '值直接取服务端响应：confirmedLoadPointId 由 CONFIRMED 交接回填，carrierNosMasked 按任务程序 carrierNos 由服务端脱敏；空值表示该交接无此类证据，页面不补造、不还原原始值。')}</div>`;
   } catch (err) {
     const body = document.querySelector('.drawer-body');
     if (body) body.innerHTML = errorState(err, '交接详情读取失败（evidence.read）');
@@ -434,18 +442,18 @@ async function loadEvidence(root, taskId) {
           cls: 'mono tiny',
           render: (h) => (h.confirmedLoadPointId
             ? esc(h.confirmedLoadPointId)
-            : '<span class="muted-2" title="服务端未返回该字段">未返回</span>'),
+            : '<span class="muted-2" title="仅 CONFIRMED 交接由服务端回填；空值表示未确认或未返回">—</span>'),
         },
         { label: 'reason', cls: 'tiny', render: (h) => esc(h.reason ? [h.reason.code, h.reason.message].filter(Boolean).join(': ') : '—') },
       ];
-      // 脱敏列只在服务端声明 maskedFields=carrierNo 时展示。
-      if (masked.includes('carrierNo')) {
+      // 脱敏列只在服务端 maskedFields 声明载具号脱敏（carrierNos）时展示。
+      if (hasCarrierMask(masked)) {
         columns.push({
           label: 'carrierNosMasked',
           cls: 'mono tiny',
           render: (h) => ((h.carrierNosMasked || []).length
             ? esc((h.carrierNosMasked || []).join('、'))
-            : '<span class="muted-2" title="服务端未返回该字段">未返回</span>'),
+            : '<span class="muted-2" title="任务程序无 carrierNos 时服务端不脱敏，返回空数组">—</span>'),
         });
       }
       columns.push({
@@ -461,9 +469,12 @@ async function loadEvidence(root, taskId) {
       })}${maskedNote(masked)}`;
       if (hPager) {
         hPager.innerHTML = pagerHtml({
-          state: hPage, count: items.length, nextPageToken: reply.nextPageToken, totalCount: reply.totalCount,
+          state: hPage, count: items.length, nextPageToken: reply.nextPageToken,
+          hasMore: reply.hasMore, pageSize: reply.pageSize, totalCount: reply.totalCount,
         });
-        bindPager(hPager, { state: hPage, nextPageToken: reply.nextPageToken, reload: loadHandovers });
+        bindPager(hPager, {
+          state: hPage, nextPageToken: reply.nextPageToken, hasMore: reply.hasMore, reload: loadHandovers,
+        });
       }
     } catch (err) {
       hSlot.innerHTML = errorState(err, '交接明细读取失败（evidence.read）');
@@ -507,9 +518,12 @@ async function loadEvidence(root, taskId) {
       })}${maskedNote(masked)}`;
       if (cPager) {
         cPager.innerHTML = pagerHtml({
-          state: cPage, count: commandRows.length, nextPageToken: reply.nextPageToken, totalCount: reply.totalCount,
+          state: cPage, count: commandRows.length, nextPageToken: reply.nextPageToken,
+          hasMore: reply.hasMore, pageSize: reply.pageSize, totalCount: reply.totalCount,
         });
-        bindPager(cPager, { state: cPage, nextPageToken: reply.nextPageToken, reload: loadCommands });
+        bindPager(cPager, {
+          state: cPage, nextPageToken: reply.nextPageToken, hasMore: reply.hasMore, reload: loadCommands,
+        });
       }
     } catch (err) {
       cSlot.innerHTML = errorState(err, '命令证据读取失败（evidence.read）');
