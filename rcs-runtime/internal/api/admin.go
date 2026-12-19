@@ -482,10 +482,18 @@ func (h *AdminHandler) writeJSON(w http.ResponseWriter, httpStatus int, msg prot
 
 // writeErr 把 MapRelease 错误映射为 HTTP 状态与 code/msg 信封（08契约 §8）。
 func (h *AdminHandler) writeErr(w http.ResponseWriter, err error) {
+	requestID := strings.TrimSpace(w.Header().Get("X-Request-Id"))
+	if requestID == "" {
+		requestID = adminRequestID()
+		w.Header().Set("X-Request-Id", requestID)
+	}
 	st, ok := status.FromError(err)
 	if !ok {
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"code":"INTERNAL","msg":"管理服务不可用"}`))
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": "INTERNAL", "msg": "管理服务不可用", "requestId": requestID,
+		})
 		return
 	}
 	httpStatus := http.StatusInternalServerError
@@ -515,9 +523,12 @@ func (h *AdminHandler) writeErr(w http.ResponseWriter, err error) {
 		// 退避提示：预算恢复后按同一业务键重试（不半途改用新修订）。
 		w.Header().Set("Retry-After", "1")
 	}
-	// 错误信封：code/msg 保持既有形状；策略错误额外透传 ErrorDetail 的稳定原因码
-	// 与校验问题（20 提案 §7.2）。
-	envelope := map[string]any{"code": st.Code().String(), "msg": st.Message()}
+	// 错误信封：code/msg 保持既有形状，统一附 requestId（同时保留
+	// X-Request-Id 响应头）；策略错误额外透传 ErrorDetail 的稳定原因码与
+	// 校验问题（20 提案 §7.2，22 契约 §7.5）。
+	envelope := map[string]any{
+		"code": st.Code().String(), "msg": st.Message(), "requestId": requestID,
+	}
 	for _, d := range st.Details() {
 		detail, ok := d.(*rcsv1.ErrorDetail)
 		if !ok {

@@ -3,9 +3,10 @@ package api
 // 控制台处置路由（22 控制台处置与权限契约，Q9–Q12）。
 //
 // 鉴权：只接受 RCS_API_CONSOLE_TOKENS 登记的 Bearer 令牌；未配置时 503
-// CONSOLE_DISABLED，不回退到运维/策略令牌。令牌派生身份 console:<sha256 前 8 字节>，
-// 写入 BusinessActor.principalId 供核心按动作授权。真正的动作级校验在 rcs-core，
-// 本层只做接入认证、站点匹配、参数校验与错误映射。
+// CONSOLE_DISABLED，不回退到运维/策略令牌。令牌登记可带可读主体名
+// （token:siteId:principalName），未配置时派生 console:<sha256 前 8 字节>；
+// 主体写入 BusinessActor.principalId 供核心按动作授权与审计。真正的动作级
+// 校验在 rcs-core，本层只做接入认证、站点匹配、参数校验与错误映射。
 
 import (
 	"context"
@@ -47,43 +48,52 @@ func (h *AdminHandler) registerConsoleRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/dispatch-reevaluations/{reevaluationId}", h.consoleGetReevaluation)
 }
 
-// consoleAuth 校验控制台令牌与站点，返回令牌、派生身份与请求 ID。
+// consoleAuth 校验控制台令牌与站点，返回主体身份与请求 ID。
 // action 是本次尝试的动作码，用于拒绝审计（22 契约 §3.5）。
-func (h *AdminHandler) consoleAuth(r *http.Request, siteID, action string) (string, string, string, error) {
+func (h *AdminHandler) consoleAuth(r *http.Request, siteID, action string) (string, string, error) {
 	requestID := consoleRequestID(r)
 	if len(h.cfg.ConsoleTokens) == 0 {
-		return "", "", requestID, consoleHTTPError(codes.Unavailable, "CONSOLE_DISABLED",
+		return "", requestID, consoleHTTPError(codes.Unavailable, "CONSOLE_DISABLED",
 			"未配置控制台令牌", nil)
 	}
 	if h.consoleClient == nil {
-		return "", "", requestID, consoleHTTPError(codes.Unavailable, "DEPENDENCY_UNAVAILABLE",
+		return "", requestID, consoleHTTPError(codes.Unavailable, "DEPENDENCY_UNAVAILABLE",
 			"核心 ConsoleOps 不可达", nil)
 	}
 	if siteID != h.cfg.SiteID {
 		h.recordConsoleDenied(r, siteID, "console:unknown", action, "denied:SITE_ACCESS_DENIED")
-		return "", "", requestID, consoleHTTPError(codes.PermissionDenied, "SITE_ACCESS_DENIED",
+		return "", requestID, consoleHTTPError(codes.PermissionDenied, "SITE_ACCESS_DENIED",
 			"路径站点与网关站点不符", nil)
 	}
 	auth := r.Header.Get("Authorization")
 	if !strings.HasPrefix(auth, "Bearer ") {
 		h.recordConsoleDenied(r, siteID, "console:unknown", action, "denied:UNAUTHORIZED")
-		return "", "", requestID, consoleHTTPError(codes.Unauthenticated, "UNAUTHORIZED",
+		return "", requestID, consoleHTTPError(codes.Unauthenticated, "UNAUTHORIZED",
 			"缺少控制台令牌", nil)
 	}
 	token := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
-	registered, ok := h.cfg.ConsoleTokens[token]
+	credential, ok := h.cfg.ConsoleTokens[token]
 	if !ok {
 		// 运维/策略令牌不登记在控制台令牌集，按未登记拒绝。
 		h.recordConsoleDenied(r, siteID, consolePrincipal(token), action, "denied:UNAUTHORIZED")
-		return "", "", requestID, consoleHTTPError(codes.Unauthenticated, "UNAUTHORIZED",
+		return "", requestID, consoleHTTPError(codes.Unauthenticated, "UNAUTHORIZED",
 			"控制台令牌未登记", nil)
 	}
-	if registered != siteID {
-		h.recordConsoleDenied(r, siteID, consolePrincipal(token), action, "denied:SITE_ACCESS_DENIED")
-		return "", "", requestID, consoleHTTPError(codes.PermissionDenied, "SITE_ACCESS_DENIED",
+	principal := consoleCredentialPrincipal(token, credential)
+	if credential.SiteID != siteID {
+		h.recordConsoleDenied(r, siteID, principal, action, "denied:SITE_ACCESS_DENIED")
+		return "", requestID, consoleHTTPError(codes.PermissionDenied, "SITE_ACCESS_DENIED",
 			"令牌站点与路径站点不符", nil)
 	}
-	return token, consolePrincipal(token), requestID, nil
+	return principal, requestID, nil
+}
+
+// consoleCredentialPrincipal 返回登记的可读主体；未配置时回退令牌哈希身份。
+func consoleCredentialPrincipal(token string, credential ConsoleCredential) string {
+	if name := strings.TrimSpace(credential.PrincipalID); name != "" {
+		return name
+	}
+	return consolePrincipal(token)
 }
 
 // consolePrincipal 从控制台令牌派生稳定身份（哈希前缀，不落原始令牌）。
@@ -104,13 +114,13 @@ func consoleRequestID(r *http.Request) string {
 }
 
 // consoleReqContext 构造内部请求上下文与操作身份（携带 ingress 门禁代次）。
-func (h *AdminHandler) consoleReqContext(siteID, token string, r *http.Request,
+func (h *AdminHandler) consoleReqContext(siteID, principal string,
 	requestID string) (*rcsv1.RequestContext, *rcsv1.BusinessActor) {
 	reqCtx := &rcsv1.RequestContext{SiteId: siteID, RequestId: requestID}
 	if h.epoch != nil {
 		reqCtx.DispatchEpoch = h.epoch()
 	}
-	return reqCtx, &rcsv1.BusinessActor{PrincipalId: consolePrincipal(token)}
+	return reqCtx, &rcsv1.BusinessActor{PrincipalId: principal}
 }
 
 // recordConsoleDenied 尽力登记控制台拒绝审计（失败仅记录日志）。
@@ -209,14 +219,14 @@ func (h *AdminHandler) writeConsoleJSON(w http.ResponseWriter, httpStatus int,
 func (h *AdminHandler) openConsole(w http.ResponseWriter, r *http.Request, action string) (
 	*rcsv1.RequestContext, *rcsv1.BusinessActor, bool) {
 	siteID := r.PathValue("siteId")
-	token, _, requestID, err := h.consoleAuth(r, siteID, action)
+	principal, requestID, err := h.consoleAuth(r, siteID, action)
 	if err != nil {
 		w.Header().Set("X-Request-Id", requestID)
 		h.writeErr(w, err)
 		return nil, nil, false
 	}
 	w.Header().Set("X-Request-Id", requestID)
-	reqCtx, actor := h.consoleReqContext(siteID, token, r, requestID)
+	reqCtx, actor := h.consoleReqContext(siteID, principal, requestID)
 	return reqCtx, actor, true
 }
 

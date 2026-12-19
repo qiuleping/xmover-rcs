@@ -9,23 +9,23 @@ import (
 // Config 是 rcs-api 网关配置：站点与 V2.13 入口的登记信息、能力开关，
 // 以及 D16 地图管理路由的 rcs-map 地址与管理令牌（token:siteId 登记）。
 type Config struct {
-	SiteID              string            // 站点标识，映射内部 siteId
-	WMSClientID         string            // 登记的 WMS ClientId，请求声明必须匹配
-	CoreAddr            string            // rcs-core gRPC 地址
-	HTTPAddr            string            // 对外 HTTP 监听地址
-	EnablePriority      bool              // /ep/rcs/v2.0/task/priority 开关
-	EnableClear         bool              // /ep/rcs/v2.0/task/clear 开关
-	StatusCallbackURL   string            // /external/v2.0/task/status 回调地址
-	ResourceCallbackURL string            // /external/v2.0/resource/ctrl 回调地址
-	CallbackClientID    string            // 回传报文 ClientId（RCS 身份）
-	EnableResourceCtrl  bool              // 可选资源控制回传开关
-	MapAddr             string            // rcs-map gRPC 地址（配置后启用地图管理路由）
-	AdminTokens         map[string]string // 管理令牌 → 站点（Bearer 鉴权，08契约 §5）
-	PolicyAdminTokens   map[string]string // 策略写令牌 → 站点（独立于只读运维令牌，20 提案 §8.2）
-	ConsoleTokens       map[string]string // 控制台令牌 → 站点（22 契约 Q10，独立于运维/策略令牌）
-	PeriphAddr          string            // rcs-periph gRPC 地址（配置后启用运维诊断路由，D17）
-	MapUI               string            // 地图编辑器界面模式：legacy/new/both（D16-2，默认 legacy）
-	HAGateDir           string            // D18 HA 门禁目录（配置后入站请求携带站点代次）
+	SiteID              string                       // 站点标识，映射内部 siteId
+	WMSClientID         string                       // 登记的 WMS ClientId，请求声明必须匹配
+	CoreAddr            string                       // rcs-core gRPC 地址
+	HTTPAddr            string                       // 对外 HTTP 监听地址
+	EnablePriority      bool                         // /ep/rcs/v2.0/task/priority 开关
+	EnableClear         bool                         // /ep/rcs/v2.0/task/clear 开关
+	StatusCallbackURL   string                       // /external/v2.0/task/status 回调地址
+	ResourceCallbackURL string                       // /external/v2.0/resource/ctrl 回调地址
+	CallbackClientID    string                       // 回传报文 ClientId（RCS 身份）
+	EnableResourceCtrl  bool                         // 可选资源控制回传开关
+	MapAddr             string                       // rcs-map gRPC 地址（配置后启用地图管理路由）
+	AdminTokens         map[string]string            // 管理令牌 → 站点（Bearer 鉴权，08契约 §5）
+	PolicyAdminTokens   map[string]string            // 策略写令牌 → 站点（独立于只读运维令牌，20 提案 §8.2）
+	ConsoleTokens       map[string]ConsoleCredential // 控制台令牌 → 站点与可选主体（22 契约 Q10）
+	PeriphAddr          string                       // rcs-periph gRPC 地址（配置后启用运维诊断路由，D17）
+	MapUI               string                       // 地图编辑器界面模式：legacy/new/both（D16-2，默认 legacy）
+	HAGateDir           string                       // D18 HA 门禁目录（配置后入站请求携带站点代次）
 }
 
 // 地图编辑器界面模式（D16-2）：旧 /ui/ 单页、新版 Vue 产物或两者并存。
@@ -105,8 +105,37 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	cfg.PolicyAdminTokens = parseAdminTokens(getenv("RCS_API_POLICY_ADMIN_TOKENS"))
 	// 控制台处置令牌登记（22 契约 §3.1）：未配置时控制台路由 503 CONSOLE_DISABLED，
 	// 不回退到运维或策略令牌集。
-	cfg.ConsoleTokens = parseAdminTokens(getenv("RCS_API_CONSOLE_TOKENS"))
+	cfg.ConsoleTokens = parseConsoleTokens(getenv("RCS_API_CONSOLE_TOKENS"))
 	return cfg, nil
+}
+
+// ConsoleCredential 是控制台令牌登记的站点与可选可读主体。
+// 主体为空时网关回退 console:<sha256 前 8 字节>，不落原始令牌。
+type ConsoleCredential struct {
+	SiteID      string
+	PrincipalID string
+}
+
+// parseConsoleTokens 解析控制台令牌：token:siteId 或 token:siteId:principalName，
+// 条目以分号分隔；非法条目（缺令牌/站点）跳过。
+func parseConsoleTokens(raw string) map[string]ConsoleCredential {
+	tokens := make(map[string]ConsoleCredential)
+	for _, item := range strings.Split(raw, ";") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		parts := strings.SplitN(item, ":", 3)
+		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+			continue
+		}
+		credential := ConsoleCredential{SiteID: parts[1]}
+		if len(parts) == 3 {
+			credential.PrincipalID = strings.TrimSpace(parts[2])
+		}
+		tokens[parts[0]] = credential
+	}
+	return tokens
 }
 
 // parseAdminTokens 解析管理令牌登记，非法条目（缺站点）返回空并记录跳过。

@@ -334,9 +334,13 @@ func TestConsolePermissionDenied(t *testing.T) {
 	// HTTP 层：控制台令牌但无授权 → 403；运维令牌不登记 → 401。
 	okPrincipal := consoleTestPrincipal("ok-token")
 	h.seedGrant(t, okPrincipal, "callback.read")
+	h.seedGrant(t, "alice", "callback.read")
 	handler := api.NewAdminHandlerWithConsole(api.Config{
-		SiteID: consoleSite, ConsoleTokens: map[string]string{
-			"console-token": consoleSite, "ok-token": consoleSite,
+		SiteID: consoleSite, ConsoleTokens: map[string]api.ConsoleCredential{
+			"console-token": {SiteID: consoleSite},
+			"ok-token":      {SiteID: consoleSite},
+			"named-token":   {SiteID: consoleSite, PrincipalID: "alice"},
+			"named-bad":     {SiteID: consoleSite, PrincipalID: "bob"},
 		},
 	}, nil, h.ops, nil, nil, h.console,
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -354,11 +358,30 @@ func TestConsolePermissionDenied(t *testing.T) {
 		t.Fatalf("运维令牌应 401，实际 %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := dispatch("console-token"); rec.Code != http.StatusForbidden ||
-		!strings.Contains(rec.Body.String(), "ACTION_ACCESS_DENIED") {
-		t.Fatalf("无授权应 403，实际 %d %s", rec.Code, rec.Body.String())
+		!strings.Contains(rec.Body.String(), "ACTION_ACCESS_DENIED") ||
+		!strings.Contains(rec.Body.String(), `"requestId"`) ||
+		rec.Header().Get("X-Request-Id") == "" {
+		t.Fatalf("无授权应 403 且带 requestId，实际 %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := dispatch("ok-token"); rec.Code != http.StatusOK {
 		t.Fatalf("有授权应 200，实际 %d %s", rec.Code, rec.Body.String())
+	}
+	// 可选可读主体：审计与核心授权使用配置名，而非令牌哈希。
+	if rec := dispatch("named-token"); rec.Code != http.StatusOK {
+		t.Fatalf("可读主体有授权应 200，实际 %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := dispatch("named-bad"); rec.Code != http.StatusForbidden {
+		t.Fatalf("可读主体无授权应 403，实际 %d %s", rec.Code, rec.Body.String())
+	}
+	var namedDenied int
+	if err := h.conn.QueryRow(ctx,
+		`SELECT count(*) FROM rcs_core.audit_log
+		 WHERE site_id=$1 AND principal_id='bob' AND action='callback.read'
+		   AND result LIKE 'denied%'`, consoleSite).Scan(&namedDenied); err != nil {
+		t.Fatalf("查询可读主体审计失败: %v", err)
+	}
+	if namedDenied == 0 {
+		t.Fatalf("拒绝审计应写配置主体名 bob")
 	}
 }
 
