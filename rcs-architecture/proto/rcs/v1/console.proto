@@ -1,0 +1,315 @@
+syntax = "proto3";
+
+package rcs.v1;
+
+// Go 生成目录由 rcs-runtime 构建脚本按此路径剥离 module 前缀生成。
+option go_package = "rcs.local/runtime/internal/gen/rcsv1";
+
+import "google/protobuf/timestamp.proto";
+import "rcs/v1/common.proto";
+import "rcs/v1/core.proto";
+
+// ConsoleOps 是控制台处置服务（22 控制台处置与权限契约，Q9–Q12）。
+//
+// 与只读的 OpsStatus 分开承载：控制台写能力（重投、导出、复核）只能由本服务
+// 提供，避免只读运维身份获得写权限。所有方法先校验站点与链路角色，再按
+// fine-grained 动作码查询 rcs_core.console_grants（站点级授权行）。
+// 动作码：
+//   callback.read / callback.resend
+//   evidence.read / evidence.export
+//   dispatch.reevaluation.read / dispatch.reevaluate
+service ConsoleOps {
+  // Q9 回传单条重投：先预览取得一次性确认令牌，再确认重投。
+  rpc PreviewCallbackResend(PreviewCallbackResendRequest) returns (CallbackResendPreview);
+  rpc ResendCallbackEvent(ResendCallbackEventRequest) returns (ResendCallbackEventReply);
+  rpc ListCallbackEvents(ListCallbackEventsRequest) returns (ListCallbackEventsReply);
+  rpc GetCallbackEvent(GetCallbackEventRequest) returns (CallbackEventDetail);
+
+  // Q11 证据与交接明细只读查询；导出异步生成，下载为服务端流。
+  rpc ListHandoverEvidence(ListHandoverEvidenceRequest) returns (ListHandoverEvidenceReply);
+  rpc GetHandoverEvidence(GetHandoverEvidenceRequest) returns (HandoverEvidence);
+  rpc ListCommandEvidence(ListCommandEvidenceRequest) returns (ListCommandEvidenceReply);
+  rpc CreateEvidenceExport(CreateEvidenceExportRequest) returns (EvidenceExportView);
+  rpc GetEvidenceExport(GetEvidenceExportRequest) returns (EvidenceExportView);
+  rpc DownloadEvidenceExport(DownloadEvidenceExportRequest) returns (stream EvidenceExportChunk);
+
+  // Q12 派发门禁人工复核：只申请重新评估，不强制派发、不改写证据。
+  rpc RequestDispatchReevaluation(RequestDispatchReevaluationRequest) returns (DispatchReevaluationView);
+  rpc GetDispatchReevaluation(GetDispatchReevaluationRequest) returns (DispatchReevaluationView);
+}
+
+message PreviewCallbackResendRequest {
+  RequestContext context = 1;   // 站点与追踪；dispatchEpoch 由 rcs-api 从 ingress 门禁读取
+  BusinessActor actor = 2;      // 仅审计身份（授权主体来自该字段，由 rcs-api 从令牌派生）
+  string eventId = 3;           // 路径参数
+  string destinationId = 4;     // 目的端
+}
+
+message CallbackResendPreview {
+  string eventId = 1;
+  string destinationId = 2;
+  string taskId = 3;
+  string externalTaskId = 4;
+  string eventType = 5;         // statusChanged / handover / resourceControl
+  string reqId = 6;             // 原报文流水（= eventId）
+  string reqTime = 7;           // 原报文时间（= occurredAt 原样）
+  string payloadDigest = 8;     // sha256:...
+  string status = 9;            // PENDING / CLAIMED / NEEDS_REVIEW / DELIVERED
+  uint32 deliveryAttempt = 10;
+  uint32 manualResendCount = 11;
+  optional uint32 lastHttpStatus = 12;
+  string lastErrorCode = 13;
+  bool resendable = 14;
+  string blockReason = 15;
+  string blockingEventId = 16;  // 顺序阻塞事件
+  string confirmationToken = 17; // 一次性令牌，仅 resendable=true 时返回
+  google.protobuf.Timestamp confirmationExpiresAt = 18;
+}
+
+message ResendCallbackEventRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string eventId = 3;
+  string operationId = 4;       // 幂等键，1..128，[A-Za-z0-9._:-]
+  string destinationId = 5;
+  string reason = 6;            // 必填，去空白后 4..512
+  string confirmationToken = 7; // 必填
+  optional uint32 expectedDeliveryAttempt = 8; // 传入时与当前值比较（CAS）
+}
+
+message ResendCallbackEventReply {
+  string operationId = 1;
+  string resendId = 2;
+  string eventId = 3;
+  string destinationId = 4;
+  SubmissionDisposition disposition = 5;
+  string status = 6;
+  uint32 deliveryAttempt = 7;
+  uint32 manualResendCount = 8;
+  google.protobuf.Timestamp nextAttemptAt = 9;
+  string reqId = 10;
+  string reqTime = 11;
+  string payloadDigest = 12;
+  string requestId = 13;
+}
+
+message ListCallbackEventsRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string status = 3;            // PENDING / CLAIMED / NEEDS_REVIEW / DELIVERED
+  string destinationId = 4;
+  string taskId = 5;
+  google.protobuf.Timestamp from = 6;
+  google.protobuf.Timestamp to = 7;
+  uint32 pageSize = 8;
+  string pageToken = 9;
+}
+
+message CallbackEventView {
+  string eventId = 1;
+  string destinationId = 2;
+  string taskId = 3;
+  string externalTaskId = 4;
+  string eventType = 5;
+  string status = 6;
+  uint32 deliveryAttempt = 7;
+  uint32 manualResendCount = 8;
+  optional uint32 lastHttpStatus = 9;
+  string lastErrorCode = 10;
+  google.protobuf.Timestamp occurredAt = 11;
+  google.protobuf.Timestamp nextAttemptAt = 12;
+  string payloadDigest = 13;
+  string reqId = 14;
+  string reqTime = 15;
+  string claimedBy = 16;        // 工作者标识（非令牌）
+}
+
+message ListCallbackEventsReply {
+  repeated CallbackEventView items = 1;
+  string nextPageToken = 2;
+  uint32 totalCount = 3;        // 0 = 未统计
+  repeated string maskedFields = 4;
+}
+
+message GetCallbackEventRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string eventId = 3;
+}
+
+message CallbackEventDetail {
+  CallbackEventView event = 1;
+  string payloadJson = 2;       // 脱敏后的原报文 JSON
+  repeated string maskedFields = 3;
+}
+
+message ListHandoverEvidenceRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string taskId = 3;
+  string outcome = 4;           // CONFIRMED / FAILED / NEEDS_RECONCILIATION
+  google.protobuf.Timestamp from = 5;
+  google.protobuf.Timestamp to = 6;
+  uint32 pageSize = 7;
+  string pageToken = 8;
+}
+
+message HandoverEvidence {
+  string handoverId = 1;
+  string taskId = 2;
+  string stepId = 3;
+  string loadId = 4;
+  string fromPointId = 5;
+  string toPointId = 6;
+  string outcome = 7;
+  google.protobuf.Timestamp occurredAt = 8;
+  string confirmedLoadPointId = 9;
+  Issue reason = 10;
+  repeated string carrierNosMasked = 11; // 已脱敏
+  repeated string relatedCommandIds = 12; // 单条查询附关联命令
+  repeated string relatedEventIds = 13;   // 单条查询附关联回传事件
+}
+
+message ListHandoverEvidenceReply {
+  repeated HandoverEvidence items = 1;
+  string nextPageToken = 2;
+  uint32 totalCount = 3;        // 0 = 未统计
+  repeated string maskedFields = 4;
+}
+
+message GetHandoverEvidenceRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string handoverId = 3;
+}
+
+message ListCommandEvidenceRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string taskId = 3;
+  string deviceId = 4;
+  google.protobuf.Timestamp from = 5;
+  google.protobuf.Timestamp to = 6;
+  uint32 pageSize = 7;
+  string pageToken = 8;
+}
+
+message CommandEvidence {
+  string commandId = 1;
+  string taskId = 2;
+  string stepId = 3;
+  string deviceId = 4;
+  uint32 attemptNo = 5;
+  string state = 6;             // ATTEMPTED / REJECTED_BEFORE_SEND / RESULT_UNKNOWN / CONFIRMED 等
+  uint64 sessionGeneration = 7;
+  string orderId = 8;
+  uint32 orderUpdateId = 9;
+  string actionId = 10;
+  google.protobuf.Timestamp sentAt = 11;
+  google.protobuf.Timestamp lastEvidenceAt = 12;
+  Issue reason = 13;
+}
+
+message ListCommandEvidenceReply {
+  repeated CommandEvidence items = 1;
+  string nextPageToken = 2;
+  uint32 totalCount = 3;        // 0 = 未统计
+  repeated string maskedFields = 4;
+}
+
+message CreateEvidenceExportRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string operationId = 3;
+  string kind = 4;              // HANDOVER / COMMAND / CALLBACK
+  string format = 5;            // JSONL / CSV
+  string taskId = 6;
+  string destinationId = 7;     // 仅 CALLBACK
+  string status = 8;            // 仅 CALLBACK
+  string outcome = 9;           // 仅 HANDOVER
+  string deviceId = 10;         // 仅 COMMAND
+  google.protobuf.Timestamp from = 11;
+  google.protobuf.Timestamp to = 12;
+  string reason = 13;           // 必填，4..512
+}
+
+message EvidenceExportView {
+  string exportId = 1;
+  string state = 2;             // QUEUED / RUNNING / READY / FAILED / EXPIRED
+  SubmissionDisposition disposition = 3;
+  string kind = 4;
+  string format = 5;
+  string filtersDigest = 6;
+  uint64 rowCount = 7;
+  uint64 sizeBytes = 8;
+  string sha256 = 9;
+  google.protobuf.Timestamp createdAt = 10;
+  google.protobuf.Timestamp completedAt = 11;
+  google.protobuf.Timestamp expiresAt = 12;
+  string failureReason = 13;
+  string requestId = 14;
+  string operationId = 15;
+}
+
+message GetEvidenceExportRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string exportId = 3;
+}
+
+message DownloadEvidenceExportRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string exportId = 3;
+}
+
+message EvidenceExportChunk {
+  bytes data = 1;               // 建议 ≤ 1 MiB，按顺序流式下发
+}
+
+message RequestDispatchReevaluationRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string operationId = 3;
+  string targetType = 4;        // 本期仅 TASK
+  string taskId = 5;
+  optional uint64 expectedTaskVersion = 6;
+  string reason = 7;
+  repeated string evidenceRefs = 8; // 仅审计引用，不参与门禁判定
+}
+
+message DispatchReevaluationView {
+  string reevaluationId = 1;
+  string state = 2;
+  SubmissionDisposition disposition = 3;
+  string targetType = 4;
+  string taskId = 5;
+  uint64 taskVersion = 6;
+  google.protobuf.Timestamp requestedAt = 7;
+  google.protobuf.Timestamp startedAt = 8;
+  google.protobuf.Timestamp decidedAt = 9;
+  google.protobuf.Timestamp expiresAt = 10;
+  google.protobuf.Timestamp nextEligibleAt = 11; // 仅决策后返回
+  GateReason gate = 12;
+  repeated GateCheck checks = 13;
+  string operationId = 14;
+  string requestedBy = 15;
+}
+
+message GateReason {
+  string code = 1;
+  string detail = 2;
+}
+
+message GateCheck {
+  string check = 1;             // EPOCH_LEASE / TASK_STATE / DEVICE_STATE / ...
+  string result = 2;            // PASS / FAIL / UNKNOWN
+  google.protobuf.Timestamp evidenceAt = 3;
+  string detail = 4;
+}
+
+message GetDispatchReevaluationRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string reevaluationId = 3;
+}

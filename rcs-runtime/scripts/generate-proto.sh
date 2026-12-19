@@ -51,7 +51,8 @@ esac
   rcs/v1/core.proto \
   rcs/v1/device.proto \
   rcs/v1/release.proto \
-  rcs/v1/workflow.proto
+  rcs/v1/workflow.proto \
+  rcs/v1/console.proto
 
 # 生成描述符集作为契约基线，check-generated.sh 用同一产物校验可复现性。
 mkdir -p "$GEN_OUT_ROOT/scripts"
@@ -61,6 +62,7 @@ mkdir -p "$GEN_OUT_ROOT/scripts"
   rcs/v1/core.proto \
   rcs/v1/device.proto \
   rcs/v1/release.proto \
-  rcs/v1/workflow.proto
+  rcs/v1/workflow.proto \
+  rcs/v1/console.proto
 
 echo "proto 生成完成: $GEN_OUT_ROOT/internal/gen/rcsv1"
