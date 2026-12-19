@@ -153,6 +153,8 @@ export async function downloadExport(exportId, filename) {
     throw new ApiError({
       status: resp.status,
       code: payload && payload.code,
+      // 下载失败也要带 reason（如 ARTIFACT_DIGEST_MISMATCH），错误态据此说明原因。
+      reason: payload && payload.reason,
       msg: sanitizeMsg(resp.status, (payload && payload.msg) || explain(resp.status, payload && payload.code, payload && payload.reason), payload && payload.reason),
       requestId: (payload && payload.requestId) || resp.headers.get('X-Request-Id') || '',
       path: url,
