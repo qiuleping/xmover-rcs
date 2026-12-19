@@ -228,13 +228,14 @@ func (w *ConsoleWorker) handoverExportRecords(ctx context.Context,
 			&row.FromPointID, &row.ToPointID, &row.Outcome, &row.OccurredAt, &row.Reason); err != nil {
 			return nil, err
 		}
-		out = append(out, map[string]any{
+		record := map[string]any{
 			"handoverId": row.HandoverID, "taskId": row.TaskID, "stepId": row.StepID,
 			"loadId": row.LoadID, "fromPointId": row.FromPointID, "toPointId": row.ToPointID,
 			"outcome":              handoverOutcomeName(row.Outcome),
 			"occurredAt":           row.OccurredAt.UTC().Format(time.RFC3339),
 			"confirmedLoadPointId": row.ConfirmedPoint, "reason": row.Reason,
-		})
+		}
+		out = append(out, whitelistRecord(record, handoverExportSchema))
 		if len(out) > consoleExportMaxRows {
 			return nil, consoleError(codes.ResourceExhausted, "EXPORT_TOO_LARGE", "导出行数超过上限", nil)
 		}
@@ -290,7 +291,7 @@ func (w *ConsoleWorker) commandExportRecords(ctx context.Context,
 		if view.GetLastEvidenceAt() != nil {
 			record["lastEvidenceAt"] = view.GetLastEvidenceAt().AsTime().UTC().Format(time.RFC3339)
 		}
-		out = append(out, record)
+		out = append(out, whitelistRecord(record, commandExportSchema))
 		if len(out) > consoleExportMaxRows {
 			return nil, consoleError(codes.ResourceExhausted, "EXPORT_TOO_LARGE", "导出行数超过上限", nil)
 		}
@@ -341,17 +342,22 @@ func (w *ConsoleWorker) callbackExportRecords(ctx context.Context,
 		var payload any
 		_ = json.Unmarshal([]byte(payloadText), &payload)
 		meta := parseCallbackEvent(&ev)
-		out = append(out, map[string]any{
+		var lastHTTPStatus any
+		if v := optionalUint32(ev.LastHTTPStatus); v != nil {
+			lastHTTPStatus = *v
+		}
+		record := map[string]any{
 			"eventId": ev.EventKey, "destinationId": ev.DestinationID, "taskId": meta.TaskID,
 			"externalTaskId": meta.ExternalTaskID, "eventType": meta.EventType,
 			"status": outboxStatusName(ev.Status), "deliveryAttempt": ev.DeliveryAttempt,
 			"manualResendCount": ev.ManualResendCount,
-			"lastHttpStatus":    optionalUint32(ev.LastHTTPStatus),
+			"lastHttpStatus":    lastHTTPStatus,
 			"lastErrorCode":     ev.LastErrorCode,
 			"occurredAt":        meta.OccurredAt.UTC().Format(time.RFC3339),
 			"payloadDigest":     payloadDigest(ev.PayloadText),
 			"payload":           payload,
-		})
+		}
+		out = append(out, whitelistRecord(record, callbackExportSchema))
 		if len(out) > consoleExportMaxRows {
 			return nil, consoleError(codes.ResourceExhausted, "EXPORT_TOO_LARGE", "导出行数超过上限", nil)
 		}

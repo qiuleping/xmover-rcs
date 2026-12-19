@@ -13,7 +13,10 @@ func TestSanitizePayload(t *testing.T) {
 	raw := []byte(`{
 		"eventId":"evt-1","taskId":"T-1","extra":"drop",
 		"statusChanged":{"carrierNo":"ABCD1234","carrierNos":["XY9876","12"],
-			"leaseToken":"secret","deviceTokenRef":"raw-ref","state":"TASK_READY"},
+			"leaseToken":"secret","deviceTokenRef":"raw-ref","state":"TASK_READY",
+			"reason":{"code":"OK","message":"ok","unknownDeep":{"secret":"x"}},
+			"unknownNested":{"password":"p"},
+			"blockedByTaskIds":["T-1",{"unknownArray":true}]},
 		"handover":{"payload":{"password":"p","secret":"s"}}
 	}`)
 	text, masked := sanitizePayload(raw)
@@ -30,12 +33,18 @@ func TestSanitizePayload(t *testing.T) {
 		!strings.Contains(outer, `"deviceTokenRef":"****"`) {
 		t.Fatalf("载具号掩码不符: %s", outer)
 	}
-	for _, forbidden := range []string{"leaseToken", "password", "secret", "raw-ref"} {
+	for _, forbidden := range []string{"leaseToken", "password", "secret", "raw-ref",
+		"unknownNested", "unknownDeep", "unknownArray", "payload"} {
 		if strings.Contains(outer, forbidden) {
 			t.Fatalf("输出不应包含 %q: %s", forbidden, outer)
 		}
 	}
-	want := []string{"carrierNo", "carrierNos", "deviceTokenRef", "leaseToken", "password", "secret"}
+	for _, required := range []string{`"code":"OK"`, `"message":"ok"`, `"blockedByTaskIds":["T-1"]`} {
+		if !strings.Contains(outer, required) {
+			t.Fatalf("白名单不应漏掉契约字段 %q: %s", required, outer)
+		}
+	}
+	want := []string{"carrierNo", "carrierNos", "deviceTokenRef", "leaseToken"}
 	if strings.Join(masked, ",") != strings.Join(want, ",") {
 		t.Fatalf("maskedFields 不符: %v", masked)
 	}
@@ -100,5 +109,49 @@ func TestDecideGate(t *testing.T) {
 	state, code, _ := decideGate([]*gateCheckRecord{pass("EPOCH_LEASE"), pass("TASK_STATE")})
 	if state != "SATISFIED" || code != "" {
 		t.Fatalf("全通过应 SATISFIED: %s/%s", state, code)
+	}
+}
+
+// TestWhitelistRecordDropsUnknown 覆盖交接/命令/回传导出记录的递归白名单：
+// 已知字段保留，未知嵌套字段与数组内未知对象丢弃。
+func TestWhitelistRecordDropsUnknown(t *testing.T) {
+	handover := map[string]any{
+		"handoverId": "ho-1", "taskId": "T-1", "outcome": "CONFIRMED",
+		"reason": "ok", "unknownNested": map[string]any{"deepUnknown": 1},
+	}
+	got := whitelistRecord(handover, handoverExportSchema)
+	if len(got) != 4 || got["handoverId"] != "ho-1" || got["outcome"] != "CONFIRMED" {
+		t.Fatalf("交接白名单应保留契约字段并丢弃未知字段: %+v", got)
+	}
+
+	command := map[string]any{
+		"commandId": "cmd-1", "orderId": "O-1", "orderUpdateId": 2,
+		"unknownNested": map[string]any{"a": 1},
+	}
+	got = whitelistRecord(command, commandExportSchema)
+	if len(got) != 3 || got["commandId"] != "cmd-1" {
+		t.Fatalf("命令白名单应保留契约字段并丢弃未知字段: %+v", got)
+	}
+
+	callback := map[string]any{
+		"eventId": "evt-1", "payload": map[string]any{
+			"taskId": "T-1",
+			"statusChanged": map[string]any{
+				"taskId":           "T-1",
+				"state":            "TASK_READY",
+				"blockedByTaskIds": []any{"T-2", map[string]any{"unknownArray": true}},
+				"unknownNested":    map[string]any{"deepUnknown": 1},
+			},
+		},
+	}
+	got = whitelistRecord(callback, callbackExportSchema)
+	payload, _ := got["payload"].(map[string]any)
+	status, _ := payload["statusChanged"].(map[string]any)
+	if _, ok := status["unknownNested"]; ok {
+		t.Fatalf("深层未知字段应丢弃: %+v", status)
+	}
+	blocked, _ := status["blockedByTaskIds"].([]any)
+	if len(blocked) != 1 || blocked[0] != "T-2" {
+		t.Fatalf("数组内未知对象应丢弃: %+v", blocked)
 	}
 }
