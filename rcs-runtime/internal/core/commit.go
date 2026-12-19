@@ -31,8 +31,12 @@ type CommitIntent struct {
 	VehicleMode              int32
 	VehicleObservedAt        time.Time
 	DispatchEpoch            uint64
-	SnapshotID               string
-	Grants                   []SegmentGrant
+	// SiteEpoch 是提交事务内用于栅栏比对的权威站点代次（由协调器从 HAGuard 注入，
+	// D18 加固）：与库内 current_site_epoch 不一致即 STALE_EPOCH，杜绝脑裂旧主
+	// 在 tick 间隙继续提交资源授权与发令。
+	SiteEpoch  *uint64
+	SnapshotID string
+	Grants     []SegmentGrant
 	// NoMovement 表示车辆已在任务首动作站点，无需移动段；允许 Grants 为空，
 	// 事务内只原子建立车辆唯一分配，不写资源预约。
 	NoMovement bool
@@ -136,6 +140,10 @@ func (c *CommitCoordinator) releaseLocks(es []*lockEntry) {
 // Submit 占用全部冲突键（固定顺序）后执行事务提交；独立资源有界并行。
 // Q08 先占冲突键再占工作槽：同一热键等待不堵工作槽，工作槽仅覆盖实际 DB 提交段。
 func (c *CommitCoordinator) Submit(ctx context.Context, in *CommitIntent) (*CommitResult, error) {
+	// D18 加固：提交前把门禁运行时的权威代次注入意图，事务内据此栅栏比对。
+	if in != nil {
+		in.SiteEpoch = c.store.authoritativeEpoch(in.SiteEpoch)
+	}
 	ms := c.acquireLocks(c.conflictKeys(in))
 	defer c.releaseLocks(ms)
 	select {
@@ -149,6 +157,10 @@ func (c *CommitCoordinator) Submit(ctx context.Context, in *CommitIntent) (*Comm
 
 // SubmitCharging 占用冲突键后提交补电预约（桩位 + 供电配额，D15 充电建模为资源预约）。
 func (c *CommitCoordinator) SubmitCharging(ctx context.Context, in *ChargingIntent) (*CommitResult, error) {
+	// D18 加固：同 Submit，补电提交也携带权威代次做事务内栅栏。
+	if in != nil {
+		in.SiteEpoch = c.store.authoritativeEpoch(in.SiteEpoch)
+	}
 	keys := make(map[string]bool)
 	keys["veh:"+in.SiteID+":"+in.VehicleID] = true
 	for _, g := range in.Grants {
@@ -187,6 +199,16 @@ func (s *Store) CommitFirstSegment(ctx context.Context, in *CommitIntent) (*Comm
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// 0. D18 加固：先复核生产租约（能判 NOT_PRODUCER 就先返回），再做事务内
+	// 站点代次栅栏；两者都在业务行锁之前，失败即零业务写入。
+	if err := s.requireLeaseTx(ctx, tx, in.SiteID); err != nil {
+		return nil, err
+	}
+	siteEpoch, denial, err := s.resolveEpochFenceTx(ctx, tx, in.SiteID, in.SiteEpoch, commitOpDispatch)
+	if err != nil {
+		return nil, s.failCommitFence(ctx, tx, denial, err)
+	}
 
 	// 1. 锁任务行复核版本。
 	var taskVersion int64
@@ -353,16 +375,17 @@ func (s *Store) CommitFirstSegment(ctx context.Context, in *CommitIntent) (*Comm
 			}
 		}
 		// 写预约（RESERVED 预扣容量，可释放）并推进父行版本（旧令牌失效）。
+		// 预约显式记录已校验的站点代次（S1：写值来自栅栏返回值，不再重读视图）。
 		reservationID := newID()
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO rcs_core.resource_reservations
 			 (reservation_id, site_id, domain_id, physical_resource_id, conflict_group_id,
 			  task_id, vehicle_id, capacity_unit, window_start, window_end, wait_point_id,
-			  state, authorization_version)
-			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'RESERVED',$12)`,
+			  state, authorization_version, site_epoch)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'RESERVED',$12,$13)`,
 			reservationID, in.SiteID, in.DomainID, g.ResourceID, g.ConflictGroupID,
 			in.TaskID, in.VehicleID, g.CapacityUnit, g.WindowStart, g.WindowEnd,
-			nullableString(g.WaitPointID), newVer); err != nil {
+			nullableString(g.WaitPointID), newVer, siteEpoch); err != nil {
 			return nil, err
 		}
 		res.ReservationIDs = append(res.ReservationIDs, reservationID)
@@ -379,10 +402,12 @@ func (s *Store) CommitFirstSegment(ctx context.Context, in *CommitIntent) (*Comm
 	res.AlreadyCommitted = allAlready
 
 	// 6. 车辆唯一分配（同一事务原子提交单元：车辆 + 首段资源）。
+	// 车辆归属写入已校验的站点代次（S1），不再依赖默认 1。
 	if _, err := tx.Exec(ctx,
-		`UPDATE rcs_core.vehicles SET assigned_task_id=$3, updated_at=now()
+		`UPDATE rcs_core.vehicles
+		 SET assigned_task_id=$3, site_epoch=$4, updated_at=now()
 		 WHERE vehicle_id=$1 AND site_id=$2`,
-		in.VehicleID, in.SiteID, in.TaskID); err != nil {
+		in.VehicleID, in.SiteID, in.TaskID, siteEpoch); err != nil {
 		return nil, err
 	}
 
@@ -426,7 +451,9 @@ type ChargingIntent struct {
 	VehicleMode              int32
 	VehicleObservedAt        time.Time
 	DispatchEpoch            uint64
-	Grants                   []SegmentGrant
+	// SiteEpoch 同 CommitIntent：事务内栅栏用权威站点代次（D18 加固）。
+	SiteEpoch *uint64
+	Grants    []SegmentGrant
 }
 
 // CommitChargingReservation 事务内提交补电预约：锁车辆（归属/交接冻结）与桩位/
@@ -440,6 +467,15 @@ func (s *Store) CommitChargingReservation(ctx context.Context, in *ChargingInten
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// 0. D18 加固：补电提交同样先复核租约，再做事务内代次栅栏。
+	if err := s.requireLeaseTx(ctx, tx, in.SiteID); err != nil {
+		return nil, err
+	}
+	siteEpoch, denial, err := s.resolveEpochFenceTx(ctx, tx, in.SiteID, in.SiteEpoch, commitOpCharging)
+	if err != nil {
+		return nil, s.failCommitFence(ctx, tx, denial, err)
+	}
 
 	// 锁车辆行：复核归属域与交接冻结（充电车辆保持在途保护）。
 	var curDomain string
@@ -546,11 +582,12 @@ func (s *Store) CommitChargingReservation(ctx context.Context, in *ChargingInten
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO rcs_core.resource_reservations
 			 (reservation_id, site_id, domain_id, physical_resource_id, conflict_group_id,
-			  vehicle_id, capacity_unit, window_start, window_end, wait_point_id, state, authorization_version)
-			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'RESERVED',$11)`,
+			  vehicle_id, capacity_unit, window_start, window_end, wait_point_id, state,
+			  authorization_version, site_epoch)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'RESERVED',$11,$12)`,
 			reservationID, in.SiteID, in.DomainID, g.ResourceID, g.ConflictGroupID,
 			in.VehicleID, g.CapacityUnit, g.WindowStart, g.WindowEnd,
-			nullableString(g.WaitPointID), newVer); err != nil {
+			nullableString(g.WaitPointID), newVer, siteEpoch); err != nil {
 			return nil, err
 		}
 		res.ReservationIDs = append(res.ReservationIDs, reservationID)

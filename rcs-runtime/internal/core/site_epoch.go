@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -728,6 +729,172 @@ func (s *Store) requireLeaseTx(ctx context.Context, tx store.Tx, siteID string) 
 			"NOT_PRODUCER: 生产租约由其他启动实例持有")
 	}
 	return nil
+}
+
+// authoritativeEpoch 返回提交意图应携带的权威站点代次：HA 启用时取门禁运行时
+// 在启动接管中确认的代次（D18 加固）；HA 关闭或代次未确认时保持调用方原值。
+func (s *Store) authoritativeEpoch(current *uint64) *uint64 {
+	if s.ha == nil || !s.ha.Enabled() {
+		return current
+	}
+	epoch, ok := s.ha.CurrentEpoch()
+	if !ok {
+		return current
+	}
+	v := epoch
+	return &v
+}
+
+// 提交栅栏使用的门禁台账操作标签（ha_gate_events.operation，20 §14.3）。
+const (
+	commitOpDispatch = "dispatch.commit"
+	commitOpCharging = "charging.commit"
+)
+
+// epochFenceDenial 是一次栅栏拒绝待补写的台账信息（R6：不在事务内申请连接）。
+type epochFenceDenial struct {
+	SiteID string
+	Op     string
+	Code   string
+	Reason string
+	Epoch  *uint64
+}
+
+// resolveEpochFenceTx 是提交事务内的站点代次栅栏（D18 加固，20 §3.4），返回
+// 事务写值应使用的已校验站点代次；被拒绝时另返回待补写的台账信息（由调用方在
+// 事务回滚后写入，避免事务持连接时再向连接池申请第二条连接造成自锁）。
+//
+// 与 recheckEpochTx 的关键区别：recheckEpochTx 读的是本进程所连的库并依赖请求
+// 上下文，脑裂时旧主本地库仍是自己的代次，无法发现新主已在共享库晋升；因此这里
+// 必须用 HAGuard 持有的权威代次与库内 current_site_epoch 比对，并把已校验的
+// guard 代次作为写值返回（S1：写入不再二次重读视图）。
+// 判定：
+//   - 未启用 HA：不做栅栏，返回库内当前代次作为写值（兼容部署）；
+//   - 启用 HA 但代次未确认：fail-closed（EPOCH_STATE_UNAVAILABLE，UNAVAILABLE/503）；
+//   - 意图代次与本进程代次不一致：STALE_EPOCH（候选由旧代次构造）；
+//   - 库内当前代次与本进程代次不一致：STALE_EPOCH（新主已晋升，旧主必须停写）。
+//
+// 栅栏只读视图、不加行锁，位于任何业务行锁之前，不改变既有事务锁序。
+func (s *Store) resolveEpochFenceTx(ctx context.Context, tx store.Tx, siteID string,
+	declared *uint64, op string) (uint64, *epochFenceDenial, error) {
+	if s.ha == nil || !s.ha.Enabled() {
+		current, _, err := currentSiteEpochQ(ctx, tx, siteID)
+		if err != nil {
+			return 0, nil, status.Errorf(codes.Unavailable,
+				"EPOCH_STATE_UNAVAILABLE: 读取站点代次失败: %v", err)
+		}
+		return current, nil, nil
+	}
+	guardEpoch, ok := s.ha.CurrentEpoch()
+	if !ok {
+		reason := fmt.Sprintf("EPOCH_STATE_UNAVAILABLE: 本进程站点代次尚未确认，拒绝%s", op)
+		return 0, &epochFenceDenial{
+				SiteID: siteID, Op: op, Code: "EPOCH_STATE_UNAVAILABLE", Reason: reason,
+			}, status.Error(codes.Unavailable,
+				"EPOCH_STATE_UNAVAILABLE: 本进程站点代次尚未确认，拒绝关键写入")
+	}
+	current, _, err := currentSiteEpochQ(ctx, tx, siteID)
+	if err != nil {
+		reason := fmt.Sprintf("EPOCH_STATE_UNAVAILABLE: 读取站点代次失败: %v", err)
+		return 0, &epochFenceDenial{
+			SiteID: siteID, Op: op, Code: "EPOCH_STATE_UNAVAILABLE", Reason: reason,
+			Epoch: &guardEpoch,
+		}, status.Error(codes.Unavailable, reason)
+	}
+	if declared != nil && *declared != guardEpoch {
+		err := staleEpochError("提交意图代次 %d 与本进程生产代次 %d 不一致",
+			*declared, guardEpoch)
+		return 0, &epochFenceDenial{
+			SiteID: siteID, Op: op, Code: "STALE_EPOCH", Reason: err.Error(),
+			Epoch: &guardEpoch,
+		}, err
+	}
+	if current != guardEpoch {
+		err := staleEpochError("本进程生产代次 %d 与当前站点代次 %d 不一致",
+			guardEpoch, current)
+		return 0, &epochFenceDenial{
+			SiteID: siteID, Op: op, Code: "STALE_EPOCH", Reason: err.Error(),
+			Epoch: &guardEpoch,
+		}, err
+	}
+	return guardEpoch, nil, nil
+}
+
+// failCommitFence 先回滚事务释放连接，再尽力补写拒绝台账，最后返回原错误（R6）：
+// 台账写入必须在回滚之后，否则事务持连接的并发提交会与台账写入争抢连接池。
+func (s *Store) failCommitFence(ctx context.Context, tx store.Tx, denial *epochFenceDenial,
+	err error) error {
+	_ = tx.Rollback(ctx)
+	s.recordCommitFenceDenial(ctx, denial)
+	return err
+}
+
+// fenceDenialDedupWindow 是同一 (站点, 操作, 原因码) 拒绝台账的进程内去重窗口：
+// HA 配置异常时每次 tick 都会拒绝，按窗口限频避免台账被放大（R6 ③）。
+const fenceDenialDedupWindow = 30 * time.Second
+
+// fenceDenialSeen 记录最近一次落库的拒绝键（进程内、容量有界）。
+var fenceDenialSeen = struct {
+	mu  sync.Mutex
+	at  map[string]time.Time
+	now func() time.Time
+}{at: make(map[string]time.Time), now: time.Now}
+
+// fenceDenialAllowed 判断本次拒绝是否应落库（窗口内同键只落一条）。
+func fenceDenialAllowed(siteID, op, code string) (bool, time.Time) {
+	now := fenceDenialSeen.now()
+	key := siteID + "|" + op + "|" + code
+	fenceDenialSeen.mu.Lock()
+	defer fenceDenialSeen.mu.Unlock()
+	if last, ok := fenceDenialSeen.at[key]; ok && now.Sub(last) < fenceDenialDedupWindow {
+		return false, now
+	}
+	if len(fenceDenialSeen.at) >= 1024 {
+		for k, v := range fenceDenialSeen.at {
+			if now.Sub(v) >= fenceDenialDedupWindow {
+				delete(fenceDenialSeen.at, k)
+			}
+		}
+		if len(fenceDenialSeen.at) >= 1024 {
+			fenceDenialSeen.at = make(map[string]time.Time)
+		}
+	}
+	fenceDenialSeen.at[key] = now
+	return true, now
+}
+
+// recordCommitFenceDenial 在事务回滚后尽力补写提交栅栏拒绝台账：
+// 按 (site, op, code) 去重限频，写入使用去取消且 2s 超时的独立上下文，
+// 失败仅告警，绝不影响调用方的业务错误。
+func (s *Store) recordCommitFenceDenial(ctx context.Context, denial *epochFenceDenial) {
+	if denial == nil {
+		return
+	}
+	if ok, _ := fenceDenialAllowed(denial.SiteID, denial.Op, denial.Code); !ok {
+		if s.ha != nil {
+			s.ha.logger.Debug("commit fence denial suppressed (dedup)",
+				"operation", denial.Op, "code", denial.Code)
+		}
+		return
+	}
+	detail := map[string]any{"code": denial.Code}
+	if denial.Epoch != nil {
+		detail["guardEpoch"] = *denial.Epoch
+	}
+	if s.ha != nil {
+		detail["bootId"] = s.ha.BootID()
+	}
+	// R6 ②：脱离调用方取消/超时，单独 2s 预算，避免拖住调度主循环。
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if err := s.RecordGateEvent(writeCtx, &GateEventInput{
+		SiteID: denial.SiteID, Gate: "site-epoch", Operation: denial.Op,
+		Decision: gateDecisionDeny, Reason: denial.Code + ": " + denial.Reason,
+		BootID: s.bootIDForEvent(), Epoch: denial.Epoch, Actor: "rcs-core", Detail: detail,
+	}); err != nil && s.ha != nil {
+		s.ha.logger.Warn("commit fence denial event write failed",
+			"operation", denial.Op, "error", err)
+	}
 }
 
 // missingEpochObserved 保证 observe 期缺失代次只记录一次审计，避免每请求放大。
