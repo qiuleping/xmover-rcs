@@ -46,9 +46,9 @@ func (s *Store) AssignTaskFromGrant(ctx context.Context, siteID, taskID, vehicle
 	if err := s.requireLeaseTx(ctx, tx, siteID); err != nil {
 		return err
 	}
-	epoch, err := s.resolveEpochFenceTx(ctx, tx, siteID, nil, commitOpDispatch)
+	epoch, denial, err := s.resolveEpochFenceTx(ctx, tx, siteID, nil, commitOpDispatch)
 	if err != nil {
-		return err
+		return s.failCommitFence(ctx, tx, denial, err)
 	}
 
 	r, err := lockWorkerTask(ctx, tx, siteID, taskID)

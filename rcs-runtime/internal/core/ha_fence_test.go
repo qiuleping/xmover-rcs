@@ -5,6 +5,7 @@ package core
 import (
 	"log/slog"
 	"testing"
+	"time"
 
 	"rcs.local/runtime/internal/ha"
 )
@@ -76,6 +77,30 @@ func TestAuthoritativeEpochInjection(t *testing.T) {
 	got = store.authoritativeEpoch(&stale)
 	if got == nil || *got != 7 || stale != 6 {
 		t.Fatalf("注入应返回 guard 代次且不修改调用方值，实际 %v stale=%d", got, stale)
+	}
+}
+
+// TestFenceDenialDedup R6-③：同 (site, op, code) 在去重窗口内只落一条台账，
+// 超窗或换原因码后重新放行。
+func TestFenceDenialDedup(t *testing.T) {
+	base := time.Unix(0, 0)
+	oldNow := fenceDenialSeen.now
+	fenceDenialSeen.now = func() time.Time { return base }
+	defer func() { fenceDenialSeen.now = oldNow }()
+
+	const site, op, code = "site-dedup-r6", "dispatch.commit", "STALE_EPOCH"
+	if ok, _ := fenceDenialAllowed(site, op, code); !ok {
+		t.Fatal("窗口内首次拒绝应落库")
+	}
+	if ok, _ := fenceDenialAllowed(site, op, code); ok {
+		t.Fatal("窗口内同键重复拒绝应被去重")
+	}
+	if ok, _ := fenceDenialAllowed(site, op, "EPOCH_STATE_UNAVAILABLE"); !ok {
+		t.Fatal("不同原因码应独立落库")
+	}
+	base = base.Add(fenceDenialDedupWindow + time.Second)
+	if ok, _ := fenceDenialAllowed(site, op, code); !ok {
+		t.Fatal("超过去重窗口应重新落库")
 	}
 }
 

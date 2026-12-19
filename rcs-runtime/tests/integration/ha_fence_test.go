@@ -9,6 +9,7 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -348,6 +349,96 @@ func TestHACommitNotProducer(t *testing.T) {
 	if code := status.Code(err); code != codes.FailedPrecondition {
 		t.Fatalf("NOT_PRODUCER 应为 FAILED_PRECONDITION，实际 %v", code)
 	}
+}
+
+// TestHACommitFenceNoPoolSelfLock R6 回归：连接池只给 4 条连接时，4 路并发栅栏
+// 拒绝必须在 100ms 内全部返回（台账写入在回滚之后且限频），且至少落一条台账。
+func TestHACommitFenceNoPoolSelfLock(t *testing.T) {
+	ctx := context.Background()
+	const site = "site-hard-8"
+	testURL := newTestDB(t, testPGURL(t))
+	applyRealMigrations(t, pgxMustConn(t, testURL))
+	poolURL := testURL
+	if strings.Contains(poolURL, "?") {
+		poolURL += "&pool_max_conns=4"
+	} else {
+		poolURL += "?pool_max_conns=4"
+	}
+	store, err := core.NewStore(context.Background(), poolURL)
+	if err != nil {
+		t.Fatalf("创建存储失败: %v", err)
+	}
+	t.Cleanup(store.Close)
+	seedDomain(t, testURL, site, "dom-h")
+	const n = 4
+	for i := 0; i < n; i++ {
+		seedVehicle(t, testURL, site, vehicleID(i), "dom-h", "agv")
+		seedGraphEdge(t, testURL, site, "E-H"+itoa(i), nodeID(i), stationID(i),
+			30, resourceID(i), "cg-h"+itoa(i), waitPointID(i), 1)
+		reportAutoVehicle(t, store, site, vehicleID(i), nodeID(i))
+	}
+	created := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		created = append(created, submitTaskAt(t, store, site, "T-H"+itoa(i), stationID(i)))
+	}
+	guard := core.NewHAGuard(store, core.HAConfig{
+		Enabled: true, Mode: "active", SiteID: site, GateDir: t.TempDir(),
+		BootID: "boot-hard", NodeID: "node-hard", LeaseTTL: time.Minute,
+		Heartbeat: time.Second, Allocator: core.EpochAllocatorCore,
+	}, nil)
+	guard.Attach()
+	result, err := guard.Bootstrap(ctx, "")
+	if err != nil || result.Epoch == 0 {
+		t.Fatalf("启动接管失败: %+v err=%v", result, err)
+	}
+	ev, err := store.ReadPGEpochEvidence(ctx, "")
+	if err != nil {
+		t.Fatalf("读取 PG 代次证据失败: %v", err)
+	}
+	if _, err := store.EnsureSiteEpoch(ctx, site, core.EpochEvidence{
+		SystemIdentifier: ev.SystemIdentifier, TimelineID: ev.TimelineID + 1,
+	}); err != nil {
+		t.Fatalf("新时间线分配代次失败: %v", err)
+	}
+	f := &hardenFence{store: store, guard: guard, siteID: site, epoch: result.Epoch,
+		taskIDs: created, url: testURL}
+	f.coord = core.NewCommitCoordinator(store, n)
+
+	// 先在测试协程构建 4 份意图（BuildSnapshot 失败需直接终止用例）。
+	intents := make([]*core.CommitIntent, n)
+	for i := 0; i < n; i++ {
+		intents[i] = f.intent(t, created[i], vehicleID(i), i)
+	}
+
+	// 4 路并发（恰好占满 4 条连接）提交：修法前会在台账写入处申请第 5 条连接自锁。
+	// 提交用独立 5s 预算（模拟生产无超时的 workerCtx，但避免回归时用例永久挂起）。
+	submitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, errs[i] = f.coord.Submit(submitCtx, intents[i])
+		}(i)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("4 路并发栅栏拒绝耗时 %v，超过 100ms（疑似连接池自锁）", elapsed)
+	}
+	for i, err := range errs {
+		if err == nil || !strings.Contains(err.Error(), "STALE_EPOCH") {
+			t.Fatalf("第 %d 路应 STALE_EPOCH，实际 %v", i, err)
+		}
+	}
+	// 去重限频：同 (site, op, code) 窗口内只落一条。
+	if got := fenceDenyEvents(t, testURL, site, "dispatch.commit"); got != 1 {
+		t.Fatalf("拒绝台账应去重为 1 条，实际 %d", got)
+	}
+	t.Logf("R6 回归：4 路并发拒绝耗时 %v，台账 1 条，pool_max_conns=4", elapsed)
 }
 
 // ---------- 用例内命名辅助（避免与其它集成用例的种子变量冲突） ----------

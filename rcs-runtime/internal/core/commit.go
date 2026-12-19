@@ -205,9 +205,9 @@ func (s *Store) CommitFirstSegment(ctx context.Context, in *CommitIntent) (*Comm
 	if err := s.requireLeaseTx(ctx, tx, in.SiteID); err != nil {
 		return nil, err
 	}
-	siteEpoch, err := s.resolveEpochFenceTx(ctx, tx, in.SiteID, in.SiteEpoch, commitOpDispatch)
+	siteEpoch, denial, err := s.resolveEpochFenceTx(ctx, tx, in.SiteID, in.SiteEpoch, commitOpDispatch)
 	if err != nil {
-		return nil, err
+		return nil, s.failCommitFence(ctx, tx, denial, err)
 	}
 
 	// 1. 锁任务行复核版本。
@@ -472,9 +472,9 @@ func (s *Store) CommitChargingReservation(ctx context.Context, in *ChargingInten
 	if err := s.requireLeaseTx(ctx, tx, in.SiteID); err != nil {
 		return nil, err
 	}
-	siteEpoch, err := s.resolveEpochFenceTx(ctx, tx, in.SiteID, in.SiteEpoch, commitOpCharging)
+	siteEpoch, denial, err := s.resolveEpochFenceTx(ctx, tx, in.SiteID, in.SiteEpoch, commitOpCharging)
 	if err != nil {
-		return nil, err
+		return nil, s.failCommitFence(ctx, tx, denial, err)
 	}
 
 	// 锁车辆行：复核归属域与交接冻结（充电车辆保持在途保护）。
