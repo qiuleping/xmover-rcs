@@ -25,7 +25,7 @@ export function requirePerm(perm, action) {
 }
 
 // openFormModal 通用表单弹窗；onSubmit 抛错则原地提示，返回弹窗元素。
-function openFormModal({ title, intro = '', fields, submitLabel = '提交', onSubmit, wide = true }) {
+function openFormModal({ title, intro = '', summary = '', fields, submitLabel = '提交', onSubmit, wide = true }) {
   const renderField = (f) => {
     if (f.type === 'textarea') {
       return `<div class="field"><label for="f-${esc(f.id)}">${esc(f.label)}</label>
@@ -45,6 +45,7 @@ function openFormModal({ title, intro = '', fields, submitLabel = '提交', onSu
     title,
     wide,
     body: `${intro ? notice('', '接口口径', intro) : ''}
+      ${summary ? `<div class="mt14">${summary}</div>` : ''}
       <div class="mt14">${fields.map(renderField).join('')}</div>
       <div class="form-error" data-form-error></div>`,
     footer: `<button class="btn ghost" data-close>取消</button><button class="btn primary" data-submit>${esc(submitLabel)}</button>`,
@@ -108,14 +109,23 @@ export function openCallbackResend(event, onChanged = null) {
     footer: '<button class="btn ghost" data-close>取消</button>',
   });
   (async () => {
-    let preview;
-    try {
-      preview = await consoleApi.previewResend(event.eventId, { destinationId: event.destinationId });
-    } catch (err) {
+    // 409 表示预览期间顺序/租约变化：自动重拉一次预览，仍失败才展示错误。
+    let preview = null;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 2 && !preview; attempt += 1) {
+      try {
+        preview = await consoleApi.previewResend(event.eventId, { destinationId: event.destinationId });
+      } catch (err) {
+        lastErr = err;
+        if (err.status !== 409) break;
+      }
+    }
+    if (!preview) {
       const body = document.querySelector('.modal-body');
-      if (body) body.innerHTML = errorState(err, '预览失败（resend-preview）');
+      if (body) body.innerHTML = errorState(lastErr, '预览失败（resend-preview）');
       return;
     }
+    if (lastErr) toast('预览已刷新', '顺序或租约已变化，已自动重新拉取一次预览', 'warn');
     closeModal();
     if (!preview.resendable) {
       openModal({
@@ -130,17 +140,35 @@ export function openCallbackResend(event, onChanged = null) {
   })();
 }
 
-// openResendForm 用预览结果构造确认表单与提交。
-function openResendForm(preview, onChanged) {
+// previewSummary 预览摘要：进入表单即展示，不必等填完原因。
+function previewSummary(preview) {
+  return `<div class="card"><div class="card-body">
+    ${kv([
+      ['eventId / destinationId', `<span class="mono">${esc(preview.eventId)}</span> / ${esc(preview.destinationId)}`],
+      ['taskId / externalTaskId', `<span class="mono">${esc(preview.taskId)}</span> / ${esc(preview.externalTaskId)}`],
+      ['eventType / status', `${esc(preview.eventType)} · ${badge(preview.status, preview.status === 'NEEDS_REVIEW' ? 'danger' : 'info')}`],
+      ['reqId / reqTime', `<span class="mono">${esc(preview.reqId)}</span> · <span class="mono">${esc(preview.reqTime)}</span>`],
+      ['payloadDigest', `<span class="mono">${esc(preview.payloadDigest)}</span>`],
+      ['deliveryAttempt / manualResendCount', `${esc(preview.deliveryAttempt)} / ${esc(preview.manualResendCount)}`],
+      ['lastHttpStatus / lastErrorCode', `${esc(preview.lastHttpStatus ?? '—')} / ${esc(preview.lastErrorCode || '—')}`],
+      ['confirmationExpiresAt', `<span class="mono tiny">${esc(preview.confirmationExpiresAt || '—')}</span>`],
+    ])}
+  </div></div>`;
+}
+
+// openResendForm 用预览结果构造确认表单与提交；409 时自动重新预览并提示重试。
+function openResendForm(preview, onChanged, staleNotice = '', initialReason = '') {
   openFormModal({
     title: `确认重投 · ${preview.eventId}`,
     intro: '服务端复用 Outbox 原报文快照与 ReqId/ReqTime；请求体禁止 payload/reqId/reqTime/批量字段（否则 400 PAYLOAD_OVERRIDE_FORBIDDEN）。',
+    summary: `${staleNotice ? notice('warn', '预览已自动刷新', staleNotice) + '<div class="mt10"></div>' : ''}${previewSummary(preview)}`,
     fields: [
       {
         id: 'reason',
         label: '重投原因（必填，4..512 字符，写入审计）',
         type: 'textarea',
         rows: 3,
+        value: initialReason,
         help: '禁止写入令牌、密码或完整报文。',
       },
       { id: 'confirm', label: '我已核对预览摘要与 WMS 对账差异，确认提交', type: 'checkbox' },
@@ -151,20 +179,10 @@ function openResendForm(preview, onChanged) {
       if (values.reason.length > 512) throw new Error('原因不得超过 512 字符');
       if (!values.confirm) throw new Error('请先勾选确认项');
       closeModal();
-      const previewTable = kv([
-        ['eventId / destinationId', `<span class="mono">${esc(preview.eventId)}</span> / ${esc(preview.destinationId)}`],
-        ['taskId / externalTaskId', `<span class="mono">${esc(preview.taskId)}</span> / ${esc(preview.externalTaskId)}`],
-        ['eventType / status', `${esc(preview.eventType)} · ${badge(preview.status, preview.status === 'NEEDS_REVIEW' ? 'danger' : 'info')}`],
-        ['reqId / reqTime', `<span class="mono">${esc(preview.reqId)}</span> · ${esc(preview.reqTime)}`],
-        ['payloadDigest', `<span class="mono">${esc(preview.payloadDigest)}</span>`],
-        ['deliveryAttempt / manualResendCount', `${esc(preview.deliveryAttempt)} / ${esc(preview.manualResendCount)}`],
-        ['lastHttpStatus / lastErrorCode', `${esc(preview.lastHttpStatus ?? '—')} / ${esc(preview.lastErrorCode || '—')}`],
-        ['confirmationExpiresAt', `<span class="mono tiny">${esc(preview.confirmationExpiresAt || '—')}</span>`],
-      ]);
       const ok = await confirmDialog({
         title: '二次确认：重投该回传事件',
         message: '提交后事件回到 PENDING，按原顺序投递；deliveryAttempt 不归零。',
-        detail: previewTable,
+        detail: previewSummary(preview),
         confirmText: '确认重投',
         tone: 'danger',
       });
@@ -181,6 +199,24 @@ function openResendForm(preview, onChanged) {
       try {
         reply = await consoleApi.resend(preview.eventId, body);
       } catch (err) {
+        // 409（顺序冲突/租约变化）：静默重新预览一次，带新令牌让用户重试，不把原错误直抛。
+        if (err.status === 409) {
+          try {
+            const fresh = await consoleApi.previewResend(preview.eventId, { destinationId: preview.destinationId });
+            if (!fresh.resendable) {
+              showFailure('当前不可重投', { ...err, message: fresh.blockReason || '预览判定不可重投' });
+              return;
+            }
+            openResendForm(fresh, onChanged,
+              `顺序或租约已变化（${esc(err.reason || err.code || 'CONFLICT')}），已重新拉取预览；请核对摘要后再次提交。`,
+              values.reason);
+            toast('预览已刷新', '请确认新的尝试号与摘要后重新提交', 'warn');
+            return;
+          } catch (previewErr) {
+            showFailure('重新预览失败', previewErr);
+            return;
+          }
+        }
         showFailure('重投失败', err);
         return;
       }
@@ -259,7 +295,10 @@ export function openEvidenceExport({ kind, filters, taskId }) {
       });
       const box = document.querySelector('[data-export-view]');
       if (!box) return;
+      // latest 保存最近一次轮询结果：下载时以最新 sha256 为准（创建响应通常还没有 sha256）。
+      let latest = view;
       const render = (v, tries) => {
+        latest = v;
         const done = ['READY', 'FAILED', 'EXPIRED'].includes(v.state);
         return `${kv([
           ['exportId', `<span class="mono">${esc(v.exportId)}</span>`],
@@ -273,7 +312,8 @@ export function openEvidenceExport({ kind, filters, taskId }) {
           ['requestId', `<span class="mono tiny">${esc(v.requestId || '—')}</span>`],
         ])}
         ${v.failureReason ? notice('danger', '导出失败', esc(v.failureReason)) : ''}
-        ${v.state === 'READY' ? `<div class="mt10"><button class="btn primary" data-download>下载（校验 sha256）</button></div>` : ''}
+        ${v.state === 'READY' ? `<div class="mt10"><button class="btn primary" data-download>下载并校验 sha256</button></div>
+          <div class="mt10" data-download-result></div>` : ''}
         <div class="mt10 tiny muted-2">第 ${tries} 次轮询${done ? ' · 已到终态' : ' · 每 2 s 刷新'}</div>`;
       };
       box.innerHTML = render(view, 0);
@@ -285,13 +325,41 @@ export function openEvidenceExport({ kind, filters, taskId }) {
           render,
         });
       }
+      // 下载后比对服务端 sha256 与浏览器本地计算值，结果留在弹窗内（不只 toast）。
       box.addEventListener('click', async (e) => {
-        if (!e.target.closest('[data-download]')) return;
+        const btn = e.target.closest('[data-download]');
+        if (!btn || btn.disabled) return;
+        const result = box.querySelector('[data-download-result]');
+        const expected = String(latest.sha256 || '').replace(/^sha256:/i, '').toLowerCase();
+        btn.disabled = true;
         try {
-          await downloadExport(view.exportId, `${view.kind.toLowerCase()}-${view.exportId}.jsonl`);
-          toast('已开始下载', '下载动作已由服务端记审计', 'ok');
+          const { sizeBytes, sha256 } = await downloadExport(
+            latest.exportId, `${String(latest.kind || 'evidence').toLowerCase()}-${latest.exportId}.jsonl`,
+          );
+          const computed = String(sha256 || '').toLowerCase();
+          let tone = 'ok';
+          let title = 'sha256 校验通过';
+          let text = `服务端 ${expected} · 本地 ${computed} · ${sizeBytes} 字节`;
+          if (!expected) {
+            tone = 'warn';
+            title = '服务端未返回 sha256，无法比对';
+            text = `仅展示浏览器本地计算结果 ${computed || '（WebCrypto 不可用）'} · ${sizeBytes} 字节；请服务端补齐导出视图的 sha256 字段。`;
+          } else if (!computed) {
+            tone = 'warn';
+            title = '浏览器不支持 WebCrypto，无法本地校验';
+            text = `服务端 sha256 ${expected} · ${sizeBytes} 字节；请下载后自行核对。`;
+          } else if (computed !== expected) {
+            tone = 'danger';
+            title = 'sha256 不一致，请勿使用该文件';
+            text = `服务端 ${expected} · 本地 ${computed} · ${sizeBytes} 字节；疑似传输损坏，请重新导出。`;
+          }
+          if (result) result.innerHTML = notice(tone, title, esc(text));
+          toast(title, esc(text), tone);
         } catch (err) {
+          if (result) result.innerHTML = errorState(err, '下载失败');
           showFailure('下载失败', err);
+        } finally {
+          btn.disabled = false;
         }
       });
     },
@@ -299,8 +367,32 @@ export function openEvidenceExport({ kind, filters, taskId }) {
 }
 
 // ---------- Q12：派发门禁复核 ----------
+// GATE_BLOCKING_STATES 是允许申请重新评估的门禁阻塞状态（契约 §6.2）。
+const GATE_BLOCKING_STATES = ['TASK_RECONCILING', 'TASK_FAILED', 'TASK_WAITING_DEPENDENCY'];
+
 export function openDispatchReevaluation(task) {
   if (!requirePerm('dispatch.reevaluate', '申请重新评估')) return;
+  // 防御：状态未知或非门禁阻塞一律不提交，避免对任意 taskId 都能发起复核。
+  const stateKnown = Boolean(task) && !task.fallback
+    && Boolean(task.state) && task.state !== 'TASK_STATE_UNSPECIFIED';
+  if (!stateKnown) {
+    openModal({
+      title: '不能申请重新评估',
+      body: notice('warn', '任务状态未知',
+        '任务详情聚合接口尚未提供，页面无法确认该 taskId 是否处于门禁阻塞状态；为避免误提交，不发起复核申请。'),
+      footer: '<button class="btn primary" data-close>知道了</button>',
+    });
+    return;
+  }
+  if (!GATE_BLOCKING_STATES.includes(task.state)) {
+    openModal({
+      title: '当前状态不适用重新评估',
+      body: notice('', `当前状态 ${esc(task.state)} 非门禁阻塞`,
+        `仅 ${GATE_BLOCKING_STATES.join(' / ')} 允许申请重新评估；请确认任务状态后再操作。`),
+      footer: '<button class="btn primary" data-close>知道了</button>',
+    });
+    return;
+  }
   openFormModal({
     title: `申请重新评估派发门禁 · ${task.taskId}`,
     intro: '只能申请复核，不能强制派发、不能改写证据；evidenceRefs 仅作审计引用，不作为放行依据。',
@@ -385,7 +477,7 @@ function renderReevaluation(box, view) {
   box.innerHTML = reevaluationHtml(view, 1);
 }
 
-// notInContract 提示不在 22 契约范围的写入口。
+// notInContract 提示 22 契约未覆盖的写入口（Q11 只覆盖证据与导出，不含任务控制）。
 export function notInContract(action) {
-  toast('接口待接入', `${esc(action)} 不在 22 契约范围，控制台管理路由待后端排期`, 'warn');
+  toast('接口待接入', `${esc(action)} 契约未覆盖（Q11 仅证据与导出），控制台管理路由待后端排期`, 'warn');
 }

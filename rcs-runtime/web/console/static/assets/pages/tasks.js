@@ -43,9 +43,9 @@ function filtered() {
   });
 }
 
-// actionButtons 生成行内写操作：控制台任务控制路由不在 22 契约范围，统一置灰并标注待接入。
+// actionButtons 生成行内写操作：任务控制不在 22 契约覆盖范围（Q11 仅证据与导出），统一置灰并标注待接入。
 function actionButtons(t) {
-  const pending = '接口待接入（控制台任务控制路由不在 22 契约范围）';
+  const pending = '接口待接入（契约未覆盖：Q11 仅证据与导出，不含任务控制）';
   const btn = (act, label, cls = '') =>
     `<button class="btn sm ${cls}" disabled title="${esc(pending)}">${label}<span class="stub">待接入</span></button>`;
   const items = [];
@@ -132,7 +132,7 @@ export function render() {
     ${apiPanel([
       { status: 'none', path: 'GET /api/v1/sites/{siteId}/tasks', note: '列表/分页/筛选接口待建（§7.1 第 1 条），本页为原型兜底' },
       { status: 'grpc', path: 'TaskControl.GetTask', note: '仅按 ID 查询，且只有内部 gRPC，浏览器不可直连' },
-      { status: 'doc', path: 'POST /api/v1/sites/{siteId}/tasks/{taskId}/control', note: 'Q11 已定稿契约，后端未实现；行内控制按钮仅做交互留桩' },
+      { status: 'doc', path: 'POST /api/v1/sites/{siteId}/tasks/{taskId}/control', note: '契约未覆盖（Q11 仅证据与导出，不含任务控制）；行内控制按钮仅做交互留桩' },
       { status: 'wms', path: 'POST /ep/rcs/v2.0/task/{cancel,priority,clear}', note: 'WMS 专用入口（PrincipalId=ClientId、固定 WAIT_ONLY/ARCHIVE），控制台不得调用' },
     ])}`;
 }

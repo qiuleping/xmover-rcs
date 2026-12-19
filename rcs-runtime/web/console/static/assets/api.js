@@ -59,6 +59,16 @@ function buildQuery(params = {}) {
   return s ? `?${s}` : '';
 }
 
+// sanitizeMsg 去掉依赖不可达时暴露的内部地址/端口与传输细节。
+// 服务端未给稳定 reason 时，503 统一展示通用说明，避免把 gRPC 拨号目标泄露到界面。
+function sanitizeMsg(status, msg, reason) {
+  const raw = String(msg || '');
+  if (/dial tcp|transport:|connection error|127\.0\.0\.1:\d+|:\d{4,5}\b/.test(raw)) {
+    return reason ? explain(status, '', reason) : explain(status, '', 'DEPENDENCY_UNAVAILABLE');
+  }
+  return raw;
+}
+
 // request 统一请求：GET/POST、Bearer、错误信封、requestId 透传。
 // token 未显式传入时使用控制台令牌；既有运维只读路由改用运维只读令牌。
 export async function request(path, { method = 'GET', query, body, token } = {}) {
@@ -85,11 +95,14 @@ export async function request(path, { method = 'GET', query, body, token } = {})
   }
   const requestId = (payload && payload.requestId) || resp.headers.get('X-Request-Id') || '';
   if (!resp.ok) {
+    const bodyReason = payload && payload.reason;
+    const bodyCode = payload && payload.code;
+    const rawMsg = (payload && payload.msg) || explain(resp.status, bodyCode, bodyReason);
     throw new ApiError({
       status: resp.status,
-      code: payload && payload.code,
-      msg: (payload && payload.msg) || explain(resp.status, payload && payload.code, payload && payload.reason),
-      reason: payload && payload.reason,
+      code: bodyCode,
+      msg: sanitizeMsg(resp.status, rawMsg, bodyReason),
+      reason: bodyReason,
       issues: payload && payload.issues,
       path: url,
       requestId,
@@ -129,7 +142,8 @@ export const consoleApi = {
   reevaluation: (reevaluationId) => request(`/dispatch-reevaluations/${encodeURIComponent(reevaluationId)}`),
 };
 
-// downloadExport 以 Bearer 拉取已就绪制品并触发浏览器保存（服务端流）。
+// downloadExport 以 Bearer 拉取已就绪制品并触发浏览器保存。
+// 返回 { sizeBytes, sha256 }（十六进制），供页面与服务端 sha256 比对。
 export async function downloadExport(exportId, filename) {
   const url = `/api/v1/sites/${encodeURIComponent(state.siteId)}/evidence-exports/${encodeURIComponent(exportId)}/download`;
   const resp = await fetch(url, { headers: { Authorization: `Bearer ${state.token}` } });
@@ -139,18 +153,25 @@ export async function downloadExport(exportId, filename) {
     throw new ApiError({
       status: resp.status,
       code: payload && payload.code,
-      msg: (payload && payload.msg) || explain(resp.status, payload && payload.code, payload && payload.reason),
+      msg: sanitizeMsg(resp.status, (payload && payload.msg) || explain(resp.status, payload && payload.code, payload && payload.reason), payload && payload.reason),
       requestId: (payload && payload.requestId) || resp.headers.get('X-Request-Id') || '',
       path: url,
     });
   }
   const blob = await resp.blob();
+  const buffer = await blob.arrayBuffer();
+  let sha256 = '';
+  if (globalThis.crypto && crypto.subtle) {
+    const digest = await crypto.subtle.digest('SHA-256', buffer);
+    sha256 = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
   const href = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = href;
-  a.download = filename || `${exportId}.jsonl`;
+  a.download = filename || `${exportId}.ndjson`;
   document.body.appendChild(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(href), 5000);
+  return { sizeBytes: buffer.byteLength, sha256 };
 }
