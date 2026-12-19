@@ -133,7 +133,7 @@ func callbackEventView(ev *outboxEvent) *rcsv1.CallbackEventView {
 		NextAttemptAt:     tsOrNil(timeOf(ev.RetryAt)),
 		PayloadDigest:     payloadDigest(ev.PayloadText),
 		ReqId:             ev.EventKey,
-		ReqTime:           meta.OccurredAt.Format(time.RFC3339Nano),
+		ReqTime:           meta.ReqTime,
 		ClaimedBy:         ev.ClaimedBy,
 	}
 }

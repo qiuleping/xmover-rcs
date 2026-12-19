@@ -447,10 +447,10 @@ func TestConsoleQ9ResendEndToEnd(t *testing.T) {
 	if preview["reqId"] != "evt-resend" {
 		t.Fatalf("Q9 预览应复用原 ReqId: %s", body)
 	}
-	previewReqTime := occurred.Format(time.RFC3339Nano)
-	wmsReqTime := occurred.Format("2006-01-02T15:04:05.9999999")
-	if preview["reqTime"] != previewReqTime {
-		t.Fatalf("Q9 预览 ReqTime=%v，期望 %s", preview["reqTime"], previewReqTime)
+	// V2.13 约定：预览 ReqTime 与回传实际投递格式一致（UTC、无时区后缀）。
+	wmsReqTime := occurred.UTC().Format("2006-01-02T15:04:05.9999999")
+	if preview["reqTime"] != wmsReqTime {
+		t.Fatalf("Q9 预览 ReqTime=%v，期望 %s", preview["reqTime"], wmsReqTime)
 	}
 	if preview["status"] != "NEEDS_REVIEW" {
 		t.Fatalf("Q9 预览应展示待处置状态: %s", body)

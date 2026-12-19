@@ -16,6 +16,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -159,11 +160,16 @@ func readConsoleBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	return io.ReadAll(r.Body)
 }
 
-// decodeConsoleBody 严格解析请求体：未知字段拒绝（evidenceRefs 等数组除外）。
-func decodeConsoleBody(w http.ResponseWriter, r *http.Request, dst any) ([]byte, error) {
+// decodeConsoleBody 严格解析请求体：先递归拒绝禁止字段（任意嵌套层），再用
+// DisallowUnknownFields 拒绝其余未知字段。
+func decodeConsoleBody(w http.ResponseWriter, r *http.Request, dst any,
+	forbidden ...string) ([]byte, error) {
 	body, err := readConsoleBody(w, r)
 	if err != nil {
 		return nil, consoleHTTPError(codes.InvalidArgument, "INVALID_REQUEST", "读取报文失败", nil)
+	}
+	if err := rejectConsoleFields(body, forbidden...); err != nil {
+		return nil, err
 	}
 	decoder := json.NewDecoder(strings.NewReader(string(body)))
 	decoder.DisallowUnknownFields()
@@ -173,19 +179,49 @@ func decodeConsoleBody(w http.ResponseWriter, r *http.Request, dst any) ([]byte,
 	return body, nil
 }
 
-// rejectConsoleFields 拒绝禁止字段（批量、报文改写、强制绕过）。
+// rejectConsoleFields 递归拒绝禁止字段（批量、报文改写、强制绕过），
+// 顶层与嵌套对象/数组中的同名字段都返回 PAYLOAD_OVERRIDE_FORBIDDEN。
 func rejectConsoleFields(body []byte, keys ...string) error {
-	var raw map[string]json.RawMessage
+	var raw any
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return consoleHTTPError(codes.InvalidArgument, "INVALID_REQUEST", "报文解析失败", nil)
 	}
+	forbidden := make(map[string]bool, len(keys))
 	for _, key := range keys {
-		if _, ok := raw[key]; ok {
-			return consoleHTTPError(codes.InvalidArgument, "PAYLOAD_OVERRIDE_FORBIDDEN",
-				"请求包含禁止字段 "+key, nil)
-		}
+		forbidden[key] = true
+	}
+	if path := findForbiddenField(raw, forbidden); path != "" {
+		return consoleHTTPError(codes.InvalidArgument, "PAYLOAD_OVERRIDE_FORBIDDEN",
+			"请求包含禁止字段 "+path, nil)
 	}
 	return nil
+}
+
+// findForbiddenField 深度遍历 JSON，返回首个禁止字段路径（键序稳定）。
+func findForbiddenField(value any, forbidden map[string]bool) string {
+	switch v := value.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(v))
+		for key := range v {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			if forbidden[key] {
+				return key
+			}
+			if sub := findForbiddenField(v[key], forbidden); sub != "" {
+				return key + "." + sub
+			}
+		}
+	case []any:
+		for i, item := range v {
+			if sub := findForbiddenField(item, forbidden); sub != "" {
+				return "[" + strconv.Itoa(i) + "]." + sub
+			}
+		}
+	}
+	return ""
 }
 
 // writeConsoleJSON 输出控制台响应；disposition 按契约输出 created/replayed。
@@ -292,12 +328,8 @@ func (h *AdminHandler) consolePreviewResend(w http.ResponseWriter, r *http.Reque
 		DestinationId string `json:"destinationId"`
 		Reason        string `json:"reason"`
 	}
-	body, err := decodeConsoleBody(w, r, &in)
+	_, err := decodeConsoleBody(w, r, &in, "payload", "reqId", "reqTime", "eventIds", "batch")
 	if err != nil {
-		h.writeErr(w, err)
-		return
-	}
-	if err := rejectConsoleFields(body, "payload", "reqId", "reqTime", "eventIds", "batch"); err != nil {
 		h.writeErr(w, err)
 		return
 	}
@@ -325,12 +357,8 @@ func (h *AdminHandler) consoleResend(w http.ResponseWriter, r *http.Request) {
 		ConfirmationToken       string  `json:"confirmationToken"`
 		ExpectedDeliveryAttempt *uint32 `json:"expectedDeliveryAttempt"`
 	}
-	body, err := decodeConsoleBody(w, r, &in)
+	_, err := decodeConsoleBody(w, r, &in, "payload", "reqId", "reqTime", "eventIds", "batch")
 	if err != nil {
-		h.writeErr(w, err)
-		return
-	}
-	if err := rejectConsoleFields(body, "payload", "reqId", "reqTime", "eventIds", "batch"); err != nil {
 		h.writeErr(w, err)
 		return
 	}
@@ -509,12 +537,8 @@ func (h *AdminHandler) consoleCreateExport(w http.ResponseWriter, r *http.Reques
 		Filters     map[string]any `json:"filters"`
 		Reason      string         `json:"reason"`
 	}
-	body, err := decodeConsoleBody(w, r, &in)
+	_, err := decodeConsoleBody(w, r, &in, "payload", "artifact", "content")
 	if err != nil {
-		h.writeErr(w, err)
-		return
-	}
-	if err := rejectConsoleFields(body, "payload", "artifact", "content"); err != nil {
 		h.writeErr(w, err)
 		return
 	}
@@ -685,13 +709,9 @@ func (h *AdminHandler) consoleRequestReevaluation(w http.ResponseWriter, r *http
 		Reason              string   `json:"reason"`
 		EvidenceRefs        []string `json:"evidenceRefs"`
 	}
-	body, err := decodeConsoleBody(w, r, &in)
+	_, err := decodeConsoleBody(w, r, &in, "force", "override", "clearUnknown", "markFree",
+		"skipEvidence", "payload")
 	if err != nil {
-		h.writeErr(w, err)
-		return
-	}
-	if err := rejectConsoleFields(body, "force", "override", "clearUnknown", "markFree",
-		"skipEvidence", "payload"); err != nil {
 		h.writeErr(w, err)
 		return
 	}

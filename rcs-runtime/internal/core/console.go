@@ -179,7 +179,7 @@ func (s *Service) PreviewCallbackResend(ctx context.Context,
 	preview := &rcsv1.CallbackResendPreview{
 		EventId: ev.EventKey, DestinationId: ev.DestinationID, TaskId: meta.TaskID,
 		ExternalTaskId: meta.ExternalTaskID, EventType: meta.EventType,
-		ReqId: ev.EventKey, ReqTime: meta.OccurredAt.Format(time.RFC3339Nano),
+		ReqId: ev.EventKey, ReqTime: meta.ReqTime,
 		PayloadDigest: payloadDigest(ev.PayloadText), Status: outboxStatusName(ev.Status),
 		DeliveryAttempt: uint32(ev.DeliveryAttempt), ManualResendCount: uint32(ev.ManualResendCount),
 		LastHttpStatus: optionalUint32(ev.LastHTTPStatus), LastErrorCode: ev.LastErrorCode,
@@ -397,7 +397,7 @@ func (s *Service) ResendCallbackEvent(ctx context.Context,
 		DestinationId: destination, Disposition: rcsv1.SubmissionDisposition_SUBMISSION_CREATED,
 		Status: "PENDING", DeliveryAttempt: uint32(ev.DeliveryAttempt),
 		ManualResendCount: uint32(manualCount), NextAttemptAt: timestamppb.Now(),
-		ReqId: ev.EventKey, ReqTime: meta.OccurredAt.Format(time.RFC3339Nano),
+		ReqId: ev.EventKey, ReqTime: meta.ReqTime,
 		PayloadDigest: payloadDigest(ev.PayloadText),
 		RequestId:     req.GetContext().GetRequestId(),
 	}, nil
@@ -429,7 +429,7 @@ func (s *Service) replayResend(ctx context.Context, q store.Querier,
 		reply.ManualResendCount = uint32(ev.ManualResendCount)
 		reply.NextAttemptAt = tsOrNil(timeOf(ev.RetryAt))
 		reply.ReqId = ev.EventKey
-		reply.ReqTime = meta.OccurredAt.Format(time.RFC3339Nano)
+		reply.ReqTime = meta.ReqTime
 		reply.PayloadDigest = payloadDigest(ev.PayloadText)
 	}
 	return reply, nil
@@ -629,6 +629,12 @@ func (s *Service) CreateEvidenceExport(ctx context.Context,
 		return nil, err
 	}
 	if err := s.store.requireLeaseTx(ctx, tx, s.siteID); err != nil {
+		return nil, err
+	}
+	// 站点级临界区：并发上限的“计数 + 插入”必须串行，否则并发请求会各自
+	// 看到未提交的旧计数而全部受理（22 契约 §5.5 单站点最多 2 个活跃导出）。
+	if _, err := tx.Exec(ctx,
+		`SELECT pg_advisory_xact_lock(hashtext('rcs-console-export:'||$1))`, s.siteID); err != nil {
 		return nil, err
 	}
 	op, err := lockConsoleOperation(ctx, tx, s.siteID, consoleActionEvidenceExport, operationID)
