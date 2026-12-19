@@ -314,7 +314,7 @@ func TestD17AdminOpsRoutesAndDeniedAudit(t *testing.T) {
 		SiteID: "site-a", WMSClientID: "wms-test", CoreAddr: "unused",
 		AdminTokens: map[string]string{"token-admin": "site-a", "token-other": "site-b"},
 	}
-	handler := api.NewAdminHandler(cfg, mapClient, opsClient, periphClient,
+	handler := api.NewAdminHandler(cfg, mapClient, opsClient, periphClient, nil,
 		slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
@@ -455,7 +455,7 @@ func TestD17ConfigAndOpsNodeDown(t *testing.T) {
 	}
 	defer periphConn.Close()
 	handler := api.NewAdminHandler(cfg, rcsv1.NewMapReleaseClient(mapConn),
-		opsClient, rcsv1.NewPeripheralAdapterClient(periphConn),
+		opsClient, rcsv1.NewPeripheralAdapterClient(periphConn), nil,
 		slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)

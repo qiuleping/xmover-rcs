@@ -27,7 +27,7 @@ func startAdminGateway(t *testing.T) *httptest.Server {
 		CoreAddr:    "unused",
 		AdminTokens: map[string]string{"token-admin": "site-a", "token-other": "site-b"},
 	}
-	handler := api.NewAdminHandler(cfg, mapClient, nil, nil, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	handler := api.NewAdminHandler(cfg, mapClient, nil, nil, nil, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	return srv
@@ -304,7 +304,7 @@ func startAdminGatewayFor(t *testing.T) *httptest.Server {
 		CoreAddr:    "unused",
 		AdminTokens: map[string]string{"token-admin": "site-a", "token-other": "site-b"},
 	}
-	handler := api.NewAdminHandler(cfg, mapClient, nil, nil, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	handler := api.NewAdminHandler(cfg, mapClient, nil, nil, nil, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	return srv

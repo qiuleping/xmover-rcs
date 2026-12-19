@@ -132,19 +132,23 @@ func (s *Store) RevokeExpiredReservations(ctx context.Context, siteID string) (i
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// 未放行且窗口已过、且现场无实占的预约可撤销。
+	// 未放行且窗口已过、且现场无实占的预约可撤销。用 UPDATE ... RETURNING 一次
+	// 完成筛选与释放：并发维护时只有真正命中的行计入撤销数，避免重复统计与
+	// 对未变化资源重复清理授权（幂等）。
 	affected := make(map[string]bool)
+	revoked := 0
 	rows, err := tx.Query(ctx,
-		`SELECT reservation_id, physical_resource_id FROM rcs_core.resource_reservations rr
+		`UPDATE rcs_core.resource_reservations rr
+		 SET state='RELEASED', released_at=now(), updated_at=now()
 		 WHERE rr.site_id=$1 AND rr.state='RESERVED' AND rr.window_end < now()
 		   AND NOT EXISTS (SELECT 1 FROM rcs_core.device_occupancy o
 		     WHERE o.site_id=rr.site_id AND o.physical_resource_id=rr.physical_resource_id
-		       AND o.occupancy IN ('occupied','unknown'))`,
+		       AND o.occupancy IN ('occupied','unknown'))
+		 RETURNING rr.reservation_id, rr.physical_resource_id`,
 		siteID)
 	if err != nil {
 		return 0, err
 	}
-	revoked := 0
 	for rows.Next() {
 		var rid, resourceID string
 		if err := rows.Scan(&rid, &resourceID); err != nil {
@@ -163,16 +167,6 @@ func (s *Store) RevokeExpiredReservations(ctx context.Context, siteID string) (i
 			return 0, err
 		}
 		return 0, nil
-	}
-	if _, err := tx.Exec(ctx,
-		`UPDATE rcs_core.resource_reservations SET state='RELEASED', released_at=now(), updated_at=now()
-		 WHERE site_id=$1 AND state='RESERVED' AND window_end < now()
-		   AND NOT EXISTS (SELECT 1 FROM rcs_core.device_occupancy o
-		     WHERE o.site_id=resource_reservations.site_id
-		       AND o.physical_resource_id=resource_reservations.physical_resource_id
-		       AND o.occupancy IN ('occupied','unknown'))`,
-		siteID); err != nil {
-		return 0, err
 	}
 	if err := s.cleanupAuthAfterRelease(ctx, tx, siteID, affected); err != nil {
 		return 0, err
@@ -276,11 +270,16 @@ func (s *Store) ResolveDeadlocks(ctx context.Context, siteID string) (*DeadlockR
 	for _, r := range reservations {
 		if r.State == "RESERVED" {
 			// 未放行预约可撤销（先撤未对外放行的预约，03 §3.4）。
-			if _, err := tx.Exec(ctx,
+			// 仅统计真正命中的行：并发维护已释放时跳过，避免重复计数与重复清理。
+			tag, err := tx.Exec(ctx,
 				`UPDATE rcs_core.resource_reservations
 				 SET state='RELEASED', released_at=now(), updated_at=now()
-				 WHERE reservation_id=$1`, r.ID); err != nil {
+				 WHERE reservation_id=$1 AND state='RESERVED'`, r.ID)
+			if err != nil {
 				return nil, err
+			}
+			if tag.RowsAffected() == 0 {
+				continue
 			}
 			res.Revoked = append(res.Revoked, r.ID)
 			affected[r.ResourceID] = true

@@ -109,6 +109,7 @@ func main() {
 	rcsv1.RegisterReleaseActivationServer(grpcServer, svc)
 	rcsv1.RegisterDeviceEventsServer(grpcServer, svc)
 	rcsv1.RegisterOpsStatusServer(grpcServer, svc)
+	rcsv1.RegisterPolicyAdminServer(grpcServer, svc)
 	logger.Info("rcs-core listening", "address", listener.Addr().String())
 
 	// 生产调度与命令工作者：配置 rcs-lua 地址后启动；机器人/外设地址可选，

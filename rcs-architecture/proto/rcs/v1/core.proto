@@ -51,6 +51,14 @@ service OpsStatus {
   rpc RecordAudit(RecordAuditRequest) returns (RecordAuditReply);
 }
 
+// 策略配置生产入口（rcs-core 实现，20 提案）：写方法使用独立角色白名单，
+// 不复用 OpsStatus 的只读运维身份。写入按 policyRevision 生成站点完整快照，
+// operationId 幂等、expectedRevision 乐观并发、成功写入与审计同事务。
+service PolicyAdmin {
+  rpc SetPolicyConfig(SetPolicyConfigRequest) returns (SetPolicyConfigReply);
+  rpc GetPolicyConfig(GetPolicyConfigRequest) returns (PolicyConfigView);
+}
+
 // AuditRecord 是一条操作审计记录。detail 为有限补充信息，禁止携带令牌或凭据。
 message AuditRecord {
   string requestId = 1;
@@ -444,4 +452,53 @@ message GetActivationCapabilitiesRequest {
 message ActivationCapabilities {
   repeated string manifestFormats = 1;    // 例 ["v1","v2"]
   string maxDocumentSchemaVersion = 2;    // 例 "v2"
+}
+
+// SetPolicyConfigRequest 写入/移除单 (kind, domainId) 策略配置。
+// kind 长期冻结为 assignment|route|traffic|charging；domainId 空 = 站点默认。
+message SetPolicyConfigRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;                    // 仅审计身份；授权以 mTLS 对端为准
+  string operationId = 3;                     // 必填，1..128，[A-Za-z0-9._:-]
+  string kind = 4;
+  string domainId = 5;                        // 空 = 站点默认；非空 = 域覆盖
+  string policyId = 6;
+  string implementationVersion = 7;
+  string interfaceVersion = 8;                // 空归一化为 "v1"
+  string fallbackPolicyId = 9;
+  string fallbackImplementationVersion = 10;  // 空且声明基线时归一化 "1.0"
+  google.protobuf.Struct parameters = 11;
+  bool enabled = 12;
+  optional uint64 expectedRevision = 13;      // presence：缺省不校验；出现（含 0）= CAS
+  bool remove = 14;                           // true = 移除目标 (domainId, kind) 行
+}
+
+message SetPolicyConfigReply {
+  uint64 policyRevision = 1;                  // 本次写入/重放对应的版本
+  SubmissionDisposition disposition = 2;      // SUBMISSION_CREATED / SUBMISSION_REPLAYED
+}
+
+message GetPolicyConfigRequest {
+  RequestContext context = 1;
+  string domainId = 2;      // 空 = 该 revision 全部行；非空 = 该域有效组合
+  uint64 revision = 3;      // 0 = 最新；超过版本头 → NOT_FOUND
+}
+
+message PolicyConfigView {
+  uint64 policyRevision = 1;  // 实际返回的版本（无配置时为 0）
+  uint64 latestRevision = 2;  // 站点当前最新版本（版本头）
+  repeated PolicyKindConfig configs = 3;
+}
+
+message PolicyKindConfig {
+  string kind = 1;
+  string domainId = 2;        // 继承补齐全的行回填源作用域（站点默认为空）
+  string policyId = 3;
+  string implementationVersion = 4;
+  string interfaceVersion = 5;
+  string fallbackPolicyId = 6;
+  string fallbackImplementationVersion = 7;
+  google.protobuf.Struct parameters = 8;
+  bool enabled = 9;
+  bool inherited = 10;        // 按域查询时：true = 由站点默认补齐
 }
