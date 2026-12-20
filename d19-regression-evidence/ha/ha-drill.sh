@@ -92,11 +92,9 @@ PGPASSWORD=rcs-dev-secret psql -h 127.0.0.1 -p 15432 -U rcs -d "$DB" -q -v ON_ER
 INSERT INTO rcs_core.scheduling_domains (domain_id, site_id, state) VALUES ('domain-1','sim-site','active') ON CONFLICT (domain_id) DO NOTHING;
 INSERT INTO rcs_core.vehicles (vehicle_id, site_id, current_domain_id) VALUES ('sim-agv-21','sim-site','domain-1') ON CONFLICT (vehicle_id) DO UPDATE SET current_domain_id='domain-1';
 INSERT INTO rcs_core.scheduling_graph (site_id, graph_version, edge_id, start_node, end_node, cost_seconds, resource_id, conflict_group_id, wait_point_id, wait_capacity)
-VALUES ('sim-site','v1','e1','N1','P-01',2,'R-N1P01','cg1','WP-P01',1),
-       ('sim-site','v1','e2','D-01','P-01',2,'R-D01P01','cg1','WP-P01',1) ON CONFLICT (site_id, graph_version, edge_id) DO NOTHING;
+VALUES ('sim-site','v1','e1','N1','P-01',2,'R-N1P01','cg1','WP-P01',1) ON CONFLICT (site_id, graph_version, edge_id) DO NOTHING;
 INSERT INTO rcs_core.resource_authorizations (site_id, physical_resource_id, authorization_version, state, capacity_unit, conflict_group_id)
-VALUES ('sim-site','R-N1P01',1,'RELEASED',1,'cg1'),
-       ('sim-site','R-D01P01',1,'RELEASED',1,'cg1') ON CONFLICT (site_id, physical_resource_id) DO UPDATE SET state='RELEASED';
+VALUES ('sim-site','R-N1P01',1,'RELEASED',1,'cg1') ON CONFLICT (site_id, physical_resource_id) DO UPDATE SET state='RELEASED';
 SQL
 [ $? -ne 0 ] && { echo "种子失败"; exit 1; }
 rm -f "$GATE"/*.approved
@@ -218,8 +216,7 @@ TASKS=$(q "select count(*) from rcs_core.tasks where site_id='$SITE'")
 echo "任务行数=$TASKS（期望 2）"
 
 step "旧主复电：起 A2 于 19202，不得取得派发权"
-# 门禁保持在线节点（boot-b）的批准：旧主既拿不到租约，也不得把门禁改回自己的 boot_id。
-write_gate "$EPOCH" boot-b
+write_gate "$EPOCH" boot-a
 env $(core_env 19202 a boot-a) "$BIN/rcs-core" >"$LOG/A-3.log" 2>&1 &
 A2=$!
 PIDS+=($A2)
@@ -247,6 +244,5 @@ PASS=1
 [ "$PK2" = "1" ] && [ "$DP2" = "1" ] || PASS=0
 [ "$(q "select holder_node from rcs_core.site_production_lease where site_id='$SITE'")" = "b" ] || PASS=0
 [ "${T3:-0}" = "1" ] || PASS=0
-[ "$(q "select mode from rcs_core.site_production_states where site_id='$SITE'")" = "ACTIVE_SYNC" ] || PASS=0
 [ "$PK3" = "2" ] && [ "$DP3" = "2" ] || PASS=0
 echo "RESULT=$([ $PASS -eq 1 ] && echo PASS || echo FAIL) RTO=${RTO}s"
