@@ -103,10 +103,14 @@ type errorMsg struct {
 }
 
 // stateMessage 是 VDA 5050 状态报文（解析 2.1.0/3.0.1 共用字段）。
+// 身份字段可省略：标准状态报文通常不含身份，设备身份由主题绑定确定；
+// 显式携带时用于与绑定核对（R01），serialNum 是 EP 旧车型别名。
 type stateMessage struct {
 	HeaderId       int                `json:"headerId"`
 	Timestamp      string             `json:"timestamp"`
 	Version        string             `json:"version"`
+	SerialNumber   string             `json:"serialNumber,omitempty"`
+	SerialNum      string             `json:"serialNum,omitempty"`
 	OrderId        string             `json:"orderId"`
 	OrderUpdateId  int                `json:"orderUpdateId"`
 	Driving        bool               `json:"driving"`
@@ -123,11 +127,13 @@ type stateMessage struct {
 	Information    []json.RawMessage  `json:"information"` // 3.0.1 信息字段，归一化忽略
 }
 
-// connectionMessage 是连接状态报文。
+// connectionMessage 是连接状态报文（身份字段同状态报文，可省略）。
 type connectionMessage struct {
 	HeaderId        int    `json:"headerId"`
 	Timestamp       string `json:"timestamp"`
 	Version         string `json:"version"`
+	SerialNumber    string `json:"serialNumber,omitempty"`
+	SerialNum       string `json:"serialNum,omitempty"`
 	ConnectionState string `json:"connectionState"`
 }
 

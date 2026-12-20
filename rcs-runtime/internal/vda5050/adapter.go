@@ -70,6 +70,13 @@ type deviceState struct {
 	sentOrder         orderTrack // 最近成功发布的订单图尾段（续单依据）
 }
 
+// inboundRoute 是入站主题到设备与通道的绑定（R01）。设备身份由配置渲染出的
+// 完整主题唯一确定，禁止再从主题尾段猜测设备 ID（现场主题尾段是 state/connection）。
+type inboundRoute struct {
+	deviceID string
+	channel  gateway.TopicChannel
+}
+
 // commandRef 是已发送命令的协议关联（稳定命令 ID → 协议引用）。
 type commandRef struct {
 	commandID string
@@ -100,6 +107,10 @@ type Service struct {
 	gateways   map[string]*gatewayRuntime
 	orderState map[string]*gateway.CompiledOrder
 	gatewayMu  sync.Mutex
+
+	// inbound 是入站主题索引（R01）：由各设备按 profile/仿真布局渲染出的
+	// state/connection 主题精确映射到设备与通道，构造后只读。
+	inbound map[string]inboundRoute
 }
 
 // NewService 构造适配器服务；未注入核心许可客户端时发令一律失败（fail-closed）。
@@ -151,7 +162,33 @@ func NewServiceWithPermit(cfg Config, logger *slog.Logger, permit PermitClient) 
 				"gaps", runtime.binding.Vehicle.Gaps)
 		}
 	}
+	s.indexInboundTopics()
 	return s
+}
+
+// indexInboundTopics 建立入站主题索引（R01）：按设备配置渲染完整主题并
+// 绑定设备与通道，订阅与报文路由共用同一份索引。两台设备渲染出同一主题时
+// 身份不可判定，该主题不路由（fail-closed），并显式告警而非静默丢弃。
+func (s *Service) indexInboundTopics() {
+	s.inbound = make(map[string]inboundRoute, 2*len(s.devices))
+	owners := make(map[string]string, 2*len(s.devices))
+	for _, id := range s.DeviceIDs() {
+		d := s.devices[id]
+		for _, ch := range [...]gateway.TopicChannel{gateway.ChannelState, gateway.ChannelConnection} {
+			topic, ok := s.deviceTopic(d, ch)
+			if !ok {
+				continue
+			}
+			if other, dup := owners[topic]; dup {
+				s.logger.Error("inbound topic conflict", "topic", topic,
+					"deviceId", id, "conflictWith", other)
+				delete(s.inbound, topic)
+				continue
+			}
+			owners[topic] = id
+			s.inbound[topic] = inboundRoute{deviceID: id, channel: ch}
+		}
+	}
 }
 
 // Start 连接 MQTT broker 并订阅全部设备的 state/connection 主题。
@@ -164,14 +201,9 @@ func (s *Service) Start(ctx context.Context, broker string) error {
 		SetAutoReconnect(true)
 	opts.SetDefaultPublishHandler(s.handleMessage)
 	opts.SetOnConnectHandler(func(cl mqtt.Client) {
-		subs := make(map[string]byte)
-		for _, d := range s.devices {
-			if topic, ok := s.deviceTopic(d, gateway.ChannelState); ok {
-				subs[topic] = 1
-			}
-			if topic, ok := s.deviceTopic(d, gateway.ChannelConnection); ok {
-				subs[topic] = 1
-			}
+		subs := make(map[string]byte, len(s.inbound))
+		for topic := range s.inbound {
+			subs[topic] = 1
 		}
 		if tok := cl.SubscribeMultiple(subs, nil); !tok.WaitTimeout(5 * time.Second) {
 			s.logger.Warn("subscribe failed", "error", tok.Error())
@@ -223,17 +255,24 @@ func (s *Service) deviceTopic(d *deviceState, ch gateway.TopicChannel) (string, 
 	return "", false
 }
 
-// handleMessage 按主题路由状态与连接报文。
+// handleMessage 按主题索引把状态与连接报文路由到对应设备（R01）：
+// 主题必须精确命中配置渲染结果，未登记主题丢弃并告警，不做尾段猜测。
 func (s *Service) handleMessage(_ mqtt.Client, msg mqtt.Message) {
-	deviceID := deviceFromTopic(msg.Topic())
-	d := s.devices[deviceID]
-	if d == nil {
+	topic := msg.Topic()
+	route, ok := s.inbound[topic]
+	if !ok {
+		s.logger.Warn("unrouted inbound topic", "topic", topic)
 		return
 	}
-	switch {
-	case strings.HasSuffix(msg.Topic(), topicState+deviceID):
+	d := s.devices[route.deviceID]
+	if d == nil {
+		s.logger.Warn("unrouted inbound topic", "topic", topic, "deviceId", route.deviceID)
+		return
+	}
+	switch route.channel {
+	case gateway.ChannelState:
 		s.handleState(d, msg.Payload())
-	case strings.HasSuffix(msg.Topic(), topicConnection+deviceID):
+	case gateway.ChannelConnection:
 		s.handleConnection(d, msg.Payload())
 	}
 }
@@ -243,6 +282,11 @@ func (s *Service) handleState(d *deviceState, payload []byte) {
 	st, err := parseState(payload)
 	if err != nil {
 		s.logger.Warn("state parse", "device", d.cfg.ID, "error", err)
+		return
+	}
+	// 报文头身份核对（R01）：显式携带序列号时必须与主题绑定的设备一致。
+	if err := s.checkInboundIdentity(d, st.SerialNumber, st.SerialNum); err != nil {
+		s.logger.Warn("state identity rejected", "device", d.cfg.ID, "error", err)
 		return
 	}
 	now := time.Now()
@@ -266,16 +310,43 @@ func (s *Service) handleConnection(d *deviceState, payload []byte) {
 		s.logger.Warn("connection parse", "device", d.cfg.ID, "error", err)
 		return
 	}
+	if err := s.checkInboundIdentity(d, c.SerialNumber, c.SerialNum); err != nil {
+		s.logger.Warn("connection identity rejected", "device", d.cfg.ID, "error", err)
+		return
+	}
 	applyConnection(d, c, time.Now())
 }
 
-// deviceFromTopic 从订阅主题提取设备 ID（主题最后一段）。
-func deviceFromTopic(topic string) string {
-	parts := strings.Split(topic, "/")
-	if len(parts) == 0 {
-		return ""
+// checkInboundIdentity 核对入站报文声明的设备身份（R01）：标准 2.1.0/3.0.1
+// 状态报文可省略序列号，设备身份由主题绑定确定；一旦显式携带序列号，
+// 就必须命中该设备的协议绑定（别名策略与绑定序列号由 gateway 统一裁决），
+// 防止跨车错投把其他车辆的报文当成自身状态推进。未配置协议绑定的降级设备
+// 退化为与设备 ID/显式序列号比对。
+func (s *Service) checkInboundIdentity(d *deviceState, serialNumber, serialNum string) error {
+	if serialNumber == "" && serialNum == "" {
+		return nil
 	}
-	return parts[len(parts)-1]
+	if serialNumber != "" && serialNum != "" && serialNumber != serialNum {
+		return fmt.Errorf("serialNumber=%q 与 serialNum=%q 冲突", serialNumber, serialNum)
+	}
+	if runtime := s.gateways[d.cfg.ID]; runtime != nil {
+		if _, err := runtime.binding.ResolveSerial(serialNumber, serialNum); err != nil {
+			return err
+		}
+		return nil
+	}
+	serial := serialNumber
+	if serial == "" {
+		serial = serialNum
+	}
+	expected := d.cfg.SerialNumber
+	if expected == "" {
+		expected = d.cfg.ID
+	}
+	if serial != expected {
+		return fmt.Errorf("报文序列号 %q 与设备 %s（%q）不一致", serial, d.cfg.ID, expected)
+	}
+	return nil
 }
 
 // checkSite 校验请求站点归属与调用方角色（Q04 方法级角色矩阵：

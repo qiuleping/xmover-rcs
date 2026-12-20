@@ -5,15 +5,18 @@ package vda5050
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
+	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/vda5050/gateway"
 )
 
 func testDevice(version string) *deviceState {
@@ -390,6 +393,178 @@ func boolToInt(v bool) int {
 		return 1
 	}
 	return 0
+}
+
+// fakeMessage 是 mqtt.Message 的最小测试替身（只覆盖主题与载荷）。
+type fakeMessage struct {
+	topic   string
+	payload []byte
+}
+
+// 编译期确认替身满足 mqtt.Message，保证能直接喂给 handleMessage。
+var _ mqtt.Message = fakeMessage{}
+
+func (fakeMessage) Duplicate() bool   { return false }
+func (fakeMessage) Qos() byte         { return 1 }
+func (fakeMessage) Retained() bool    { return false }
+func (m fakeMessage) Topic() string   { return m.topic }
+func (fakeMessage) MessageID() uint16 { return 1 }
+func (m fakeMessage) Payload() []byte { return m.payload }
+func (fakeMessage) Ack()              {}
+
+// profileRoutingService 构造 profile 主题布局的四车型服务：
+// 四台车的设备 ID 与 serialNumber 全部不同，复现现场主题与设备身份分离。
+func profileRoutingService() *Service {
+	return NewService(Config{
+		SiteID: "site-a", Namespace: "rcs/sim", StaleAfter: 30, TopicLayout: topicLayoutProfile,
+		Vehicles: []VehicleConfig{
+			{ID: "EP-1", Protocol: VersionVDAEP200, Model: "XQE201", VehicleType: "XQE201",
+				VehicleFamily: "XQE", SerialNumber: "SN-EP-1"},
+			{ID: "EP-2", Protocol: VersionVDAEP200, Model: "XQE201", VehicleType: "XQE201",
+				VehicleFamily: "XQE", SerialNumber: "SN-EP-2"},
+			{ID: "AGV-21", Protocol: VersionVDA210, Model: "sim-agv", SerialNumber: "SN-21"},
+			{ID: "AGV-30", Protocol: VersionVDA301, Model: "sim-agv", SerialNumber: "SN-30"},
+		},
+	}, nil)
+}
+
+// stateBytes 序列化状态报文。
+func stateBytes(t *testing.T, st *stateMessage) []byte {
+	t.Helper()
+	raw, err := json.Marshal(st)
+	if err != nil {
+		t.Fatalf("状态报文序列化失败: %v", err)
+	}
+	return raw
+}
+
+// TestInboundProfileTopicRouting 覆盖 R01：现场 profile 主题按完整主题索引
+// 绑定设备与通道，主题尾段是 state/connection，设备 ID 与序列号均不在尾段。
+func TestInboundProfileTopicRouting(t *testing.T) {
+	s := profileRoutingService()
+	cases := []struct{ topic, deviceID, version string }{
+		{"XQE/v2/EP/SN-EP-1/state", "EP-1", VersionVDAEP200},
+		{"XQE/v2/EP/SN-EP-2/state", "EP-2", VersionVDAEP200},
+		{"uagv/v2/LAB/SN-21/state", "AGV-21", VersionVDA210},
+		{"uagv/v3/LAB/SN-30/state", "AGV-30", VersionVDA301},
+	}
+	for _, c := range cases {
+		route, ok := s.inbound[c.topic]
+		if !ok || route.deviceID != c.deviceID || route.channel != gateway.ChannelState {
+			t.Fatalf("主题 %q 应绑定 %s/state，实际 %+v（存在=%v）", c.topic, c.deviceID, route, ok)
+		}
+		st := statePayload(c.version, "ORD-"+c.deviceID, 0, 1)
+		s.handleMessage(nil, fakeMessage{topic: c.topic, payload: stateBytes(t, st)})
+		if d := s.device(c.deviceID); d == nil || d.lastOrderID != "ORD-"+c.deviceID {
+			t.Errorf("主题 %q 未更新设备 %s 状态", c.topic, c.deviceID)
+		}
+	}
+	// 连接主题同索引：只推进目标设备的连接代次。
+	conn, err := json.Marshal(&connectionMessage{
+		HeaderId: 1, Version: VersionVDAEP200, ConnectionState: connOnline,
+	})
+	if err != nil {
+		t.Fatalf("连接报文序列化失败: %v", err)
+	}
+	s.handleMessage(nil, fakeMessage{topic: "XQE/v2/EP/SN-EP-2/connection", payload: conn})
+	if s.device("EP-2").generation != 1 {
+		t.Errorf("连接主题应推进 EP-2 代次，实际 %d", s.device("EP-2").generation)
+	}
+	if s.device("EP-1").generation != 0 {
+		t.Errorf("连接主题误推进 EP-1 代次: %d", s.device("EP-1").generation)
+	}
+}
+
+// TestInboundTopicIdentityAndUnknown 覆盖 R01 负例：未登记主题与跨车错投
+// 一律不推进设备状态（不静默当成某台车）。
+func TestInboundTopicIdentityAndUnknown(t *testing.T) {
+	s := profileRoutingService()
+	// 未登记主题（序列号不属于任何配置车辆）：不路由。
+	ghost := statePayload(VersionVDAEP200, "ORD-GHOST", 0, 1)
+	s.handleMessage(nil, fakeMessage{topic: "XQE/v2/EP/SN-EP-9/state",
+		payload: stateBytes(t, ghost)})
+	for _, id := range s.DeviceIDs() {
+		if s.device(id).lastOrderID != "" {
+			t.Errorf("未登记主题推进了设备 %s 状态: %s", id, s.device(id).lastOrderID)
+		}
+	}
+	// 跨车错投：EP-1 主题携带 EP-2 序列号 → 身份核对拒绝。
+	wrong := statePayload(VersionVDAEP200, "ORD-WRONG", 0, 1)
+	wrong.SerialNumber = "SN-EP-2"
+	s.handleMessage(nil, fakeMessage{topic: "XQE/v2/EP/SN-EP-1/state",
+		payload: stateBytes(t, wrong)})
+	if got := s.device("EP-1").lastOrderID; got != "" {
+		t.Errorf("跨车错投推进了 EP-1 状态: %s", got)
+	}
+	if got := s.device("EP-2").lastOrderID; got != "" {
+		t.Errorf("跨车错投推进了 EP-2 状态: %s", got)
+	}
+	// 身份一致则接受（同一报文的其他字段不受影响）。
+	right := statePayload(VersionVDAEP200, "ORD-EP-1", 0, 2)
+	right.SerialNumber = "SN-EP-1"
+	s.handleMessage(nil, fakeMessage{topic: "XQE/v2/EP/SN-EP-1/state",
+		payload: stateBytes(t, right)})
+	if got := s.device("EP-1").lastOrderID; got != "ORD-EP-1" {
+		t.Errorf("身份一致的状态应接受，实际订单 %q", got)
+	}
+	// serialNumber/serialNum 冲突：拒绝。
+	conflict := statePayload(VersionVDAEP200, "ORD-CONFLICT", 0, 3)
+	conflict.SerialNumber, conflict.SerialNum = "SN-EP-1", "SN-EP-2"
+	s.handleMessage(nil, fakeMessage{topic: "XQE/v2/EP/SN-EP-1/state",
+		payload: stateBytes(t, conflict)})
+	if got := s.device("EP-1").lastOrderID; got != "ORD-EP-1" {
+		t.Errorf("身份冲突报文不应推进状态，实际 %q", got)
+	}
+}
+
+// TestInboundSimTopicRouting 回归仿真布局：设备 ID 在主题尾段时仍按索引路由。
+func TestInboundSimTopicRouting(t *testing.T) {
+	s := NewService(Config{
+		SiteID: "site-a", Namespace: "rcs/sim", StaleAfter: 30,
+		Vehicles: []VehicleConfig{
+			{ID: "AGV-21", Protocol: VersionVDA210, Model: "sim-agv"},
+			{ID: "AGV-30", Protocol: VersionVDA301, Model: "sim-agv"},
+			{ID: "EP-1", Protocol: VersionVDAEP200, Model: "XQE201",
+				VehicleType: "XQE201", VehicleFamily: "XQE", SerialNumber: "SN-EP-1"},
+		},
+	}, nil)
+	cases := []struct{ topic, deviceID, version string }{
+		{"rcs/sim/state/AGV-21", "AGV-21", VersionVDA210},
+		{"rcs/sim/v3/state/AGV-30", "AGV-30", VersionVDA301},
+		{"rcs/sim/state/SN-EP-1", "EP-1", VersionVDAEP200}, // EP 仿真主题序列号在尾段
+	}
+	for _, c := range cases {
+		st := statePayload(c.version, "ORD-"+c.deviceID, 0, 1)
+		s.handleMessage(nil, fakeMessage{topic: c.topic, payload: stateBytes(t, st)})
+		if got := s.device(c.deviceID).lastOrderID; got != "ORD-"+c.deviceID {
+			t.Errorf("仿真主题 %q 未路由到 %s，实际订单 %q", c.topic, c.deviceID, got)
+		}
+	}
+}
+
+// TestInboundTopicConflictFailClosed 主题冲突（两车渲染同一主题）时不路由，
+// 避免把报文错记到任一台车。
+func TestInboundTopicConflictFailClosed(t *testing.T) {
+	s := NewService(Config{
+		SiteID: "site-a", Namespace: "rcs/sim", StaleAfter: 30, TopicLayout: topicLayoutProfile,
+		Vehicles: []VehicleConfig{
+			{ID: "EP-1", Protocol: VersionVDAEP200, Model: "XQE201", VehicleType: "XQE201",
+				VehicleFamily: "XQE", SerialNumber: "SN-DUP"},
+			{ID: "EP-2", Protocol: VersionVDAEP200, Model: "XQE201", VehicleType: "XQE201",
+				VehicleFamily: "XQE", SerialNumber: "SN-DUP"},
+		},
+	}, nil)
+	topic := "XQE/v2/EP/SN-DUP/state"
+	if _, ok := s.inbound[topic]; ok {
+		t.Fatalf("冲突主题不应进入索引: %q", topic)
+	}
+	st := statePayload(VersionVDAEP200, "ORD-DUP", 0, 1)
+	s.handleMessage(nil, fakeMessage{topic: topic, payload: stateBytes(t, st)})
+	for _, id := range s.DeviceIDs() {
+		if s.device(id).lastOrderID != "" {
+			t.Errorf("冲突主题推进了设备 %s 状态", id)
+		}
+	}
 }
 
 // TestBuildOrderReleaseBoundary 冻结边界矩阵（R2/N4）：基础单与续单的
