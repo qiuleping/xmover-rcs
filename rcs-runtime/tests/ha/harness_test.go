@@ -74,7 +74,19 @@ func newHarness(t *testing.T, siteID, bootID string) *harness {
 		BootID: bootID, NodeID: "node-" + bootID, LeaseTTL: time.Minute,
 		Heartbeat: time.Second, Allocator: core.EpochAllocatorCore,
 	}, nil)
-	svc := core.NewServiceWithHA(store, siteID, nil, guard)
+	h := &harness{
+		t: t, siteID: siteID, bootID: bootID, gateDir: gateDir, url: url,
+		store: store, guard: guard, conn: conn,
+	}
+	h.serveCore(t, store, guard)
+	return h
+}
+
+// serveCore 在给定存储与门禁运行时上启动启用 HA 的核心服务（bufconn），
+// 并填充本夹具的 gRPC 客户端；双实例演练可对同一站点库启动第二个实例。
+func (h *harness) serveCore(t *testing.T, store *core.Store, guard *core.HAGuard) {
+	t.Helper()
+	svc := core.NewServiceWithHA(store, h.siteID, nil, guard)
 
 	lis := bufconn.Listen(1 << 20)
 	gs := grpc.NewServer()
@@ -94,13 +106,34 @@ func newHarness(t *testing.T, siteID, bootID string) *harness {
 		t.Fatalf("连接核心失败: %v", err)
 	}
 	t.Cleanup(func() { _ = conn2.Close() })
-	return &harness{
-		t: t, siteID: siteID, bootID: bootID, gateDir: gateDir, url: url,
-		store: store, guard: guard, conn: conn,
-		task: rcsv1.NewTaskControlClient(conn2), device: rcsv1.NewDeviceEventsClient(conn2),
-		callback: rcsv1.NewCallbackOutboxClient(conn2),
-		release:  rcsv1.NewReleaseActivationClient(conn2),
+	h.task = rcsv1.NewTaskControlClient(conn2)
+	h.device = rcsv1.NewDeviceEventsClient(conn2)
+	h.callback = rcsv1.NewCallbackOutboxClient(conn2)
+	h.release = rcsv1.NewReleaseActivationClient(conn2)
+}
+
+// newPeerInstance 在同一站点数据库上启动第二个核心实例（独立 boot_id、门禁目录
+// 与本地连接），用于双机接管演练：两实例共享库，各自持有门禁运行时。
+func newPeerInstance(t *testing.T, shared *harness, bootID string) *harness {
+	t.Helper()
+	store, err := core.NewStore(context.Background(), storeURLWithPool(shared.url, 16))
+	if err != nil {
+		t.Fatalf("创建第二实例存储失败: %v", err)
 	}
+	t.Cleanup(store.Close)
+	store.ConfigureEpochPolicy(core.EpochEnforcementObserve, nil)
+	gateDir := t.TempDir()
+	guard := core.NewHAGuard(store, core.HAConfig{
+		Enabled: true, Mode: "active", SiteID: shared.siteID, GateDir: gateDir,
+		BootID: bootID, NodeID: "node-" + bootID, LeaseTTL: time.Minute,
+		Heartbeat: time.Second, Allocator: core.EpochAllocatorCore,
+	}, nil)
+	peer := &harness{
+		t: t, siteID: shared.siteID, bootID: bootID, gateDir: gateDir,
+		url: shared.url, store: store, guard: guard, conn: mustConn(t, shared.url),
+	}
+	peer.serveCore(t, store, guard)
+	return peer
 }
 
 // activate 完成代次分配、租约取得、双门禁写入与 ACTIVE_SYNC 状态迁移。

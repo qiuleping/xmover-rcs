@@ -311,6 +311,11 @@ type ProductionStateInput struct {
 	Actor           string
 	LeaseToken      string
 	DegradedGrantID string
+	// HolderBootID 是发起状态迁移的本节点启动标识：站点级生产状态只允许当前
+	// 生产租约持有者改写，失权节点（如旧主复电后重新 bootstrap）只能保持节点
+	// 本地待命判定，不得把站点状态覆盖成 STANDBY（D19-BUG-02）。
+	// 空值表示运维/兼容路径，不做持有者校验。
+	HolderBootID string
 }
 
 // GetProductionState 返回站点生产状态；缺行时 Exists=false（调用方按部署方式判定）。
@@ -342,8 +347,16 @@ func (s *Store) GetProductionState(ctx context.Context, siteID string) (Producti
 	return st, nil
 }
 
+// ErrProductionStateHeld 表示站点级生产状态由其他启动实例（当前生产租约持有者）
+// 维护：失权节点不得改写站点状态（D19-BUG-02）。
+var ErrProductionStateHeld = errors.New("PRODUCTION_STATE_HELD")
+
 // SetProductionState 迁移站点生产状态：校验模式、RECONCILING 子阶段与保护档组合，
 // 生产状态要求有效租约，降级状态要求有效的 DEGRADED 授权；同事务写门禁台账与审计。
+//
+// 站点级状态只由当前生产租约持有者改写：租约被其他 boot 持有时，本节点传入
+// HolderBootID 的写入返回 ErrProductionStateHeld 并零写入，避免旧主复电后的
+// bootstrap 用 STANDBY 覆盖在线节点的 ACTIVE_SYNC（D19-BUG-02）。
 func (s *Store) SetProductionState(ctx context.Context, in ProductionStateInput) (ProductionState, error) {
 	if in.SiteID == "" {
 		return ProductionState{}, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少站点")
@@ -370,20 +383,32 @@ func (s *Store) SetProductionState(ctx context.Context, in ProductionStateInput)
 		`SELECT pg_advisory_xact_lock(hashtext('rcs-production-state:'||$1))`, in.SiteID); err != nil {
 		return ProductionState{}, err
 	}
+	// 与取得租约共用同一把锁：租约取得与站点状态写入串行化，持有者判定不会
+	// 落在「旧主读到过期租约、新主随后取得」的窗口里（D19-BUG-02）。
+	if _, err := tx.Exec(ctx,
+		`SELECT pg_advisory_xact_lock(hashtext('rcs-production-lease:'||$1))`, in.SiteID); err != nil {
+		return ProductionState{}, err
+	}
 
 	snap, err := s.loadEpochSnapshot(ctx, tx, in.SiteID)
 	if err != nil {
 		return ProductionState{}, err
 	}
 	now := time.Now().UTC()
+	lease, leaseFound, err := queryLease(ctx, tx, in.SiteID)
+	if err != nil {
+		return ProductionState{}, err
+	}
+	if leaseFound && lease.Active(now) && in.HolderBootID != "" && lease.BootID != in.HolderBootID {
+		return ProductionState{}, fmt.Errorf(
+			"%w: 站点生产租约由 boot_id %s 持有至 %s，本节点 %s 不得改写站点生产状态",
+			ErrProductionStateHeld, lease.BootID,
+			lease.ExpiresAt.Format(time.RFC3339), in.HolderBootID)
+	}
 	leaseToken := ""
 	grantID := ""
 	if in.Mode == ha.ModeActiveSync || in.Mode == ha.ModeActiveDegraded {
-		lease, found, err := queryLease(ctx, tx, in.SiteID)
-		if err != nil {
-			return ProductionState{}, err
-		}
-		if !found || !lease.Active(now) {
+		if !leaseFound || !lease.Active(now) {
 			return ProductionState{}, status.Error(codes.FailedPrecondition,
 				"NOT_PRODUCER: 未持有有效生产租约，不能进入 "+in.Mode)
 		}
@@ -741,6 +766,7 @@ func (g *HAGuard) pauseOnDegradedExpiry(ctx context.Context, view HAView, actor 
 		ProtectionLevel: ha.ProtectionPaused,
 		Reason:          "降级授权已过期，关键写入暂停",
 		Actor:           actor, LeaseToken: view.State.LeaseToken,
+		HolderBootID: g.bootID,
 	})
 	if err != nil {
 		g.logger.Warn("pause on degraded expiry failed", "error", err)
@@ -788,7 +814,7 @@ func (g *HAGuard) ActivateProduction(ctx context.Context, actor, tier string) er
 	_, err = g.store.SetProductionState(ctx, ProductionStateInput{
 		SiteID: g.cfg.SiteID, Mode: ha.ModeActiveSync, ProtectionLevel: tier,
 		Reason: "接入对账、双门禁与业务探针通过", Actor: actor,
-		LeaseToken: lease.LeaseToken,
+		LeaseToken: lease.LeaseToken, HolderBootID: g.bootID,
 	})
 	return err
 }

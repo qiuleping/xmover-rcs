@@ -175,12 +175,21 @@ func (g *HAGuard) Bootstrap(ctx context.Context, promotionKey string) (Bootstrap
 }
 
 // setState 是启动/续约路径的状态写入（失败仅记录，不阻断进程）。
+// 携带本节点 boot_id：租约已由其他节点持有时写入被拒绝，失权节点只保留节点
+// 本地待命判定，不得把站点状态覆盖成 STANDBY（D19-BUG-02）。
 func (g *HAGuard) setState(ctx context.Context, mode, phase, protection, reason, leaseToken string) {
-	if _, err := g.store.SetProductionState(ctx, ProductionStateInput{
+	_, err := g.store.SetProductionState(ctx, ProductionStateInput{
 		SiteID: g.cfg.SiteID, Mode: mode, ReconcilePhase: phase,
 		ProtectionLevel: protection, Reason: reason,
-		Actor: "rcs-core", LeaseToken: leaseToken,
-	}); err != nil {
+		Actor: "rcs-core", LeaseToken: leaseToken, HolderBootID: g.bootID,
+	})
+	switch {
+	case err == nil:
+	case errors.Is(err, ErrProductionStateHeld):
+		// 站点状态由在线节点维护：本节点不写库，仅按本地无租约事实进入待命。
+		g.logger.Warn("site production state held by online node, keep node-local standby",
+			"bootId", g.bootID, "mode", mode, "error", err)
+	default:
 		g.logger.Warn("set production state failed", "mode", mode, "error", err)
 	}
 }
