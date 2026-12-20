@@ -1,0 +1,9 @@
+R02-NO-TERMINAL-EVIDENCE	internal/vda5050/normalize.go
+R03-TERMINAL-RELEASES-UNKNOWN	internal/core/worker_store.go
+R04-PSEUDO-EDGE	internal/core/order.go
+R04-TARGET-POSE-NO-XY	internal/core/order.go
+R04-UNDIRECTED-EDGE	internal/core/order.go
+R05-RESEND-WITHOUT-DEDUP	internal/core/worker.go
+R06-SEND-CTX-NO-EPOCH	internal/core/worker.go
+R08-TERMINAL-NO-FENCE	internal/core/worker_store.go
+R13-FALLBACK-CANDEDUP	internal/vda5050/gateway_wire.go

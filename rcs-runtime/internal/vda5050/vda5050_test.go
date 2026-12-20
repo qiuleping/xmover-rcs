@@ -143,12 +143,14 @@ func TestApplyConnectionGeneration(t *testing.T) {
 
 func TestInferExecutionState(t *testing.T) {
 	d := testDevice(VersionVDA210)
-	// 订单：车辆当前订单匹配、无活动动作、停止 → SUCCEEDED。
+	// R02 纠正：订单匹配、无活动动作且已停车，只说明“当前没有在跑的动作”，
+	// 不代表已到终点。缺少 nodeStates/edgeStates/lastNodeSequenceId 与终点位置等
+	// 完成证据时必须保持 UNKNOWN，禁止把“停车即成功”固化为期望。
 	if !applyState(d, statePayload("2.1.0", "ORD-1", 2, 1), time.Now()) {
 		t.Fatalf("状态应接受")
 	}
-	if st := inferOrderState(d, &rcsv1.ProtocolCommandRef{OrderId: "ORD-1", OrderUpdateId: protoUint32(2)}); st != rcsv1.ExecutionState_EXECUTION_SUCCEEDED {
-		t.Errorf("终态订单应 SUCCEEDED，got %v", st)
+	if st := inferOrderState(d, &rcsv1.ProtocolCommandRef{OrderId: "ORD-1", OrderUpdateId: protoUint32(2)}); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
+		t.Errorf("缺少终点/边/动作证据时应 UNKNOWN，got %v", st)
 	}
 	// 车辆当前订单不同 → UNKNOWN。
 	if st := inferOrderState(d, &rcsv1.ProtocolCommandRef{OrderId: "ORD-9", OrderUpdateId: protoUint32(2)}); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
