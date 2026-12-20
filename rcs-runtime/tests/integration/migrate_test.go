@@ -8,6 +8,7 @@ package integration
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
@@ -574,9 +576,22 @@ func TestExternalTaskUnique(t *testing.T) {
 	// 同键重复插入必须违反唯一约束。
 	if err := insert(); err == nil {
 		t.Fatal("重复外部任务键未被唯一约束拦截")
-	} else if !strings.Contains(err.Error(), "duplicate key") {
+	} else if !isUniqueViolation(err) {
 		t.Errorf("重复插入错误类型不符: %v", err)
 	}
+}
+
+// isUniqueViolation 判断错误是否为唯一约束冲突。
+//
+// 按 SQLSTATE 23505 判定而不比对数据库返回的消息文本：PostgreSQL 的错误消息随
+// 服务端 lc_messages 变化（如中文环境的“重复键值违反唯一约束”），文本断言会让
+// 非英文 locale 的门禁误报。
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	return pgErr.Code == "23505"
 }
 
 // TestRoleIsolation 验证执行域与制品域权限隔离：core 角色无权访问 map 域表。
