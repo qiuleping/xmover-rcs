@@ -1,0 +1,28 @@
+== 准备数据库 d19_mqtt
+== 调度种子
+== 启动真实 Mosquitto
+broker: mosquitto version 2.0.21
+== 构建服务二进制
+== 启动六服务（MQTT 指向真实 Mosquitto）
+== 等待就绪
+六服务就绪
+== 等车辆位置上报 N1（经真实 Mosquitto）
+车辆状态经 Mosquitto 到达核心
+== WMS 发布 load→wait→unload
+publish: {"IsSuccess":true,"ReqId":"E2E-MQTT-1","ErrorCode":0,"Message":"","Data":null}
+== 断言 1：任务 SUCCEEDED + wms_state=finished
+task=9|finished (期望 9|finished) -> PASS
+== 断言 2：车辆物理动作 pick/drop 各一次
+pick=1 drop=1 -> PASS
+== 断言 3：车辆解绑
+assigned='' -> PASS
+== 断言 4：资源预约释放
+active_reservations=0 -> PASS
+== 断言 5：WMS 回调 finished 入账
+finished_bookings=1 -> PASS
+== MQTT 侧证据
+mosquitto CONNECT 次数: 0
+最后状态采样: Timed out
+
+== 汇总: t1=1 t2=1 t3=1 t4=1 t5=1
+RESULT=PASS

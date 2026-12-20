@@ -1,0 +1,32 @@
+== 准备数据库与调度种子
+== 启动 Mosquitto 与 A 节点（首启，分配站点代次）
+分配站点代次 epoch=1
+== 写入 ingress/dispatch 门禁（bootId=c72e2faa-50c4-4568-88f6-237965fb7a82，epoch=1）后重启 A
+A 进入 ACTIVE_SYNC
+== 启动其余服务（lua/periph/vda/sim/api 指向 19201）
+车辆状态已上报
+== 接管前：提交任务 T1 并等完成
+publish1: {"IsSuccess":true,"ReqId":"HA-HA-T-1","ErrorCode":0,"Message":"","Data":null}
+T1 SUCCEEDED
+T1 动作 pick=1 drop=1
+== SIGKILL A（模拟主机断电）
+A 已强制终止，t0=1797778531.673649123
+== 等待租约到期后由 B 在同一地址接管
+租约剩余 5.4s，等待后启动 B
+B 接管成功，接管耗时 RTO=5.8s
+接管后租约: b|1|ACTIVE
+接管前累计动作 pick=1 drop=1
+== 接管后：重启 vda/sim 完成设备重连（新核心无内存会话）
+== 接管后：提交任务 T2 并等完成（验证唯一派发、无重复物理动作）
+publish2: {"IsSuccess":true,"ReqId":"HA-HA-T-2","ErrorCode":0,"Message":"","Data":null}
+T2 SUCCEEDED
+重启后动作 pick=1 drop=1（期望 1/1，即 T2 单次执行）
+任务行数=2（期望 2）
+== 旧主复电：起 A2 于 19202，不得取得派发权
+A2 日志: production lease held by other boot
+租约仍属: b
+站点状态: ACTIVE_SYNC
+复电后动作 pick=1 drop=1（应仍为 1/1，旧主不得派发）
+== 旧主复电后：B 是否仍能派发（验证状态投影一致性）
+publish3: {"IsSuccess":true,"ReqId":"HA-HA-T-3","ErrorCode":0,"Message":"","Data":null}
+/tmp/d19b/ha-drill.sh: line 253: unexpected EOF while looking for matching `"'

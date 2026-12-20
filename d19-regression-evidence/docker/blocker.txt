@@ -1,0 +1,6 @@
+# Docker 阻塞证据（2026-12-20）
+docker: Docker version 26.1.5+dfsg1, build a72d7cd
+daemon: 26.1.5+dfsg1 driver=vfs（可启动）
+CapEff: 0000000000000000
+pull: 034d6572bf28: Download complete -> failed to register layer: unshare: operation not permitted
+ip_forward: /proc/sys/net/ipv4/ip_forward 只读
