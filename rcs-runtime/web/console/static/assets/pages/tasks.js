@@ -7,7 +7,7 @@
 import { consoleReadApi } from '../api.js';
 import {
   pageHead, card, table, apiPanel, sourceBanner, loadingState, errorState, bindRetry,
-  esc, badge, taskStateBadge, fmtAt, strNum, boolOf, newPager, currentPageToken,
+  esc, badge, taskStateBadge, wmsStateBadge, fmtAt, strNum, boolOf, newPager, currentPageToken,
   pagerHtml, bindPager, PAGE_SIZE,
 } from '../ui.js';
 
@@ -36,7 +36,7 @@ function taskRows(items) {
   return items.map((t) => {
     const wms = t.wmsStatus || {};
     const projection = wms.state
-      ? `${badge(wms.state, 'info')}${wms.externalStationCode ? ` <span class="mono tiny">${esc(wms.externalStationCode)}</span>` : ''}`
+      ? `${wmsStateBadge(wms.state)}${wms.externalStationCode ? ` <span class="mono tiny">${esc(wms.externalStationCode)}</span>` : ''}`
       + `${wms.layer !== undefined ? `<div class="tiny muted-2">层 ${esc(wms.layer)}</div>` : ''}`
       : '<span class="muted-2">—</span>';
     return `<tr class="clickable" data-task="${esc(t.taskId)}">

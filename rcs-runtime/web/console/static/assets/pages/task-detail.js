@@ -10,7 +10,7 @@
 import { consoleReadApi, consoleApi } from '../api.js';
 import {
   pageHead, card, kv, table, tabs, notice, apiPanel, sourceBanner, gapState, emptyState,
-  esc, badge, outcomeBadge, loadingState, errorState, bindRetry, openDrawer,
+  esc, badge, outcomeBadge, loadingState, errorState, bindRetry, openDrawer, wmsStateBadge,
   fmtAt, strNum, boolOf, taskStateBadge,
 } from '../ui.js';
 
@@ -52,7 +52,7 @@ function blockNotice(block, data) {
 // wmsProjection 统一渲染 V2.13 投影（空对象=无 WMS 投影）。
 function wmsProjection(wms) {
   if (!wms || !wms.state) return '<span class="muted-2">—</span>';
-  return `${badge(wms.state, 'info')}`
+  return `${wmsStateBadge(wms.state)}`
     + `${wms.externalStationCode ? ` · <span class="mono tiny">${esc(wms.externalStationCode)}</span>` : ''}`
     + `${wms.layer !== undefined ? ` · 层 ${esc(wms.layer)}` : ''}`
     + `${wms.vehicleId ? `<div class="tiny muted-2 mono">${esc(wms.vehicleId)}</div>` : ''}`;

@@ -201,6 +201,30 @@ export function ageText(ms) {
   return `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}m`;
 }
 
+// ---------- WMS V2.13 投影状态 ----------
+// 契约：wmsStatus.state 取值 WAIT/DISPATCH/LOAD/UNLOAD/FINISHED/FINISHED_MANUAL/FAILED/CANCEL。
+// 后端枚举大小写敏感曾导致大写值降级为空；页面遇到未知值必须原样展示并标注「未识别枚举」，
+// 不能静默显示为 —。
+const WMS_STATE = {
+  WAIT: ['等待', 'info'],
+  DISPATCH: ['调度中', 'info'],
+  LOAD: ['装载', 'info'],
+  UNLOAD: ['卸载', 'info'],
+  FINISHED: ['已完成', 'ok'],
+  FINISHED_MANUAL: ['人工完成', 'ok'],
+  FAILED: ['失败', 'danger'],
+  CANCEL: ['已取消', ''],
+};
+
+// wmsStateBadge 渲染 WMS 投影状态：已知枚举按契约名显示，未知值保留原文并明确标注。
+export function wmsStateBadge(state) {
+  const raw = String(state || '').trim();
+  if (!raw) return '<span class="muted-2">—</span>';
+  const known = WMS_STATE[raw.toUpperCase()];
+  if (known) return `<span class="badge ${known[1]}" title="${esc(raw)}">${esc(known[0])}</span>`;
+  return `<span class="badge warn" title="${esc(raw)}">${esc(raw)} <span class="muted-2">未识别枚举</span></span>`;
+}
+
 // ---------- 不透明 pageToken 分页 ----------
 // 契约：pageToken 不可解析/拼接；其余筛选参数翻页时必须原样带上。
 export const PAGE_SIZE = 50;
@@ -301,7 +325,7 @@ export function apiPanel(entries, { title = '接口映射与数据来源', note 
     <td class="small">${e.note || ''}</td>
   </tr>`).join('');
   return `<details class="api-panel">
-    <summary>${esc(title)}<span class="muted-2"> · 现状口径以 a69b590 代码为准</span></summary>
+    <summary>${esc(title)}<span class="muted-2"> · 现状口径以当前交付版本（V1.1 运营只读版）为准</span></summary>
     ${note ? `<div class="tiny muted mt6" style="padding:0 13px 6px">${esc(note)}</div>` : ''}
     <table class="data compact"><thead><tr><th>路径 / 方法</th><th>现状</th><th>说明</th></tr></thead>
     <tbody>${rows}</tbody></table>
