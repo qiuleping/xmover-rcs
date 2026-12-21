@@ -192,6 +192,12 @@ func TestQ0T001StoppedWithoutTerminalEvidenceIsUnknown(t *testing.T) {
 					{NodeId: "N2", Pose: &rcsv1.Pose{MapId: "map-lab", XM: 5, YM: 1}},
 				},
 				Edges: []*rcsv1.RouteEdge{{EdgeId: "E1", StartNodeId: "N1", EndNodeId: "N2"}},
+				// 授权证据（R02-S4）：空授权段是安全前置，两种模式都不得外发。
+				AuthorizedSegments: []*rcsv1.AuthorizedSegment{{
+					SegmentId: "SEG-E1", FromSequence: 0, ToSequence: 2,
+					EntryNodeId: "N1", ExitNodeId: "N2",
+				}},
+				TargetPose: &rcsv1.Pose{MapId: "map-lab", FrameId: "N2", XM: 5, YM: 1},
 			}))
 		if err != nil {
 			t.Fatalf("下发订单 %s 失败: %v", commandID, err)

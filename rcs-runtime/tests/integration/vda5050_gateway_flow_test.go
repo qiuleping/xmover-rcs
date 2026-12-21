@@ -79,6 +79,13 @@ func vgTypedOrder(t *testing.T, key string) *rcsv1.RobotOrder {
 				}}},
 		},
 		Edges: []*rcsv1.RouteEdge{{EdgeId: "E1", StartNodeId: "N1", EndNodeId: "N2"}},
+		// 授权证据随订单下发（R02-S4）：缺授权段的订单属安全前置不满足，
+		// 两种契约模式下都会被适配器拒绝，夹具必须给出完整授权段与目标位姿。
+		AuthorizedSegments: []*rcsv1.AuthorizedSegment{{
+			SegmentId: "SEG-E1", FromSequence: 0, ToSequence: 2,
+			EntryNodeId: "N1", ExitNodeId: "N2",
+		}},
+		TargetPose: &rcsv1.Pose{MapId: "map-sim", FrameId: "N2", XM: 5, YM: 1},
 	}
 }
 
