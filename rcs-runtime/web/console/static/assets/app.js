@@ -98,7 +98,7 @@ function sidebar(key) {
       <div class="brand-mark">RCS</div>
       <div>
         <div class="brand-title">调度运营工作台</div>
-        <div class="brand-sub">xmover-rcs 2.0 · 骨架版</div>
+        <div class="brand-sub">xmover-rcs 2.0 · V1.1 运营只读版</div>
       </div>
     </div>
     ${NAV.map((g) => `<div class="nav-group">
@@ -131,12 +131,12 @@ function depsLed() {
   return `<span class="tiny ${bad.length ? 'muted' : 'muted-2'}">依赖 ${bad.length ? `${bad.length} 不可达` : '全部可达'} · ${esc(state.depsAt)}</span>`;
 }
 
-function topbar(crumb, meta) {
+function topbar(crumb) {
   const r = role();
   return `<header class="topbar">
     <div class="crumb">${crumb}</div>
     <div class="spacer"></div>
-    <span class="sim-flag"><span class="pulse"></span>${meta.mock ? '骨架 · 含原型兜底数据' : '控制台骨架'}</span>
+    <span class="sim-flag"><span class="pulse"></span>V1.1 运营只读版（不发送写请求）</span>
     ${depsLed()}
     <span class="clock" id="clock">--:--:--</span>
     <button class="btn sm ghost" data-theme-toggle title="切换深色/浅色主题">${state.theme === 'dark' ? '浅色' : '深色'}</button>
@@ -272,7 +272,7 @@ function render() {
   app.innerHTML = `<div class="app-shell">
     ${sidebar(key)}
     <div class="main">
-      ${topbar(crumb, meta)}
+      ${topbar(crumb)}
       <main id="page-root" class="page"></main>
     </div>
   </div>`;

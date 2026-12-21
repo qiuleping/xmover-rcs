@@ -57,8 +57,8 @@ export function render() {
       <button class="btn sm" data-reload>刷新</button>
       <a class="btn sm ghost" href="/ui/next/" target="_blank" rel="noopener">打开地图编辑器 /ui/next/</a>
       <a class="btn sm ghost" href="/ui/" target="_blank" rel="noopener">旧版 /ui/</a>
-      <button class="btn sm" disabled title="发布/回退属写操作，本版只读骨架未开放">提交发布<span class="stub">只读骨架</span></button>
-      <button class="btn sm" disabled title="回退属写操作，本版只读骨架未开放">回退<span class="stub">只读骨架</span></button>`)}
+      <button class="btn sm" disabled title="发布/回退属写操作，V1.1 只读版不提供">提交发布<span class="stub">只读版</span></button>
+      <button class="btn sm" disabled title="回退属写操作，V1.1 只读版不提供">回退<span class="stub">只读版</span></button>`)}
     <div data-page-slot>${loadingState('正在读取发布列表…')}</div>
     <div class="mt14">${notice('', 'Q8 入口关系',
       '地图编辑器（<span class="mono">/ui/</span> 与 <span class="mono">/ui/next/</span>）与本工作台为跳转关系，共享同一 Bearer 会话；'
@@ -70,7 +70,7 @@ export function render() {
       { status: 'existing', path: 'POST .../map-drafts/{draftId}/validate · PATCH documents', note: '校验与保存（写，本版不实现）' },
       { status: 'existing', path: 'GET /ui/ · GET /ui/next/', note: '地图编辑器入口，RCS_MAP_UI 三态注册' },
       { status: 'none', path: 'POST /domains/{id}/release-drain-review', note: '「请求核心复核排空」无独立路由；排空由核心判定并回写 ReleaseView.issues' },
-    ], { note: '写操作（发布/回退/校验/保存）本版一律不接入，按钮标注「只读骨架」。' })}`;
+    ], { note: '写操作（发布/回退/校验/保存）V1.1 只读版一律不接入，按钮置灰并标注「只读版」。' })}`;
 }
 
 function renderList(reply) {
@@ -85,7 +85,7 @@ function renderList(reply) {
       body: `<div class="table-wrap"><table class="data"><thead><tr>
           <th>activationId</th><th>releaseId</th><th>状态</th><th>创建时间</th><th>发起人</th><th>草稿@修订</th><th>问题数</th><th>操作</th>
         </tr></thead><tbody id="relRows">${rowsHtml(reply.releases || [])}</tbody></table></div>
-        ${reply.nextPageToken ? notice('', '还有更多记录', '列表使用 pageToken 游标分页；本骨架只取首页，翻页留待列表组件完善。') : ''}`,
+        ${reply.nextPageToken ? notice('', '还有更多记录', '列表使用 pageToken 游标分页；本页只取首页，翻页留待列表组件完善。') : ''}`,
     })}</div>`;
 }
 
@@ -119,7 +119,7 @@ export async function mount(root, ctx) {
 
   root.addEventListener('click', (e) => {
     const btn = e.target.closest('button[disabled]');
-    if (btn) toast('只读骨架', '发布/回退属写操作，本期未开放', 'warn');
+    if (btn) toast('只读版', '发布/回退属写操作，V1.1 只读版不提供', 'warn');
   });
 }
 

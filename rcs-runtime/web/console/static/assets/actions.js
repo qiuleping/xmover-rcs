@@ -1,10 +1,12 @@
 // 控制台处置交互（Q9 回传重投、Q11 证据导出、Q12 派发门禁复核）。
 //
-// 本版直接调用已合并的 ConsoleOps HTTP 路由（22 契约），字段与 proto 一致；
-// 失败时展示服务端错误信封（code/reason/requestId/retryAfterMs），不吞错、不伪造成功。
+// V1.1 运营只读版：界面已把全部处置入口置灰，本文件的每个入口再做一次兜底拦截，
+// 保证即使按钮被误启用、或外部直接调用，也不会发出任何写请求、不写审计。
+// 后续批次开放处置时，只需去掉 blockedWrite 的只读判定，提交代码保持现状。
 
 import { role } from './state.js';
 import { can } from './roles.js';
+import { CONSOLE_READ_ONLY, SAMPLE_WRITE_BLOCKED, isSampleTaskId } from './fixtures.js';
 import { consoleApi, downloadExport } from './api.js';
 import {
   openModal, closeModal, confirmDialog, notice, jsonBlock, esc, toast, table, badge, kv,
@@ -22,6 +24,21 @@ export function requirePerm(perm, action) {
   if (can(role(), perm)) return true;
   toast('权限不足', `${action} 需要动作码 <span class="mono">${esc(perm)}</span>；服务端将返回 403 ACTION_ACCESS_DENIED`, 'danger');
   return false;
+}
+
+// blockedWrite 是 V1.1 只读版的写入口兜底（UI 已置灰，这里防误绑定/外部直调）。
+// 样本 taskId 单独给出「样本数据不可提交」，避免被当成真实任务处置。
+function blockedWrite(action, taskId = '') {
+  const sample = isSampleTaskId(taskId);
+  if (!sample && !CONSOLE_READ_ONLY) return false;
+  const title = sample ? SAMPLE_WRITE_BLOCKED : 'V1.1 只读版不提供处置';
+  const body = sample
+    ? notice('warn', SAMPLE_WRITE_BLOCKED,
+      `${esc(action)}未提交：该 taskId 来自原型样本，不是真实接口数据；V1.1 只读版不发出任何请求，也不写审计。`)
+    : notice('warn', `${esc(action)}未提交`,
+      'V1.1 运营只读版只做读取，控制台不发送写请求；处置能力待后续批次接入。');
+  openModal({ title, body, footer: '<button class="btn primary" data-close>知道了</button>' });
+  return true;
 }
 
 // openFormModal 通用表单弹窗；onSubmit 抛错则原地提示，返回弹窗元素。
@@ -101,6 +118,7 @@ function pollView({ container, fetchOne, isTerminal, render, interval = 2000, ma
 
 // ---------- Q9：回传单条重投 ----------
 export function openCallbackResend(event, onChanged = null) {
+  if (blockedWrite('回传重投', event && event.taskId)) return;
   if (!requirePerm('callback.resend', '回传重投')) return;
   openModal({
     title: `回传重投预览 · ${event.eventId}`,
@@ -260,12 +278,13 @@ function openResendForm(preview, onChanged, staleNotice = '', initialReason = ''
 
 // ---------- Q11：证据导出 ----------
 export function openEvidenceExport({ kind, filters, taskId }) {
+  if (blockedWrite('证据导出', taskId)) return;
   if (!requirePerm('evidence.export', '证据导出')) return;
   openFormModal({
     title: '创建证据导出',
     intro: '服务端异步生成（202 QUEUED），每 2 s 轮询；READY 后可下载，创建/完成/下载均单独写审计。',
     fields: [
-      { id: 'format', label: '格式（format）', value: 'JSONL', readonly: true, help: '本期固定 JSONL/CSV，骨架用 JSONL。' },
+      { id: 'format', label: '格式（format）', value: 'JSONL', readonly: true, help: '本期固定 JSONL/CSV，控制台用 JSONL。' },
       { id: 'reason', label: '导出原因（必填，4..512，写入审计）', type: 'textarea', rows: 3 },
       { id: 'confirm', label: '我确认导出数据按脱敏规则处理，不会用于还原完整载具号', type: 'checkbox' },
     ],
@@ -371,6 +390,7 @@ export function openEvidenceExport({ kind, filters, taskId }) {
 const GATE_BLOCKING_STATES = ['TASK_RECONCILING', 'TASK_FAILED', 'TASK_WAITING_DEPENDENCY'];
 
 export function openDispatchReevaluation(task) {
+  if (blockedWrite('申请重新评估', task && task.taskId)) return;
   if (!requirePerm('dispatch.reevaluate', '申请重新评估')) return;
   // 防御：状态未知或非门禁阻塞一律不提交，避免对任意 taskId 都能发起复核。
   const stateKnown = Boolean(task) && !task.fallback

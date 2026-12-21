@@ -1,6 +1,6 @@
-/* RCS 2.0 调度运营工作台（控制台骨架）样式
+/* RCS 2.0 调度运营工作台（V1.1 运营只读版）样式
    无外部依赖、无构建；深色为默认主题，浅色由 html[data-theme="light"] 覆盖变量。
-   设计语言对齐原型 rcs-console-prototype/assets/styles.css，仅保留骨架所需组件。 */
+   设计语言对齐原型 rcs-console-prototype/assets/styles.css，仅保留只读版所需组件。 */
 
 :root {
   --bg: #0a101c;
