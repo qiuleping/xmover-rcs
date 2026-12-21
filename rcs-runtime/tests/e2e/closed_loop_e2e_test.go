@@ -397,13 +397,23 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 	}
 
 	// 断言 1：任务终态 SUCCEEDED（state=9）且 WMS 投影 finished。
+	succStart := time.Now()
+	diagDumped2 := false
 	waitCond(t, 90*time.Second, "任务终态 SUCCEEDED", func() bool {
 		var state int32
 		var wms string
 		err := conn.QueryRow(ctx,
 			`SELECT state, wms_state FROM rcs_core.tasks WHERE site_id=$1 AND external_task_id='E2E-T-1'`,
 			siteID).Scan(&state, &wms)
-		return err == nil && state == 9 && wms == "finished"
+		if err == nil && state == 9 && wms == "finished" {
+			return true
+		}
+		if time.Since(succStart) > 20*time.Second && !diagDumped2 {
+			diagDumped2 = true
+			t.Logf("DIAG task state=%d wms=%s", state, wms)
+			dumpE2EDiag(t, conn, siteID, taskID)
+		}
+		return false
 	})
 
 	// 断言 1b（Q-08 段键）：同一 WMS 步骤恰好两段，第一段 A→B 为段订单且已确认，
