@@ -9,12 +9,23 @@ package e2e
 // 场景（真 PG + 六服务 + simulator，窄道 R-N1P01 容量 1）：
 //   - 车辆 sim-agv-21 执行 load@P-01 任务，走完 N1→P-01；
 //   - 末段成功后断言预约行完成 RESERVED→…→RELEASED、released_at 非空、
-//     窄道活跃占用水位归零（容量可再授权）；
+//     窄道活跃占用水位归零，且站点级授权父行 resource_authorizations.state
+//     从占用态回到 RELEASED（容量可再授权）；
 //   - 随后 sim-agv-22 请求同一窄道：必须拿到新授权（预约行 vehicle_id 为第二台车、
-//     authorization_version 单调递增）并真实下发订单推进（send_attempts 可查）。
+//     authorization_version 单调递增、授权父行重新进入派发态）并真实下发订单推进
+//     （send_attempts 可查）。
 //
-// 表名说明：当前 schema 的物理占用权威行是 rcs_core.resource_reservations
-// （state/released_at/released_by_evidence）；本条用它们作“释放”证据。
+// 权威口径（架构纠正）：
+//   - 当前 schema 没有 resource_occupancy 表；站点级物理占用/保护的权威是
+//     rcs_core.resource_authorizations.state（迁移 0001：OCCUPIED/UNKNOWN/FROZEN）；
+//   - rcs_core.resource_reservations 只是“任务级许可”：它的 state/released_at
+//     说明本任务这一段许可是否已释放，不能单独当作站点物理占用权威；
+//   - 因此本条用 reservations.{state,released_at} + resource_authorizations.state
+//     的组合断言：许可释放 + 父行回到可再授权状态，才算“容量真的回来了”；
+//   - 释放理由不由 reservations 上的证据列承担（测试不假定 released_by_evidence
+//     等契约外列存在），而由 settleOccupancy 的 departureEvidence 原因码承担：
+//     OBSERVATION_BEFORE_ENTRY（进入前观测到的 clear 不算离开证据）与
+//     ENTRY_TIME_UNKNOWN（entered_at 为空，进入时间不可证明）。
 //
 // P0 放行门禁：本用例与四段闭环同属 release 门禁套件，命名 TestSixService* 以便
 // `-run 'TestSixService'` 一并执行；RCS_E2E_RELEASE_GATE=1 时缺真 PG 直接失败。
@@ -208,6 +219,33 @@ func TestSixServiceReleaseReauthorizationE2E(t *testing.T) {
 		t.Errorf("R03-00：窄道容量必须归零，实际仍有 %d 行占用", n)
 	}
 
+	// 站点级物理占用权威：授权父行必须随释放回到 RELEASED（cleanupAuthAfterRelease：
+	// 无活跃预约且无实占时置 RELEASED 并递增授权版本），仅“预约行 RELEASED”不足以
+	// 证明站点侧真的放开了窄道。
+	type authRow struct {
+		state   string
+		version int64
+	}
+	authOf := func() authRow {
+		var a authRow
+		if err := conn.QueryRow(ctx,
+			`SELECT state, authorization_version FROM rcs_core.resource_authorizations
+			 WHERE site_id=$1 AND physical_resource_id='R-N1P01'`, siteID).
+			Scan(&a.state, &a.version); err != nil {
+			t.Fatalf("R03-00：读取窄道授权父行失败: %v", err)
+		}
+		return a
+	}
+	authAfterFirst := authRow{}
+	waitCond(t, 30*time.Second, "窄道授权父行释放", func() bool {
+		return authOf().state == "RELEASED"
+	})
+	authAfterFirst = authOf()
+	if authAfterFirst.state != "RELEASED" {
+		t.Errorf("R03-00：窄道授权父行释放后应为 RELEASED（站点级物理占用权威），实际 %q",
+			authAfterFirst.state)
+	}
+
 	// ---- 第二段：车辆 2 请求同一窄道 ----
 	task2 := r0300SubmitTask(t, coreAddr, siteID, "E2E-R0300-2", secondVehicle, "P-01")
 	waitCond(t, 120*time.Second, "第二台车拿到授权并下发订单", func() bool {
@@ -228,6 +266,26 @@ func TestSixServiceReleaseReauthorizationE2E(t *testing.T) {
 	if secondVersion <= rc.version {
 		t.Errorf("R03-00：再授权的授权版本必须单调递增（前 %d，现 %d）", rc.version, secondVersion)
 	}
+	// 站点级物理占用权威必须由第二台车重新持有：授权父行离开 RELEASED 并推进版本。
+	// 实现口径（commit/order_segment 均写 strongestState(authState,"RESERVED")）：
+	// 正常派发的父行状态是 RESERVED（ENTER_GRANTED/OCCUPIED/UNKNOWN/FROZEN 是保护态，
+	// 出现即会挡住放行），因此断言“重新进入派发态”而非凭空假定 OCCUPIED。
+	secondAuth := authRow{}
+	waitCond(t, 60*time.Second, "窄道授权父行再授权", func() bool {
+		switch authOf().state {
+		case "RESERVED", "ENTER_GRANTED", "OCCUPIED":
+			return true
+		}
+		return false
+	})
+	secondAuth = authOf()
+	if secondAuth.state == "RELEASED" {
+		t.Errorf("R03-00：第二台车必须重新持有窄道授权，父行仍为 RELEASED（未再授权）")
+	}
+	if secondAuth.version <= authAfterFirst.version {
+		t.Errorf("R03-00：授权父行版本必须随再授权递增（释放后 %d，再授权 %d）",
+			authAfterFirst.version, secondAuth.version)
+	}
 	// 第二台车必须真正推进：要么已到终态，要么在 RUNNING（已受理订单）。
 	waitCond(t, 120*time.Second, "第二任务推进", func() bool {
 		var state int32
@@ -240,6 +298,8 @@ func TestSixServiceReleaseReauthorizationE2E(t *testing.T) {
 		`SELECT state FROM rcs_core.tasks WHERE site_id=$1 AND task_id=$2`,
 		siteID, task2).Scan(&secondState)
 	t.Logf("R03-00 证据：第一任务预约 state=%s released_at=%v 版本=%d；"+
+		"窄道授权父行 释放后=%s(版本 %d) 再授权后=%s(版本 %d)；"+
 		"第二任务授权版本=%d 任务状态=%d", rc.state, rc.releasedAt, rc.version,
+		authAfterFirst.state, authAfterFirst.version, secondAuth.state, secondAuth.version,
 		secondVersion, secondState)
 }

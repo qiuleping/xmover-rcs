@@ -18,9 +18,14 @@ package hatest
 //   - 业务断言 B：只有新主写入生效；拒绝原因必须点名 STALE_EPOCH（不得退化为
 //     “本进程代次未确认”的 fail-closed 掩盖，否则用例没有真正验证旧主栅栏）。
 //
-// 表名说明：当前 schema 没有 resource_occupancy 表，物理占用的权威行是
-// rcs_core.resource_reservations（state/released_at/released_by_evidence），
-// 授权父行是 rcs_core.resource_authorizations；因此“零业务行写入”按这两张表计数。
+// 权威口径（架构纠正）：
+//   - 当前 schema 没有 resource_occupancy 表；站点级物理占用/保护的权威是
+//     rcs_core.resource_authorizations.state（OCCUPIED/UNKNOWN/FROZEN）；
+//   - rcs_core.resource_reservations 只是任务级许可（state/released_at），因此
+//     “零业务行写入”按“预约行 + 授权父行”两张表计数与比对；
+//   - 释放理由由 settleOccupancy 的 departureEvidence 原因码承担
+//     （OBSERVATION_BEFORE_ENTRY / ENTRY_TIME_UNKNOWN），测试不假定 reservations
+//     上存在 released_by_evidence 之类的契约外证据列。
 
 import (
 	"context"
@@ -86,7 +91,8 @@ func TestQ1ACCR0303OldEpochReleaseFenced(t *testing.T) {
 		t.Fatalf("R03-03：旧主释放应以 STALE_EPOCH 拒绝（稳定性原因码），实际 %v", err)
 	}
 
-	// 零业务行写入：预约行数量、状态、释放时间与释放证据都不得变化。
+	// 零业务行写入：预约行数量、状态、释放时间都不得变化；释放理由不落测试可依赖的
+	// 证据列，故按“站点级权威 resource_authorizations.state 不变”核对（见下方父行断言）。
 	if after := h.countRows(t, "rcs_core.resource_reservations"); after != beforeReservations {
 		t.Errorf("R03-03：旧主不得新增/删除预约行，期望 %d 行，实际 %d 行",
 			beforeReservations, after)
@@ -101,11 +107,6 @@ func TestQ1ACCR0303OldEpochReleaseFenced(t *testing.T) {
 		`SELECT COALESCE(released_at::text,'') FROM rcs_core.resource_reservations
 		 WHERE reservation_id='res-r0303' AND site_id=$1`, h.siteID); released != "" {
 		t.Errorf("R03-03：released_at 必须为空（旧主不得留释放痕迹），实际 %q", released)
-	}
-	if evidence := h.scalarString(t,
-		`SELECT COALESCE(released_by_evidence,'') FROM rcs_core.resource_reservations
-		 WHERE reservation_id='res-r0303' AND site_id=$1`, h.siteID); evidence != "" {
-		t.Errorf("R03-03：旧主不得写释放证据，实际 %q", evidence)
 	}
 	// 容量不因旧主释放而下降：仍在占用态的预约行数不变。
 	if n := h.scalarInt(t,
