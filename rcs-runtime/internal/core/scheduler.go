@@ -1199,11 +1199,14 @@ func (sc *Scheduler) planRoutesTo(ctx context.Context, snap *Snapshot, cfg *poli
 // SegmentPlan 是续段规划结果（D+A）：是否可得、是否已在目标节点、下一段有向边，
 // 以及该段的等待点/资源容量约束（提交授权时按同一口径复核）。
 type SegmentPlan struct {
-	Found        bool
-	Arrived      bool
-	Hop          graphHop
-	Reason       string
-	NoRoute      bool
+	Found   bool
+	Arrived bool
+	Hop     graphHop
+	Reason  string
+	NoRoute bool
+	// Blocked 表示不可达是封路/保护导致（不封路时可达），调用方应保持等待，
+	// 不得回退“已授权前缀”继续推进。
+	Blocked      bool
 	WaitPointID  string
 	WaitCapacity int32
 }
@@ -1273,6 +1276,7 @@ func (sc *Scheduler) PlanContinuationSegment(ctx context.Context, siteID, taskID
 	if len(res.Routes) == 0 {
 		out.Reason = res.Reason
 		out.NoRoute = true
+		out.Blocked = res.Blocked
 		return out, nil
 	}
 	route := res.Routes[0]

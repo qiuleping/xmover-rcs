@@ -17,6 +17,7 @@ package integration
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -137,5 +138,148 @@ func TestQ1ContinuationRejectsFrozenHandoff(t *testing.T) {
 	state, wms := q1mTaskState(t, testURL, siteID, taskID)
 	if rcsv1.TaskState(state) != rcsv1.TaskState_TASK_RUNNING {
 		t.Errorf("⑨b：交接冻结期间任务必须保持 RUNNING(5)，实际 %d（wms=%s）", state, wms)
+	}
+}
+
+// TestQ1ExpiredGrantReleasedAndRenewed（活性）——段预约在入场前超窗（ENTER_GRANTED
+// 且无离开事件）时，不得每个 tick 都按“授权时窗已过期”挡住任务：下一 tick 必须
+// 回收过期行并重建窗口，订单照常下发。
+func TestQ1ExpiredGrantReleasedAndRenewed(t *testing.T) {
+	const siteID = "site-a"
+	store, sched, testURL := startScheduler(t, siteID)
+	conn := pgxMustConn(t, testURL)
+	seedDomain(t, testURL, siteID, "dom-1")
+	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
+	seedGraphEdge(t, testURL, siteID, "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "B", 1)
+	seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
+	seedActiveActivation(t, testURL, siteID, "act-expired")
+	seedMapNodePose(t, testURL, siteID, "act-expired", "map-lab", "B", 33, 44)
+
+	ledger := newActionLedger()
+	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, ledger)
+	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
+	taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q1-EXPIRED", "B", "V-1")
+	seedRobotIntent(t, testURL, siteID, taskID, "intent-q1-expired", "load-1",
+		"robot.load", "", `{"station":"B"}`)
+
+	// 入场前已超窗的 ENTER_GRANTED 预约（没有离开事件，RevokeExpiredReservations 不处理）。
+	if _, err := conn.Exec(context.Background(),
+		`INSERT INTO rcs_core.resource_reservations
+		 (reservation_id, site_id, domain_id, physical_resource_id, conflict_group_id,
+		  task_id, vehicle_id, capacity_unit, window_start, window_end, wait_point_id,
+		  state, authorization_version)
+		 VALUES ('res-expired-1',$1,'dom-1','R-AB','cg-ab',$2,'V-1',1,
+		         now() - interval '10 minutes', now() - interval '1 minute','B',
+		         'ENTER_GRANTED',1)`, siteID, taskID); err != nil {
+		t.Fatalf("插入超窗预约失败: %v", err)
+	}
+
+	order, _ := runOrderWorker(t, store, sched, robot, testURL, siteID, 3*time.Second)
+	if order == nil {
+		t.Fatalf("超窗预约必须被回收并重建窗口，下一 tick 应能推进，实际零外发")
+	}
+	if key := order.GetRobotOrderKey(); !strings.HasSuffix(key, "-s1") {
+		t.Errorf("应下发首段订单键，实际 %s", key)
+	}
+	// 过期行被置 RELEASED，且释放时间落库。
+	var state string
+	var releasedAt *time.Time
+	if err := conn.QueryRow(context.Background(),
+		`SELECT state, released_at FROM rcs_core.resource_reservations
+		 WHERE reservation_id='res-expired-1'`).Scan(&state, &releasedAt); err != nil {
+		t.Fatalf("读取过期预约失败: %v", err)
+	}
+	if state != "RELEASED" || releasedAt == nil {
+		t.Errorf("超窗预约应置 RELEASED 并写 released_at，实际 state=%s released_at=%v",
+			state, releasedAt)
+	}
+	// 新窗口已重建（活跃且未过期）。
+	if n := queryCount(t, testURL,
+		`SELECT count(*) FROM rcs_core.resource_reservations
+		 WHERE site_id=$1 AND task_id=$2 AND physical_resource_id='R-AB'
+		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')
+		   AND window_end > now()`, siteID, taskID); n != 1 {
+		t.Errorf("应重建 1 条未过期预约，实际 %d 条", n)
+	}
+	// 不得再记“段授权过期”拒绝（该分支已由回收重建取代）。
+	if n := queryCount(t, testURL,
+		`SELECT count(*) FROM rcs_core.audit_log
+		 WHERE site_id=$1 AND action='order_contract' AND result='rejected'
+		   AND detail->>'reason'='SEGMENT_AUTHORIZATION_EXPIRED'`, siteID); n != 0 {
+		t.Errorf("超窗应回收重建，不应记 SEGMENT_AUTHORIZATION_EXPIRED，实际 %d 条", n)
+	}
+}
+
+// TestQ1ContinuationBlockedKeepsWaiting（封路口径）——续段被保护资源封路时
+// （不封路可达、封路后不可达）必须保持 RUNNING 等待，不得回退“已授权前缀”把车
+// 继续往前送；只有真不可达才允许编前缀段。
+func TestQ1ContinuationBlockedKeepsWaiting(t *testing.T) {
+	const siteID = "site-a"
+	store, sched, testURL := startScheduler(t, siteID)
+	conn := pgxMustConn(t, testURL)
+	seedDomain(t, testURL, siteID, "dom-1")
+	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
+	seedGraphEdge(t, testURL, siteID, "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "B", 1)
+	seedGraphEdge(t, testURL, siteID, "E-B-C", "B", "C", 1.0, "R-BC", "cg-bc", "C", 1)
+	seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
+	seedResourceAuth(t, testURL, siteID, "R-BC", 1, "cg-bc")
+	seedActiveActivation(t, testURL, siteID, "act-blocked")
+	seedMapNodePose(t, testURL, siteID, "act-blocked", "map-lab", "B", 33, 44)
+	seedMapNodePose(t, testURL, siteID, "act-blocked", "map-lab", "C", 55, 66)
+
+	ledger := newActionLedger()
+	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, ledger)
+	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
+	taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q1-BLOCKED", "C", "V-1")
+	seedRobotIntent(t, testURL, siteID, taskID, "intent-q1-blocked", "load-1",
+		"robot.load", "", `{"station":"C"}`)
+
+	luaClient := startLuaServer(t, []string{siteID})
+	runWorker(t, store, sched, core.WorkerConfig{
+		SiteID: siteID, Interval: 20 * time.Millisecond, ResendAfter: 50 * time.Millisecond,
+		Lua: luaClient, Robot: robot,
+	})
+	seg1Key := "RO-" + taskID + "-load-1-s1"
+	waitOrderKey(t, robot, seg1Key, 5*time.Second)
+
+	// 续段资源 R-BC 被封（现场实占）：B→C 规划走不通，但 B 仍能到 C 的拓扑存在。
+	if _, err := conn.Exec(context.Background(),
+		`UPDATE rcs_core.resource_authorizations SET state='OCCUPIED'
+		 WHERE site_id=$1 AND physical_resource_id='R-BC'`, siteID); err != nil {
+		t.Fatalf("封路失败: %v", err)
+	}
+	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "B", "map-lab", 33, 44)
+	robot.mu.Lock()
+	cmdID, ref := robot.lastCommandID, robot.lastProtocolRef
+	robot.mu.Unlock()
+	if err := robot.report(context.Background(), cmdID, ref); err != nil {
+		t.Fatalf("回证首段失败: %v", err)
+	}
+	time.Sleep(600 * time.Millisecond)
+
+	// 封路期间不得下发 s2（无论按规划缺口还是按前缀回退都不允许）。
+	robot.mu.Lock()
+	lastKey := ""
+	if robot.lastOrder != nil {
+		lastKey = robot.lastOrder.GetRobotOrderKey()
+	}
+	robot.mu.Unlock()
+	if strings.HasSuffix(lastKey, "-s2") {
+		t.Errorf("封路时不得下发续段订单，实际 %s", lastKey)
+	}
+	if n := queryCount(t, testURL,
+		`SELECT count(*) FROM rcs_core.order_authorization
+		 WHERE site_id=$1 AND task_id=$2 AND order_key LIKE $3`, siteID, taskID, "%-s2"); n != 0 {
+		t.Errorf("封路时不得登记续段段行，实际 %d 条", n)
+	}
+	// 任务保持 RUNNING（不是失败/成功）。
+	var state int32
+	if err := conn.QueryRow(context.Background(),
+		`SELECT state FROM rcs_core.tasks WHERE site_id=$1 AND task_id=$2`,
+		siteID, taskID).Scan(&state); err != nil {
+		t.Fatalf("读取任务状态失败: %v", err)
+	}
+	if rcsv1.TaskState(state) != rcsv1.TaskState_TASK_RUNNING {
+		t.Errorf("封路等待期间任务应保持 RUNNING，实际 %v", rcsv1.TaskState(state))
 	}
 }

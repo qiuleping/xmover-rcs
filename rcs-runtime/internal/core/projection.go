@@ -29,6 +29,19 @@ import (
 // defaultProjectionDomain 是地图与设备配置都未声明调度域时的兜底域（单域站点）。
 const defaultProjectionDomain = "default"
 
+// validateProjectionWaitPoints 校验“段末等待点 == 段末节点”的拓扑不变量：
+// 空等待点按段末节点补齐；非空且不相等即拒绝激活（blocking，无例外）。
+func validateProjectionWaitPoints(p *releaseProjection) error {
+	for edgeID, e := range p.edges {
+		if e.WaitPointID != "" && e.WaitPointID != e.EndNode {
+			return status.Errorf(codes.FailedPrecondition,
+				"EDGE_WAIT_POINT_INVALID: 边 %s（%s→%s）的等待点 %q 不是段末节点；"+
+					"地图发布要求 wait_point_id == end_node", edgeID, e.StartNode, e.EndNode, e.WaitPointID)
+		}
+	}
+	return nil
+}
+
 // manifestArtifactID 是清单制品的固定 artifactId（与 rcs-map 冻结约定一致）。
 const manifestArtifactID = "manifest"
 
@@ -484,8 +497,22 @@ func (s *Store) applyReleaseProjection(ctx context.Context, tx store.Tx, siteID,
 				return nil, err
 			}
 		}
+		// R04/D+A 拓扑不变量：段末等待点必须是段末节点（wait_point_id == end_node）。
+		// 发布方若把等待点填成入口侧节点，订单编译会在每个段末判不可续，造成站点级
+		// 停摆；这里在激活投影阶段整体拦截，回滚激活（不产生半套执行图）。
+		// 审计 SQL：
+		//   SELECT edge_id, start_node, end_node, wait_point_id
+		//     FROM rcs_core.scheduling_graph
+		//    WHERE site_id=$1 AND wait_point_id <> end_node;
+		if err := validateProjectionWaitPoints(p); err != nil {
+			return nil, err
+		}
 		for _, edgeID := range sortedKeys(p.edges) {
 			e := p.edges[edgeID]
+			if e.WaitPointID == "" {
+				// 未显式声明等待点时按段末节点补齐，保持 wait_point_id == end_node。
+				e.WaitPointID = e.EndNode
+			}
 			if _, err := tx.Exec(ctx,
 				`INSERT INTO rcs_core.scheduling_graph
 				 (site_id, graph_version, edge_id, start_node, end_node, cost_seconds,

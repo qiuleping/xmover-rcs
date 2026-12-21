@@ -115,6 +115,9 @@ type Route struct {
 type RouteResult struct {
 	Routes []*Route
 	Reason string
+	// Blocked 表示“不封路时可达、封路后不可达”：用于区分真正图上不可达
+	// （可回退已授权前缀）与临时封路/保护（应保持等待，不得越权推进前缀）。
+	Blocked bool
 }
 
 // RoutePlanner 为指定车辆和起讫点返回可复核的候选路径。

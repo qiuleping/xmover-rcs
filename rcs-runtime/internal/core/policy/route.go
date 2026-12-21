@@ -32,6 +32,11 @@ func (d *DijkstraRoute) Plan(ctx context.Context, in contract.RouteInput) (contr
 	path := dijkstra(in.Snapshot, in.Vehicle.PositionNode, in.GoalNode, in.MachineType, blocked)
 	if path == nil {
 		res.Reason = "无可行路径（封路或目标不可达）"
+		res.Blocked = len(blocked) > 0 &&
+			dijkstra(in.Snapshot, in.Vehicle.PositionNode, in.GoalNode, in.MachineType, nil) != nil
+		if res.Blocked {
+			res.Reason = "封路导致目标暂不可达"
+		}
 		return res, nil
 	}
 	res.Routes = append(res.Routes, routeOf(path))
@@ -72,6 +77,11 @@ func (a *AStarRoute) Plan(ctx context.Context, in contract.RouteInput) (contract
 	path := aStar(in.Snapshot, in.Vehicle.PositionNode, in.GoalNode, in.MachineType, blocked)
 	if path == nil {
 		res.Reason = "无可行路径（封路或目标不可达）"
+		res.Blocked = len(blocked) > 0 &&
+			aStar(in.Snapshot, in.Vehicle.PositionNode, in.GoalNode, in.MachineType, nil) != nil
+		if res.Blocked {
+			res.Reason = "封路导致目标暂不可达"
+		}
 		return res, nil
 	}
 	res.Routes = append(res.Routes, routeOf(path))

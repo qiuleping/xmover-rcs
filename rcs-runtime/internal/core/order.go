@@ -47,8 +47,6 @@ const (
 	orderErrSegmentHold = "SEGMENT_UNAVAILABLE"
 	// orderErrSegmentEnd 表示已规划段的终点不是合法续段点（无法安全停车并重新授权）。
 	orderErrSegmentEnd = "SEGMENT_END_NOT_CONTINUABLE"
-	// orderErrGrantExpired 表示段资源的活动预约时窗已过期，不得按旧窗口下发。
-	orderErrGrantExpired = "SEGMENT_AUTHORIZATION_EXPIRED"
 )
 
 // segmentPoseSourceMap 是订单位姿来源：激活发布投影到执行域的地图几何。
@@ -223,15 +221,6 @@ func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID stri
 		seenResource := make(map[string]bool, len(path))
 		var grantVersion uint64
 		for i, hop := range path {
-			if expired, eerr := w.segmentGrantExpired(ctx, taskID, vehicleID, hop.ResourceID); eerr != nil {
-				return nil, eerr
-			} else if expired {
-				w.st.recordOrderContractEvent(ctx, w.cfg.SiteID, taskID, it.commandID,
-					w.cfg.OrderContractMode, "rejected", orderErrGrantExpired)
-				return nil, status.Errorf(codes.FailedPrecondition,
-					"SEGMENT_AUTHORIZATION_EXPIRED: %s 节点 %s→%s 的资源 %s 授权时窗已过期，拒绝下发",
-					orderErrGrantExpired, hop.StartNode, hop.EndNode, hop.ResourceID)
-			}
 			// 段末等待位只由最后一跳占用：中间走廊节点不得重复申请同一等待点容量，
 			// 否则多跳前缀会在自己的段末等待点上撞容量。
 			grantHop := hop
@@ -578,7 +567,7 @@ func (w *Worker) nextSegmentPath(ctx context.Context, taskID, vehicleID string,
 		}
 		if !found {
 			// 规划器不可达：按已授权前缀贪心继续，不许用“整条路线不可达”当作空集。
-			greedy, ok, gerr := w.greedyPrefixHop(ctx, node, machineType)
+			greedy, ok, gerr := w.greedyPrefixHop(ctx, node, machineType, station)
 			if gerr != nil {
 				return nil, gerr
 			}
@@ -612,7 +601,8 @@ func (w *Worker) plannedHop(ctx context.Context, taskID, vehicleID, node,
 		return graphHop{}, false, err
 	}
 	if !segment.Found {
-		if segment.NoRoute {
+		if segment.NoRoute && !segment.Blocked {
+			// 真正图上不可达：由调用方回退“已授权前缀”，不当作空集。
 			return graphHop{}, false, nil
 		}
 		// 规划不可得（域冻结/机型不符/封路/容量不足）：按续段不可得保持 RUNNING，
@@ -668,17 +658,29 @@ func (w *Worker) hasOutgoingEdges(ctx context.Context, node, machineType string)
 }
 
 // greedyPrefixHop 在“目标整体不可达”时沿已授权出边贪心取下一跳：优先取段末
-// 即合法等待点的边，其次按代价最小；只允许本车型通行。走到等待点即停。
-func (w *Worker) greedyPrefixHop(ctx context.Context, node, machineType string) (graphHop, bool, error) {
+// 即合法等待点的边，其次按代价最小；只允许本车型通行，并要求该边终点仍可到达
+// 目标站点（反向可达性、忽略封路），避免把车送到反方向等待点。目标节点完全
+// 不在图上时不做方向约束（此时只能按等待点拓扑前进）。
+func (w *Worker) greedyPrefixHop(ctx context.Context, node, machineType,
+	station string) (graphHop, bool, error) {
 	var hop graphHop
 	err := w.st.db.QueryRow(ctx,
-		`SELECT edge_id, start_node, end_node, cost_seconds, resource_id,
+		`WITH RECURSIVE reach(node) AS (
+		     SELECT $3::text
+		   UNION
+		     SELECT sg.start_node FROM rcs_core.scheduling_graph sg
+		       JOIN reach r ON sg.end_node = r.node
+		      WHERE sg.site_id=$1
+		        AND ($2='' OR sg.machine_type IS NULL OR sg.machine_type='' OR sg.machine_type=$2)
+		 )
+		 SELECT edge_id, start_node, end_node, cost_seconds, resource_id,
 		        wait_point_id, wait_capacity
-		 FROM rcs_core.scheduling_graph
-		 WHERE site_id=$1 AND start_node=$2
-		   AND ($3='' OR machine_type IS NULL OR machine_type='' OR machine_type=$3)
-		 ORDER BY (wait_point_id = end_node) DESC, cost_seconds, edge_id
-		 LIMIT 1`, w.cfg.SiteID, node, machineType).
+		 FROM rcs_core.scheduling_graph sg
+		 WHERE sg.site_id=$1 AND sg.start_node=$4
+		   AND ($2='' OR sg.machine_type IS NULL OR sg.machine_type='' OR sg.machine_type=$2)
+		   AND ((SELECT count(*) FROM reach) <= 1 OR sg.end_node IN (SELECT node FROM reach))
+		 ORDER BY (sg.wait_point_id = sg.end_node) DESC, sg.cost_seconds, sg.edge_id
+		 LIMIT 1`, w.cfg.SiteID, machineType, station, node).
 		Scan(&hop.EdgeID, &hop.StartNode, &hop.EndNode, &hop.Cost, &hop.ResourceID,
 			&hop.WaitPointID, &hop.WaitCapacity)
 	if err == store.ErrNoRows {
@@ -765,6 +767,10 @@ func (w *Worker) ensureSegmentAuthorization(ctx context.Context, taskID, vehicle
 		// 边未绑定资源（纯拓扑边）：无容量对象，无需授权。
 		return 0, nil
 	}
+	// 先回收本任务超窗预约，再按当前容量重建窗口：过期行不得让续段永久卡住。
+	if err := w.releaseExpiredGrants(ctx, taskID, vehicleID); err != nil {
+		return 0, err
+	}
 	authorized, err := w.currentAuthorizedResources(ctx, taskID, vehicleID)
 	if err != nil {
 		return 0, err
@@ -828,24 +834,27 @@ func (w *Worker) nextSegmentPlan(ctx context.Context, taskID string,
 	return plan, nil
 }
 
-// segmentGrantExpired 判断本任务（本车或未绑定车辆）在该资源上是否存在活动但
-// 已过期（window_end<=now）的预约：过期窗口不得复用为续段授权。
-func (w *Worker) segmentGrantExpired(ctx context.Context, taskID, vehicleID, resourceID string) (bool, error) {
-	if resourceID == "" {
-		return false, nil
-	}
-	var expired bool
-	err := w.st.db.QueryRow(ctx,
-		`SELECT EXISTS(SELECT 1 FROM rcs_core.resource_reservations
-		   WHERE site_id=$1 AND task_id=$2 AND physical_resource_id=$3
-		     AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')
-		     AND ($4='' OR vehicle_id IS NULL OR vehicle_id=$4)
-		     AND window_end <= now())`,
-		w.cfg.SiteID, taskID, resourceID, vehicleID).Scan(&expired)
+// releaseExpiredGrants 回收本任务（本车或未绑定车辆）已超窗的活动预约：
+// RESERVED 之外，ENTER_GRANTED/OCCUPIED/UNKNOWN 只能靠离开证据释放，若入场前
+// 超窗且没有离开事件，不回收会让任务每个 tick 都被旧窗口挡住（活性死锁）。
+// 回收后由 ensureSegmentAuthorization 在同一 tick 重建新窗口；物理占用仍由
+// device_occupancy/资源保护拦（不会因回收预约而放行实占资源）。
+func (w *Worker) releaseExpiredGrants(ctx context.Context, taskID, vehicleID string) error {
+	tag, err := w.st.db.Exec(ctx,
+		`UPDATE rcs_core.resource_reservations
+		 SET state='RELEASED', released_at=now(), updated_at=now()
+		 WHERE site_id=$1 AND task_id=$2
+		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')
+		   AND ($3='' OR vehicle_id IS NULL OR vehicle_id=$3)
+		   AND window_end <= now()`, w.cfg.SiteID, taskID, vehicleID)
 	if err != nil {
-		return false, err
+		return err
 	}
-	return expired, nil
+	if n := tag.RowsAffected(); n > 0 {
+		w.cfg.Logger.Info("expired segment grants released; rebuilding window",
+			"siteId", w.cfg.SiteID, "taskId", taskID, "vehicleId", vehicleID, "released", n)
+	}
+	return nil
 }
 
 // orderSegmentSeq 从订单键解析段序号（-s<N> 后缀，Q-08 命名约定）；
