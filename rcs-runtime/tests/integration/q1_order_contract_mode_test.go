@@ -30,6 +30,9 @@ func seedUnknownResultScenario(t *testing.T, extID string) (*core.Store, *core.S
 	// “订单编译 → 许可 → reconcile 未知结果”的判断点（否则用例会空转通过）。
 	seedGraphEdge(t, testURL, "site-a", "edge-1", "N1", "P-01", 1.0, "R1", "cg-1", "N1", 2)
 	seedResourceAuth(t, testURL, "site-a", "R1", 1, "cg-1")
+	// D+A：订单编译需要激活版本的地图节点几何（否则 fail-closed 到不了本用例判断点）。
+	seedActiveActivation(t, testURL, "site-a", "act-q1-mode")
+	seedMapNodePose(t, testURL, "site-a", "act-q1-mode", "map-lab", "P-01", 30, 40)
 
 	ctx := context.Background()
 	rep, err := store.SubmitTask(ctx, "site-a", "test", "",

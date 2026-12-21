@@ -74,8 +74,11 @@ type fakeRobotAdapter struct {
 	ledger     *actionLedger
 	commands   map[string]string // commandId -> actionType
 	lastOrder  *rcsv1.RobotOrder // 最近一次收到的类型化订单（协议字段断言）
-	mu         sync.Mutex
-	sendCalls  int
+	// D+A 续段用例：记录最近一次命令与协议引用，供测试在“车辆到达段末”后手工回证。
+	lastCommandID   string
+	lastProtocolRef *rcsv1.ProtocolCommandRef
+	mu              sync.Mutex
+	sendCalls       int
 }
 
 // newFakeRobotAdapter 登记设备会话并上报自动模式快照（位置节点 N1）。
@@ -136,6 +139,8 @@ func (f *fakeRobotAdapter) SendCommand(ctx context.Context, in *rcsv1.SendComman
 		}
 	}
 	f.commands[in.GetCommandId()] = cmdType
+	f.lastCommandID = in.GetCommandId()
+	f.lastProtocolRef = protocolRef
 	f.mu.Unlock()
 	f.ledger.run(in.GetCommandId(), cmdType)
 	if f.autoReport {
@@ -219,6 +224,9 @@ func seedWorkerSite(t *testing.T, testURL, siteID, vehicleID string) {
 	seedVehicle(t, testURL, siteID, vehicleID, "dom-1", "AGV")
 	seedGraphEdge(t, testURL, siteID, "edge-1", "N1", "P-01", 1.0, "R1", "cg-1", "N1", 2)
 	seedResourceAuth(t, testURL, siteID, "R1", 1, "cg-1")
+	// D+A：订单 targetPose 只取激活版本的地图几何（缺少时核心 fail-closed）。
+	seedActiveActivation(t, testURL, siteID, "act-worker")
+	seedMapNodePose(t, testURL, siteID, "act-worker", "map-lab", "P-01", 30, 40)
 }
 
 // submitLoadWaitUnload 提交 WMS 有序动作 load → wait → unload 任务并返回 taskID。

@@ -1,0 +1,244 @@
+package core
+
+// 多跳续段授权（D+A，23Q0 §10）：任务到达段末后为下一段申请授权，每段独立
+// 订单键；续段授权复用首段提交事务的容量/版本/栅栏校验，避免工作者绕过调度
+// 直接占用资源，也避免把整条路线一次性解锁。
+//
+// 语义边界：
+//   - 一次只授予一段（一个调度图边对应的物理资源），段成功不释放下一段；
+//   - 授权申请失败返回错误，调用方保持 RUNNING、限频告警、不重发；
+//   - 续段意图（同一 WMS 步骤的下一段命令）单独一条 command_intents 记录，
+//     因此命令 ID 与订单键都是新的，适配器不需要处理“同命令换订单”。
+
+import (
+	"context"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/store"
+)
+
+// ContinuationGrantInput 是续段授权申请输入（单段单资源）。
+type ContinuationGrantInput struct {
+	SiteID       string
+	TaskID       string
+	VehicleID    string
+	EdgeID       string
+	ResourceID   string
+	CapacityUnit int32
+	TTL          time.Duration
+}
+
+// CommitContinuationSegment 为任务申请下一段的资源授权，返回新的授权版本。
+//
+// 事务内依次执行：生产租约与站点代次栅栏 → 任务行（状态/车辆绑定）→ 资源父行
+// （锁序稳定）→ 幂等复核（本任务已有活跃预约直接复用）→ 容量与保护状态复核 →
+// 写 RESERVED 预约并推进父行授权版本。
+func (s *Store) CommitContinuationSegment(ctx context.Context,
+	in *ContinuationGrantInput) (uint64, error) {
+	if in == nil || in.TaskID == "" || in.VehicleID == "" || in.ResourceID == "" {
+		return 0, status.Error(codes.InvalidArgument,
+			"INVALID_REQUEST: 续段授权缺少任务、车辆或资源")
+	}
+	ttl := in.TTL
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+	capacityUnit := in.CapacityUnit
+	if capacityUnit <= 0 {
+		capacityUnit = 1
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// R08：关键写入先复核租约与代次，旧主/旧代次零业务写。
+	if err := s.commitFenceTx(ctx, tx, in.SiteID, commitOpDispatch); err != nil {
+		return 0, err
+	}
+
+	// 任务必须仍在执行态，且车辆唯一分配仍属于本任务。
+	var taskState int32
+	if err := tx.QueryRow(ctx,
+		`SELECT state FROM rcs_core.tasks
+		 WHERE task_id=$1 AND site_id=$2 AND archived_at IS NULL FOR UPDATE`,
+		in.TaskID, in.SiteID).Scan(&taskState); err == store.ErrNoRows {
+		return 0, status.Error(codes.NotFound, "TASK_NOT_FOUND")
+	} else if err != nil {
+		return 0, err
+	}
+	switch rcsv1.TaskState(taskState) {
+	case rcsv1.TaskState_TASK_ASSIGNED, rcsv1.TaskState_TASK_RUNNING:
+	default:
+		return 0, status.Errorf(codes.FailedPrecondition,
+			"TASK_NOT_ACTIVE: 任务 %s 状态 %d 不接受续段授权", in.TaskID, taskState)
+	}
+	var curDomain string
+	var assigned *string
+	if err := tx.QueryRow(ctx,
+		`SELECT current_domain_id, assigned_task_id FROM rcs_core.vehicles
+		 WHERE vehicle_id=$1 AND site_id=$2 FOR UPDATE`,
+		in.VehicleID, in.SiteID).Scan(&curDomain, &assigned); err == store.ErrNoRows {
+		return 0, status.Error(codes.NotFound, "VEHICLE_NOT_FOUND")
+	} else if err != nil {
+		return 0, err
+	}
+	if assigned == nil || *assigned != in.TaskID {
+		return 0, status.Errorf(codes.FailedPrecondition,
+			"VEHICLE_NOT_ASSIGNED: 车辆 %s 未绑定任务 %s", in.VehicleID, in.TaskID)
+	}
+
+	// 幂等：本任务已有活跃预约时直接复用其授权版本（重试不重复占容量）。
+	var reusedVer int64
+	err = tx.QueryRow(ctx,
+		`SELECT authorization_version FROM rcs_core.resource_reservations
+		 WHERE site_id=$1 AND task_id=$2 AND physical_resource_id=$3
+		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')
+		 ORDER BY created_at DESC LIMIT 1`,
+		in.SiteID, in.TaskID, in.ResourceID).Scan(&reusedVer)
+	if err == nil {
+		if err := tx.Commit(ctx); err != nil {
+			return 0, err
+		}
+		return uint64(reusedVer), nil
+	}
+	if err != store.ErrNoRows {
+		return 0, err
+	}
+
+	// 资源父行：保护状态与容量复核（与首段提交同一口径）。
+	var authState string
+	var authVer, capacity int64
+	var conflictGroup *string
+	if err := tx.QueryRow(ctx,
+		`SELECT state, authorization_version, capacity_unit, conflict_group_id
+		 FROM rcs_core.resource_authorizations
+		 WHERE site_id=$1 AND physical_resource_id=$2 FOR UPDATE`,
+		in.SiteID, in.ResourceID).Scan(&authState, &authVer, &capacity, &conflictGroup); err == store.ErrNoRows {
+		// 资源未登记：无法确认容量与归属，拒绝续段（不得凭空放行）。
+		return 0, status.Errorf(codes.FailedPrecondition,
+			"RESOURCE_NOT_REGISTERED: 资源 %s 未登记授权父行", in.ResourceID)
+	} else if err != nil {
+		return 0, err
+	}
+	if authState == "OCCUPIED" || authState == "UNKNOWN" || authState == "FROZEN" {
+		return 0, status.Errorf(codes.FailedPrecondition,
+			"RESOURCE_PROTECTED: 资源 %s 处于 %s 保护", in.ResourceID, authState)
+	}
+	used, err := s.repo.ActiveResourceCapacity(ctx, tx, in.SiteID, in.ResourceID)
+	if err != nil {
+		return 0, err
+	}
+	if used+int64(capacityUnit) > capacity {
+		return 0, status.Errorf(codes.FailedPrecondition,
+			"CAPACITY_CONFLICT: 资源 %s 容量不足（%d/%d）",
+			in.ResourceID, used+int64(capacityUnit), capacity)
+	}
+	cg := "cg:" + in.ResourceID
+	if conflictGroup != nil && *conflictGroup != "" {
+		cg = *conflictGroup
+	}
+	now := time.Now().UTC()
+	newVer := uint64(authVer) + 1
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO rcs_core.resource_reservations
+		 (reservation_id, site_id, domain_id, physical_resource_id, conflict_group_id,
+		  task_id, vehicle_id, capacity_unit, window_start, window_end, wait_point_id,
+		  state, authorization_version)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,'RESERVED',$11)`,
+		newID(), in.SiteID, curDomain, in.ResourceID, cg, in.TaskID, in.VehicleID,
+		capacityUnit, now, now.Add(ttl), int64(newVer)); err != nil {
+		return 0, err
+	}
+	newState := strongestState(authState, "RESERVED")
+	if _, err := tx.Exec(ctx,
+		`UPDATE rcs_core.resource_authorizations
+		 SET authorization_version=$3, state=$4, reserved_by=$5, updated_at=now()
+		 WHERE site_id=$1 AND physical_resource_id=$2`,
+		in.SiteID, in.ResourceID, int64(newVer), newState, in.TaskID); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return newVer, nil
+}
+
+// CreateContinuationIntent 为同一 WMS 步骤创建下一段的命令意图（D+A）。
+//
+// 段末证据确认后调用：迭代号取该步骤当前最大值 +1，命令意图与工作流步骤同事务
+// 落库，保证“同一动作只执行一次”的幂等口径不变；重复调用返回既有意图，不新增。
+func (s *Store) CreateContinuationIntent(ctx context.Context, siteID, taskID string,
+	base *workerIntent) (string, error) {
+	if base == nil || base.stepKey == "" || base.actionType == "" {
+		return "", status.Error(codes.InvalidArgument,
+			"INVALID_REQUEST: 续段意图缺少步骤或动作类型")
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := s.commitFenceTx(ctx, tx, siteID, commitOpIntentResult); err != nil {
+		return "", err
+	}
+	var taskState int32
+	if err := tx.QueryRow(ctx,
+		`SELECT state FROM rcs_core.tasks
+		 WHERE task_id=$1 AND site_id=$2 AND archived_at IS NULL FOR UPDATE`,
+		taskID, siteID).Scan(&taskState); err == store.ErrNoRows {
+		return "", status.Error(codes.NotFound, "TASK_NOT_FOUND")
+	} else if err != nil {
+		return "", err
+	}
+	if rcsv1.TaskState(taskState) != rcsv1.TaskState_TASK_RUNNING {
+		return "", status.Errorf(codes.FailedPrecondition,
+			"TASK_NOT_ACTIVE: 任务 %s 状态 %d 不接受续段意图", taskID, taskState)
+	}
+	// 幂等：本步骤最后一条意图尚未下发（command_id 为空）且为续段意图时复用。
+	var existingID string
+	var existingIter int64
+	var existingCmd *string
+	err = tx.QueryRow(ctx,
+		`SELECT intent_id, iteration, command_id FROM rcs_core.command_intents
+		 WHERE task_id=$1 AND step_key=$2
+		 ORDER BY iteration DESC LIMIT 1`,
+		taskID, base.stepKey).Scan(&existingID, &existingIter, &existingCmd)
+	if err == nil && existingCmd == nil && int64(base.iteration) < existingIter {
+		if err := tx.Commit(ctx); err != nil {
+			return "", err
+		}
+		return existingID, nil
+	}
+	if err != nil && err != store.ErrNoRows {
+		return "", err
+	}
+	intentID := newID()
+	iteration := existingIter + 1
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO rcs_core.command_intents
+		 (intent_id, site_id, task_id, step_key, iteration, action_type,
+		  target_resource_id, parameters, state, committed_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,'committed',now())`,
+		intentID, siteID, taskID, base.stepKey, iteration, base.actionType,
+		base.targetRes, string(base.parameters)); err != nil {
+		return "", err
+	}
+	// 工作流步骤快照沿用同步骤上一条记录，保持“同步骤同意图”的可核对性。
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO rcs_core.workflow_steps (task_id, step_key, iteration, intent)
+		 SELECT task_id, step_key, $3, intent FROM rcs_core.workflow_steps
+		 WHERE task_id=$1 AND step_key=$2 ORDER BY iteration DESC LIMIT 1`,
+		taskID, base.stepKey, iteration); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return intentID, nil
+}

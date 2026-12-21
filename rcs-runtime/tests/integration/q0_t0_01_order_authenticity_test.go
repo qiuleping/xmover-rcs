@@ -167,6 +167,9 @@ func TestQ0T001OrderMatchesAuthorizedSegment(t *testing.T) {
 	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
 	seedGraphEdge(t, testURL, siteID, "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "B", 1)
 	seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
+	// D+A：订单 targetPose 必须来自激活发布投影的地图几何（不再以车辆位姿占位）。
+	seedActiveActivation(t, testURL, siteID, "act-q0-t001")
+	seedMapNodePose(t, testURL, siteID, "act-q0-t001", "map-lab", "B", 33, 44)
 
 	ledger := newActionLedger()
 	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", true, ledger)
@@ -271,9 +274,9 @@ func TestQ0T001OrderMatchesAuthorizedSegment(t *testing.T) {
 			t.Errorf("R04：节点 %s 坐标被默认成 0,0: %+v", n.GetNodeId(), p)
 		}
 	}
-	if tp := order.GetTargetPose(); tp.GetXM() != 11 || tp.GetYM() != 22 ||
+	if tp := order.GetTargetPose(); tp.GetXM() != 33 || tp.GetYM() != 44 ||
 		tp.GetMapId() != "map-lab" {
-		t.Errorf("R04：targetPose 必须等于终点真实位姿（map-lab,11,22），实际 %+v", tp)
+		t.Errorf("R04：targetPose 必须等于终点真实地图几何（map-lab,33,44），实际 %+v", tp)
 	}
 }
 
@@ -327,6 +330,10 @@ func TestQ0T001MultiHopAuthorizedKeepsActionOffFirstHop(t *testing.T) {
 	seedGraphEdge(t, testURL, siteID, "E-B-C", "B", "C", 1.0, "R-BC", "cg-bc", "C", 1)
 	seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
 	seedResourceAuth(t, testURL, siteID, "R-BC", 1, "cg-bc")
+	// D+A：首段终点 B 与续段终点 C 都需要真实几何才能编单。
+	seedActiveActivation(t, testURL, siteID, "act-q0-t001-multi")
+	seedMapNodePose(t, testURL, siteID, "act-q0-t001-multi", "map-lab", "B", 33, 44)
+	seedMapNodePose(t, testURL, siteID, "act-q0-t001-multi", "map-lab", "C", 55, 66)
 
 	ledger := newActionLedger()
 	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", true, ledger)

@@ -631,6 +631,28 @@ func applyExecutionEvidence(ctx context.Context, tx store.Tx, siteID, deviceID s
 	if resultState != nil && commandTerminal(*resultState) {
 		return nil
 	}
+	// D+A：段订单（stepPartial）的段末成功只代表“本段已执行”，不得把业务步骤
+	// 直接判成功——续段意图由工作者在段末证据落库后申请（否则任务会跳过目标工位的
+	// 取货/放货）。序号推进仍由 applyOrderSequenceFromEvidence 按段完成。
+	if result == cmdSucceeded {
+		orderKey := ev.GetProtocolRef().GetOrderId()
+		if orderKey == "" {
+			var refRaw []byte
+			if err := tx.QueryRow(ctx,
+				`SELECT protocol_ref FROM rcs_core.send_attempts
+				 WHERE site_id=$1 AND device_id=$2 AND command_id=$3
+				 ORDER BY attempt_no DESC LIMIT 1`,
+				siteID, deviceID, commandID).Scan(&refRaw); err == nil {
+				var ref rcsv1.ProtocolCommandRef
+				if uerr := protojson.Unmarshal(refRaw, &ref); uerr == nil {
+					orderKey = ref.GetOrderId()
+				}
+			}
+		}
+		if partial, perr := orderAuthorizationPartialTx(ctx, tx, siteID, orderKey); perr == nil && partial {
+			return nil
+		}
+	}
 	_, err = tx.Exec(ctx,
 		`UPDATE rcs_core.command_intents
 		 SET result_state=$4

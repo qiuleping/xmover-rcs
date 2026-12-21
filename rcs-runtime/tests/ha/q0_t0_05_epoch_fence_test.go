@@ -72,6 +72,19 @@ func seedHATopology(t *testing.T, h *harness) {
 	            resource_id, conflict_group_id, wait_point_id, wait_capacity)
 	           VALUES ($1,'g-q0','E-A-P01','A','P-01',1.0,'R-P01','cg-p01','P-01',1)
 	           ON CONFLICT (site_id, graph_version, edge_id) DO NOTHING`, h.siteID)
+	// D+A：订单编译要求“资源父行 + 当前激活的地图节点几何”，否则续段授权无法
+	// 复核容量、targetPose 也无法落到真实几何（产品语义，不是用例放宽）。
+	h.exec(t, `INSERT INTO rcs_core.resource_authorizations
+	           (site_id, physical_resource_id, authorization_version, state, capacity_unit, conflict_group_id)
+	           VALUES ($1,'R-P01',1,'RELEASED',1,'cg-p01')
+	           ON CONFLICT (site_id, physical_resource_id) DO NOTHING`, h.siteID)
+	h.exec(t, `INSERT INTO rcs_core.active_activation (site_id, activation_id, release_id)
+	           VALUES ($1,'act-q0-t005','rel-q0')
+	           ON CONFLICT (site_id) DO NOTHING`, h.siteID)
+	h.exec(t, `INSERT INTO rcs_core.map_node_poses
+	           (site_id, activation_id, map_id, node_id, frame_id, x_m, y_m, heading_rad)
+	           VALUES ($1,'act-q0-t005','map-q0','P-01','P-01',10,20,0)
+	           ON CONFLICT (site_id, activation_id, node_id) DO NOTHING`, h.siteID)
 }
 
 // reportPositionedState 上报带可信位姿的完整快照：R04 起订单编译要求起点位姿

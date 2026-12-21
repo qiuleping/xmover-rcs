@@ -170,6 +170,34 @@ func seedResourceAuthE2E(t *testing.T, conn *pgx.Conn, siteID, resourceID string
 	}
 }
 
+// seedMapGeometryE2E 投影生效激活与节点真实几何（D+A：订单 targetPose 只来自
+// map_node_poses；几何缺失时核心拒绝下发，不再用车辆位姿占位）。
+func seedMapGeometryE2E(t *testing.T, conn *pgx.Conn, siteID string,
+	nodes map[string][2]float64) {
+	t.Helper()
+	ctx := context.Background()
+	const activationID = "act-e2e"
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO rcs_core.active_activation (site_id, activation_id, release_id)
+		 VALUES ($1,$2,'rel-e2e')
+		 ON CONFLICT (site_id) DO UPDATE
+		 SET activation_id=$2, release_id='rel-e2e', updated_at=now()`,
+		siteID, activationID); err != nil {
+		t.Fatalf("插入生效激活指针失败: %v", err)
+	}
+	for nodeID, xy := range nodes {
+		if _, err := conn.Exec(ctx,
+			`INSERT INTO rcs_core.map_node_poses
+			 (site_id, activation_id, map_id, node_id, frame_id, x_m, y_m, heading_rad)
+			 VALUES ($1,$2,'map-sim',$3,$3,$4,$5,0)
+			 ON CONFLICT (site_id, activation_id, node_id) DO UPDATE
+			 SET x_m=$4, y_m=$5`,
+			siteID, activationID, nodeID, xy[0], xy[1]); err != nil {
+			t.Fatalf("插入节点位姿投影失败: %v", err)
+		}
+	}
+}
+
 // wmsPublish 以 V2.13 信封向 rcs-api 发布任务（载荷与协议契约一致）。
 func wmsPublish(t *testing.T, apiAddr, clientID, id, priority string, tasks []map[string]any) map[string]any {
 	t.Helper()
@@ -214,6 +242,10 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 	// 缺边时核心拒绝下发（不再构造伪边），因此夹具必须登记完整路线。
 	seedGraphEdgeE2E(t, conn, siteID, "e2", "P-01", "D-01", 2, "R-P01D01", "cg2", "WP-D01", 1)
 	seedResourceAuthE2E(t, conn, siteID, "R-P01D01", 1, "cg2")
+	// D+A：订单 targetPose 与多跳续段都要求激活版本的地图几何（map-sim 与仿真一致）。
+	seedMapGeometryE2E(t, conn, siteID, map[string][2]float64{
+		"N1": {1, 1}, "P-01": {3, 1}, "D-01": {5, 1},
+	})
 
 	// 嵌入式 MQTT broker（车辆/适配器共用）。
 	broker := startE2EBroker(t)

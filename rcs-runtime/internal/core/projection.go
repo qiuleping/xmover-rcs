@@ -68,6 +68,17 @@ type projectionVehicle struct {
 	MachineType string
 }
 
+// projectionNodePose 是地图节点位姿的执行域投影（订单 targetPose 的唯一几何来源，
+// 迁移 0026 的 map_node_poses）：几何缺失时订单编译 fail-closed。
+type projectionNodePose struct {
+	MapID      string
+	NodeID     string
+	FrameID    string
+	XM         float64
+	YM         float64
+	HeadingRad float64
+}
+
 // releaseProjection 汇总一次发布制品中的执行域数据，按稳定 ID 去重后统一落库。
 type releaseProjection struct {
 	hasMap    bool // 发布是否包含地图文档（决定是否整体替换调度图）
@@ -75,6 +86,7 @@ type releaseProjection struct {
 	edges     map[string]projectionEdge
 	resources map[string]*projectionResource
 	vehicles  map[string]*projectionVehicle
+	nodes     map[string]projectionNodePose
 }
 
 // newReleaseProjection 构造空投影汇总。
@@ -84,6 +96,7 @@ func newReleaseProjection() *releaseProjection {
 		edges:     make(map[string]projectionEdge),
 		resources: make(map[string]*projectionResource),
 		vehicles:  make(map[string]*projectionVehicle),
+		nodes:     make(map[string]projectionNodePose),
 	}
 }
 
@@ -294,6 +307,20 @@ func (p *releaseProjection) addMapDocument(md *rcsv1.MapDocument) {
 	waitCapacity := make(map[string]int32, len(md.GetNodes()))
 	for _, n := range md.GetNodes() {
 		waitCapacity[n.GetNodeId()] = int32(n.GetWaitingCapacity())
+		// D+A：节点位姿随激活投影到执行域，订单 targetPose 只从执行域读取几何。
+		nodeID := n.GetNodeId()
+		if nodeID == "" {
+			continue
+		}
+		pose := n.GetPose()
+		mapID := md.GetMapId()
+		if pose.GetMapId() != "" {
+			mapID = pose.GetMapId()
+		}
+		p.nodes[nodeID] = projectionNodePose{
+			MapID: mapID, NodeID: nodeID, FrameID: nodeID,
+			XM: pose.GetXM(), YM: pose.GetYM(), HeadingRad: pose.GetHeadingRad(),
+		}
 	}
 	for _, e := range md.GetEdges() {
 		p.addEdge(md, e, groups, waitCapacity)
@@ -430,6 +457,24 @@ func (s *Store) applyReleaseProjection(ctx context.Context, tx store.Tx, siteID,
 		if _, err := tx.Exec(ctx,
 			`DELETE FROM rcs_core.scheduling_graph WHERE site_id=$1`, siteID); err != nil {
 			return nil, err
+		}
+		// 本次激活的节点位姿整体替换（同一 activationId 重投影幂等）；旧激活版本
+		// 的位姿保留但不再被订单编译读取（只 JOIN 生效指针）。
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM rcs_core.map_node_poses
+			 WHERE site_id=$1 AND activation_id=$2`, siteID, activationID); err != nil {
+			return nil, err
+		}
+		for _, nodeID := range sortedKeys(p.nodes) {
+			n := p.nodes[nodeID]
+			if _, err := tx.Exec(ctx,
+				`INSERT INTO rcs_core.map_node_poses
+				 (site_id, activation_id, map_id, node_id, frame_id, x_m, y_m, heading_rad)
+				 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+				siteID, activationID, n.MapID, n.NodeID, n.FrameID,
+				n.XM, n.YM, n.HeadingRad); err != nil {
+				return nil, err
+			}
 		}
 		for _, edgeID := range sortedKeys(p.edges) {
 			e := p.edges[edgeID]
