@@ -260,8 +260,9 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 	seedGraphEdgeE2E(t, conn, siteID, "e3", "Q-01", "D-01", 2, "R-Q01D01", "cg3", "WP-D01", 1)
 	seedResourceAuthE2E(t, conn, siteID, "R-Q01D01", 1, "cg3")
 	// D+A：订单 targetPose 与多跳续段都要求激活版本的地图几何（map-sim 与仿真一致）；
-	// 地图版本 sim-map-v1 同时声明在激活清单与仿真车状态 maps[] 中（R02）。
-	const mapRevision = "sim-map-v1"
+	// 地图版本用 16 位内容哈希（23Q0 §11.5：mapRevision 是内容指纹，不是序号），
+	// 同时声明在激活清单与仿真车状态 maps[] 中（R02）。
+	const mapRevision = "a1b2c3d4e5f60718"
 	seedMapGeometryE2E(t, conn, siteID, mapRevision, map[string][2]float64{
 		"N1": {1, 1}, "P-01": {3, 1}, "Q-01": {5, 1}, "D-01": {7, 1},
 	})
@@ -364,8 +365,6 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 	// 断言 0（D+A 续段）：首段 A→B 到达后必须确认本段并为同一 WMS 步骤创建续段意图，
 	// 且此刻任务仍是 RUNNING（段成功不等于任务成功）。
 	var taskID string
-	startedAt := time.Now()
-	diagDumped := false
 	waitCond(t, 90*time.Second, "B 点续段意图创建", func() bool {
 		if err := conn.QueryRow(ctx,
 			`SELECT task_id FROM rcs_core.tasks
@@ -377,14 +376,7 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 			`SELECT count(*) FROM rcs_core.command_intents
 			 WHERE site_id=$1 AND task_id=$2 AND step_key='load-1' AND iteration=2`,
 			siteID, taskID).Scan(&n)
-		if n == 1 {
-			return true
-		}
-		if time.Since(startedAt) > 15*time.Second && !diagDumped {
-			diagDumped = true
-			dumpE2EDiag(t, conn, siteID, taskID)
-		}
-		return false
+		return n == 1
 	})
 	var runningState int32
 	if err := conn.QueryRow(ctx,
@@ -397,23 +389,13 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 	}
 
 	// 断言 1：任务终态 SUCCEEDED（state=9）且 WMS 投影 finished。
-	succStart := time.Now()
-	diagDumped2 := false
 	waitCond(t, 90*time.Second, "任务终态 SUCCEEDED", func() bool {
 		var state int32
 		var wms string
 		err := conn.QueryRow(ctx,
 			`SELECT state, wms_state FROM rcs_core.tasks WHERE site_id=$1 AND external_task_id='E2E-T-1'`,
 			siteID).Scan(&state, &wms)
-		if err == nil && state == 9 && wms == "finished" {
-			return true
-		}
-		if time.Since(succStart) > 20*time.Second && !diagDumped2 {
-			diagDumped2 = true
-			t.Logf("DIAG task state=%d wms=%s", state, wms)
-			dumpE2EDiag(t, conn, siteID, taskID)
-		}
-		return false
+		return err == nil && state == 9 && wms == "finished"
 	})
 
 	// 断言 1b（Q-08 段键）：同一 WMS 步骤恰好两段，第一段 A→B 为段订单且已确认，
@@ -472,60 +454,6 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 	})
 	if n := simBookingFinishedCount(t, simCtrlAddr, "E2E-T-1"); n != 1 {
 		t.Errorf("业务断言：finished 回传必须恰好一次，实际 %d 次", n)
-	}
-}
-
-// dumpE2EDiag 输出续段卡住时的关键证据（临时诊断用）。
-func dumpE2EDiag(t *testing.T, conn *pgx.Conn, siteID, taskID string) {
-	t.Helper()
-	ctx := context.Background()
-	var node, pose, faults []byte
-	_ = conn.QueryRow(ctx,
-		`SELECT snapshot->>'lastNodeId', snapshot->'pose', snapshot->'faults'
-		 FROM rcs_core.device_states WHERE site_id=$1 AND device_id='sim-agv-21'`,
-		siteID).Scan(&node, &pose, &faults)
-	t.Logf("DIAG device lastNodeId=%s pose=%s faults=%s", node, pose, faults)
-	rows, err := conn.Query(ctx,
-		`SELECT order_key, segment_seq, segment_state, from_node_id, to_node_id,
-		        target_pose->>'stepPartial'
-		 FROM rcs_core.order_authorization WHERE site_id=$1 AND task_id=$2
-		 ORDER BY segment_seq`, siteID, taskID)
-	if err == nil {
-		for rows.Next() {
-			var key, state, from, to string
-			var seq int
-			var partial *string
-			_ = rows.Scan(&key, &seq, &state, &from, &to, &partial)
-			t.Logf("DIAG segment key=%s seq=%d state=%s %s->%s partial=%v",
-				key, seq, state, from, to, partial)
-		}
-		rows.Close()
-	}
-	rows2, err := conn.Query(ctx,
-		`SELECT command_id, attempt_no, disposition, protocol_ref->>'orderId'
-		 FROM rcs_core.send_attempts WHERE site_id=$1 AND device_id='sim-agv-21'
-		 ORDER BY command_id, attempt_no`, siteID)
-	if err == nil {
-		for rows2.Next() {
-			var cmd, disp, orderID string
-			var attempt int
-			_ = rows2.Scan(&cmd, &attempt, &disp, &orderID)
-			t.Logf("DIAG attempt cmd=%s n=%d disp=%s order=%s", cmd, attempt, disp, orderID)
-		}
-		rows2.Close()
-	}
-	rows3, err := conn.Query(ctx,
-		`SELECT iteration, state, result_state, command_id FROM rcs_core.command_intents
-		 WHERE site_id=$1 AND task_id=$2 AND step_key='load-1' ORDER BY iteration`,
-		siteID, taskID)
-	if err == nil {
-		for rows3.Next() {
-			var iteration int
-			var state, result, cmd string
-			_ = rows3.Scan(&iteration, &state, &result, &cmd)
-			t.Logf("DIAG intent iter=%d state=%s result=%s cmd=%s", iteration, state, result, cmd)
-		}
-		rows3.Close()
 	}
 }
 
