@@ -82,6 +82,26 @@ message ResourceObservation {
   google.protobuf.Timestamp observedAt = 5;
 }
 
+// ProtocolNodeState 是车端节点进度上报的归一化结果（VDA 5050 nodeStates）。
+// 语义：车辆已到达并上报该节点；released=true 表示车端已释放该节点序号。
+// 仅用于执行证据，不作为授权依据；空集合表示"不可证明"，禁止据此判定成功。
+message ProtocolNodeState {
+  string nodeId = 1;
+  uint32 sequenceId = 2;
+  bool released = 3;
+  google.protobuf.Timestamp observedAt = 4;
+}
+
+// ProtocolEdgeState 是车端边进度上报的归一化结果（VDA 5050 edgeStates）。
+// 语义：车辆已走完该边；released=true 表示车端已释放该边序号。
+// 空集合表示"不可证明"，不得据此判定订单完成或释放资源（R02）。
+message ProtocolEdgeState {
+  string edgeId = 1;
+  uint32 sequenceId = 2;
+  bool released = 3;
+  google.protobuf.Timestamp observedAt = 4;
+}
+
 message DeviceSnapshot {
   enum OperatingMode {
     OPERATING_MODE_UNSPECIFIED = 0;
@@ -100,6 +120,12 @@ message DeviceSnapshot {
   repeated ResourceObservation resourceObservations = 8;
   repeated ProtocolCommandRef activeProtocolCommands = 9;
   repeated Issue faults = 10;
+  // 以下四项为订单执行证据（R02）。字段缺省或空集合表示车端未上报，
+  // 判定层必须返回 EXECUTION_UNKNOWN，不得以"车辆停止"替代终点证据。
+  repeated ProtocolNodeState nodeStates = 11;   // 已经过节点（含已释放节点）
+  repeated ProtocolEdgeState edgeStates = 12;   // 已走完边（含已释放边）
+  optional uint32 lastNodeSequenceId = 13;       // 车端最后到达的节点序号；缺省=未上报
+  string lastNodeId = 14;                       // 车端最后到达的节点 ID；空=未上报
 }
 
 message ResourceAuthorization {
@@ -138,6 +164,20 @@ message RouteEdge {
   TravelDirection travelDirection = 5;
 }
 
+// AuthorizedSegment 是一段已获交通授权的路线区间（R04）。
+// 订单只能包含这些区间覆盖的边；核心提交新订单前必须校验区间覆盖与授权版本。
+// grantVersion 用于拒绝旧授权段的复用；expiresAt 是该段许可的最迟有效时间。
+message AuthorizedSegment {
+  string segmentId = 1;
+  uint32 fromSequence = 2;                     // 区间起始节点序号（含）
+  uint32 toSequence = 3;                       // 区间结束节点序号（含）
+  string entryNodeId = 4;                      // 区间入口节点
+  string exitNodeId = 5;                       // 区间出口节点
+  uint64 grantVersion = 6;                     // 授权版本；旧版本段不得复用
+  google.protobuf.Timestamp expiresAt = 7;     // 该段许可期限；缺省=按命令 expiresAt
+  repeated string resourceIds = 8;             // 该段占用的共享资源（电梯/窄道/路口等）
+}
+
 message RobotOrder {
   string robotOrderKey = 1;
   uint32 updateIndex = 2;
@@ -146,6 +186,12 @@ message RobotOrder {
   optional uint32 startSequence = 5;           // nodes[0] 序号；缺省=旧推导
   optional uint32 releasedThroughSequence = 6; // 释放上界（含）；缺省=旧行为
   BusinessPhase businessPhase = 7;             // 订单级，一单一个阶段
+  // R04 语义必填：空集合表示未授权，核心不得下发机器人订单。
+  // 约定 releasedThroughSequence = max(authorizedSegments.toSequence)，不一致时拒绝。
+  repeated AuthorizedSegment authorizedSegments = 8;
+  // R04 语义必填：目标位姿必须含 mapId、frameId、xM、yM；缺失或全零视为未标定，拒绝下发。
+  // proto3 无法表达必填，由 rcs-core 在下发前校验（见 08 §订单校验）。
+  Pose targetPose = 9;
 }
 
 message DeviceAction {
@@ -213,6 +259,9 @@ message ProtocolCommandRef {
   string actionId = 4;
   string peripheralRequestId = 5;
   optional uint32 lastSequenceId = 6; // 本订单最后已发出序号，核心持久化
+  // R02 成功判定基准：本命令完成后车辆应到达的节点序号；缺省=未声明，
+  // 判定层不得因该字段缺省而放宽成功条件（须回退为 UNKNOWN）。
+  optional uint32 expectedLastNodeSequenceId = 7;
 }
 
 message SendCommandReply {
