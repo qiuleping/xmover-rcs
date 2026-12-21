@@ -1,0 +1,63 @@
+TASK-20261221-0001 · 任务详情
+GET /console/tasks/{taskId} · D22 只读接口；子块失败按契约降级展示
+包含载荷
+暂停/恢复
+只读版
+发起接管
+只读版
+返回列表
+数据来源：rcs-api 现有只读路由
+任务概要/步骤/VersionSet/载荷/交接来自 D22 只读接口；命令证据仍走 Q11 只读接口。
+概要
+步骤
+载荷
+交接
+命令证据
+派发门禁
+任务标识
+summary
+taskId
+TASK-20261221-0001
+externalTaskId
+WMS-9001
+来源 / 批次
+wms
+内部状态
+执行中
+V2.13 投影
+DISPATCH · ST-A01 · 层 1
+AGV-01
+优先级
+TASK_PRIORITY_HIGH
+taskVersion
+v7
+当前步骤
+charger.plug@RES-CHG-01
+车辆 / 车型
+AGV-01 · XNA151-16
+激活版本
+act-20261221-01
+创建 / 更新
+2026-12-21 17:59:55 / 2026-12-21 18:08:55
+归档
+否
+阻塞与版本绑定
+blockedByTaskIds / activationId
+未记录未终态前驱任务（blockedByTaskIds 为空）。
+激活版本为空表示受理时未绑定激活版本；契约不提供 dueAt / 失败 reason（V1.2 补列）。
+版本组合（VersionSet）
+字段对齐 proto VersionSet
+releaseId
+rel-2026.12.21
+mapRevision
+map-42
+domainRevision
+dom-8
+deviceProfileRevision
+dp-3
+workflowRevision
+wf-5
+policyRevision
+7
+空值表示该维度未记录（契约 §4），页面不补造。
+接口映射与数据来源 · 现状口径以 a69b590 代码为准

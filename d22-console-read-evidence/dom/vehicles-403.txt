@@ -1,0 +1,24 @@
+车辆监控
+车辆在线、位姿、派发门禁与快照新鲜度；门禁只是只读投影，不构成发令授权。
+车辆监控
+设施监控
+资源与交通
+数据来源：rcs-api 现有只读路由
+车辆清单来自 GET /console/devices（D22 只读）；门禁为只读投影。
+车辆筛选
+调度域
+派发门禁
+全部
+仅可派发
+仅不可派发
+设备号
+查询
+重置
+车辆列表
+GET /console/devices
+无权限 · 读取失败 · ACTION_ACCESS_DENIED: 缺少 fleet.read 授权
+HTTP 403 · PermissionDenied · ACTION_ACCESS_DENIED · 车辆清单读取失败（fleet.read）
+requestId: ccc55337e7a87762
+/api/v1/sites/site-a/console/devices?pageSize=50
+重试
+接口映射与数据来源 · 现状口径以 a69b590 代码为准

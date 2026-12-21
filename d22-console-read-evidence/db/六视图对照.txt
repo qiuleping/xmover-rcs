@@ -1,0 +1,20 @@
+# 六视图数据库对照（采集时间 2026-12-21 18:22:22）
+[生产模式]
+mode=ACTIVE_SYNC | protection_level=ASYNC_WAL | reconcile_phase=- | reason=接入对账、双门禁与业务探针通过 | site_epoch=1 | degraded_grant_id=- | updated_by=rcs-core | lease_token_present=true | updated_at=2026-12-21 18:10:32.463497 +0800 CST
+[站点代次]
+epoch=1 | timeline_id=1 | promoted_at=2026-12-21 18:08:28.069419 +0800 CST | promoted_by=rcs-core | reason=promote
+[生产租约]
+holder_node=node-verify-1 | holder_instance=boot-verify-1 | mode=ACTIVE | protection_tier=ASYNC_WAL | epoch=1 | grant_id=- | active=true | heartbeat_at=2026-12-21 18:22:22.467044 +0800 CST | expires_at=2026-12-21 18:22:28.467044 +0800 CST
+[降级授权]
+grant_id=dg-20261221-01 | state=active | protection_level=DEGRADED | approved_by=ops-lead,site-owner | requested_by=ops-lead | ticket=CHG-2026-1219 | granted_at=2026-12-21 17:59:55.576391 +0800 CST | expires_at=2026-12-21 18:39:55.576391 +0800 CST | revoked_at=- | scope=map[domains:[dom-a] inFlightOnly:true]
+[在途对账]
+active_tasks=3 | unknown_command_results=4 | unknown_occupancy=1 | in_flight_handoffs=1 | outbox_pending=2 | outbox_review=1 | frozen_resources=1
+[隔离证据文件 /tmp/rcs-ha/fence-evidence.json]
+{"isolationId":"iso-20261221-01","siteId":"site-a","oldBootId":"boot-old-0001","newBootId":"boot-verify-1","isolatedAt":"2026-12-21T08:55:00Z","networkFenced":true,"mqttSessionsClosed":12,"deviceSessionsRevoked":3,"verifiedBy":"sre-oncall","ticket":"CHG-2026-1218"}
+[门禁文件]
+-rw------- /tmp/rcs-ha/dispatch.approved
+-rw------- /tmp/rcs-ha/ingress.approved
+--- ingress
+{"approved":true,"siteId":"site-a","bootId":"boot-verify-1","actor":"ops-lead","ticket":"CHG-2026-1218","approvers":["ops-lead","sre-oncall"],"scope":"ingress,mqtt","approvedAt":"2026-12-21T09:00:00Z","expiresAt":"2026-12-22T09:00:00Z","reason":"V1.1 验收演练：入口放行"}
+--- dispatch
+{"approved":true,"siteId":"site-a","bootId":"boot-verify-1","actor":"ops-lead","ticket":"CHG-2026-1218","approvers":["ops-lead","dispatch-lead"],"scope":"dispatch,outbox,activation","approvedAt":"2026-12-21T09:00:00Z","expiresAt":"2026-12-22T09:00:00Z","reason":"V1.1 验收演练：发令放行"}

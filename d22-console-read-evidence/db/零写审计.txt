@@ -1,0 +1,14 @@
+# 零写审计（V1.1 只读版）
+[打开任务详情并逐个点击 6 个页签前后的 audit_log 行数]
+before=11 after=11（均为同一令牌 tok-readonly/site-a）
+[全站网络请求方法统计（CDP Network，仅 /api/ 路径）]
+GET=36 条，POST/PUT/PATCH/DELETE=0 条
+[访问任务详情与页签期间被请求的接口]
+GET /console/tasks/{taskId}、GET /ops/status、GET /ops/outbox-backlog（仅此三条）
+
+[越权拒绝审计（403 用例，requestId 与页面一致 ccc55337e7a87762）]
+request_id=ccc55337e7a87762 | principal_id=bob | action=fleet.read | object_key=site:site-a | result=denied:ACTION_ACCESS_DENIED
+request_id=77d093b0149b18f4 | principal_id=console:cc4976a85c983137 | action=task.read | object_key=/api/v1/sites/site-a/console/tasks | result=denied:UNAUTHORIZED
+
+[告警页未接入 /console/alarms 的证据（页面实际请求）]
+GET /ops/status、GET /ops/outbox-backlog（无 /console/alarms）

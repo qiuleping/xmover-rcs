@@ -1,0 +1,40 @@
+TASK-20261221-0001 · 任务详情
+GET /console/tasks/{taskId} · D22 只读接口；子块失败按契约降级展示
+包含载荷
+暂停/恢复
+只读版
+发起接管
+只读版
+返回列表
+数据来源：rcs-api 现有只读路由
+任务概要/步骤/VersionSet/载荷/交接来自 D22 只读接口；命令证据仍走 Q11 只读接口。
+概要
+步骤
+载荷
+交接
+命令证据
+派发门禁
+步骤最多 500 条（不是全量）
+契约 §4：steps 单次最多返回 500 条，超出部分不返回且无截断标记；steps.length 不能当作任务真实步骤总数，需要全量请用 Q11 证据查询或 V1.2 明细接口。 actionType 为原始动作文本（如 lift.request_floor），与载荷 plannedActions 的枚举名不是同一口径。
+步骤	动作（原始文本）	目标资源	状态	命令	设备 / 会话	提交时间	交接
+navigate@ST-A01
+iteration 1
+	navigate	—	SUCCEEDED	cmd-1001	AGV-01
+gen 12
+	2026-12-21 18:00:55	—
+load@ST-A01
+iteration 1
+	load	RES-AISLE-07	ATTEMPTED	cmd-1002	AGV-01
+gen 12
+	2026-12-21 18:02:55	ho-0001-1
+gate.open@RES-GATE-01
+iteration 1
+	gate.open	RES-GATE-01	UNKNOWN	cmd-1003	GATE-01
+gen 0
+	2026-12-21 18:04:55	—
+charger.plug@RES-CHG-01
+iteration 1
+	charger.plug	RES-CHG-01	COMMITTED	cmd-1004	CHG-01
+gen 0
+	2026-12-21 18:05:55	—
+接口映射与数据来源 · 现状口径以 a69b590 代码为准

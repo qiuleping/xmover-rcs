@@ -1,0 +1,38 @@
+TASK-20261221-0001 · 任务详情
+GET /console/tasks/{taskId} · D22 只读接口；子块失败按契约降级展示
+包含载荷
+暂停/恢复
+只读版
+发起接管
+只读版
+返回列表
+数据来源：rcs-api 现有只读路由
+任务概要/步骤/VersionSet/载荷/交接来自 D22 只读接口；命令证据仍走 Q11 只读接口。
+概要
+步骤
+载荷
+交接
+命令证据
+派发门禁
+受理请求快照
+TaskPayloadView（脱敏）
+requestedVehicleId
+AGV-01
+requiredMachineType
+XNA151-16
+vehicleSelectorRef
+sel-default
+requestDigest
+sha256:9f2c41d7a0b34c55
+maskedFields
+carrierNos
+carrierNosMasked
+AB****CD
+requestDigest 是幂等摘要，不是明文请求体；载具号由服务端脱敏（前 2 后 2）。
+有序动作（plannedActions）
+受理固化的动作序列 · actionType 为枚举名
+seq	actionType（枚举）	外部工位	层
+1	LOAD	ST-A01	1
+2	UNLOAD	ST-B02	2
+口径差异：此处 actionType 是 TaskAction.Type 枚举名（如 TASK_ACTION_LOAD），步骤列表的 actionType 是原始动作文本，两者不可直接字符串比较。
+接口映射与数据来源 · 现状口径以 a69b590 代码为准
