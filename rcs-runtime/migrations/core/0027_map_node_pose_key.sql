@@ -28,7 +28,9 @@ ALTER TABLE rcs_core.map_node_poses
     PRIMARY KEY (site_id, activation_id, map_id, node_id);
 
 -- 当前激活 + 节点的查询索引：订单编译按 (站点, 激活, 节点) 先解析唯一地图，
--- 再走四列精确查；避免全表扫描与“取最新一行”。
+-- 再走四列精确查；避免全表扫描与“取最新一行”。0026 建的 (site_id,node_id)
+-- 索引在四列主键下冗余，先删后建（同名列，语义改为按激活隔离）。
+DROP INDEX IF EXISTS rcs_core.map_node_poses_node_idx;
 CREATE INDEX IF NOT EXISTS map_node_poses_node_idx
     ON rcs_core.map_node_poses (site_id, activation_id, node_id);
 
