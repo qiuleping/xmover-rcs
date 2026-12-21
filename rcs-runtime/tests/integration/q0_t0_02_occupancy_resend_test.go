@@ -86,6 +86,129 @@ func firstReservationID(t *testing.T, testURL, taskID, resourceID string) string
 	return id
 }
 
+// TestQ0T002OccupancyReleaseRequiresClear（R03 负例补强）——终态收敛是否释放占用
+// 必须由“离开证据”决定，不能由“任务成功”代替：
+//   - 成功但实占仍 occupied/unknown、或无实占观测时不得释放（成功不等于离开）；
+//   - 失败/取消只有在 device_occupancy 明确为 clear 时才允许释放。
+//
+// 断言依据：23P0 清单 §3.1 规则（只有可信离开证据才允许 RELEASED）、ACC-R03-01、
+// 不变量 I02/I03。原用例只覆盖“失败且无证据”，成功分支被“任务终态即离开证据”
+// 固化，属断言缺口。
+func TestQ0T002OccupancyReleaseRequiresClear(t *testing.T) {
+	cases := []struct {
+		name        string
+		succeeded   bool
+		resState    string
+		occupancy   string // 空串表示没有实占观测（不得推断为空）
+		reason      string
+		wantRelease bool
+	}{
+		{name: "成功且实占仍occupied", succeeded: true, resState: "OCCUPIED",
+			occupancy: "occupied", reason: "成功但车辆仍在资源内", wantRelease: false},
+		{name: "成功且实占unknown", succeeded: true, resState: "UNKNOWN",
+			occupancy: "unknown", reason: "成功但实占未知", wantRelease: false},
+		{name: "成功且无实占观测", succeeded: true, resState: "OCCUPIED",
+			occupancy: "", reason: "成功但无离开观测", wantRelease: false},
+		{name: "成功且实占clear", succeeded: true, resState: "OCCUPIED",
+			occupancy: "clear", reason: "成功且确认离开", wantRelease: true},
+		{name: "失败且无实占观测", succeeded: false, resState: "OCCUPIED",
+			occupancy: "", reason: "命令失败且无离开观测", wantRelease: false},
+		{name: "失败且实占clear", succeeded: false, resState: "OCCUPIED",
+			occupancy: "clear", reason: "命令失败且确认离开", wantRelease: true},
+		{name: "取消且实占仍occupied", succeeded: false, resState: "UNKNOWN",
+			occupancy: "occupied", reason: "任务取消但车辆仍在资源内", wantRelease: false},
+		{name: "取消且实占clear", succeeded: false, resState: "OCCUPIED",
+			occupancy: "clear", reason: "任务取消且确认离开", wantRelease: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const (
+				siteID     = "site-a"
+				resourceID = "RZ-1"
+			)
+			store, _, testURL := startScheduler(t, siteID)
+			seedDomain(t, testURL, siteID, "dom-1")
+			seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
+			seedVehicle(t, testURL, siteID, "V-2", "dom-1", "AGV")
+			seedResourceAuth(t, testURL, siteID, resourceID, 1, "cg-rz")
+			conn := pgxMustConn(t, testURL)
+			// 父资源行置 OCCUPIED：用于识别终态收敛是否把物理保护一并清空。
+			if _, err := conn.Exec(context.Background(),
+				`UPDATE rcs_core.resource_authorizations SET state='OCCUPIED'
+				 WHERE site_id=$1 AND physical_resource_id=$2`, siteID, resourceID); err != nil {
+				t.Fatalf("置资源父行 OCCUPIED 失败: %v", err)
+			}
+			ctx := context.Background()
+			rep, err := store.SubmitTask(ctx, siteID, "test", "",
+				taskSpec("EXT-Q0-T002-R03-CLEAR", rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL,
+					actionSpec(rcsv1.TaskAction_LOAD, "P-01")))
+			if err != nil {
+				t.Fatalf("受理任务失败: %v", err)
+			}
+			taskID := rep.GetTask().GetTaskId()
+			if _, err := conn.Exec(ctx,
+				`UPDATE rcs_core.tasks SET state=$2 WHERE task_id=$1`,
+				taskID, int32(rcsv1.TaskState_TASK_RUNNING)); err != nil {
+				t.Fatalf("置任务 RUNNING 失败: %v", err)
+			}
+			seedReservation(t, testURL, siteID, "dom-1", resourceID, taskID, "V-1",
+				tc.resState, time.Now().Add(time.Hour), "N1")
+			if tc.occupancy != "" {
+				seedOccupancy(t, testURL, siteID, resourceID, tc.occupancy)
+			}
+
+			if err := store.CompleteTaskExecution(ctx, siteID, taskID, tc.succeeded,
+				tc.reason); err != nil {
+				t.Fatalf("终态收敛返回错误: %v", err)
+			}
+
+			reservationID := firstReservationID(t, testURL, taskID, resourceID)
+			state := reservationStateOf(t, testURL, reservationID)
+			active := activeReservationsOn(t, testURL, resourceID)
+			var authState string
+			if err := conn.QueryRow(ctx,
+				`SELECT state FROM rcs_core.resource_authorizations
+				 WHERE site_id=$1 AND physical_resource_id=$2`, siteID, resourceID).
+				Scan(&authState); err != nil {
+				t.Fatalf("查询资源父行失败: %v", err)
+			}
+			if tc.wantRelease {
+				// 离开证据成立：预约释放、容量归零、父资源随之 RELEASED（可再授权）。
+				if state != "RELEASED" {
+					t.Errorf("R03：实占 clear 时应释放预约，实际状态 %q", state)
+				}
+				if active != 0 {
+					t.Errorf("R03：释放后容量必须归零，实际有效预约 %d", active)
+				}
+				if authState != "RELEASED" {
+					t.Errorf("R03：无活跃预约且实占 clear 时父资源应为 RELEASED，实际 %q", authState)
+				}
+				return
+			}
+			// 无离开证据：预约保持原占用态、容量不下降、父资源不得 RELEASED。
+			if state != tc.resState {
+				t.Errorf("R03：无离开证据时预约必须保持 %s，实际 %q（成功不等于离开）",
+					tc.resState, state)
+			}
+			if active != 1 {
+				t.Errorf("R03：容量必须继续保持占用 1，实际有效预约 %d（第二车可被误授权）", active)
+			}
+			if authState == "RELEASED" {
+				t.Errorf("R03：无离开证据时资源父行不得置 RELEASED，实际 %q", authState)
+			}
+			var protection *string
+			if err := conn.QueryRow(ctx,
+				`SELECT protection_reason FROM rcs_core.resource_reservations
+				 WHERE reservation_id=$1`, reservationID).Scan(&protection); err != nil {
+				t.Fatalf("查询保护原因失败: %v", err)
+			}
+			if protection == nil || *protection == "" {
+				t.Errorf("R03：保持保护的预约必须记录可对账的保护原因")
+			}
+		})
+	}
+}
+
 // noDedupRobotAdapter 模拟“无去重能力签收”的车型：能力矩阵明确 pick 不可去重，
 // 用于验证工作者不得把未知结果直接当作可重发（ACC-R05-01）。
 type noDedupRobotAdapter struct {

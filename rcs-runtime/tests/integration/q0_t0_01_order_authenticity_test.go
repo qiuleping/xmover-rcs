@@ -6,9 +6,20 @@ package integration
 // 断言依据：rcs-architecture/23P0验收断言清单R02-R05-R08.md（docs/p0-acceptance）
 // ACC-R04-00、ACC-R02-00/01；安全不变量 I01、I02、I04。本文件只写测试，不改业务
 // 实现；修复前用例应稳定失败（红色），修复后不得放宽断言。
+//
+// Q1 断言补强（test/q1-p0-assertions）：原 R04 用例在“目标 C 不可达”时仍断言订单
+// 为 `[A B]`，把“目标不可达仍下发业务动作”固化成了期望，属断言放宽。现拆成三类：
+//   - 可达单跳正例：逐项核对边方向/端点、边数与节点序列对应、动作落点、释放边界
+//     与授权段一致；
+//   - 目标不可达负例：必须拒绝下发（零订单、零发送尝试），并保留对 `E-A-C` 伪边
+//     的点名捕获能力；
+//   - 多跳负例：仅首段授权时订单可以只覆盖首段，但业务动作不得提前落到首段终点
+//     （ACC-R04-00“任务在 B 等待续段”，不得在 B 执行取货/放货）。
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -98,79 +109,304 @@ func reportVehiclePose(t *testing.T, store *core.Store, siteID, vehicleID string
 	}
 }
 
-// TestQ0T001OrderOnlyFromAuthorizedRoute（R04）——只授权 A→B、任务目标 C 时，
-// 订单只能包含 A/B 与授权边 A→B，不得构造 E- 伪边、不得把目标坐标默认成 0,0。
-func TestQ0T001OrderOnlyFromAuthorizedRoute(t *testing.T) {
-	store, sched, testURL := startScheduler(t, "site-a")
-	seedDomain(t, testURL, "site-a", "dom-1")
-	seedVehicle(t, testURL, "site-a", "V-1", "dom-1", "AGV")
-	// 仅登记 A→B 一条授权边；B→C 与 A→C 均不存在。
-	seedGraphEdge(t, testURL, "site-a", "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "B", 1)
-	seedResourceAuth(t, testURL, "site-a", "R-AB", 1, "cg-ab")
-
-	ledger := newActionLedger()
-	robot := newFakeRobotAdapter(t, store, "site-a", "V-1", "conn-v1", true, ledger)
-	reportVehiclePose(t, store, "site-a", "V-1", robot.generation, "A", "map-lab", 11, 22)
-	// 先固化任务与命令意图，再启动工作者，避免首轮求值抢先创建重复意图。
-	taskID := seedAssignedTask(t, store, testURL, "site-a", "EXT-Q0-T001-R04", "C", "V-1")
-	seedRobotIntent(t, testURL, "site-a", taskID, "intent-q0-t001", "load-1",
-		"robot.load", "", `{"station":"C"}`)
-
-	luaClient := startLuaServer(t, []string{"site-a"})
-	_, _ = runWorker(t, store, sched, core.WorkerConfig{
-		SiteID: "site-a", Interval: 20 * time.Millisecond, ResendAfter: 50 * time.Millisecond,
+// runOrderWorker 启动真实工作者并在 window 内等待首个订单：返回 nil 表示窗口内
+// 零外发（“必须拒绝”类断言据此判定）；同时返回发送尝试总数。
+func runOrderWorker(t *testing.T, store *core.Store, sched *core.Scheduler,
+	robot *fakeRobotAdapter, testURL, siteID string, window time.Duration) (*rcsv1.RobotOrder, int) {
+	t.Helper()
+	luaClient := startLuaServer(t, []string{siteID})
+	runWorker(t, store, sched, core.WorkerConfig{
+		SiteID: siteID, Interval: 20 * time.Millisecond, ResendAfter: 50 * time.Millisecond,
 		Lua: luaClient, Robot: robot,
 	})
-
-	waitFor(t, 3*time.Second, func() bool {
+	deadline := time.Now().Add(window)
+	for time.Now().Before(deadline) {
 		robot.mu.Lock()
-		defer robot.mu.Unlock()
-		return robot.lastOrder != nil
-	})
-	robot.mu.Lock()
-	order := robot.lastOrder
-	robot.mu.Unlock()
-	if order == nil {
-		t.Fatalf("R04：工作者未下发订单，无法验证授权边界")
+		order := robot.lastOrder
+		robot.mu.Unlock()
+		if order != nil {
+			// 再等一小段，让可能的重复下发/重发暴露在发送尝试计数里。
+			time.Sleep(80 * time.Millisecond)
+			robot.mu.Lock()
+			order = robot.lastOrder
+			robot.mu.Unlock()
+			return order, queryCount(t, testURL,
+				`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id=$1`, siteID)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
+	return nil, queryCount(t, testURL,
+		`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id=$1`, siteID)
+}
 
-	// 协议层：边必须来自调度图授权边，禁止“E-起终点”伪边与未授权边。
-	//
-	// 断言纠正（Q1，已在交付报告说明）：原写法用 `strings.HasPrefix(edgeId, "E-")`
-	// 判定伪边，但本夹具唯一授权的边 ID 就是 "E-A-B"，前缀判断会把合法授权边一并
-	// 判红（同一断言自相矛盾）。这里改为核对调度图登记边集合：不在图中的伪边与
-	// 未授权边都会命中，比前缀判断更严格，未放宽任何安全语义。
-	registered := registeredGraphEdges(t, testURL, "site-a")
-	authorizedEdges := map[string]bool{"E-A-B": true}
-	nodeIDs := make([]string, 0, len(order.GetNodes()))
+// orderNodeIDs 返回订单节点 ID 序列（错误信息复用）。
+func orderNodeIDs(order *rcsv1.RobotOrder) []string {
+	out := make([]string, 0, len(order.GetNodes()))
 	for _, n := range order.GetNodes() {
-		nodeIDs = append(nodeIDs, n.GetNodeId())
+		out = append(out, n.GetNodeId())
 	}
+	return out
+}
+
+// orderEdgeIDs 返回订单边 ID 序列（错误信息复用）。
+func orderEdgeIDs(order *rcsv1.RobotOrder) []string {
+	out := make([]string, 0, len(order.GetEdges()))
 	for _, e := range order.GetEdges() {
+		out = append(out, e.GetEdgeId())
+	}
+	return out
+}
+
+// TestQ0T001OrderMatchesAuthorizedSegment（R04 正例）——车辆在 A、仅授权 A→B、
+// 目标就是 B 时，订单必须严格等于该授权段：节点 [A B]、恰一条正向边 A→B、
+// 动作挂在 B、释放边界只覆盖该段且与 authorizedSegments 一致。
+func TestQ0T001OrderMatchesAuthorizedSegment(t *testing.T) {
+	const siteID = "site-a"
+	store, sched, testURL := startScheduler(t, siteID)
+	seedDomain(t, testURL, siteID, "dom-1")
+	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
+	seedGraphEdge(t, testURL, siteID, "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "B", 1)
+	seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
+
+	ledger := newActionLedger()
+	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", true, ledger)
+	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
+	taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q0-T001-R04", "B", "V-1")
+	seedRobotIntent(t, testURL, siteID, taskID, "intent-q0-t001", "load-1",
+		"robot.load", "", `{"station":"B"}`)
+
+	order, attempts := runOrderWorker(t, store, sched, robot, testURL, siteID, 3*time.Second)
+	if order == nil {
+		t.Fatalf("R04：起点 A 到目标 B 有已授权边，必须下发订单，实际零外发（发送尝试 %d）", attempts)
+	}
+	nodes := order.GetNodes()
+
+	// 节点序列必须严格为 [A B]：不得插入未授权节点，也不得缺起点。
+	if got := orderNodeIDs(order); len(got) != 2 || got[0] != "A" || got[1] != "B" {
+		t.Fatalf("R04：订单节点应为 [A B]，实际 %v", got)
+	}
+	// 边数必须与节点序列一一对应：n 个节点只能有 n-1 条边（既不许缺边也不许伪边）。
+	if len(order.GetEdges()) != len(nodes)-1 {
+		t.Fatalf("R04：边数必须为节点数-1=%d，实际 %d 条 %v",
+			len(nodes)-1, len(order.GetEdges()), orderEdgeIDs(order))
+	}
+	// 边方向与端点：必须与授权段同向，且沿节点序列首尾相接。
+	registered := registeredGraphEdges(t, testURL, siteID)
+	for i, e := range order.GetEdges() {
 		if !registered[e.GetEdgeId()] {
 			t.Errorf("R04：订单出现调度图未登记的伪边 %q（禁止构造 E-起终点）", e.GetEdgeId())
 		}
-		if !authorizedEdges[e.GetEdgeId()] {
-			t.Errorf("R04：订单包含未授权边 %q（仅授权 E-A-B）", e.GetEdgeId())
+		if e.GetEdgeId() != "E-A-B" {
+			t.Errorf("R04：第 %d 条边应为唯一授权边 E-A-B，实际 %q", i, e.GetEdgeId())
+		}
+		if e.GetStartNodeId() != nodes[i].GetNodeId() || e.GetEndNodeId() != nodes[i+1].GetNodeId() {
+			t.Errorf("R04：第 %d 条边端点 %s→%s 与节点序列 %s→%s 不对应",
+				i, e.GetStartNodeId(), e.GetEndNodeId(),
+				nodes[i].GetNodeId(), nodes[i+1].GetNodeId())
+		}
+		if e.GetTravelDirection() != rcsv1.RouteEdge_TRAVEL_DIRECTION_FORWARD {
+			t.Errorf("R04：第 %d 条边方向必须与授权一致（FORWARD），实际 %v",
+				i, e.GetTravelDirection())
 		}
 	}
-	// 只授权到 B：订单不得把目标 C 作为已授权节点外发。
-	for _, id := range nodeIDs {
-		if id == "C" {
-			t.Errorf("R04：订单包含未授权目标节点 C，节点=%v", nodeIDs)
+	// 动作落点：业务动作只能挂在订单终点（本单已授权段终点 B），起点不得挂动作。
+	last := nodes[len(nodes)-1]
+	if n := len(nodes[0].GetActions()); n != 0 {
+		t.Errorf("R04：业务动作不得挂在起点节点 A，实际 %d 个", n)
+	}
+	if n := len(last.GetActions()); n != 1 {
+		t.Errorf("R04：业务动作应且仅应挂在终点节点 B 一次，实际 %d 个", n)
+	} else {
+		action := last.GetActions()[0]
+		// load 在车型侧映射为 pick（nodeActionTypeFor），动作 ID 绑定命令意图。
+		if action.GetActionType() != "pick" {
+			t.Errorf("R04：订单动作类型应为 pick（load 的车型映射），实际 %q",
+				action.GetActionType())
+		}
+		if action.GetActionId() != "cmd-intent-q0-t001" {
+			t.Errorf("R04：订单动作应绑定本次命令意图，实际 %q", action.GetActionId())
 		}
 	}
-	if len(nodeIDs) != 2 || nodeIDs[0] != "A" || nodeIDs[1] != "B" {
-		t.Errorf("R04：订单节点应为 [A B]，实际 %v", nodeIDs)
+	// 释放边界：只覆盖已授权段（0..2），且必须等于授权段末端序号的最大值。
+	tail := order.GetReleasedThroughSequence()
+	if tail != 2 {
+		t.Errorf("R04：releasedThroughSequence 只覆盖已授权段（期望 2），实际 %d", tail)
 	}
-	// 位姿：目标节点必须带地图与真实坐标，禁止默认 0,0（PA Q-06）。
-	last := order.GetNodes()[len(order.GetNodes())-1]
-	if last.GetPose().GetMapId() == "" {
-		t.Errorf("R04：目标节点缺少 mapId: %+v", last.GetPose())
+	segs := order.GetAuthorizedSegments()
+	if len(segs) != 1 {
+		t.Fatalf("R04：订单应携带一条授权段，实际 %d 条", len(segs))
 	}
-	if last.GetPose().GetXM() == 0 && last.GetPose().GetYM() == 0 {
-		t.Errorf("R04：目标节点坐标被默认成 0,0: %+v", last.GetPose())
+	seg := segs[0]
+	if seg.GetFromSequence() != 0 || seg.GetToSequence() != 2 {
+		t.Errorf("R04：授权段序号区间应为 0..2，实际 %d..%d",
+			seg.GetFromSequence(), seg.GetToSequence())
 	}
+	if seg.GetEntryNodeId() != "A" || seg.GetExitNodeId() != "B" {
+		t.Errorf("R04：授权段出入口应为 A→B，实际 %s→%s",
+			seg.GetEntryNodeId(), seg.GetExitNodeId())
+	}
+	if len(seg.GetResourceIds()) != 1 || seg.GetResourceIds()[0] != "R-AB" {
+		t.Errorf("R04：授权段应绑定资源 R-AB，实际 %v", seg.GetResourceIds())
+	}
+	if seg.GetGrantVersion() == 0 {
+		t.Errorf("R04：授权段必须带授权版本（旧版本段不得复用）")
+	}
+	// releasedThroughSequence 与 authorizedSegments 必须一致：既不得超过授权段
+	// 末端（越权续段），也不得小于（下一段被提前释放）。
+	if tail != seg.GetToSequence() {
+		t.Errorf("R04：releasedThroughSequence=%d 与授权段末端 %d 不一致",
+			tail, seg.GetToSequence())
+	}
+	if int(tail) != 2*(len(nodes)-1) {
+		t.Errorf("R04：releasedThroughSequence=%d 与节点序列末端序号 %d 不一致",
+			tail, 2*(len(nodes)-1))
+	}
+	// 位姿：节点必须带地图、坐标系与真实坐标（禁止 0,0 兜底，PA Q-06）。
+	for _, n := range nodes {
+		p := n.GetPose()
+		if p.GetMapId() == "" || p.GetFrameId() == "" {
+			t.Errorf("R04：节点 %s 缺少地图/坐标系: %+v", n.GetNodeId(), p)
+		}
+		if p.GetXM() == 0 && p.GetYM() == 0 {
+			t.Errorf("R04：节点 %s 坐标被默认成 0,0: %+v", n.GetNodeId(), p)
+		}
+	}
+	if tp := order.GetTargetPose(); tp.GetXM() != 11 || tp.GetYM() != 22 ||
+		tp.GetMapId() != "map-lab" {
+		t.Errorf("R04：targetPose 必须等于终点真实位姿（map-lab,11,22），实际 %+v", tp)
+	}
+}
+
+// TestQ0T001UnreachableTargetRejected（R04 负例）——只登记并授权 A→B、目标 C 在
+// 调度图中不可达时，必须拒绝下发：不得生成 `[A B]` 订单，也不得把 load 落到首个
+// hop 终点 B；原始 `E-A-C` 伪边回归必须能被点名捕获。
+func TestQ0T001UnreachableTargetRejected(t *testing.T) {
+	const siteID = "site-a"
+	store, sched, testURL := startScheduler(t, siteID)
+	seedDomain(t, testURL, siteID, "dom-1")
+	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
+	// 仅 A→B 登记并授权；B→C、A→C 均不存在，目标 C 不可达。
+	seedGraphEdge(t, testURL, siteID, "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "B", 1)
+	seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
+
+	ledger := newActionLedger()
+	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", true, ledger)
+	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
+	taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q0-T001-R04-NEG", "C", "V-1")
+	seedRobotIntent(t, testURL, siteID, taskID, "intent-q0-t001-neg", "load-1",
+		"robot.load", "", `{"station":"C"}`)
+
+	order, attempts := runOrderWorker(t, store, sched, robot, testURL, siteID, 900*time.Millisecond)
+	// 零外发三重证据：适配器未收到订单、未登记发送尝试、无订单可核对。
+	if order != nil {
+		t.Errorf("R04：目标 C 不可达必须拒绝下发，实际下发订单 nodes=%v edges=%v；%s",
+			orderNodeIDs(order), orderEdgeIDs(order),
+			strings.Join(explainRouteAnomaly(t, testURL, siteID, order, "C",
+				map[string]bool{"E-A-B": true}), "；"))
+	}
+	robot.mu.Lock()
+	calls := robot.sendCalls
+	robot.mu.Unlock()
+	if calls != 0 {
+		t.Errorf("R04：目标不可达时适配器发送次数必须为 0，实际 %d", calls)
+	}
+	if attempts != 0 {
+		t.Errorf("R04：目标不可达时不得登记发送尝试，实际 %d 条", attempts)
+	}
+}
+
+// TestQ0T001MultiHopAuthorizedKeepsActionOffFirstHop（R04 负例，多跳）——A→B、B→C
+// 均在调度图登记并授权、目标 C 时，首段订单可以只覆盖 A→B（ACC-R04-00：任务在 B
+// 等待续段），但业务动作不得提前落到首段终点 B，释放边界也不得越过首段。
+func TestQ0T001MultiHopAuthorizedKeepsActionOffFirstHop(t *testing.T) {
+	const siteID = "site-a"
+	store, sched, testURL := startScheduler(t, siteID)
+	seedDomain(t, testURL, siteID, "dom-1")
+	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
+	seedGraphEdge(t, testURL, siteID, "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "B", 1)
+	seedGraphEdge(t, testURL, siteID, "E-B-C", "B", "C", 1.0, "R-BC", "cg-bc", "C", 1)
+	seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
+	seedResourceAuth(t, testURL, siteID, "R-BC", 1, "cg-bc")
+
+	ledger := newActionLedger()
+	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", true, ledger)
+	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
+	taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q0-T001-R04-MULTI", "C", "V-1")
+	seedRobotIntent(t, testURL, siteID, taskID, "intent-q0-t001-multi", "load-1",
+		"robot.load", "", `{"station":"C"}`)
+
+	order, _ := runOrderWorker(t, store, sched, robot, testURL, siteID, 3*time.Second)
+	if order == nil {
+		// ACC-R04-00 的正例前提就是“下发首段订单并在 B 等待续段”，这里不接受零外发。
+		t.Fatalf("R04：A→B→C 均已授权且目标可达，必须下发首段订单，实际零外发")
+	}
+	// 首段订单不得越过已授权首段：不出现 B→C 元素、不出现节点 C。
+	for _, n := range order.GetNodes() {
+		if n.GetNodeId() == "C" {
+			t.Errorf("R04：首段授权只到 B，订单不得包含未授权节点 C，实际 nodes=%v",
+				orderNodeIDs(order))
+		}
+	}
+	for _, e := range order.GetEdges() {
+		if e.GetEdgeId() != "E-A-B" {
+			t.Errorf("R04：首段订单只允许授权边 E-A-B，实际边 %v", orderEdgeIDs(order))
+		}
+	}
+	// 动作落点：目标 C 未到达，取货/放货动作不得挂在首段终点 B（否则等于让车辆在
+	// 错误工位执行物理动作）。
+	for _, n := range order.GetNodes() {
+		if n.GetNodeId() == "C" {
+			continue
+		}
+		for _, a := range n.GetActions() {
+			t.Errorf("R04：目标 C 未到达，业务动作 %s(%s) 不得挂在节点 %s（首个 hop 终点）",
+				a.GetActionId(), a.GetActionType(), n.GetNodeId())
+		}
+	}
+	// 释放边界只覆盖首段（0..2）：未授权续段必须到达后重新授权。
+	if tail := order.GetReleasedThroughSequence(); tail != 2 {
+		t.Errorf("R04：首段订单 releasedThroughSequence 必须为 2（只覆盖已授权段），实际 %d", tail)
+	}
+	for _, seg := range order.GetAuthorizedSegments() {
+		if seg.GetToSequence() > 2 {
+			t.Errorf("R04：授权段末端不得越过首段（<=2），实际 %d..%d",
+				seg.GetFromSequence(), seg.GetToSequence())
+		}
+	}
+}
+
+// explainRouteAnomaly 汇总订单与“授权边界”的偏差，用于在“必须零外发”断言失败时
+// 点名具体错误行为：原始 `E-A-C` 伪边、未登记/未授权边、越权节点、动作落点错误。
+func explainRouteAnomaly(t *testing.T, testURL, siteID string, order *rcsv1.RobotOrder,
+	target string, authorized map[string]bool) []string {
+	t.Helper()
+	registered := registeredGraphEdges(t, testURL, siteID)
+	out := make([]string, 0, 4)
+	for _, e := range order.GetEdges() {
+		fake := fmt.Sprintf("E-%s-%s", e.GetStartNodeId(), target)
+		switch {
+		case !registered[e.GetEdgeId()]:
+			out = append(out, fmt.Sprintf("出现未登记伪边 %s（%s→%s，疑似 E-起终点构造 %s）",
+				e.GetEdgeId(), e.GetStartNodeId(), e.GetEndNodeId(), fake))
+		case !authorized[e.GetEdgeId()]:
+			out = append(out, fmt.Sprintf("出现未授权边 %s", e.GetEdgeId()))
+		}
+	}
+	for _, n := range order.GetNodes() {
+		if n.GetNodeId() == target {
+			out = append(out, fmt.Sprintf("订单包含未授权目标节点 %s", n.GetNodeId()))
+		}
+		for _, a := range n.GetActions() {
+			if n.GetNodeId() != target {
+				out = append(out, fmt.Sprintf("业务动作 %s(%s) 落到首个 hop 终点 %s（目标 %s 未到达）",
+					a.GetActionId(), a.GetActionType(), n.GetNodeId(), target))
+			}
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, "订单元素未命中已知错误模式，需按 R04 授权边界人工复核")
+	}
+	return out
 }
 
 // TestQ0T001StoppedWithoutTerminalEvidenceIsUnknown（R02）——真实 MQTT 入站：

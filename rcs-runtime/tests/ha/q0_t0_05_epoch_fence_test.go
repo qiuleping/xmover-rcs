@@ -6,11 +6,20 @@ package hatest
 //
 // 断言依据：rcs-architecture/23P0验收断言清单R02-R05-R08.md（docs/p0-acceptance）
 // ACC-R08-00、ACC-R08-03；安全不变量 I06、I08。修复前应稳定失败（红色）。
+//
+// Q1 断言补强（test/q1-p0-assertions）：
+//   - 旧代次用例走真实接管入口（HAGuard.Bootstrap）确认本进程代次，使栅栏判定落到
+//     STALE_EPOCH，而不是被“本进程代次未确认”的 fail-closed 掩盖；并核对状态/版本/
+//     WMS 投影/outbox 零写入；
+//   - 补旧代次下真实工作者写路径（MarkTaskRunning、ApplyQueryEvidence）必须零业务写；
+//     未知结果冻结用的 setIntentResultLocal 无导出入口，其冻结行为见
+//     q0_t0_05b_contract_mode_test.go。
 
 import (
 	"context"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -24,6 +33,7 @@ import (
 
 	"rcs.local/runtime/internal/core"
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/ha"
 	"rcs.local/runtime/internal/lua"
 )
 
@@ -105,6 +115,36 @@ func submitHAAssignedTask(t *testing.T, h *harness, extID string, state rcsv1.Ta
 	           VALUES ('intent-q0-t005',$1,$2,'load-1',1,'robot.load','',
 	                   '{"station":"P-01"}'::jsonb,'committed')`, h.siteID, taskID)
 	return taskID
+}
+
+// activateWithGuard 走真实接管入口完成代次确认：HAGuard 记录本进程权威代次后才
+// 能区分“旧代次被栅栏拒绝（STALE_EPOCH）”与“本进程代次未确认（fail-closed）”。
+func activateWithGuard(t *testing.T, h *harness) uint64 {
+	t.Helper()
+	ctx := context.Background()
+	result, err := h.guard.Bootstrap(ctx, "")
+	if err != nil || result.LeaseToken == "" {
+		t.Fatalf("启动接管失败: %+v err=%v", result, err)
+	}
+	h.writeGates(t, result.Epoch)
+	if err := h.guard.ActivateProduction(ctx, "ops", ha.ProtectionAsyncWAL); err != nil {
+		t.Fatalf("开放生产失败: %v", err)
+	}
+	return result.Epoch
+}
+
+// advanceEpoch 模拟切主：在同一 timeline 之后推进站点代次，旧主上下文仍携带旧代次。
+func advanceEpoch(t *testing.T, h *harness, timeline uint64) uint64 {
+	t.Helper()
+	alloc, err := h.store.EnsureSiteEpoch(context.Background(), h.siteID,
+		core.EpochEvidence{SystemIdentifier: "sys-q0", TimelineID: timeline})
+	if err != nil {
+		t.Fatalf("推进站点代次失败: %v", err)
+	}
+	if !alloc.Allocated {
+		t.Fatalf("期望本次分配推进代次，实际 %+v", alloc)
+	}
+	return alloc.Epoch
 }
 
 // epochCheckingAdapter 复刻 rcs-vda5050 的关键门禁：收到 SendCommand 后，用报文
@@ -205,7 +245,8 @@ func TestQ0T005CurrentEpochPublishAllowedOnce(t *testing.T) {
 	h := newHarness(t, "site-q0-t005-r06", "boot-q0-r06")
 	// enforce：缺失代次的发令一律拒绝（这是产品要求的 fail-closed 基线）。
 	h.store.ConfigureEpochPolicy(core.EpochEnforcementEnforce, nil)
-	h.activate(t)
+	// 走真实接管入口：本进程代次已确认，才能验证“当前代次放行”而不是“代次未确认”。
+	activateWithGuard(t, h)
 	seedHATopology(t, h)
 
 	ctx := context.Background()
@@ -255,37 +296,158 @@ func TestQ0T005CurrentEpochPublishAllowedOnce(t *testing.T) {
 func TestQ0T005OldEpochTerminalCommitRejected(t *testing.T) {
 	h := newHarness(t, "site-q0-t005-r08", "boot-q0-r08")
 	h.store.ConfigureEpochPolicy(core.EpochEnforcementEnforce, nil)
-	h.activate(t)
+	baseEpoch := activateWithGuard(t, h)
 	seedHATopology(t, h)
 
 	ctx := context.Background()
 	taskID := submitHAAssignedTask(t, h, "EXT-Q0-T005-R08", rcsv1.TaskState_TASK_RUNNING)
+	beforeVersion := h.scalarInt(t,
+		`SELECT task_version FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2`, taskID, h.siteID)
+	beforeWms := h.scalarString(t,
+		`SELECT wms_state FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2`, taskID, h.siteID)
+	beforeOutbox := h.scalarInt(t,
+		`SELECT count(*) FROM rcs_core.outbox WHERE site_id=$1 AND task_id=$2`, h.siteID, taskID)
 
-	// 切主：timeline 2 在既有代次上 +1，旧主上下文仍携带 g=1。
-	alloc, err := h.store.EnsureSiteEpoch(ctx, h.siteID,
-		core.EpochEvidence{SystemIdentifier: "sys-q0", TimelineID: 2})
-	if err != nil {
-		t.Fatalf("推进站点代次失败: %v", err)
-	}
-	if alloc.Epoch != 2 || !alloc.Allocated {
-		t.Fatalf("期望代次推进到 2，实际 %+v", alloc)
+	// 切主：timeline 2 在既有代次上 +1，旧主上下文仍携带旧代次。
+	if got := advanceEpoch(t, h, 2); got != baseEpoch+1 {
+		t.Fatalf("期望代次推进到 %d，实际 %d", baseEpoch+1, got)
 	}
 
-	oldCtx := core.WithRequestEpoch(context.Background(), epoch(1))
-	err = h.store.CompleteTaskExecution(oldCtx, h.siteID, taskID, true, "旧主终态提交")
+	oldCtx := core.WithRequestEpoch(ctx, epoch(baseEpoch))
+	err := h.store.CompleteTaskExecution(oldCtx, h.siteID, taskID, true, "旧主终态提交")
 	if err == nil {
-		t.Errorf("R08：代次已推进到 2，旧主提交终态必须被栅栏拒绝，实际成功")
+		t.Errorf("R08：代次已推进到 %d，旧主提交终态必须被栅栏拒绝，实际成功", baseEpoch+1)
+	} else if !strings.Contains(err.Error(), "STALE_EPOCH") {
+		// 若只返回 EPOCH_STATE_UNAVAILABLE，说明本进程代次未确认，用例没有真正
+		// 验证“旧代次”栅栏，必须判红而不是放过。
+		t.Errorf("R08：旧主终态提交应以 STALE_EPOCH 拒绝，实际 %v", err)
 	}
+	// 零业务写：状态、版本、WMS 投影与 outbox 都不得变化。
 	state := h.scalarInt(t,
 		`SELECT state FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2`, taskID, h.siteID)
-	if state == int(rcsv1.TaskState_TASK_SUCCEEDED) {
-		t.Errorf("R08：旧主不得把任务推进到 SUCCEEDED")
+	if state != int(rcsv1.TaskState_TASK_RUNNING) {
+		t.Errorf("R08：旧主不得改写任务状态，期望 RUNNING(%d)，实际 %d",
+			int(rcsv1.TaskState_TASK_RUNNING), state)
+	}
+	if v := h.scalarInt(t,
+		`SELECT task_version FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2`,
+		taskID, h.siteID); v != beforeVersion {
+		t.Errorf("R08：旧主不得推进 task_version，期望 %d，实际 %d", beforeVersion, v)
+	}
+	if w := h.scalarString(t,
+		`SELECT wms_state FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2`,
+		taskID, h.siteID); w != beforeWms {
+		t.Errorf("R08：旧主不得改写 WMS 投影，期望 %q，实际 %q", beforeWms, w)
+	}
+	if n := h.scalarInt(t,
+		`SELECT count(*) FROM rcs_core.outbox WHERE site_id=$1 AND task_id=$2`,
+		h.siteID, taskID); n != beforeOutbox {
+		t.Errorf("R08：旧主不得新增 outbox 事件，期望 %d 条，实际 %d 条", beforeOutbox, n)
 	}
 	if n := h.scalarInt(t,
 		`SELECT count(*) FROM rcs_core.outbox
 		 WHERE site_id=$1 AND task_id=$2 AND lower(payload::text) LIKE '%finished%'`,
 		h.siteID, taskID); n != 0 {
 		t.Errorf("R08：旧主不得写 WMS finished 回传，实际 %d 条", n)
+	}
+}
+
+// TestQ0T005OldEpochWorkerWritesFenced（R08 补强）——旧主的真实工作者写路径
+// （MarkTaskRunning、ApplyQueryEvidence）必须被代次栅栏拒绝且零业务写；
+// setIntentResultLocal 无导出入口，其旧代次行为由工作者门禁与冻结用例覆盖。
+func TestQ0T005OldEpochWorkerWritesFenced(t *testing.T) {
+	h := newHarness(t, "site-q0-t005-r08-write", "boot-q0-r08-write")
+	h.store.ConfigureEpochPolicy(core.EpochEnforcementEnforce, nil)
+	baseEpoch := activateWithGuard(t, h)
+	seedHATopology(t, h)
+
+	ctx := context.Background()
+	taskID := submitHAAssignedTask(t, h, "EXT-Q0-T005-R08-WRITE", rcsv1.TaskState_TASK_ASSIGNED)
+	// 预置“已下发、结果未知”的命令意图与发送尝试：它们是旧主写路径的真实对象
+	// （ApplyQueryEvidence 会推进命令结果、发送尝试处置与订单序号）。
+	h.exec(t, `UPDATE rcs_core.command_intents
+	           SET command_id='cmd-q0-t005', device_id='V-1', session_generation=1,
+	               state='attempted', result_state='attempted'
+	           WHERE intent_id='intent-q0-t005' AND site_id=$1`, h.siteID)
+	h.exec(t, `INSERT INTO rcs_core.send_attempts
+	           (attempt_id, site_id, device_id, session_generation, command_id, attempt_no,
+	            task_id, step_id, protocol_ref, disposition, sent_at, expires_at)
+	           VALUES ('att-q0-t005',$1,'V-1',1,'cmd-q0-t005',1,$2,'load-1',
+	                   '{"protocolVersion":"fake","orderId":"RO-Q0-T005","orderUpdateId":0}'::jsonb,
+	                   'attempted', now()-interval '2 seconds', now()+interval '1 hour')`,
+		h.siteID, taskID)
+
+	beforeVersion := h.scalarInt(t,
+		`SELECT task_version FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2`, taskID, h.siteID)
+	beforeWms := h.scalarString(t,
+		`SELECT wms_state FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2`, taskID, h.siteID)
+	beforeOutbox := h.scalarInt(t,
+		`SELECT count(*) FROM rcs_core.outbox WHERE site_id=$1 AND task_id=$2`, h.siteID, taskID)
+
+	advanceEpoch(t, h, 2)
+	oldCtx := core.WithRequestEpoch(ctx, epoch(baseEpoch))
+
+	// 1) MarkTaskRunning：旧代次不得推进任务状态与 WMS 投影。
+	if err := h.store.MarkTaskRunning(oldCtx, h.siteID, taskID, "load"); err == nil {
+		t.Errorf("R08：旧代次 MarkTaskRunning 必须被栅栏拒绝（当前静默写入业务表）")
+	} else if !strings.Contains(err.Error(), "STALE_EPOCH") {
+		t.Errorf("R08：旧代次 MarkTaskRunning 应以 STALE_EPOCH 拒绝，实际 %v", err)
+	}
+	if state := h.scalarInt(t,
+		`SELECT state FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2`,
+		taskID, h.siteID); state != int(rcsv1.TaskState_TASK_ASSIGNED) {
+		t.Errorf("R08：旧代次 MarkTaskRunning 改写了任务状态，期望 ASSIGNED(%d)，实际 %d",
+			int(rcsv1.TaskState_TASK_ASSIGNED), state)
+	}
+	if v := h.scalarInt(t,
+		`SELECT task_version FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2`,
+		taskID, h.siteID); v != beforeVersion {
+		t.Errorf("R08：旧代次 MarkTaskRunning 推进了 task_version，期望 %d，实际 %d",
+			beforeVersion, v)
+	}
+	if w := h.scalarString(t,
+		`SELECT wms_state FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2`,
+		taskID, h.siteID); w != beforeWms {
+		t.Errorf("R08：旧代次 MarkTaskRunning 改写了 WMS 投影，期望 %q，实际 %q", beforeWms, w)
+	}
+
+	// 2) ApplyQueryEvidence：旧代次不得推进命令结果、发送处置与订单序号。
+	ev := &rcsv1.ExecutionEvidence{
+		CommandId: "cmd-q0-t005", State: rcsv1.ExecutionState_EXECUTION_SUCCEEDED,
+		ObservedAt: timestamppb.Now(),
+		ProtocolRef: &rcsv1.ProtocolCommandRef{
+			ProtocolVersion: "fake", OrderId: "RO-Q0-T005",
+		},
+	}
+	if err := h.store.ApplyQueryEvidence(oldCtx, h.siteID, "V-1", ev); err == nil {
+		t.Errorf("R08：旧代次 ApplyQueryEvidence 必须被栅栏拒绝（当前静默推进订单序号）")
+	} else if !strings.Contains(err.Error(), "STALE_EPOCH") {
+		t.Errorf("R08：旧代次 ApplyQueryEvidence 应以 STALE_EPOCH 拒绝，实际 %v", err)
+	}
+	if rs := h.scalarString(t,
+		`SELECT coalesce(result_state,'') FROM rcs_core.command_intents
+		 WHERE intent_id='intent-q0-t005' AND site_id=$1`, h.siteID); rs != "attempted" {
+		t.Errorf("R08：旧代次证据不得推进命令结果，期望 attempted，实际 %q", rs)
+	}
+	if d := h.scalarString(t,
+		`SELECT disposition FROM rcs_core.send_attempts
+		 WHERE attempt_id='att-q0-t005' AND site_id=$1`, h.siteID); d != "attempted" {
+		t.Errorf("R08：旧代次证据不得推进发送尝试处置，期望 attempted，实际 %q", d)
+	}
+	if n := h.scalarInt(t,
+		`SELECT count(*) FROM rcs_core.order_sequence_state WHERE site_id=$1`, h.siteID); n != 0 {
+		t.Errorf("R08：旧代次证据不得写订单序号状态，实际 %d 行", n)
+	}
+	// 零外发：旧代次路径不得新增发送尝试或 outbox 事件。
+	if n := h.scalarInt(t,
+		`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id=$1 AND task_id=$2`,
+		h.siteID, taskID); n != 1 {
+		t.Errorf("R08：旧代次不得新增发送尝试，期望 1 条，实际 %d 条", n)
+	}
+	if n := h.scalarInt(t,
+		`SELECT count(*) FROM rcs_core.outbox WHERE site_id=$1 AND task_id=$2`,
+		h.siteID, taskID); n != beforeOutbox {
+		t.Errorf("R08：旧代次不得新增 outbox 事件，期望 %d 条，实际 %d 条", beforeOutbox, n)
 	}
 }
 
