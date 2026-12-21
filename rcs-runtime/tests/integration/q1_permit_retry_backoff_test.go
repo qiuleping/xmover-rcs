@@ -22,6 +22,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"rcs.local/runtime/internal/core"
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
@@ -82,7 +83,7 @@ func (r *permitRejectRobot) calls() int {
 // q1PermitRejectWorker 预置单站点单车辆环境并启动“许可持续不可达”的工作者，
 // 返回库地址、任务与适配器。
 func q1PermitRejectWorker(t *testing.T, extID string, resendAfter time.Duration,
-	budget int, autoReport bool) (string, string, *permitRejectRobot) {
+	budget int, autoReport bool) (*core.Store, string, string, *permitRejectRobot) {
 	t.Helper()
 	const siteID = "site-a"
 	store, sched, testURL := startScheduler(t, siteID)
@@ -97,13 +98,13 @@ func q1PermitRejectWorker(t *testing.T, extID string, resendAfter time.Duration,
 		ResendBudget: budget, Lua: luaClient, Robot: robot,
 	})
 	taskID := submitLoadWaitUnload(t, store, siteID, extID)
-	return testURL, taskID, robot
+	return store, testURL, taskID, robot
 }
 
 // TestQ1PermitUnavailableBacksOff 许可持续不可达时按同一命令指数退避：
 // 1.2s 内发送尝试 ≤2、命令 ID 唯一、任务保持 RUNNING（不写失败终态）。
 func TestQ1PermitUnavailableBacksOff(t *testing.T) {
-	testURL, taskID, robot := q1PermitRejectWorker(t, "EXT-Q1-PERMIT-BACKOFF",
+	_, testURL, taskID, robot := q1PermitRejectWorker(t, "EXT-Q1-PERMIT-BACKOFF",
 		500*time.Millisecond, 0, false)
 	time.Sleep(1200 * time.Millisecond)
 
@@ -142,7 +143,7 @@ func TestQ1PermitUnavailableBacksOff(t *testing.T) {
 func TestQ1PermitUnavailableBudgetFreezes(t *testing.T) {
 	const budget = 3
 	// ResendAfter=200ms、预算 3 → 复核周期 min(200ms×2^2, 30s)=800ms，断言窗口留在其内。
-	testURL, taskID, robot := q1PermitRejectWorker(t, "EXT-Q1-PERMIT-BUDGET",
+	_, testURL, taskID, robot := q1PermitRejectWorker(t, "EXT-Q1-PERMIT-BUDGET",
 		200*time.Millisecond, budget, false)
 
 	// 等待预算用尽并冻结（指数退避 50/100/200ms，秒级内即可完成）。
@@ -219,7 +220,7 @@ func q1PermitAssertRunning(t *testing.T, testURL, taskID string) {
 func TestQ1PermitFrozenIntentUnfreezesAfterRecovery(t *testing.T) {
 	const budget = 3
 	// ResendAfter=50ms、预算 3 → 复核周期 min(50ms×2^(3-1), 30s)=200ms。
-	testURL, taskID, robot := q1PermitRejectWorker(t, "EXT-Q1-PERMIT-THAW",
+	_, testURL, taskID, robot := q1PermitRejectWorker(t, "EXT-Q1-PERMIT-THAW",
 		50*time.Millisecond, budget, true)
 
 	frozenSQL := `SELECT count(*) FROM rcs_core.command_intents
@@ -335,5 +336,72 @@ func q1PermitWaitTaskSettled(t *testing.T, testURL, taskID string) {
 		default:
 			time.Sleep(20 * time.Millisecond)
 		}
+	}
+}
+
+// TestQ1PermitPermanentRejectionFailsTask 冻结只在暂时性许可失败下保持 RUNNING：
+// 探测期间许可复核返回永久性 FailedPrecondition（如 DEVICE_FAULTED）时，核心按
+// handlePermitRejection 把步骤置 rejected、任务按失败收口，不允许无限冻结。
+func TestQ1PermitPermanentRejectionFailsTask(t *testing.T) {
+	const budget = 2
+	// ResendAfter=50ms、预算 2 → 复核周期 min(50ms×2^(2-1), 30s)=100ms。
+	store, testURL, taskID, _ := q1PermitRejectWorker(t, "EXT-Q1-PERMIT-PERMREJECT",
+		50*time.Millisecond, budget, false)
+
+	frozenSQL := `SELECT count(*) FROM rcs_core.command_intents
+	 WHERE task_id=$1 AND result_state='frozen'`
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && queryCount(t, testURL, frozenSQL, taskID) == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := queryCount(t, testURL, frozenSQL, taskID); n != 1 {
+		t.Fatalf("前置不成立：预算用尽后应有 1 条 frozen 意图，实际 %d 条", n)
+	}
+
+	// 车辆故障：许可复核返回 DEVICE_FAULTED（永久性、不在可重试白名单内）。
+	if _, err := store.ReportDeviceState(context.Background(),
+		"site-a", &rcsv1.ReportDeviceStateRequest{
+			Context: devCtx("site-a"),
+			Snapshot: &rcsv1.DeviceSnapshot{
+				Session:     &rcsv1.DeviceSession{DeviceId: "V-1", SessionGeneration: 1},
+				SnapshotSeq: uint64(time.Now().UnixNano()),
+				ObservedAt:  timestamppb.Now(),
+				Mode:        rcsv1.DeviceSnapshot_FAULTED,
+				Pose:        &rcsv1.Pose{FrameId: "N1", MapId: "map-lab", XM: 11, YM: 22},
+			},
+			FullSnapshot: true,
+		}); err != nil {
+		t.Fatalf("上报车辆故障失败: %v", err)
+	}
+
+	// 永久拒绝必须让步骤 rejected、任务失败，而不是保持冻结。
+	rejectedSQL := `SELECT count(*) FROM rcs_core.command_intents
+	 WHERE task_id=$1 AND result_state='rejected'`
+	deadline = time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) && queryCount(t, testURL, rejectedSQL, taskID) == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := queryCount(t, testURL, rejectedSQL, taskID); n != 1 {
+		t.Errorf("永久性许可拒绝应把步骤置 rejected，实际 %d 条", n)
+	}
+	if n := queryCount(t, testURL, frozenSQL, taskID); n != 0 {
+		t.Errorf("永久性拒绝后不得停留在冻结态，实际冻结 %d 条", n)
+	}
+	conn := pgxMustConn(t, testURL)
+	deadline = time.Now().Add(8 * time.Second)
+	var state int32
+	for time.Now().Before(deadline) {
+		if err := conn.QueryRow(context.Background(),
+			`SELECT state FROM rcs_core.tasks WHERE task_id=$1`, taskID).Scan(&state); err != nil {
+			t.Fatalf("读取任务状态失败: %v", err)
+		}
+		if rcsv1.TaskState(state) == rcsv1.TaskState_TASK_SUCCEEDED ||
+			rcsv1.TaskState(state) == rcsv1.TaskState_TASK_FAILED {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if rcsv1.TaskState(state) != rcsv1.TaskState_TASK_FAILED {
+		t.Errorf("永久性许可拒绝应让任务失败终态，实际 %v", rcsv1.TaskState(state))
 	}
 }

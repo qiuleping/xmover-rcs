@@ -644,8 +644,14 @@ func (s *Store) setIntentResultLocal(ctx context.Context, siteID, taskID, intent
 	return tx.Commit(ctx)
 }
 
-// setIntentResultTx 在给定事务内写命令意图结果：只改写未终态的结果，终态保持
-// 首次判定（同一事务的段末推进在这里落“段成功”）。
+// setIntentResultTx 在给定事务内写命令意图结果：只允许从“未决/已下发待证据”
+// （NULL / committed / attempted）改写，终态与冻结态保持首次判定（同一事务的段末
+// 推进在这里落“段成功”）。
+//
+// 冻结期（frozen）不在白名单内：冻结期间到达的真实成功证据不会直接落库，而是等
+// 下一次探测解冻（≤ min(ResendAfter×2^(ResendBudget-1), 30s)）后按正常路径复核并重
+// 新落库。对账时看到 frozen 行上“已有设备证据但结果仍冻结”属于预期时序，不是证据
+// 丢失；判定以解冻后的复核结果为准。
 func setIntentResultTx(ctx context.Context, q store.Querier, siteID, taskID,
 	intentID, result string) error {
 	_, err := q.Exec(ctx,
@@ -679,6 +685,9 @@ func (s *Store) recordOrderContractEvent(ctx context.Context, siteID, taskID, ob
 
 // FreezeIntentResult 把命令意图结果冻结为 unknown（R05 对账冻结）：只改写未终态
 // 的结果，幂等；同事务复核租约与代次（R08），旧代次零业务写。
+//
+// 终态白名单同时排除 frozen：许可失败冻结（frozen）是受控对账态，不能被 R05 改写
+// 成 unknown 而退回“结果不明单向门”（冻结只由解冻出口改写）。
 func (s *Store) FreezeIntentResult(ctx context.Context, siteID, taskID, intentID string) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -692,7 +701,7 @@ func (s *Store) FreezeIntentResult(ctx context.Context, siteID, taskID, intentID
 		`UPDATE rcs_core.command_intents
 		 SET result_state=$4, state=$4
 		 WHERE intent_id=$1 AND site_id=$2 AND task_id=$3
-		   AND (result_state IS NULL OR result_state NOT IN ('succeeded','failed','rejected','unknown','recovered'))`,
+		   AND (result_state IS NULL OR result_state NOT IN ('succeeded','failed','rejected','unknown','recovered','frozen'))`,
 		intentID, siteID, taskID, cmdUnknown); err != nil {
 		return err
 	}
