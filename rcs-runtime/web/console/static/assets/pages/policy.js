@@ -65,8 +65,8 @@ export function render(ctx) {
       <input class="input" id="polDomain" placeholder="domainId（可选）" style="min-width:160px">
       <input class="input" id="polRevision" placeholder="revision（可选）" style="min-width:120px">
       <button class="btn sm primary" data-pol-load>读取</button>
-      <button class="btn sm" disabled title="策略写入属写操作，本期只读骨架">保存草稿<span class="stub">只读骨架</span></button>
-      <button class="btn sm" disabled title="策略写入属写操作，本期只读骨架">发布<span class="stub">只读骨架</span></button>`)}
+      <button class="btn sm" disabled title="策略写入属写操作，V1.1 只读版不提供">保存草稿<span class="stub">只读版</span></button>
+      <button class="btn sm" disabled title="策略写入属写操作，V1.1 只读版不提供">发布<span class="stub">只读版</span></button>`)}
     <div data-page-slot>${loadingState('正在读取策略配置…')}</div>
     <div class="mt14">${card({
       title: '最近决策与回放',
@@ -105,7 +105,7 @@ export async function mount(root, ctx) {
   revEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') load(); });
   root.addEventListener('click', (e) => {
     const btn = e.target.closest('button[disabled]');
-    if (btn) toast('只读骨架', '策略写入本期未开放', 'warn');
+    if (btn) toast('只读版', '策略写入 V1.1 只读版不提供', 'warn');
   });
   await load();
 }

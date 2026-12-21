@@ -154,6 +154,15 @@ export function emptyState(title, desc = '', action = '') {
     ${action ? `<div class="mt10">${action}</div>` : ''}</div>`;
 }
 
+// GAP_TITLE 是 V1.1 只读版统一的缺口空态标题：
+// 凡是无 HTTP 出口的页面/页签都用同一句话，避免出现看起来像真实数据的示例行。
+export const GAP_TITLE = '接口未提供，V1.1 只读版不展示示例数据';
+
+// gapState 渲染统一缺口空态（desc 说明缺哪个接口，不补造字段值）。
+export function gapState(desc = '') {
+  return emptyState(GAP_TITLE, desc);
+}
+
 // errorState 渲染接口错误：状态码/错误码/requestId/路径 + 重试入口。
 export function errorState(err, extra = '') {
   const status = err && err.status ? `HTTP ${err.status}` : '未发出请求';
@@ -187,7 +196,6 @@ const API_STATUS = {
   grpc: ['tag-grpc', '仅内部 gRPC'],
   wms: ['tag-doc', '仅 WMS 入口 · 控制台不得调用'],
   none: ['tag-none', '无后端支撑'],
-  mock: ['tag-mock', '原型兜底数据'],
 };
 
 export function apiPanel(entries, { title = '接口映射与数据来源', note = '' } = {}) {
@@ -221,13 +229,17 @@ export function bindRetry(scope, reload) {
   if (btn) btn.addEventListener('click', () => reload());
 }
 
-// sourceBanner 标注页面数据来源（真实接口 / 原型兜底）。
+// sourceBanner 标注页面数据来源（真实接口 / 原型样本 / 接口缺口）。
+// V1.1 只读版只有三类来源，统一在这里收敛口径，页面不再自写来源说明。
 export function sourceBanner(kind, text = '') {
   if (kind === 'live') {
     return notice('ok', '数据来源：rcs-api 现有只读路由', text || '页面数据来自真实 HTTP 响应；字段缺失处以 — 显示。');
   }
-  if (kind === 'mock') {
-    return notice('warn', '数据来源：原型兜底数据（非真实接口）', text || '该页所需接口尚无 HTTP 出口，仅用于查看布局与字段口径；请勿据此判断生产状态。');
+  if (kind === 'sample') {
+    return notice('warn', '数据来源：原型样本（非真实接口）', text || '该标识来自原型演示数据；样本数据不可提交，写入口已全部禁用。');
+  }
+  if (kind === 'gap') {
+    return notice('warn', '数据来源：接口未提供（V1.1 只读版）', text || '该页所需接口尚无 HTTP 出口；本版只保留布局与空态，不展示示例数据。');
   }
   return '';
 }
