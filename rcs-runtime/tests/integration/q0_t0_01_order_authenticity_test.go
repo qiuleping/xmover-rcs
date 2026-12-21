@@ -527,3 +527,204 @@ func TestQ0T001StoppedWithoutTerminalEvidenceIsUnknown(t *testing.T) {
 		t.Errorf("R02：终点证据齐备时应 SUCCEEDED，实际 %v", st)
 	}
 }
+
+// TestQ0T001FirstSegmentFromPartialAuthorization（R04，架构裁定 a）——A→C 意图 +
+// 仅授权 A→B 时按“已授权的连续前缀”编出首段：键后缀 -s1、segment_seq=1、
+// authorizedSegments 恰为 [A→B]、releasedThroughSequence=B.seq、targetPose=B、
+// 首段节点 [A,B]、动作不挂首段，任务与步骤保持 RUNNING 且不回传 finished；
+// 下一 tick 不得用同一键覆盖该段证据。
+func TestQ0T001FirstSegmentFromPartialAuthorization(t *testing.T) {
+	const siteID = "site-a"
+	store, sched, testURL := startScheduler(t, siteID)
+	conn := pgxMustConn(t, testURL)
+	seedDomain(t, testURL, siteID, "dom-1")
+	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
+	// 仅登记 A→B 一条授权边（段末合法等待点 B）；B→C 与 A→C 均不存在。
+	seedGraphEdge(t, testURL, siteID, "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "B", 1)
+	seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
+	// D+A：段末 B 需要激活发布投影的真实几何才能编单。
+	seedActiveActivation(t, testURL, siteID, "act-q0-t001-partial")
+	seedMapNodePose(t, testURL, siteID, "act-q0-t001-partial", "map-lab", "B", 33, 44)
+
+	ledger := newActionLedger()
+	// autoReport=false：首段只有移动、没有动作，不能提前产生执行完成证据。
+	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, ledger)
+	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
+	taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q0-T001-R04", "C", "V-1")
+	seedRobotIntent(t, testURL, siteID, taskID, "intent-q0-t001", "load-1",
+		"robot.load", "", `{"station":"C"}`)
+
+	order, _ := runOrderWorker(t, store, sched, robot, testURL, siteID, 3*time.Second)
+	if order == nil {
+		t.Fatalf("R04：部分授权时应编出首段订单，实际未下发")
+	}
+
+	// 键即段键：RO-<task>-<step>-s1。
+	wantKey := "RO-" + taskID + "-load-1-s1"
+	if order.GetRobotOrderKey() != wantKey {
+		t.Errorf("首段订单键应为 %q，实际 %q", wantKey, order.GetRobotOrderKey())
+	}
+	// 节点：仅已授权前缀 [A,B]；不得包含未授权目标 C，且首段不得挂动作。
+	for _, n := range order.GetNodes() {
+		if n.GetNodeId() == "C" {
+			t.Errorf("首段订单不得包含未授权目标节点 C，实际 %v", orderNodeIDs(order))
+		}
+		if len(n.GetActions()) > 0 {
+			t.Errorf("首段不得挂动作（动作只能在到达目标站点的段）：node=%s actions=%v",
+				n.GetNodeId(), n.GetActions())
+		}
+	}
+	if ids := orderNodeIDs(order); len(ids) != 2 || ids[0] != "A" || ids[1] != "B" {
+		t.Fatalf("首段节点应为 [A B]，实际 %v", ids)
+	}
+	if edges := orderEdgeIDs(order); len(edges) != 1 || edges[0] != "E-A-B" {
+		t.Errorf("首段边应恰为 E-A-B，实际 %v", edges)
+	}
+	// 授权段恰为 [A→B]，释放边界到 B 的序号。
+	segments := order.GetAuthorizedSegments()
+	if len(segments) != 1 {
+		t.Fatalf("首段授权段应恰为 1 条，实际 %d: %+v", len(segments), segments)
+	}
+	if segments[0].GetEntryNodeId() != "A" || segments[0].GetExitNodeId() != "B" ||
+		segments[0].GetFromSequence() != 0 || segments[0].GetToSequence() != 2 {
+		t.Errorf("授权段应为 A→B [0,2]，实际 %+v", segments[0])
+	}
+	if got := order.GetReleasedThroughSequence(); got != 2 {
+		t.Errorf("releasedThroughSequence 应等于 B.seq=2，实际 %d", got)
+	}
+	// 目标位姿 = 首段终点 B 的地图几何。
+	if pose := order.GetTargetPose(); pose.GetFrameId() != "B" || pose.GetMapId() != "map-lab" {
+		t.Errorf("targetPose 应为首段终点 B，实际 %+v", pose)
+	}
+
+	// 落库：订单键与段状态一致（segment_seq=1），授权段可核对。
+	var segSeq, segmentCount int
+	var exitNode string
+	if err := conn.QueryRow(context.Background(),
+		`SELECT segment_seq, authorized_segments->0->>'exitNodeId',
+		        jsonb_array_length(authorized_segments)
+		 FROM rcs_core.order_authorization WHERE site_id=$1 AND order_key=$2`,
+		siteID, wantKey).Scan(&segSeq, &exitNode, &segmentCount); err != nil {
+		t.Fatalf("读取段行失败: %v", err)
+	}
+	if segSeq != 1 || exitNode != "B" || segmentCount != 1 {
+		t.Errorf("段行应为 segment_seq=1/exit=B/1 段，实际 seq=%d exit=%s count=%d",
+			segSeq, exitNode, segmentCount)
+	}
+
+	// 任务与步骤仍 RUNNING，且未回传 finished（动作尚未执行）。
+	var state int32
+	var wmsState string
+	if err := conn.QueryRow(context.Background(),
+		`SELECT state, wms_state FROM rcs_core.tasks WHERE site_id=$1 AND task_id=$2`,
+		siteID, taskID).Scan(&state, &wmsState); err != nil {
+		t.Fatalf("读取任务状态失败: %v", err)
+	}
+	if rcsv1.TaskState(state) != rcsv1.TaskState_TASK_RUNNING {
+		t.Errorf("首段下发后任务应保持 RUNNING，实际 %v", rcsv1.TaskState(state))
+	}
+	if wmsState == "finished" {
+		t.Errorf("首段未到目标站点，不得写 WMS finished（wms_state=%s）", wmsState)
+	}
+	var finishedEvents int
+	if err := conn.QueryRow(context.Background(),
+		`SELECT count(*) FROM rcs_core.outbox
+		 WHERE site_id=$1 AND payload::text LIKE '%FINISHED%'`, siteID).Scan(&finishedEvents); err != nil {
+		t.Fatalf("读取回传事件失败: %v", err)
+	}
+	if finishedEvents != 0 {
+		t.Errorf("不得回传 WMS finished，实际 %d 条", finishedEvents)
+	}
+
+	// 下一 tick：同一段重编译内容不变，不得覆盖段行（时间戳/证据/段序号保持）。
+	var updatedBefore string
+	if err := conn.QueryRow(context.Background(),
+		`SELECT updated_at::text FROM rcs_core.order_authorization
+		 WHERE site_id=$1 AND order_key=$2`, siteID, wantKey).Scan(&updatedBefore); err != nil {
+		t.Fatalf("读取段行时间戳失败: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	var updatedAfter string
+	var rows int
+	if err := conn.QueryRow(context.Background(),
+		`SELECT updated_at::text, count(*) OVER () FROM rcs_core.order_authorization
+		 WHERE site_id=$1 AND order_key=$2`, siteID, wantKey).Scan(&updatedAfter, &rows); err != nil {
+		t.Fatalf("复查段行失败: %v", err)
+	}
+	if rows != 1 || updatedAfter != updatedBefore {
+		t.Errorf("下一 tick 不得用同一键覆盖段行：rows=%d before=%s after=%s",
+			rows, updatedBefore, updatedAfter)
+	}
+	if n := queryCount(t, testURL,
+		`SELECT count(*) FROM rcs_core.order_authorization
+		 WHERE site_id=$1 AND task_id=$2 AND order_key LIKE $3`,
+		siteID, taskID, "RO-"+taskID+"-load-1-s%"); n != 1 {
+		t.Errorf("未到段末前不得推进新段键，实际段行 %d", n)
+	}
+}
+
+// TestQ0T001EmptyAuthorizedSegmentsNoDispatch（R04 负例）——完全无已授权边（空集）时
+// 首段不可编：零外发、零发送尝试，并按 rejected 记契约台账（不记 would_reject）。
+func TestQ0T001EmptyAuthorizedSegmentsNoDispatch(t *testing.T) {
+	const siteID = "site-a"
+	store, sched, testURL := startScheduler(t, siteID)
+	conn := pgxMustConn(t, testURL)
+	seedDomain(t, testURL, siteID, "dom-1")
+	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
+	// 不登记任何 A 出发的边：已授权段为空集。
+
+	ledger := newActionLedger()
+	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, ledger)
+	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
+	taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q0-T001-EMPTY", "C", "V-1")
+	seedRobotIntent(t, testURL, siteID, taskID, "intent-q0-empty", "load-1",
+		"robot.load", "", `{"station":"C"}`)
+
+	order, _ := runOrderWorker(t, store, sched, robot, testURL, siteID, time.Second)
+	if order != nil {
+		t.Fatalf("空授权段不得外发订单，实际下发 %+v", order)
+	}
+	if !waitFor(t, 3*time.Second, func() bool {
+		var n int
+		if err := conn.QueryRow(context.Background(),
+			`SELECT count(*) FROM rcs_core.audit_log
+			 WHERE site_id=$1 AND action='order_contract' AND result='rejected'
+			   AND detail->>'reason'='NO_AUTHORIZED_SEGMENT'`, siteID).Scan(&n); err != nil {
+			return false
+		}
+		return n > 0
+	}) {
+		t.Fatalf("空授权段应在契约台账记 rejected/NO_AUTHORIZED_SEGMENT")
+	}
+
+	// 零外发：适配器未收到任何命令（等价 MQTT 发布 0）。
+	robot.mu.Lock()
+	sendCalls := robot.sendCalls
+	robot.mu.Unlock()
+	if sendCalls != 0 {
+		t.Errorf("空授权段不得外发订单：sendCalls=%d", sendCalls)
+	}
+	// 零发送尝试、零段行：拒绝发生在发令之前。
+	if n := queryCount(t, testURL,
+		`SELECT count(*) FROM rcs_core.send_attempts
+		 WHERE site_id=$1 AND command_id='cmd-intent-q0-empty'`, siteID); n != 0 {
+		t.Errorf("空授权段不得留下发送尝试，实际 %d", n)
+	}
+	if n := queryCount(t, testURL,
+		`SELECT count(*) FROM rcs_core.order_authorization
+		 WHERE site_id=$1 AND task_id=$2`, siteID, taskID); n != 0 {
+		t.Errorf("空授权段不得留下段行，实际 %d", n)
+	}
+	var rejected, wouldReject int
+	if err := conn.QueryRow(context.Background(),
+		`SELECT count(*) FILTER (WHERE result='rejected'),
+		        count(*) FILTER (WHERE result='would_reject')
+		 FROM rcs_core.audit_log
+		 WHERE site_id=$1 AND action='order_contract'`, siteID).Scan(&rejected, &wouldReject); err != nil {
+		t.Fatalf("读取契约台账失败: %v", err)
+	}
+	if rejected == 0 || wouldReject != 0 {
+		t.Errorf("空授权段属安全前置应记 rejected（不记 would_reject）：rejected=%d would=%d",
+			rejected, wouldReject)
+	}
+}

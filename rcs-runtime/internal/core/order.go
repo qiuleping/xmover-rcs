@@ -21,6 +21,7 @@ import (
 	"errors"
 	"reflect"
 	"strconv"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -44,6 +45,10 @@ const (
 	// orderErrSegmentHold 表示下一段授权当前不可得（容量/保护/状态不满足）：
 	// 任务保持 RUNNING、限频告警、不重发，等条件恢复后再申请。
 	orderErrSegmentHold = "SEGMENT_UNAVAILABLE"
+	// orderErrSegmentEnd 表示已规划段的终点不是合法续段点（无法安全停车并重新授权）。
+	orderErrSegmentEnd = "SEGMENT_END_NOT_CONTINUABLE"
+	// orderErrGrantExpired 表示段资源的活动预约时窗已过期，不得按旧窗口下发。
+	orderErrGrantExpired = "SEGMENT_AUTHORIZATION_EXPIRED"
 )
 
 // segmentPoseSourceMap 是订单位姿来源：激活发布投影到执行域的地图几何。
@@ -211,9 +216,44 @@ func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID stri
 			return nil, err
 		}
 		if !ok {
+			// R04：区分“已授权边为空集”与“有出边但没有合法续段点”两种拒绝：
+			// 前者无从执行，后者说明前缀无法安全停车，均拒绝并记台账。
+			hasEdge, eerr := w.hasOutgoingEdges(ctx, startNode)
+			if eerr != nil {
+				return nil, eerr
+			}
+			if !hasEdge {
+				w.st.recordOrderContractEvent(ctx, w.cfg.SiteID, taskID, it.commandID,
+					w.cfg.OrderContractMode, "rejected", orderErrNoSegment)
+				return nil, status.Errorf(codes.FailedPrecondition,
+					"ROUTE_UNAVAILABLE: %s 节点 %s 到目标 %s 没有可执行的有向段，拒绝构造伪边或跨段订单",
+					orderErrNoSegment, startNode, station)
+			}
+			w.st.recordOrderContractEvent(ctx, w.cfg.SiteID, taskID, it.commandID,
+				w.cfg.OrderContractMode, "rejected", orderErrSegmentEnd)
 			return nil, status.Errorf(codes.FailedPrecondition,
-				"ROUTE_UNAVAILABLE: %s 节点 %s 到目标 %s 没有可执行的有向段，拒绝构造伪边或跨段订单",
-				orderErrNoSegment, startNode, station)
+				"ROUTE_UNAVAILABLE: %s 节点 %s 的已授权出边段末都不是合法续段点，拒绝下发",
+				orderErrSegmentEnd, startNode)
+		}
+		// R04：本段终点必须是合法续段点（段末等待点），否则车辆无处安全停车并
+		// 重新申请下一段授权，按明确原因拒绝而不是把车放到任意中间节点。
+		if hop.EndNode != station && hop.WaitPointID != hop.EndNode {
+			w.st.recordOrderContractEvent(ctx, w.cfg.SiteID, taskID, it.commandID,
+				w.cfg.OrderContractMode, "rejected", orderErrSegmentEnd)
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"ROUTE_UNAVAILABLE: %s 节点 %s→%s 的段末不是合法续段点（等待点 %q），拒绝下发",
+				orderErrSegmentEnd, hop.StartNode, hop.EndNode, hop.WaitPointID)
+		}
+		// R04：段资源存在活动但已过期的预约时窗时，不得按旧窗口继续执行；
+		// 明确拒绝（SEGMENT_AUTHORIZATION_EXPIRED），由调度重新申请新窗口。
+		if expired, eerr := w.segmentGrantExpired(ctx, taskID, vehicleID, hop.ResourceID); eerr != nil {
+			return nil, eerr
+		} else if expired {
+			w.st.recordOrderContractEvent(ctx, w.cfg.SiteID, taskID, it.commandID,
+				w.cfg.OrderContractMode, "rejected", orderErrGrantExpired)
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"SEGMENT_AUTHORIZATION_EXPIRED: 节点 %s→%s 的资源 %s 授权时窗已过期，拒绝下发",
+				hop.StartNode, hop.EndNode, hop.ResourceID)
 		}
 		// D+A：本段授权必须属于本次任务/车辆且状态/容量当前有效；未授权则现场申请
 		// 下一段授权（复用首段提交事务），申请不到保持 RUNNING 并限频告警。
@@ -538,8 +578,17 @@ func (w *Worker) nextSegmentHop(ctx context.Context, taskID, vehicleID,
 	}
 	if !segment.Found {
 		if segment.NoRoute {
-			// 图上不可达：不是容量/保护导致的暂不可得，按无授权段拒绝（不构造伪边）。
-			return graphHop{}, false, nil
+			// D+A/Q1：整条路线不可达不等于“已授权段为空集”。授权是按段发放的，
+			// 只要起点还有终点为合法续段点的授权出边，就应先执行该前缀段、到达
+			// 段末后重新规划；完全没有出边才按空集拒绝（NO_AUTHORIZED_SEGMENT）。
+			hop, ok, herr := w.firstPrefixHop(ctx, vehicleID, startNode)
+			if herr != nil {
+				return graphHop{}, false, herr
+			}
+			if !ok {
+				return graphHop{}, false, nil
+			}
+			return hop, true, nil
 		}
 		// 规划不可得（域冻结/机型不符/封路/容量不足）：按续段不可得保持 RUNNING，
 		// 限频告警、不重发，等条件恢复后重新申请（不是任务失败）。
@@ -553,6 +602,62 @@ func (w *Worker) nextSegmentHop(ctx context.Context, taskID, vehicleID,
 	hop := segment.Hop
 	hop.WaitPointID, hop.WaitCapacity = segment.WaitPointID, segment.WaitCapacity
 	return hop, true, nil
+}
+
+// hasOutgoingEdges 判断节点是否还有任意已登记授权出边（用于区分空集与段末不可续）。
+func (w *Worker) hasOutgoingEdges(ctx context.Context, node string) (bool, error) {
+	var exists bool
+	err := w.st.db.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM rcs_core.scheduling_graph
+		   WHERE site_id=$1 AND start_node=$2)`, w.cfg.SiteID, node).Scan(&exists)
+	if err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
+// firstPrefixHop 在“目标整体不可达”时退一步取已授权前缀的第一跳：
+// 只接受段末即合法等待点（wait_point_id == end_node）、且本车型可通行的授权出边，
+// 保证车辆到段末能安全停车并重新申请下一段授权；没有这样的出边返回 ok=false
+// （由调用方区分空集与“段末不可续”）。
+func (w *Worker) firstPrefixHop(ctx context.Context, vehicleID, startNode string) (graphHop, bool, error) {
+	machineType, err := w.vehicleMachineType(ctx, vehicleID)
+	if err != nil {
+		return graphHop{}, false, err
+	}
+	var hop graphHop
+	err = w.st.db.QueryRow(ctx,
+		`SELECT edge_id, start_node, end_node, cost_seconds, resource_id,
+		        wait_point_id, wait_capacity
+		 FROM rcs_core.scheduling_graph
+		 WHERE site_id=$1 AND start_node=$2 AND wait_point_id = end_node
+		   AND ($3='' OR machine_type IS NULL OR machine_type='' OR machine_type=$3)
+		 ORDER BY cost_seconds, edge_id
+		 LIMIT 1`, w.cfg.SiteID, startNode, machineType).
+		Scan(&hop.EdgeID, &hop.StartNode, &hop.EndNode, &hop.Cost, &hop.ResourceID,
+			&hop.WaitPointID, &hop.WaitCapacity)
+	if err == store.ErrNoRows {
+		return graphHop{}, false, nil
+	}
+	if err != nil {
+		return graphHop{}, false, err
+	}
+	return hop, true, nil
+}
+
+// vehicleMachineType 读取车辆车型（用于前缀段的通行走廊过滤）；无登记返回空。
+func (w *Worker) vehicleMachineType(ctx context.Context, vehicleID string) (string, error) {
+	var machineType string
+	err := w.st.db.QueryRow(ctx,
+		`SELECT COALESCE(machine_type,'') FROM rcs_core.vehicles
+		 WHERE site_id=$1 AND vehicle_id=$2`, w.cfg.SiteID, vehicleID).Scan(&machineType)
+	if err == store.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return machineType, nil
 }
 
 // currentAuthorizedResources 返回本任务当前有效的授权资源集合（资源 → 授权版本）。
@@ -677,6 +782,40 @@ func (w *Worker) nextSegmentPlan(ctx context.Context, taskID string,
 	return plan, nil
 }
 
+// segmentGrantExpired 判断本任务（本车或未绑定车辆）在该资源上是否存在活动但
+// 已过期（window_end<=now）的预约：过期窗口不得复用为续段授权。
+func (w *Worker) segmentGrantExpired(ctx context.Context, taskID, vehicleID, resourceID string) (bool, error) {
+	if resourceID == "" {
+		return false, nil
+	}
+	var expired bool
+	err := w.st.db.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM rcs_core.resource_reservations
+		   WHERE site_id=$1 AND task_id=$2 AND physical_resource_id=$3
+		     AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')
+		     AND ($4='' OR vehicle_id IS NULL OR vehicle_id=$4)
+		     AND window_end <= now())`,
+		w.cfg.SiteID, taskID, resourceID, vehicleID).Scan(&expired)
+	if err != nil {
+		return false, err
+	}
+	return expired, nil
+}
+
+// orderSegmentSeq 从订单键解析段序号（-s<N> 后缀，Q-08 命名约定）；
+// 无该后缀的历史键返回 ok=false，表示无法据键核对段状态。
+func orderSegmentSeq(orderKey string) (int, bool) {
+	idx := strings.LastIndex(orderKey, "-s")
+	if idx < 0 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(orderKey[idx+2:])
+	if err != nil || n < 1 {
+		return 0, false
+	}
+	return n, true
+}
+
 // RecordOrderAuthorization 持久化订单授权绑定（迁移 0024/0026）：订单键唯一，
 // 续段各自一行；重发只更新本段（同键）的授权版本与位姿，不改其他段，也不把
 // 已确认段回退为 planned（旧段 stepPartial 与证据不被下一段覆盖）。
@@ -692,6 +831,11 @@ func (s *Store) RecordOrderAuthorization(ctx context.Context, siteID, orderKey, 
 	var plan segmentPlan
 	if len(planArgs) > 0 {
 		plan = planArgs[0]
+	}
+	// Q-08：订单键即段键。未显式传计划时，段序号由键后缀补齐，保证落库
+	// segment_seq 与键一致（生产编单路径仍以显式计划为准）。
+	if keySeq, ok := orderSegmentSeq(orderKey); ok && plan.Seq < 1 {
+		plan.Seq = keySeq
 	}
 	segments := make([]map[string]any, 0, len(order.GetAuthorizedSegments()))
 	for _, seg := range order.GetAuthorizedSegments() {
@@ -746,20 +890,30 @@ func (s *Store) RecordOrderAuthorization(ctx context.Context, siteID, orderKey, 
 	// 同内容重放按幂等放行；内容不同直接拒绝（SEGMENT_AUTHORIZATION_IMMUTABLE）。
 	var (
 		curPose, curSegments string
+		curSeq               int
 		attempts             int
 		resultState          *string
 	)
 	err = tx.QueryRow(ctx,
-		`SELECT oa.target_pose::text, oa.authorized_segments::text,
+		`SELECT oa.target_pose::text, oa.authorized_segments::text, oa.segment_seq,
 		        (SELECT count(*) FROM rcs_core.send_attempts sa
 		          WHERE sa.site_id=oa.site_id AND sa.command_id=oa.command_id),
 		        (SELECT ci.result_state FROM rcs_core.command_intents ci
 		          WHERE ci.site_id=oa.site_id AND ci.command_id=oa.command_id LIMIT 1)
 		 FROM rcs_core.order_authorization oa
 		 WHERE oa.site_id=$1 AND oa.order_key=$2 FOR UPDATE`,
-		siteID, orderKey).Scan(&curPose, &curSegments, &attempts, &resultState)
+		siteID, orderKey).Scan(&curPose, &curSegments, &curSeq, &attempts, &resultState)
 	if err != nil && err != store.ErrNoRows {
 		return err
+	}
+	if err == nil {
+		// Q-08：订单键即段键。键后缀段序号与已登记段状态不一致时拒绝，避免把
+		// 另一段的证据写到本键上（历史无后缀键不参与该核对）。
+		if keySeq, ok := orderSegmentSeq(orderKey); ok && curSeq != keySeq {
+			return status.Errorf(codes.FailedPrecondition,
+				"SEGMENT_STATE_CONFLICT: 订单键 %s 的段序号 %d 与已登记段状态 %d 不一致",
+				orderKey, keySeq, curSeq)
+		}
 	}
 	if err == nil && (attempts > 0 || resultState != nil) {
 		if !orderAuthJSONEqual(curPose, poseJSON) || !orderAuthJSONEqual(curSegments, segmentsJSON) {
