@@ -170,6 +170,58 @@ func TestQ1ContinuationSegmentOnSecondTick(t *testing.T) {
 	if row2.StepPartial {
 		t.Errorf("D+A：最后一段到达目标不得再标记 stepPartial")
 	}
+	// 时序因果（DB 状态 + 事务边界，不用墙钟）：续段意图与首段确认由
+	// AdvanceOrderSegment 在同一事务内按“confirmOrderSegmentTx →
+	// createContinuationIntentTx → setIntentResultTx”顺序写入（order_segment.go），
+	// 所以只要出现 iteration=2 的续段意图与 s2 段行，首段必然已确认并已上报成功；
+	// 反过来，首段仍 planned 时不可能存在 s2。
+	var seg1State string
+	var seg1Confirmed *time.Time
+	if err := pgxMustConn(t, testURL).QueryRow(context.Background(),
+		`SELECT segment_state, confirmed_at FROM rcs_core.order_authorization
+		 WHERE site_id=$1 AND order_key=$2`, siteID, seg1Key).
+		Scan(&seg1State, &seg1Confirmed); err != nil {
+		t.Fatalf("读取第一段确认状态失败: %v", err)
+	}
+	if seg1State != "confirmed" || seg1Confirmed == nil {
+		t.Errorf("D+A：续段存在时第一段必须已确认，实际 state=%s confirmed_at=%v",
+			seg1State, seg1Confirmed)
+	}
+	if n := queryCount(t, testURL,
+		`SELECT count(*) FROM rcs_core.command_intents
+		 WHERE task_id=$1 AND step_key='load-1' AND iteration=1 AND result_state='succeeded'`,
+		taskID); n != 1 {
+		t.Errorf("D+A：首段意图必须在续段规划前收敛为 succeeded，实际 %d 条", n)
+	}
+	if n := queryCount(t, testURL,
+		`SELECT count(*) FROM rcs_core.send_attempts
+		 WHERE site_id=$1 AND command_id='cmd-intent-q1-da-multi' AND attempt_no>=1
+		   AND disposition='succeeded'`, siteID); n != 1 {
+		t.Errorf("D+A：首段发送尝试必须已判成功，实际 %d 条", n)
+	}
+	if row2.Seq != row1.Seq+1 {
+		t.Errorf("D+A：续段序号应在首段基础上 +1，实际 %d（首段 %d）", row2.Seq, row1.Seq)
+	}
+	// 事务边界证据：续段行创建（RecordOrderAuthorization）晚于首段确认事务开始，
+	// 且两段使用不同命令；created_at 与 confirmed_at 都是 DB 事务时间。
+	var seg2Created time.Time
+	if err := pgxMustConn(t, testURL).QueryRow(context.Background(),
+		`SELECT created_at FROM rcs_core.order_authorization
+		 WHERE site_id=$1 AND order_key=$2`, siteID, seg2Key).Scan(&seg2Created); err != nil {
+		t.Fatalf("读取续段行创建时间失败: %v", err)
+	}
+	if seg1Confirmed == nil || seg2Created.Before(*seg1Confirmed) {
+		t.Errorf("D+A：续段行创建时间 %v 早于首段确认时间 %v，规划跑在了确认之前",
+			seg2Created, seg1Confirmed)
+	}
+	if n := queryCount(t, testURL,
+		`SELECT count(*) FROM rcs_core.order_authorization a
+		 JOIN rcs_core.order_authorization b
+		   ON b.site_id=a.site_id AND b.order_key=$2
+		 WHERE a.site_id=$1 AND a.order_key=$3 AND a.command_id <> b.command_id`,
+		siteID, seg2Key, seg1Key); n != 1 {
+		t.Errorf("D+A：续段必须使用新命令（不能复用首段命令）")
+	}
 	// 段成功不判任务成功：续段尚未执行完成时任务必须仍是 RUNNING。
 	var state int32
 	if err := pgxMustConn(t, testURL).QueryRow(context.Background(),

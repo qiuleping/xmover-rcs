@@ -728,3 +728,162 @@ func TestQ0T001EmptyAuthorizedSegmentsNoDispatch(t *testing.T) {
 			rejected, wouldReject)
 	}
 }
+
+// TestQ0T001ReachableButPartiallyAuthorized（R04，裁定 a 的常见入口）——图上
+// A→B、B→C 均存在且允许该车型，但只授权到 A→B：必须编出 s1(A→B)，不得因为
+// “整条路线尚未完全授权”而按空集拒绝，也不得提前消耗 B→C 的资源预约。
+func TestQ0T001ReachableButPartiallyAuthorized(t *testing.T) {
+	const siteID = "site-a"
+	store, sched, testURL := startScheduler(t, siteID)
+	seedDomain(t, testURL, siteID, "dom-1")
+	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
+	seedGraphEdge(t, testURL, siteID, "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "B", 1)
+	seedGraphEdge(t, testURL, siteID, "E-B-C", "B", "C", 1.0, "R-BC", "cg-bc", "C", 1)
+	// 只授权首段资源；B→C 的 R-BC 没有 resource_authorizations 行。
+	seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
+	seedActiveActivation(t, testURL, siteID, "act-q0-partial-reach")
+	seedMapNodePose(t, testURL, siteID, "act-q0-partial-reach", "map-lab", "B", 33, 44)
+
+	ledger := newActionLedger()
+	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, ledger)
+	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
+	taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q0-PARTIAL-REACH", "C", "V-1")
+	seedRobotIntent(t, testURL, siteID, taskID, "intent-q0-partial-reach", "load-1",
+		"robot.load", "", `{"station":"C"}`)
+
+	order, _ := runOrderWorker(t, store, sched, robot, testURL, siteID, 3*time.Second)
+	if order == nil {
+		t.Fatalf("R04：图上可达、只授权 A→B 时应编出首段，实际零外发")
+	}
+	wantKey := "RO-" + taskID + "-load-1-s1"
+	if order.GetRobotOrderKey() != wantKey {
+		t.Errorf("部分授权首段键应为 %q，实际 %q", wantKey, order.GetRobotOrderKey())
+	}
+	if ids := orderNodeIDs(order); len(ids) != 2 || ids[0] != "A" || ids[1] != "B" {
+		t.Fatalf("部分授权首段节点应为 [A B]，实际 %v", ids)
+	}
+	if segs := order.GetAuthorizedSegments(); len(segs) != 1 || segs[0].GetExitNodeId() != "B" {
+		t.Errorf("部分授权首段应只含 A→B，实际 %+v", segs)
+	}
+	if tail := order.GetReleasedThroughSequence(); tail != 2 {
+		t.Errorf("部分授权首段释放边界应为 2，实际 %d", tail)
+	}
+	for _, n := range order.GetNodes() {
+		if len(n.GetActions()) > 0 {
+			t.Errorf("未到目标站点不得挂动作：node=%s", n.GetNodeId())
+		}
+	}
+	// 未授权续段的资源不得被提前占位（授权只到 A→B）。
+	if n := queryCount(t, testURL,
+		`SELECT count(*) FROM rcs_core.resource_reservations
+		 WHERE site_id=$1 AND task_id=$2 AND physical_resource_id='R-BC'`, siteID, taskID); n != 0 {
+		t.Errorf("只授权 A→B 时不得占用 R-BC，实际 %d 条", n)
+	}
+}
+
+// TestQ0T001CorridorPrefixStopsAtFirstWaitPoint（R04）——A→B 的 B 是无等待位的
+// 走廊节点，B→B2 的 B2 才是等待点：首段必须沿授权出边走到 B2，而不是先取 A→B
+// 再按“段末不是等待点”误拒。
+func TestQ0T001CorridorPrefixStopsAtFirstWaitPoint(t *testing.T) {
+	const siteID = "site-a"
+	store, sched, testURL := startScheduler(t, siteID)
+	seedDomain(t, testURL, siteID, "dom-1")
+	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
+	// B 的等待点是 B2（不是自身），属走廊节点；B2 的等待点是自己。
+	seedGraphEdge(t, testURL, siteID, "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "B2", 1)
+	seedGraphEdge(t, testURL, siteID, "E-B-B2", "B", "B2", 1.0, "R-BB2", "cg-bb2", "B2", 1)
+	seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
+	seedResourceAuth(t, testURL, siteID, "R-BB2", 1, "cg-bb2")
+	seedActiveActivation(t, testURL, siteID, "act-q0-corridor")
+	seedMapNodePose(t, testURL, siteID, "act-q0-corridor", "map-lab", "B", 33, 44)
+	seedMapNodePose(t, testURL, siteID, "act-q0-corridor", "map-lab", "B2", 44, 55)
+
+	ledger := newActionLedger()
+	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, ledger)
+	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
+	taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q0-CORRIDOR", "C", "V-1")
+	seedRobotIntent(t, testURL, siteID, taskID, "intent-q0-corridor", "load-1",
+		"robot.load", "", `{"station":"C"}`)
+
+	order, _ := runOrderWorker(t, store, sched, robot, testURL, siteID, 3*time.Second)
+	if order == nil {
+		t.Fatalf("R04：走廊前缀存在合法等待点 B2 时应编出首段，实际零外发")
+	}
+	if ids := orderNodeIDs(order); len(ids) != 3 || ids[0] != "A" || ids[1] != "B" || ids[2] != "B2" {
+		t.Fatalf("走廊前缀首段节点应为 [A B B2]，实际 %v", ids)
+	}
+	if edges := orderEdgeIDs(order); len(edges) != 2 || edges[0] != "E-A-B" || edges[1] != "E-B-B2" {
+		t.Errorf("走廊前缀首段边应为 [E-A-B E-B-B2]，实际 %v", edges)
+	}
+	segs := order.GetAuthorizedSegments()
+	if len(segs) != 1 || segs[0].GetExitNodeId() != "B2" || segs[0].GetToSequence() != 4 {
+		t.Fatalf("走廊前缀应合并为一段 A→B2 [0,4]，实际 %+v", segs)
+	}
+	if tail := order.GetReleasedThroughSequence(); tail != 4 {
+		t.Errorf("走廊前缀释放边界应为 4，实际 %d", tail)
+	}
+	if pose := order.GetTargetPose(); pose.GetFrameId() != "B2" {
+		t.Errorf("targetPose 应为等待点 B2，实际 %s", pose.GetFrameId())
+	}
+	for _, n := range order.GetNodes() {
+		if len(n.GetActions()) > 0 {
+			t.Errorf("未到目标站点不得挂动作：node=%s", n.GetNodeId())
+		}
+	}
+}
+
+// TestQ0T001StartPositionUnknownNoDispatch（R04-01 负例）——起点定位未知/过期是
+// 硬前置：零外发、零发送尝试，并记 rejected/START_POSITION_UNKNOWN 台账。
+func TestQ0T001StartPositionUnknownNoDispatch(t *testing.T) {
+	const siteID = "site-a"
+	store, sched, testURL := startScheduler(t, siteID)
+	conn := pgxMustConn(t, testURL)
+	seedDomain(t, testURL, siteID, "dom-1")
+	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
+	seedGraphEdge(t, testURL, siteID, "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "B", 1)
+	seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
+
+	ledger := newActionLedger()
+	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, ledger)
+	// 起点定位未知：快照存在但位姿未初始化（无地图、坐标为 0），不得退化为站点。
+	if _, err := conn.Exec(context.Background(),
+		`INSERT INTO rcs_core.device_states
+		 (device_id, site_id, session_generation, snapshot_seq, snapshot)
+		 VALUES ('V-1',$1,1,1,'{"pose":{"mapId":"","frameId":"","xM":0,"yM":0}}'::jsonb)
+		 ON CONFLICT (device_id) DO UPDATE
+		 SET snapshot=EXCLUDED.snapshot, session_generation=EXCLUDED.session_generation,
+		     snapshot_seq=EXCLUDED.snapshot_seq, updated_at=now()`, siteID); err != nil {
+		t.Fatalf("写入未知位姿快照失败: %v", err)
+	}
+	taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q0-POS-UNKNOWN", "B", "V-1")
+	seedRobotIntent(t, testURL, siteID, taskID, "intent-q0-pos-unknown", "load-1",
+		"robot.load", "", `{"station":"B"}`)
+
+	order, _ := runOrderWorker(t, store, sched, robot, testURL, siteID, time.Second)
+	if order != nil {
+		t.Fatalf("起点定位未知不得外发订单，实际下发 %+v", order)
+	}
+	if !waitFor(t, 3*time.Second, func() bool {
+		var n int
+		if err := conn.QueryRow(context.Background(),
+			`SELECT count(*) FROM rcs_core.audit_log
+			 WHERE site_id=$1 AND action='order_contract' AND result='rejected'
+			   AND detail->>'reason'='START_POSITION_UNKNOWN'`, siteID).Scan(&n); err != nil {
+			return false
+		}
+		return n > 0
+	}) {
+		t.Fatalf("定位未知应记 rejected/START_POSITION_UNKNOWN 台账")
+	}
+	robot.mu.Lock()
+	sendCalls := robot.sendCalls
+	robot.mu.Unlock()
+	if sendCalls != 0 {
+		t.Errorf("定位未知不得外发：sendCalls=%d", sendCalls)
+	}
+	if n := queryCount(t, testURL,
+		`SELECT count(*) FROM rcs_core.send_attempts
+		 WHERE site_id=$1 AND command_id='cmd-intent-q0-pos-unknown'`, siteID); n != 0 {
+		t.Errorf("定位未知不得留下发送尝试，实际 %d", n)
+	}
+}

@@ -84,3 +84,118 @@ func TestOrderAuthorizationEvidenceImmutable(t *testing.T) {
 		t.Fatalf("同内容重放应幂等放行，got %v", err)
 	}
 }
+
+// TestOrderAuthorizationLegacySegmentSeqExempt 段序号一致性对 legacy 键豁免：
+// 升级瞬间在途旧单（无 -sN、segment_seq=0）仍可重放同一证据；只有同一
+// order_key 行内出现“非零段序号与键后缀冲突”才拒绝。同内容重放不改写证据行，
+// 但 ConfirmOrderSegment 的段推进/confirmed_at 仍必须落库。
+func TestOrderAuthorizationLegacySegmentSeqExempt(t *testing.T) {
+	const siteID = "site-legacy"
+	testURL := newTestDB(t, testPGURL(t))
+	conn := pgxMustConn(t, testURL)
+	applyRealMigrations(t, conn)
+	ctx := context.Background()
+	store, err := core.NewStore(ctx, testURL)
+	if err != nil {
+		t.Fatalf("创建核心存储失败: %v", err)
+	}
+	t.Cleanup(store.Close)
+
+	order := func(key string) *rcsv1.RobotOrder {
+		return &rcsv1.RobotOrder{
+			RobotOrderKey: key,
+			Nodes: []*rcsv1.RouteNode{
+				{NodeId: "A", Pose: &rcsv1.Pose{MapId: "map-1", FrameId: "A", XM: 1, YM: 1}},
+				{NodeId: "B", Pose: &rcsv1.Pose{MapId: "map-1", FrameId: "B", XM: 5, YM: 1}},
+			},
+			TargetPose: &rcsv1.Pose{MapId: "map-1", FrameId: "B", XM: 5, YM: 1},
+			AuthorizedSegments: []*rcsv1.AuthorizedSegment{{
+				SegmentId: "SEG-E1", FromSequence: 0, ToSequence: 2,
+				EntryNodeId: "A", ExitNodeId: "B", GrantVersion: 3,
+			}},
+		}
+	}
+
+	// legacy 键（无 -sN）：升级瞬间在途旧单，段序号 0，同内容重放不得被自己挡住。
+	legacyKey := "RO-T-9-step"
+	if err := store.RecordOrderAuthorization(ctx, siteID, legacyKey, "T-9", "cmd-9",
+		1, order(legacyKey), "map"); err != nil {
+		t.Fatalf("legacy 键首次登记失败: %v", err)
+	}
+	if _, err := conn.Exec(ctx,
+		`UPDATE rcs_core.order_authorization SET segment_seq=0 WHERE site_id=$1 AND order_key=$2`,
+		siteID, legacyKey); err != nil {
+		t.Fatalf("模拟 legacy 段序号失败: %v", err)
+	}
+	if err := store.RecordOrderAuthorization(ctx, siteID, legacyKey, "T-9", "cmd-9",
+		1, order(legacyKey), "map"); err != nil {
+		t.Fatalf("legacy 键同内容重放应豁免段序号校验，got %v", err)
+	}
+
+	// 同一 order_key 行内的段序号冲突仍必须拒绝。
+	key := "RO-T-10-step-s1"
+	if err := store.RecordOrderAuthorization(ctx, siteID, key, "T-10", "cmd-10",
+		1, order(key), "map"); err != nil {
+		t.Fatalf("首次登记失败: %v", err)
+	}
+	if _, err := conn.Exec(ctx,
+		`UPDATE rcs_core.order_authorization SET segment_seq=2 WHERE site_id=$1 AND order_key=$2`,
+		siteID, key); err != nil {
+		t.Fatalf("构造段序号冲突失败: %v", err)
+	}
+	err = store.RecordOrderAuthorization(ctx, siteID, key, "T-10", "cmd-10",
+		2, order(key), "map")
+	if st, _ := status.FromError(err); st.Code() != codes.FailedPrecondition ||
+		!strings.Contains(st.Message(), "SEGMENT_STATE_CONFLICT") {
+		t.Fatalf("键后缀与行内段序号冲突应拒绝，got %v", err)
+	}
+
+	// 已确认段同内容重放：不得把 confirmed 回退为 planned、不得改写授权证据；
+	// 段推进（confirmed_at）由独立写入负责，重放不受影响。
+	if err := store.ConfirmOrderSegment(ctx, siteID, legacyKey); err != nil {
+		t.Fatalf("段确认失败: %v", err)
+	}
+	var beforeState, beforeConfirmed, beforePose string
+	if err := conn.QueryRow(ctx,
+		`SELECT segment_state, confirmed_at::text, target_pose->>'xM'
+		 FROM rcs_core.order_authorization WHERE site_id=$1 AND order_key=$2`,
+		siteID, legacyKey).Scan(&beforeState, &beforeConfirmed, &beforePose); err != nil {
+		t.Fatalf("读取已确认段失败: %v", err)
+	}
+	if err := store.RecordOrderAuthorization(ctx, siteID, legacyKey, "T-9", "cmd-9",
+		1, order(legacyKey), "map"); err != nil {
+		t.Fatalf("同内容重放应幂等，got %v", err)
+	}
+	var state string
+	var confirmedAt, poseX string
+	if err := conn.QueryRow(ctx,
+		`SELECT segment_state, confirmed_at::text, target_pose->>'xM'
+		 FROM rcs_core.order_authorization WHERE site_id=$1 AND order_key=$2`,
+		siteID, legacyKey).Scan(&state, &confirmedAt, &poseX); err != nil {
+		t.Fatalf("复查已确认段失败: %v", err)
+	}
+	// 再确认一次必须幂等（confirmed_at 不推进、状态不回退）。
+	if err := store.ConfirmOrderSegment(ctx, siteID, legacyKey); err != nil {
+		t.Fatalf("重复确认应幂等，got %v", err)
+	}
+	var againConfirmed string
+	if err := conn.QueryRow(ctx,
+		`SELECT confirmed_at::text FROM rcs_core.order_authorization
+		 WHERE site_id=$1 AND order_key=$2`, siteID, legacyKey).Scan(&againConfirmed); err != nil {
+		t.Fatalf("复查确认时间失败: %v", err)
+	}
+	var stateAgain string
+	if err := conn.QueryRow(ctx,
+		`SELECT segment_state FROM rcs_core.order_authorization
+		 WHERE site_id=$1 AND order_key=$2`, siteID, legacyKey).Scan(&stateAgain); err != nil {
+		t.Fatalf("复查段状态失败: %v", err)
+	}
+	if state != beforeState || state != "confirmed" || confirmedAt != beforeConfirmed ||
+		againConfirmed != beforeConfirmed || stateAgain != "confirmed" || poseX != beforePose {
+		t.Errorf("同内容重放/重复确认不得改写证据或回退段状态：before=%s/%s/%s after=%s/%s/%s",
+			beforeState, beforeConfirmed, beforePose, state, confirmedAt, poseX)
+	}
+	if confirmedAt == "" {
+		t.Errorf("段推进必须落库 confirmed_at，实际为空")
+	}
+}
