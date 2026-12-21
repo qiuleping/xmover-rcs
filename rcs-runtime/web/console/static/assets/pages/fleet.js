@@ -39,6 +39,7 @@ const BLOCK_REASONS = {
   DEVICE_FAULTED: '设备故障',
   DEVICE_OFFLINE: '设备离线',
   SITE_NOT_ACTIVE: '站点非生产',
+  SITE_MODE_UNAVAILABLE: '站点模式不可读（门禁投影不可信）',
 };
 
 // 设施缺口码 → 人话（契约 §6 / §11）。
@@ -79,7 +80,10 @@ function blockReasonChips(reasons) {
 function deviceRows(items) {
   return items.map((d) => {
     const gate = d.gate || {};
-    const dispatchable = boolOf(gate.dispatchable);
+    // 契约 §5：生产模式读取失败时逐项 gate 带 SITE_MODE_UNAVAILABLE 且 dispatchable=false，
+    // 前端不得把它显示成可派发（即使字段被错误置 true 也按不可派发渲染）。
+    const modeUnavailable = (gate.blockReasons || []).includes('SITE_MODE_UNAVAILABLE');
+    const dispatchable = boolOf(gate.dispatchable) && !modeUnavailable;
     const pose = d.pose;
     const load = d.load || {};
     const faults = d.faults || [];
@@ -124,9 +128,15 @@ async function loadDevices(root) {
       });
       const items = reply.items || [];
       const page = reply.page || {};
+      const blockErrors = reply.blockErrors || [];
+      const siteModeErr = blockErrors.find((b) => b.block === 'siteMode');
       rememberDevices(items);
-      slot.innerHTML = `${notice('', '门禁投影口径',
-        `站点模式 <span class="mono">${esc(reply.siteMode || '无生产状态行')}</span> · `
+      slot.innerHTML = `${siteModeErr ? notice('warn', '生产模式读取失败 · 门禁投影不可信',
+        `<span class="mono">${esc(siteModeErr.code || 'SITE_MODE_UNAVAILABLE')}</span>：${esc(siteModeErr.message || '生产模式/站点代次不可读')}。`
+        + '契约 §2.4/§5 规定此时逐项 <span class="mono">gate.dispatchable=false</span> 且带 <span class="mono">SITE_MODE_UNAVAILABLE</span>，本页按不可派发渲染，不能当作可派发。'
+        + '该响应没有 <span class="mono">unavailableBlocks</span>，降级原因只来自 <span class="mono">blockErrors[block=siteMode]</span>。') : ''}
+        ${notice('', '门禁投影口径',
+        `站点模式 <span class="mono">${esc(reply.siteMode || (siteModeErr ? '未知（读取失败）' : '无生产状态行'))}</span> · `
         + `快照过期阈值 <span class="mono">${esc(ageText(reply.staleAfterMs))}</span>（契约 §5：gate 只是只读展示投影，不构成发令授权）。`)}
         <div class="mt10">${table({
           columns: [
@@ -191,7 +201,7 @@ function openDeviceDetail(deviceId) {
       ['载荷', d.load && d.load.state ? `${esc(d.load.state)}${d.load.load && d.load.load.loadId ? ` · ${esc(d.load.load.loadId)}` : ''}` : '—'],
       ['快照', `${esc(fmtAt(d.observedAt, true))} · ${esc(ageText(d.snapshotAgeMs))} · seq ${esc(strNum(d.snapshotSeq))}${boolOf(d.stale) ? ' · 已过期' : ''}`],
       ['快照错误', esc(d.snapshotError || '—')],
-      ['派发门禁', `${gate.dispatchable === undefined ? '—' : (boolOf(gate.dispatchable) ? '可派发' : '不可派发')} · ${esc((gate.blockReasons || []).join('、') || '无阻塞码')}`],
+      ['派发门禁', `${gate.dispatchable === undefined ? '—' : (boolOf(gate.dispatchable) && !(gate.blockReasons || []).includes('SITE_MODE_UNAVAILABLE') ? '可派发' : '不可派发')} · ${esc((gate.blockReasons || []).join('、') || '无阻塞码')}`],
       ['门禁检查时间', `<span class="mono tiny">${esc(fmtAt(gate.checkedAt, true))}</span>`],
     ])}
     <div class="mt14">${notice('', '稳定码人话', (gate.blockReasons || []).map((c) => `<span class="mono">${esc(c)}</span> → ${esc(BLOCK_REASONS[c] || '未映射')}`).join('；') || '无')}</div>
@@ -320,8 +330,9 @@ function openFacilityDetail(facilityId) {
       ],
       rows: f.pendingActions || [],
       empty: '无未决动作',
-      emptyDesc: '近 24h 内 gate./lift./conveyor./charger. 且结果为空/committed/attempted/unknown 的动作会列在这里。',
-    })}</div>`,
+      emptyDesc: '近 24h 内 gate./lift./conveyor./charger. 且结果为空/committed/attempted/unknown 的动作会列在这里；每页最多 500 条且无截断标记，空表不代表一定没有更多动作。',
+    })}</div>
+    <div class="tiny muted-2 mt10">截断说明：未决动作单次最多返回 500 条（按提交时间排序后截断，无截断标记），表内条数不是全量。</div>`,
   });
 }
 
@@ -478,7 +489,7 @@ async function loadWaiting(root) {
       const risks = reply.cycleRiskEdgeIds || [];
       slot.innerHTML = `${notice('', '等待图口径',
         `${esc(reply.note || '本接口只标记双向等待 2 环；更长环由调度器闭环检测负责，不由本接口推断。')}
-         · 等待者 ${esc(intNum(reply.distinctWaiters))} / 阻塞者 ${esc(intNum(reply.distinctBlockers))}
+         · 筛选集去重：等待者 ${esc(intNum(reply.distinctWaiters))} / 阻塞者 ${esc(intNum(reply.distinctBlockers))}（按 domainId/resourceId 统计，翻页不变）
          · 2 环风险边 ${risks.length ? risks.map((id) => `<span class="mono">${esc(id)}</span>`).join('、') : '无'}`)}
         <div class="mt10">${table({
           compact: true,
