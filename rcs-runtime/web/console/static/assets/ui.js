@@ -216,13 +216,17 @@ const WMS_STATE = {
   CANCEL: ['已取消', ''],
 };
 
-// wmsStateBadge 渲染 WMS 投影状态：已知枚举按契约名显示，未知值保留原文并明确标注。
-export function wmsStateBadge(state) {
-  const raw = String(state || '').trim();
-  if (!raw) return '<span class="muted-2">—</span>';
-  const known = WMS_STATE[raw.toUpperCase()];
-  if (known) return `<span class="badge ${known[1]}" title="${esc(raw)}">${esc(known[0])}</span>`;
-  return `<span class="badge warn" title="${esc(raw)}">${esc(raw)} <span class="muted-2">未识别枚举</span></span>`;
+// wmsStateBadge 渲染 WMS 投影状态：已知枚举按契约名显示；
+// core 把未知值降级为 STATE_UNSPECIFIED 时，后端会通过 rawState 透传原值，
+// 此时原样展示并标注「未识别枚举」，不能静默显示为 —。
+export function wmsStateBadge(state, rawState) {
+  const value = String(state || '').trim();
+  const raw = String(rawState || '').trim();
+  const known = value && value !== 'STATE_UNSPECIFIED' ? WMS_STATE[value.toUpperCase()] : null;
+  if (known) return `<span class="badge ${known[1]}" title="${esc(value)}">${esc(known[0])}</span>`;
+  const shown = raw || (value && value !== 'STATE_UNSPECIFIED' ? value : '');
+  if (!shown) return '<span class="muted-2">—</span>';
+  return `<span class="badge warn" title="${esc(shown)}">${esc(shown)} <span class="muted-2">未识别枚举</span></span>`;
 }
 
 // ---------- 不透明 pageToken 分页 ----------

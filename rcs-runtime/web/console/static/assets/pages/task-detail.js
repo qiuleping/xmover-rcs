@@ -51,8 +51,8 @@ function blockNotice(block, data) {
 
 // wmsProjection 统一渲染 V2.13 投影（空对象=无 WMS 投影）。
 function wmsProjection(wms) {
-  if (!wms || !wms.state) return '<span class="muted-2">—</span>';
-  return `${wmsStateBadge(wms.state)}`
+  if (!wms || (!wms.state && !wms.rawState)) return '<span class="muted-2">—</span>';
+  return `${wmsStateBadge(wms.state, wms.rawState)}`
     + `${wms.externalStationCode ? ` · <span class="mono tiny">${esc(wms.externalStationCode)}</span>` : ''}`
     + `${wms.layer !== undefined ? ` · 层 ${esc(wms.layer)}` : ''}`
     + `${wms.vehicleId ? `<div class="tiny muted-2 mono">${esc(wms.vehicleId)}</div>` : ''}`;

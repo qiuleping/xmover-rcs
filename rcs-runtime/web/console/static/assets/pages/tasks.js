@@ -35,8 +35,8 @@ const COLUMNS = [
 function taskRows(items) {
   return items.map((t) => {
     const wms = t.wmsStatus || {};
-    const projection = wms.state
-      ? `${wmsStateBadge(wms.state)}${wms.externalStationCode ? ` <span class="mono tiny">${esc(wms.externalStationCode)}</span>` : ''}`
+    const projection = (wms.state || wms.rawState)
+      ? `${wmsStateBadge(wms.state, wms.rawState)}${wms.externalStationCode ? ` <span class="mono tiny">${esc(wms.externalStationCode)}</span>` : ''}`
       + `${wms.layer !== undefined ? `<div class="tiny muted-2">层 ${esc(wms.layer)}</div>` : ''}`
       : '<span class="muted-2">—</span>';
     return `<tr class="clickable" data-task="${esc(t.taskId)}">
