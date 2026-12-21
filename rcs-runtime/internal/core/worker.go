@@ -143,9 +143,6 @@ type Worker struct {
 	// typedOrderCache 缓存每台车是否接受类型化订单（30 秒），避免每个调度
 	// 周期都调用探测；无法确认能力时退回基础动作，保持旧车型可用。
 	typedOrderCache map[string]typedOrderCapability
-	// dedupCache 缓存设备“结果可查 + 可去重”能力（30 秒），供未知结果分流
-	// （R05）：证明不了去重就不重发，冻结对账。
-	dedupCache map[string]dedupCapability
 	// contractLedgerSeen 是契约台账限频表（模式|任务|命令 → 最近落库时间）。
 	contractLedgerSeen map[string]time.Time
 }
@@ -154,13 +151,6 @@ type Worker struct {
 type typedOrderCapability struct {
 	supported bool
 	at        time.Time
-}
-
-// dedupCapability 是未知结果重发所需能力的探测结果与时间（R05）。
-type dedupCapability struct {
-	query bool
-	dedup bool
-	at    time.Time
 }
 
 // NewWorker 构造站点工作者并校验必填依赖（站点、存储、调度器与 Lua 客户端）。
@@ -214,7 +204,6 @@ func NewWorker(st *Store, sched *Scheduler, cfg WorkerConfig) (*Worker, error) {
 		cfg: cfg, st: st, sched: sched,
 		workflowDigest:  sum[:],
 		typedOrderCache: make(map[string]typedOrderCapability),
-		dedupCache:      make(map[string]dedupCapability),
 	}, nil
 }
 
@@ -246,28 +235,26 @@ func (w *Worker) supportsTypedOrder(ctx context.Context, deviceID string) bool {
 //   - dedup：设备/动作支持按同一命令 ID 幂等去重（CanDeduplicate）。
 //
 // 未知结果的重发只在两者同时成立时允许；任一不能证明即冻结对账，不得重发。
+//
+// 每次重发前都重新探测、不跨协议复用旧结论：协议切换（如 2.1.0 → 3.0.1）后
+// 缓存的“可去重”不能证明新协议仍可去重，复用会导致重复物理动作。探测结果的
+// 协议版本与上次尝试记录的协议版本不一致时，直接判为不可证明（冻结对账）。
 func (w *Worker) deviceDedupCapability(ctx context.Context, isRobot bool,
-	deviceID, actionType string) (query, dedup bool) {
-	key := deviceID + "/" + actionType
-	if isRobot {
-		if cap, ok := w.dedupCache[key]; ok && time.Since(cap.at) < 30*time.Second {
-			return cap.query, cap.dedup
-		}
-	}
+	deviceID, actionType, protocolVersion string) (query, dedup bool, protocol string) {
 	callCtx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	var caps *rcsv1.DeviceCapabilities
 	var err error
 	if isRobot {
 		if w.cfg.Robot == nil {
-			return false, false
+			return false, false, ""
 		}
 		caps, err = w.cfg.Robot.GetCapabilities(callCtx, &rcsv1.DeviceRequest{
 			Context: &rcsv1.RequestContext{SiteId: w.cfg.SiteID}, DeviceId: deviceID,
 		})
 	} else {
 		if w.cfg.Periph == nil {
-			return false, false
+			return false, false, ""
 		}
 		caps, err = w.cfg.Periph.GetCapabilities(callCtx, &rcsv1.DeviceRequest{
 			Context: &rcsv1.RequestContext{SiteId: w.cfg.SiteID}, DeviceId: deviceID,
@@ -276,7 +263,15 @@ func (w *Worker) deviceDedupCapability(ctx context.Context, isRobot bool,
 	if err != nil {
 		w.cfg.Logger.Warn("dedup capability probe failed", "deviceId", deviceID,
 			"actionType", actionType, "error", err.Error())
-		return false, false
+		return false, false, ""
+	}
+	// 跨协议重发：上次尝试记录在别的协议版本下，旧结论不能证明新协议可去重。
+	if protocolVersion != "" && caps.GetProtocolVersion() != "" &&
+		caps.GetProtocolVersion() != protocolVersion {
+		w.cfg.Logger.Warn("dedup capability protocol changed",
+			"deviceId", deviceID, "actionType", actionType,
+			"attemptProtocol", protocolVersion, "currentProtocol", caps.GetProtocolVersion())
+		return false, false, caps.GetProtocolVersion()
 	}
 	for _, action := range caps.GetActions() {
 		if action.GetActionType() != actionType {
@@ -284,10 +279,9 @@ func (w *Worker) deviceDedupCapability(ctx context.Context, isRobot bool,
 		}
 		query = action.GetCanQueryResult()
 		dedup = action.GetCanDeduplicate()
-		w.dedupCache[key] = dedupCapability{query: query, dedup: dedup, at: time.Now()}
-		return query, dedup
+		return query, dedup, caps.GetProtocolVersion()
 	}
-	return false, false
+	return false, false, caps.GetProtocolVersion()
 }
 
 // isSegmentHoldError 判断订单编译错误是否为“下一段授权暂不可得”（D+A 保持态）：
@@ -905,7 +899,7 @@ func (w *Worker) dispatchNewIntent(ctx context.Context, taskID, vehicleID, devic
 	if err != nil {
 		return err
 	}
-	protocolRef := protocolRefFor(it, commandID, isRobot, order, planned)
+	protocolRef := protocolRefFor(it, commandID, isRobot, order, planned, "")
 	expiresAt := time.Now().UTC().Add(w.cfg.CommandTTL)
 	if _, err := w.st.RegisterSendAttempt(ctx, &SendAttemptInput{
 		SiteID: w.cfg.SiteID, DeviceID: deviceID,
@@ -935,9 +929,11 @@ func (w *Worker) dispatchNewIntent(ctx context.Context, taskID, vehicleID, devic
 // protocolRefFor 构造本尝试的协议引用：机器人订单记录订单键、更新号、计划尾
 // 序号与期望终点序号（R02 成功判定基准），外设记录请求 ID。
 func protocolRefFor(it *workerIntent, commandID string, isRobot bool,
-	order *rcsv1.RobotOrder, planned int) *rcsv1.ProtocolCommandRef {
+	order *rcsv1.RobotOrder, planned int, protocolVersion string) *rcsv1.ProtocolCommandRef {
 	ref := &rcsv1.ProtocolCommandRef{}
 	if isRobot && order != nil {
+		// 记录本次下发所用协议版本：跨协议重发时据此判定旧去重结论不可复用。
+		ref.ProtocolVersion = protocolVersion
 		ref.OrderId = order.GetRobotOrderKey()
 		updateIndex := order.GetUpdateIndex()
 		ref.OrderUpdateId = &updateIndex
@@ -1095,10 +1091,20 @@ func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID st
 	// 按原命令 ID 重发；否则冻结对账（不重发、不推进序号），避免重复物理动作。
 	// 不重发是安全底线，两种契约模式下都不下调；站点开关只决定是否登记冻结结果
 	// 并转入对账（enforce）还是仅记录判定（observe）。
+	currentProtocol := ""
 	if adapterUnknown {
 		// 能力表按车辆动作类型登记（核心业务动作 load/unload 需先映射到车型动作）。
-		query, dedup := w.deviceDedupCapability(ctx, isRobot, deviceID,
-			nodeActionTypeFor(deviceAction))
+		protocolHint := ""
+		if isRobot {
+			hint, herr := w.st.LatestAttemptProtocolVersion(ctx, w.cfg.SiteID, deviceID, it.commandID)
+			if herr != nil {
+				return herr
+			}
+			protocolHint = hint
+		}
+		query, dedup, proto := w.deviceDedupCapability(ctx, isRobot, deviceID,
+			nodeActionTypeFor(deviceAction), protocolHint)
+		currentProtocol = proto
 		if !query || !dedup {
 			// 两种模式都冻结对账（不重发）；台账记录本应冻结或实际冻结。
 			return w.freezeUnknownResult(ctx, taskID, it, deviceID, deviceAction, isRobot)
@@ -1109,7 +1115,7 @@ func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID st
 		return err
 	}
 	expiresAt := time.Now().UTC().Add(w.cfg.CommandTTL)
-	protocolRef := protocolRefFor(it, it.commandID, isRobot, order, planned)
+	protocolRef := protocolRefFor(it, it.commandID, isRobot, order, planned, currentProtocol)
 	if attemptNo == 0 {
 		attemptNo = 1
 	}

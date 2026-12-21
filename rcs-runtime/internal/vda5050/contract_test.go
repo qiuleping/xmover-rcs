@@ -148,3 +148,58 @@ func TestPermitWindowExpiredRejectsPublish(t *testing.T) {
 		t.Errorf("许可过期必须零外发并报 PERMIT_EXPIRED，实际 %+v", rep)
 	}
 }
+
+// TestOrderContractObserveStillRejectsUnsafePose observe 模式下安全前置仍拒绝：
+// 空授权段与不可用 targetPose（缺地图/全零坐标）两种模式都必须
+// REJECTED_BEFORE_SEND；只有释放边界缺失属兼容性收紧，observe 下可继续。
+func TestOrderContractObserveStillRejectsUnsafePose(t *testing.T) {
+	cfg := Config{SiteID: "site-a", Namespace: "ns",
+		OrderContractMode: OrderContractObserve,
+		Vehicles: []VehicleConfig{{ID: "AGV-1", Protocol: VersionVDA210,
+			SupportsTypedOrder: true}}}
+	s := NewServiceWithPermit(cfg, nil, &stubPermitClient{
+		until: timestamppb.New(time.Now().Add(time.Minute)),
+	})
+	nodes, edges := orderTestNodes("A", "B")
+	segments := []*rcsv1.AuthorizedSegment{{
+		SegmentId: "SEG-1", EntryNodeId: "A", ExitNodeId: "B", ToSequence: 2,
+		ResourceIds: []string{"R1"},
+	}}
+	for name, order := range map[string]*rcsv1.RobotOrder{
+		"target_pose_zero": {
+			RobotOrderKey: "RK", Nodes: nodes, Edges: edges,
+			ReleasedThroughSequence: protoUint32(2),
+			TargetPose:              &rcsv1.Pose{MapId: "map-lab", FrameId: "B"},
+			AuthorizedSegments:      segments,
+		},
+		"authorized_segments_empty": {
+			RobotOrderKey: "RK", Nodes: nodes, Edges: edges,
+			ReleasedThroughSequence: protoUint32(2),
+			TargetPose:              &rcsv1.Pose{MapId: "map-lab", FrameId: "B", XM: 5, YM: 6},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rep, err := s.SendCommand(context.Background(), contractTestRequest(order))
+			if err != nil {
+				t.Fatalf("observe 安全前置拒绝应返回拒绝回复而非错误: %v", err)
+			}
+			if rep.GetDisposition() != rcsv1.SendCommandReply_REJECTED_BEFORE_SEND {
+				t.Fatalf("observe 模式安全前置也必须零外发，实际 %v", rep.GetDisposition())
+			}
+			if rep.GetReason().GetCode() != "ORDER_CONTRACT_VIOLATION" {
+				t.Errorf("拒绝码应为 ORDER_CONTRACT_VIOLATION，实际 %q", rep.GetReason().GetCode())
+			}
+			d := s.device("AGV-1")
+			if d == nil || len(d.contractNotes) == 0 {
+				t.Fatalf("安全前置拒绝必须留台账")
+			}
+			if code := d.contractNotes[len(d.contractNotes)-1].GetCode(); code != "ORDER_CONTRACT_REJECTED" {
+				t.Errorf("安全前置必须记 rejected 台账，实际 %q", code)
+			}
+		})
+	}
+	// 兼容性收紧项不因 observe 而变成致命。
+	if orderContractFatal("RELEASE_BOUNDARY_MISSING") {
+		t.Errorf("释放边界缺失属兼容性收紧，不应判致死")
+	}
+}

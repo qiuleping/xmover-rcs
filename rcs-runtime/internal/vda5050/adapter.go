@@ -694,13 +694,14 @@ func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest
 
 	switch ref.kind {
 	case "order":
-		// 订单契约校验（23Q0 §3）：缺授权段/目标位姿/释放边界的订单只能来自旧核心。
-		// 空授权段属安全前置（订单本身不具备可执行授权），observe 与 enforce 都不得外发；
-		// 其余项属兼容性收紧，observe 只记“本应拒绝”台账并继续。
+		// 订单契约校验（23Q0 §3、§11.2）：缺授权段/目标位姿不可用属安全前置
+		// （订单本身不具备可执行授权或可解析目标），observe 与 enforce 都不得外发，
+		// 必须在发送前拒绝（REJECTED_BEFORE_SEND）；只有兼容性收紧类（如旧核心
+		// 未带释放边界）才在 observe 下记“本应拒绝”台账并继续。
 		if violations := orderContractViolations(req.GetRobotOrder()); len(violations) > 0 {
 			fatal := false
 			for _, v := range violations {
-				if v == "AUTHORIZED_SEGMENTS_MISSING" {
+				if orderContractFatal(v) {
 					fatal = true
 				}
 			}
@@ -974,6 +975,18 @@ func orderContractViolations(order *rcsv1.RobotOrder) []string {
 		out = append(out, "RELEASE_BOUNDARY_MISSING")
 	}
 	return out
+}
+
+// orderContractFatal 判断契约违规项是否属安全前置（两种模式都必须拒绝）：
+// 空授权段、目标位姿不可用（缺地图/全零坐标）。释放边界缺失属兼容性收紧，
+// observe 下只记 would_reject 并继续，enforce 下随模式拒绝。
+func orderContractFatal(violation string) bool {
+	switch violation {
+	case "AUTHORIZED_SEGMENTS_MISSING", "TARGET_POSE_UNUSABLE":
+		return true
+	default:
+		return false
+	}
 }
 
 // noteContractViolation 记录订单契约判定台账（保留最近 10 条，随快照上报核心）。

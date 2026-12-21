@@ -1088,6 +1088,36 @@ func (s *Store) LatestAttemptOrderKey(ctx context.Context, siteID, deviceID, com
 	return latestAttemptOrderKeyTx(ctx, s.db, siteID, deviceID, commandID)
 }
 
+// LatestAttemptProtocolVersion 读取最近一次发送尝试记录的协议版本（无尝试返回空）：
+// 未知结果重发时用它核对“去重结论是否来自同一协议”，跨协议不得复用旧结论。
+func (s *Store) LatestAttemptProtocolVersion(ctx context.Context, siteID, deviceID,
+	commandID string) (string, error) {
+	if commandID == "" {
+		return "", nil
+	}
+	var raw []byte
+	err := s.db.QueryRow(ctx,
+		`SELECT protocol_ref FROM rcs_core.send_attempts
+		 WHERE site_id=$1 AND device_id=$2 AND command_id=$3
+		 ORDER BY attempt_no DESC LIMIT 1`,
+		siteID, deviceID, commandID).Scan(&raw)
+	if err == store.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var ref struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if len(raw) > 0 {
+		if uerr := json.Unmarshal(raw, &ref); uerr != nil {
+			return "", nil
+		}
+	}
+	return ref.ProtocolVersion, nil
+}
+
 // latestAttemptOrderKeyTx 是 LatestAttemptOrderKey 的任意查询器版本（供同一事务内
 // 段末推进读取已下发订单键）。
 func latestAttemptOrderKeyTx(ctx context.Context, q store.Querier, siteID, deviceID,
