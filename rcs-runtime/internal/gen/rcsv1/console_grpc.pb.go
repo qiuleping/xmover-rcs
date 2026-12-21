@@ -31,6 +31,14 @@ const (
 	ConsoleOps_DownloadEvidenceExport_FullMethodName      = "/rcs.v1.ConsoleOps/DownloadEvidenceExport"
 	ConsoleOps_RequestDispatchReevaluation_FullMethodName = "/rcs.v1.ConsoleOps/RequestDispatchReevaluation"
 	ConsoleOps_GetDispatchReevaluation_FullMethodName     = "/rcs.v1.ConsoleOps/GetDispatchReevaluation"
+	ConsoleOps_ListTasks_FullMethodName                   = "/rcs.v1.ConsoleOps/ListTasks"
+	ConsoleOps_GetTaskDetail_FullMethodName               = "/rcs.v1.ConsoleOps/GetTaskDetail"
+	ConsoleOps_ListDevices_FullMethodName                 = "/rcs.v1.ConsoleOps/ListDevices"
+	ConsoleOps_ListFacilities_FullMethodName              = "/rcs.v1.ConsoleOps/ListFacilities"
+	ConsoleOps_GetResourceLedger_FullMethodName           = "/rcs.v1.ConsoleOps/GetResourceLedger"
+	ConsoleOps_GetWaitingGraph_FullMethodName             = "/rcs.v1.ConsoleOps/GetWaitingGraph"
+	ConsoleOps_ListAlarms_FullMethodName                  = "/rcs.v1.ConsoleOps/ListAlarms"
+	ConsoleOps_GetProductionState_FullMethodName          = "/rcs.v1.ConsoleOps/GetProductionState"
 )
 
 // ConsoleOpsClient is the client API for ConsoleOps service.
@@ -63,6 +71,17 @@ type ConsoleOpsClient interface {
 	// Q12 派发门禁人工复核：只申请重新评估，不强制派发、不改写证据。
 	RequestDispatchReevaluation(ctx context.Context, in *RequestDispatchReevaluationRequest, opts ...grpc.CallOption) (*DispatchReevaluationView, error)
 	GetDispatchReevaluation(ctx context.Context, in *GetDispatchReevaluationRequest, opts ...grpc.CallOption) (*DispatchReevaluationView, error)
+	// D22 运营态势只读（V1.1「运营只读版」）：任务/设备/设施/资源/等待图/告警/
+	// 生产控制面。只读，不产生业务写入；动作码 task.read / fleet.read /
+	// alarm.read / system.read，仍走 console_grants 站点级判定（fail-closed）。
+	ListTasks(ctx context.Context, in *ListTasksRequest, opts ...grpc.CallOption) (*ListTasksReply, error)
+	GetTaskDetail(ctx context.Context, in *GetTaskDetailRequest, opts ...grpc.CallOption) (*TaskDetailView, error)
+	ListDevices(ctx context.Context, in *ListDevicesRequest, opts ...grpc.CallOption) (*ListDevicesReply, error)
+	ListFacilities(ctx context.Context, in *ListFacilitiesRequest, opts ...grpc.CallOption) (*ListFacilitiesReply, error)
+	GetResourceLedger(ctx context.Context, in *GetResourceLedgerRequest, opts ...grpc.CallOption) (*ResourceLedgerView, error)
+	GetWaitingGraph(ctx context.Context, in *GetWaitingGraphRequest, opts ...grpc.CallOption) (*WaitingGraphView, error)
+	ListAlarms(ctx context.Context, in *ListAlarmsRequest, opts ...grpc.CallOption) (*ListAlarmsReply, error)
+	GetProductionState(ctx context.Context, in *GetProductionStateRequest, opts ...grpc.CallOption) (*ProductionStateView, error)
 }
 
 type consoleOpsClient struct {
@@ -202,6 +221,86 @@ func (c *consoleOpsClient) GetDispatchReevaluation(ctx context.Context, in *GetD
 	return out, nil
 }
 
+func (c *consoleOpsClient) ListTasks(ctx context.Context, in *ListTasksRequest, opts ...grpc.CallOption) (*ListTasksReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListTasksReply)
+	err := c.cc.Invoke(ctx, ConsoleOps_ListTasks_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *consoleOpsClient) GetTaskDetail(ctx context.Context, in *GetTaskDetailRequest, opts ...grpc.CallOption) (*TaskDetailView, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TaskDetailView)
+	err := c.cc.Invoke(ctx, ConsoleOps_GetTaskDetail_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *consoleOpsClient) ListDevices(ctx context.Context, in *ListDevicesRequest, opts ...grpc.CallOption) (*ListDevicesReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListDevicesReply)
+	err := c.cc.Invoke(ctx, ConsoleOps_ListDevices_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *consoleOpsClient) ListFacilities(ctx context.Context, in *ListFacilitiesRequest, opts ...grpc.CallOption) (*ListFacilitiesReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListFacilitiesReply)
+	err := c.cc.Invoke(ctx, ConsoleOps_ListFacilities_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *consoleOpsClient) GetResourceLedger(ctx context.Context, in *GetResourceLedgerRequest, opts ...grpc.CallOption) (*ResourceLedgerView, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ResourceLedgerView)
+	err := c.cc.Invoke(ctx, ConsoleOps_GetResourceLedger_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *consoleOpsClient) GetWaitingGraph(ctx context.Context, in *GetWaitingGraphRequest, opts ...grpc.CallOption) (*WaitingGraphView, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(WaitingGraphView)
+	err := c.cc.Invoke(ctx, ConsoleOps_GetWaitingGraph_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *consoleOpsClient) ListAlarms(ctx context.Context, in *ListAlarmsRequest, opts ...grpc.CallOption) (*ListAlarmsReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListAlarmsReply)
+	err := c.cc.Invoke(ctx, ConsoleOps_ListAlarms_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *consoleOpsClient) GetProductionState(ctx context.Context, in *GetProductionStateRequest, opts ...grpc.CallOption) (*ProductionStateView, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ProductionStateView)
+	err := c.cc.Invoke(ctx, ConsoleOps_GetProductionState_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ConsoleOpsServer is the server API for ConsoleOps service.
 // All implementations must embed UnimplementedConsoleOpsServer
 // for forward compatibility.
@@ -232,6 +331,17 @@ type ConsoleOpsServer interface {
 	// Q12 派发门禁人工复核：只申请重新评估，不强制派发、不改写证据。
 	RequestDispatchReevaluation(context.Context, *RequestDispatchReevaluationRequest) (*DispatchReevaluationView, error)
 	GetDispatchReevaluation(context.Context, *GetDispatchReevaluationRequest) (*DispatchReevaluationView, error)
+	// D22 运营态势只读（V1.1「运营只读版」）：任务/设备/设施/资源/等待图/告警/
+	// 生产控制面。只读，不产生业务写入；动作码 task.read / fleet.read /
+	// alarm.read / system.read，仍走 console_grants 站点级判定（fail-closed）。
+	ListTasks(context.Context, *ListTasksRequest) (*ListTasksReply, error)
+	GetTaskDetail(context.Context, *GetTaskDetailRequest) (*TaskDetailView, error)
+	ListDevices(context.Context, *ListDevicesRequest) (*ListDevicesReply, error)
+	ListFacilities(context.Context, *ListFacilitiesRequest) (*ListFacilitiesReply, error)
+	GetResourceLedger(context.Context, *GetResourceLedgerRequest) (*ResourceLedgerView, error)
+	GetWaitingGraph(context.Context, *GetWaitingGraphRequest) (*WaitingGraphView, error)
+	ListAlarms(context.Context, *ListAlarmsRequest) (*ListAlarmsReply, error)
+	GetProductionState(context.Context, *GetProductionStateRequest) (*ProductionStateView, error)
 	mustEmbedUnimplementedConsoleOpsServer()
 }
 
@@ -277,6 +387,30 @@ func (UnimplementedConsoleOpsServer) RequestDispatchReevaluation(context.Context
 }
 func (UnimplementedConsoleOpsServer) GetDispatchReevaluation(context.Context, *GetDispatchReevaluationRequest) (*DispatchReevaluationView, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetDispatchReevaluation not implemented")
+}
+func (UnimplementedConsoleOpsServer) ListTasks(context.Context, *ListTasksRequest) (*ListTasksReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListTasks not implemented")
+}
+func (UnimplementedConsoleOpsServer) GetTaskDetail(context.Context, *GetTaskDetailRequest) (*TaskDetailView, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetTaskDetail not implemented")
+}
+func (UnimplementedConsoleOpsServer) ListDevices(context.Context, *ListDevicesRequest) (*ListDevicesReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListDevices not implemented")
+}
+func (UnimplementedConsoleOpsServer) ListFacilities(context.Context, *ListFacilitiesRequest) (*ListFacilitiesReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListFacilities not implemented")
+}
+func (UnimplementedConsoleOpsServer) GetResourceLedger(context.Context, *GetResourceLedgerRequest) (*ResourceLedgerView, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetResourceLedger not implemented")
+}
+func (UnimplementedConsoleOpsServer) GetWaitingGraph(context.Context, *GetWaitingGraphRequest) (*WaitingGraphView, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetWaitingGraph not implemented")
+}
+func (UnimplementedConsoleOpsServer) ListAlarms(context.Context, *ListAlarmsRequest) (*ListAlarmsReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListAlarms not implemented")
+}
+func (UnimplementedConsoleOpsServer) GetProductionState(context.Context, *GetProductionStateRequest) (*ProductionStateView, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetProductionState not implemented")
 }
 func (UnimplementedConsoleOpsServer) mustEmbedUnimplementedConsoleOpsServer() {}
 func (UnimplementedConsoleOpsServer) testEmbeddedByValue()                    {}
@@ -508,6 +642,150 @@ func _ConsoleOps_GetDispatchReevaluation_Handler(srv interface{}, ctx context.Co
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ConsoleOps_ListTasks_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListTasksRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConsoleOpsServer).ListTasks(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConsoleOps_ListTasks_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConsoleOpsServer).ListTasks(ctx, req.(*ListTasksRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ConsoleOps_GetTaskDetail_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetTaskDetailRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConsoleOpsServer).GetTaskDetail(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConsoleOps_GetTaskDetail_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConsoleOpsServer).GetTaskDetail(ctx, req.(*GetTaskDetailRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ConsoleOps_ListDevices_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListDevicesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConsoleOpsServer).ListDevices(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConsoleOps_ListDevices_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConsoleOpsServer).ListDevices(ctx, req.(*ListDevicesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ConsoleOps_ListFacilities_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListFacilitiesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConsoleOpsServer).ListFacilities(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConsoleOps_ListFacilities_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConsoleOpsServer).ListFacilities(ctx, req.(*ListFacilitiesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ConsoleOps_GetResourceLedger_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetResourceLedgerRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConsoleOpsServer).GetResourceLedger(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConsoleOps_GetResourceLedger_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConsoleOpsServer).GetResourceLedger(ctx, req.(*GetResourceLedgerRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ConsoleOps_GetWaitingGraph_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetWaitingGraphRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConsoleOpsServer).GetWaitingGraph(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConsoleOps_GetWaitingGraph_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConsoleOpsServer).GetWaitingGraph(ctx, req.(*GetWaitingGraphRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ConsoleOps_ListAlarms_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListAlarmsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConsoleOpsServer).ListAlarms(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConsoleOps_ListAlarms_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConsoleOpsServer).ListAlarms(ctx, req.(*ListAlarmsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ConsoleOps_GetProductionState_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetProductionStateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConsoleOpsServer).GetProductionState(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConsoleOps_GetProductionState_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConsoleOpsServer).GetProductionState(ctx, req.(*GetProductionStateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ConsoleOps_ServiceDesc is the grpc.ServiceDesc for ConsoleOps service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -558,6 +836,38 @@ var ConsoleOps_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetDispatchReevaluation",
 			Handler:    _ConsoleOps_GetDispatchReevaluation_Handler,
+		},
+		{
+			MethodName: "ListTasks",
+			Handler:    _ConsoleOps_ListTasks_Handler,
+		},
+		{
+			MethodName: "GetTaskDetail",
+			Handler:    _ConsoleOps_GetTaskDetail_Handler,
+		},
+		{
+			MethodName: "ListDevices",
+			Handler:    _ConsoleOps_ListDevices_Handler,
+		},
+		{
+			MethodName: "ListFacilities",
+			Handler:    _ConsoleOps_ListFacilities_Handler,
+		},
+		{
+			MethodName: "GetResourceLedger",
+			Handler:    _ConsoleOps_GetResourceLedger_Handler,
+		},
+		{
+			MethodName: "GetWaitingGraph",
+			Handler:    _ConsoleOps_GetWaitingGraph_Handler,
+		},
+		{
+			MethodName: "ListAlarms",
+			Handler:    _ConsoleOps_ListAlarms_Handler,
+		},
+		{
+			MethodName: "GetProductionState",
+			Handler:    _ConsoleOps_GetProductionState_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

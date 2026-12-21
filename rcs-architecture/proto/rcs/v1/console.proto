@@ -36,6 +36,18 @@ service ConsoleOps {
   // Q12 派发门禁人工复核：只申请重新评估，不强制派发、不改写证据。
   rpc RequestDispatchReevaluation(RequestDispatchReevaluationRequest) returns (DispatchReevaluationView);
   rpc GetDispatchReevaluation(GetDispatchReevaluationRequest) returns (DispatchReevaluationView);
+
+  // D22 运营态势只读（V1.1「运营只读版」）：任务/设备/设施/资源/等待图/告警/
+  // 生产控制面。只读，不产生业务写入；动作码 task.read / fleet.read /
+  // alarm.read / system.read，仍走 console_grants 站点级判定（fail-closed）。
+  rpc ListTasks(ListTasksRequest) returns (ListTasksReply);
+  rpc GetTaskDetail(GetTaskDetailRequest) returns (TaskDetailView);
+  rpc ListDevices(ListDevicesRequest) returns (ListDevicesReply);
+  rpc ListFacilities(ListFacilitiesRequest) returns (ListFacilitiesReply);
+  rpc GetResourceLedger(GetResourceLedgerRequest) returns (ResourceLedgerView);
+  rpc GetWaitingGraph(GetWaitingGraphRequest) returns (WaitingGraphView);
+  rpc ListAlarms(ListAlarmsRequest) returns (ListAlarmsReply);
+  rpc GetProductionState(GetProductionStateRequest) returns (ProductionStateView);
 }
 
 message PreviewCallbackResendRequest {
@@ -318,4 +330,451 @@ message GetDispatchReevaluationRequest {
   RequestContext context = 1;
   BusinessActor actor = 2;
   string reevaluationId = 3;
+}
+
+// ---------- D22 运营态势只读（V1.1「运营只读版」） ----------
+//
+// 只读约束：这些方法不写业务表、不改资源状态、不递增任何版本；分页游标不透明，
+// 空串表示首页。空值语义：字符串空 = 该数据在现有模型不可得或未发生；
+// proto3 optional 缺省 = 服务端未取得该观测值（不是 0）。
+
+// ConsolePage 是只读列表的统一分页结果。
+message ConsolePage {
+  uint32 pageSize = 1;      // 本次生效分页大小
+  string nextPageToken = 2; // 空 = 没有下一页
+  uint64 totalCount = 3;    // 满足筛选的总数（只读列表均统计）
+  bool hasMore = 4;         // 等价 nextPageToken 非空
+}
+
+message ListTasksRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string state = 3;                 // TASK_* 枚举名；空 = 全部
+  string vehicleId = 4;             // 分配车辆 / 请求车辆 / WMS 投影车辆任一匹配
+  string sourceId = 5;              // 来源精确匹配
+  string query = 6;                 // 任务号前缀或外部任务号包含（≤64 字符）
+  google.protobuf.Timestamp from = 7; // 按 createdAt 下界（含）
+  google.protobuf.Timestamp to = 8;   // 按 createdAt 上界（含）
+  uint32 pageSize = 9;
+  string pageToken = 10;
+}
+
+message TaskListItem {
+  string taskId = 1;
+  string externalTaskId = 2;
+  string sourceId = 3;
+  string batchId = 4;            // 空 = 不属于批次
+  string state = 5;              // TASK_* 枚举名
+  uint64 taskVersion = 6;
+  string priorityClass = 7;      // TASK_PRIORITY_* 枚举名
+  string vehicleId = 8;          // 当前分配车辆，空 = 未分配
+  string machineType = 9;        // 分配车辆车型，空 = 未知
+  string currentStepId = 10;     // 最近一次命令意图的步骤键，空 = 尚未产生步骤
+  WmsTaskStatus wmsStatus = 11;
+  google.protobuf.Timestamp createdAt = 12;
+  google.protobuf.Timestamp updatedAt = 13;
+  bool archived = 14;
+}
+
+message ListTasksReply {
+  repeated TaskListItem items = 1;
+  ConsolePage page = 2;
+}
+
+message GetTaskDetailRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string taskId = 3;
+  bool includePayload = 4; // false = 不返回 payload 子块（仍返回其余子块）
+}
+
+// BlockError 是任务详情/生产控制面中单个子块的失败说明：其余子块照常返回。
+message BlockError {
+  string block = 1;   // summary / versions / steps / payload / handovers / ...
+  string code = 2;    // 稳定原因码，如 BLOCK_UNAVAILABLE / PAYLOAD_CORRUPT
+  string message = 3;
+}
+
+message PlannedAction {
+  uint32 seq = 1;
+  string actionType = 2;          // WAIT/LOAD/UNLOAD/... 枚举名
+  string externalStationCode = 3;
+  uint32 layer = 4;
+}
+
+message TaskStep {
+  string stepId = 1;              // = command_intents.step_key
+  uint32 iteration = 2;
+  string actionType = 3;
+  string targetResourceId = 4;
+  string state = 5;               // COMMITTED/ATTEMPTED/SUCCEEDED/FAILED/REJECTED/UNKNOWN
+  string commandId = 6;           // 空 = 尚未下发
+  string deviceId = 7;
+  uint64 sessionGeneration = 8;
+  google.protobuf.Timestamp committedAt = 9;
+  string handoverId = 10;         // 同 step_key 的交接，空 = 无
+}
+
+message TaskPayloadView {
+  repeated PlannedAction plannedActions = 1; // 受理固化的有序动作
+  string requestedVehicleId = 2;
+  string requiredMachineType = 3;
+  string vehicleSelectorRef = 4;
+  repeated string carrierNosMasked = 5;      // 已脱敏（前 2 后 2）
+  repeated string maskedFields = 6;
+  string requestDigest = 7;                  // 幂等摘要，非报文明文
+}
+
+message TaskDetailSummary {
+  string taskId = 1;
+  string externalTaskId = 2;
+  string sourceId = 3;
+  string batchId = 4;
+  string state = 5;
+  uint64 taskVersion = 6;
+  string priorityClass = 7;
+  string vehicleId = 8;
+  string machineType = 9;
+  string currentStepId = 10;
+  WmsTaskStatus wmsStatus = 11;
+  google.protobuf.Timestamp createdAt = 12;
+  google.protobuf.Timestamp updatedAt = 13;
+  string activationId = 14;      // 受理时绑定的激活版本，空 = 无
+  bool archived = 15;
+  repeated string blockedByTaskIds = 16; // 未终态的前驱任务
+}
+
+message TaskDetailView {
+  TaskDetailSummary summary = 1;
+  repeated TaskStep steps = 2;
+  VersionSet versions = 3;
+  TaskPayloadView payload = 4;
+  repeated HandoverEvidence handovers = 5;
+  repeated BlockError blockErrors = 6;     // 子块失败明细（部分返回）
+  repeated string unavailableBlocks = 7;   // 本次未取到的子块名
+}
+
+message ListDevicesRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string domainId = 3;             // 调度域过滤
+  string dispatchable = 4;         // "true"/"false"；空 = 全部
+  string query = 5;                // 设备号前缀（≤64）
+  uint32 pageSize = 6;
+  string pageToken = 7;
+}
+
+message DispatchGate {
+  bool dispatchable = 1;           // 只读投影，不构成发令授权
+  repeated string blockReasons = 2;// NO_SESSION/DEVICE_FROZEN/MANUAL_TAKEOVER/...
+  google.protobuf.Timestamp checkedAt = 3;
+  string siteMode = 4;             // 站点生产模式；无生产状态行时为空
+}
+
+message DeviceView {
+  string deviceId = 1;             // = vehicle_id
+  string machineType = 2;
+  string domainId = 3;
+  string domainState = 4;          // active/frozen；未知为空
+  uint64 ownershipVersion = 5;
+  uint64 deviceControlVersion = 6;
+  string assignedTaskId = 7;
+  bool online = 8;                 // 有会话且快照未过期
+  uint64 sessionGeneration = 9;
+  bool sessionFrozen = 10;
+  string sessionFrozenReason = 11;
+  google.protobuf.Timestamp sessionFrozenAt = 12;
+  string mode = 13;                // AUTOMATIC/MANUAL/OFFLINE/FAULTED；无快照为空
+  Pose pose = 14;
+  optional double socPercent = 15;
+  ObservedLoad load = 16;
+  repeated Issue faults = 17;
+  google.protobuf.Timestamp observedAt = 18;
+  uint64 snapshotSeq = 19;
+  int64 snapshotAgeMs = 20;        // -1 = 无快照
+  bool stale = 21;
+  DispatchGate gate = 22;
+  string snapshotError = 23;       // 快照解析失败说明（设备级部分失败）
+  google.protobuf.Timestamp updatedAt = 24;
+}
+
+message ListDevicesReply {
+  repeated DeviceView items = 1;
+  ConsolePage page = 2;
+  string siteMode = 3;
+  int64 staleAfterMs = 4;
+}
+
+message ListFacilitiesRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string kind = 3;                 // CHARGER/RESOURCE/UNKNOWN
+  string domainId = 4;
+  string state = 5;                // 授权状态（RESERVED/ENTER_GRANTED/OCCUPIED/UNKNOWN/RELEASED/FROZEN）
+  string query = 6;                // 设施/资源号前缀
+  uint32 pageSize = 7;
+  string pageToken = 8;
+}
+
+message FacilityPendingAction {
+  string commandId = 1;
+  string taskId = 2;
+  string actionType = 3;           // gate./lift./conveyor./charger.*
+  string state = 4;
+  string resultState = 5;          // committed/attempted/unknown/空
+  google.protobuf.Timestamp committedAt = 6;
+  string deviceId = 7;
+  uint64 sessionGeneration = 8;
+}
+
+message FacilityView {
+  string facilityId = 1;           // 现有模型无设施主数据，= resourceId
+  string kind = 2;                 // CHARGER/RESOURCE/UNKNOWN
+  string resourceId = 3;
+  string domainId = 4;
+  string authState = 5;
+  uint64 capacity = 6;
+  string occupancy = 7;            // unknown/clear/occupied；无观测为空
+  string occupancyDeviceId = 8;
+  string occupancySensorId = 9;
+  google.protobuf.Timestamp observedAt = 10;
+  repeated string machineTypes = 11; // 仅充电桩
+  string powerQuotaId = 12;          // 仅充电桩
+  repeated FacilityPendingAction pendingActions = 13;
+  bool frozen = 14;
+  uint64 authorizationVersion = 15;
+}
+
+message ListFacilitiesReply {
+  repeated FacilityView items = 1;
+  ConsolePage page = 2;
+  string inventoryBasis = 3;       // 清单推导口径说明
+  repeated string gaps = 4;        // 数据缺口码
+}
+
+message GetResourceLedgerRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string state = 3;                // 授权状态过滤
+  string domainId = 4;
+  bool onlyFrozen = 5;             // true = 仅冻结/保护/未知
+  string query = 6;
+  uint32 pageSize = 7;
+  string pageToken = 8;
+}
+
+message ResourceReservationView {
+  string reservationId = 1;
+  string state = 2;
+  string taskId = 3;
+  string vehicleId = 4;
+  string handoffId = 5;
+  uint32 capacityUnit = 6;
+  google.protobuf.Timestamp windowStart = 7;
+  google.protobuf.Timestamp windowEnd = 8;
+  google.protobuf.Timestamp releasedAt = 9;
+  string waitPointId = 10;
+  uint64 authorizationVersion = 11;
+}
+
+message ResourceLedgerItem {
+  string resourceId = 1;
+  string state = 2;
+  uint64 authorizationVersion = 3;
+  uint64 capacity = 4;
+  string domainId = 5;
+  string conflictGroupId = 6;
+  string reservedBy = 7;
+  string occupancy = 8;
+  string occupancyDeviceId = 9;
+  string occupancySensorId = 10;
+  google.protobuf.Timestamp occupancyObservedAt = 11;
+  bool frozen = 12;
+  repeated ResourceReservationView reservations = 13; // 仅有效窗口（未释放）
+  uint32 waitingTaskCount = 14;
+  google.protobuf.Timestamp updatedAt = 15;
+}
+
+message ResourceLedgerView {
+  repeated ResourceLedgerItem items = 1;
+  ConsolePage page = 2;
+  uint32 frozenCount = 3;          // 当前页冻结/保护/未知数
+  uint32 unknownCount = 4;         // 当前页未知占用数
+}
+
+message GetWaitingGraphRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string domainId = 3;
+  string resourceId = 4;
+  uint32 pageSize = 5;
+  string pageToken = 6;
+}
+
+message WaitEdgeView {
+  string edgeId = 1;
+  string domainId = 2;
+  string waiterTaskId = 3;
+  string waiterVehicleId = 4;
+  string resourceId = 5;
+  string blockerTaskId = 6;
+  string blockerVehicleId = 7;
+  string reason = 8;
+  google.protobuf.Timestamp createdAt = 9;
+}
+
+message WaitingGraphView {
+  repeated WaitEdgeView edges = 1;
+  ConsolePage page = 2;
+  uint32 distinctWaiters = 3;      // 当前筛选下去重等待者数
+  uint32 distinctBlockers = 4;
+  repeated string cycleRiskEdgeIds = 5; // 双向等待（2 环）边；更长的环不推断
+  string note = 6;
+}
+
+message ListAlarmsRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+  string category = 3;             // DEVICE_OFFLINE/TASK_WAIT_TIMEOUT/OUTBOX_BACKLOG/BATTERY_CHARGER
+  string state = 4;                // PRODUCED/ACKNOWLEDGED/RECOVERED
+  uint32 pageSize = 5;
+  string pageToken = 6;
+  uint32 offlineAfterSeconds = 7;  // 0 = 使用服务端缺省
+  uint32 waitTimeoutSeconds = 8;   // 0 = 使用服务端缺省
+  double batteryThreshold = 9;     // 0 = 使用服务端缺省
+  uint32 backlogThreshold = 10;    // 0 = 使用服务端缺省
+}
+
+message AlarmView {
+  string alarmId = 1;              // 稳定派生 ID（同实体同类别不变）
+  string category = 2;
+  string severity = 3;             // CRITICAL/MAJOR/MINOR
+  string state = 4;                // PRODUCED/ACKNOWLEDGED/RECOVERED
+  string entityKind = 5;           // DEVICE/TASK/DESTINATION
+  string entityId = 6;
+  string title = 7;
+  string detail = 8;
+  google.protobuf.Timestamp startedAt = 9;
+  google.protobuf.Timestamp lastSeenAt = 10;
+  string owner = 11;               // 现有模型无告警责任人；恒为空（V1.2 缺口）
+  string source = 12;              // 观测来源（表名/口径）
+}
+
+message AlarmThresholds {
+  uint32 offlineAfterSeconds = 1;
+  uint32 waitTimeoutSeconds = 2;
+  double batteryThreshold = 3;
+  uint32 backlogThreshold = 4;
+}
+
+message ListAlarmsReply {
+  repeated AlarmView items = 1;
+  ConsolePage page = 2;
+  repeated string gaps = 3;        // 缺口码：ALARM_ENTITY_MISSING / ALARM_ACK_MISSING
+  AlarmThresholds thresholds = 4;
+}
+
+message GetProductionStateRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;
+}
+
+message ProductionModeView {
+  bool exists = 1;                 // false = 无生产状态行（兼容部署/未启用 HA）
+  string mode = 2;
+  string reconcilePhase = 3;       // data/ingress；非 RECONCILING 为空
+  string protectionLevel = 4;
+  string reason = 5;
+  uint64 siteEpoch = 6;
+  string degradedGrantId = 7;
+  string updatedBy = 8;
+  google.protobuf.Timestamp updatedAt = 9;
+  bool leaseTokenPresent = 10;     // 只暴露是否存在，不返回令牌原文
+}
+
+message EpochView {
+  uint64 epoch = 1;
+  uint64 timelineId = 2;
+  bool hasEpoch = 3;
+  string enforcement = 4;          // observe/enforce
+  google.protobuf.Timestamp promotedAt = 5;
+  string promotedBy = 6;
+  string reason = 7;
+}
+
+message LeaseView {
+  bool found = 1;
+  bool active = 2;
+  string holderNode = 3;
+  string holderInstance = 4;
+  string mode = 5;
+  string protectionTier = 6;
+  string grantId = 7;
+  uint64 epoch = 8;
+  google.protobuf.Timestamp heartbeatAt = 9;
+  google.protobuf.Timestamp expiresAt = 10;
+}
+
+message LocalGateView {
+  string gate = 1;                 // ingress/dispatch
+  bool approved = 2;
+  string siteId = 3;
+  string bootId = 4;
+  optional uint64 epoch = 5;
+  string actor = 6;
+  string ticket = 7;
+  repeated string approvers = 8;
+  string scope = 9;
+  google.protobuf.Timestamp approvedAt = 10;
+  google.protobuf.Timestamp expiresAt = 11;
+  string reason = 12;
+  string error = 13;               // 读取/校验失败说明
+}
+
+message DegradedGrantView {
+  bool found = 1;
+  string grantId = 2;
+  string state = 3;
+  string protectionLevel = 4;
+  repeated string approvedBy = 5;
+  string requestedBy = 6;
+  string ticket = 7;
+  google.protobuf.Timestamp grantedAt = 8;
+  google.protobuf.Timestamp expiresAt = 9;
+  google.protobuf.Timestamp revokedAt = 10;
+  bool validNow = 11;
+  string invalidReason = 12;
+  string scopeJson = 13;           // 授权范围原样 JSON（不含凭据）
+}
+
+message IsolationEvidenceView {
+  bool present = 1;
+  string path = 2;
+  string contentJson = 3;
+  google.protobuf.Timestamp readAt = 4;
+  string error = 5;
+}
+
+message ReconciliationView {
+  uint32 activeTasks = 1;
+  uint32 unknownCommandResults = 2;
+  uint32 unknownOccupancy = 3;
+  uint32 inFlightHandoffs = 4;
+  uint32 outboxPending = 5;
+  uint32 outboxReview = 6;
+  uint32 frozenResources = 7;
+  google.protobuf.Timestamp checkedAt = 8;
+}
+
+message ProductionStateView {
+  ProductionModeView mode = 1;
+  EpochView epoch = 2;
+  repeated LocalGateView gates = 3;
+  LeaseView lease = 4;
+  DegradedGrantView degradedGrant = 5;
+  IsolationEvidenceView isolationEvidence = 6;
+  ReconciliationView reconciliation = 7;
+  repeated BlockError blockErrors = 8;
+  repeated string unavailableBlocks = 9;
+  bool haEnabled = 10;
 }

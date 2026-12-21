@@ -68,6 +68,11 @@ var consoleActions = map[string]bool{
 	consoleActionEvidenceExport:           true,
 	consoleActionDispatchReevaluationRead: true,
 	consoleActionDispatchReevaluate:       true,
+	// D22 运营态势只读（V1.1「运营只读版」）。
+	consoleActionTaskRead:   true,
+	consoleActionFleetRead:  true,
+	consoleActionAlarmRead:  true,
+	consoleActionSystemRead: true,
 }
 
 // optionalEpoch 返回请求上下文声明的站点代次（缺省 nil，由站点策略判定）。
