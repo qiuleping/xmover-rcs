@@ -400,7 +400,7 @@ func (w *Worker) mapNodePose(ctx context.Context, nodeID string) (*rcsv1.Pose, e
 		`SELECT p.map_id, p.frame_id, p.x_m, p.y_m, p.heading_rad,
 		        COALESCE(NULLIF(p.map_revision,''),
 		                 NULLIF(a.manifest->'versions'->>'mapRevision',''),
-		                 a.release_id)
+		                 aa.release_id)
 		 FROM rcs_core.map_node_poses p
 		 JOIN rcs_core.active_activation aa
 		   ON aa.site_id=p.site_id AND aa.activation_id=p.activation_id
