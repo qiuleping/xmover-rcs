@@ -62,13 +62,6 @@ func seedHATopology(t *testing.T, h *harness) {
 	            resource_id, conflict_group_id, wait_point_id, wait_capacity)
 	           VALUES ($1,'g-q0','E-A-P01','A','P-01',1.0,'R-P01','cg-p01','P-01',1)
 	           ON CONFLICT (site_id, graph_version, edge_id) DO NOTHING`, h.siteID)
-	// R04 生效后订单只能来自已授权有向路径：为本次发令补齐 A→P-01 一条授权边，
-	// 使 R06 用例可以走到真实发令许可环节（本用例只断言代次放行，不校验路线语义）。
-	h.exec(t, `INSERT INTO rcs_core.scheduling_graph
-	           (site_id, graph_version, edge_id, start_node, end_node, cost_seconds,
-	            resource_id, conflict_group_id, wait_point_id, wait_capacity)
-	           VALUES ($1,'g-q0','E-A-P01','A','P-01',1.0,'R-P01','cg-p01','P-01',1)
-	           ON CONFLICT (site_id, graph_version, edge_id) DO NOTHING`, h.siteID)
 }
 
 // reportPositionedState 上报带可信位姿的完整快照：R04 起订单编译要求起点位姿

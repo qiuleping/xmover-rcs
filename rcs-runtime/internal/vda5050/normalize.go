@@ -64,6 +64,10 @@ func buildSnapshot(d *deviceState) *rcsv1.DeviceSnapshot {
 		Mode:        d.mode,
 		Faults:      d.faults,
 	}
+	// 订单契约判定台账随快照上报（observe 记“本应拒绝”，enforce 记实际拒绝）。
+	if len(d.contractNotes) > 0 {
+		snap.Faults = append(append([]*rcsv1.Issue{}, d.faults...), d.contractNotes...)
+	}
 	if !d.lastStateAt.IsZero() {
 		snap.ObservedAt = timestamppb.New(d.lastStateAt)
 	}
@@ -213,11 +217,14 @@ func applyState(d *deviceState, s *stateMessage, at time.Time) bool {
 	if s.Load.LoadState != "" || len(s.Load.Loads) > 0 {
 		d.load = normalizeLoad(s.Load)
 	}
-	// R02 完成证据：只保留车端本次上报的真实内容；缺省保持未上报（不可证明）。
+	// R02 完成证据：本帧未上报即视为不可证明，清空旧值，禁止复用上一帧的
+	// 节点/边/序号证据（缺证据帧只能是 UNKNOWN，I02）。
 	d.lastNodeID = s.LastNodeId
 	if s.LastNodeSequenceId != nil {
 		seq := *s.LastNodeSequenceId
 		d.lastNodeSequenceID = &seq
+	} else {
+		d.lastNodeSequenceID = nil
 	}
 	if len(s.NodeStates) > 0 {
 		d.nodeStates = make([]*rcsv1.ProtocolNodeState, 0, len(s.NodeStates))
@@ -227,6 +234,8 @@ func applyState(d *deviceState, s *stateMessage, at time.Time) bool {
 				ObservedAt: timestamppb.New(at.UTC()),
 			})
 		}
+	} else {
+		d.nodeStates = nil
 	}
 	if len(s.EdgeStates) > 0 {
 		d.edgeStates = make([]*rcsv1.ProtocolEdgeState, 0, len(s.EdgeStates))
@@ -236,6 +245,8 @@ func applyState(d *deviceState, s *stateMessage, at time.Time) bool {
 				ObservedAt: timestamppb.New(at.UTC()),
 			})
 		}
+	} else {
+		d.edgeStates = nil
 	}
 	d.lastStateAt = at
 	d.snapshotSeq++
@@ -299,12 +310,15 @@ func inferOrderState(d *deviceState, ref *rcsv1.ProtocolCommandRef) rcsv1.Execut
 		// 适配器不认识本订单（重启/换实例）时，边与动作证据无从回证。
 		return rcsv1.ExecutionState_EXECUTION_UNKNOWN
 	}
-	// 期望终点序号：订单声明优先；命令声明缺省即不可判定。
+	// 期望终点序号：订单声明优先；命令显式声明（含单节点 0）覆盖订单声明。
+	// “未声明”与“声明为 0”必须区分：单节点订单的期望终点序号就是 0。
 	expected := ev.terminalSeq
-	if ref.GetExpectedLastNodeSequenceId() > 0 {
+	declared := ev.terminalSeqDeclared
+	if ref.ExpectedLastNodeSequenceId != nil {
 		expected = int(ref.GetExpectedLastNodeSequenceId())
+		declared = true
 	}
-	if expected <= 0 {
+	if !declared || expected < 0 {
 		return rcsv1.ExecutionState_EXECUTION_UNKNOWN
 	}
 	// 车端必须上报 LastNodeSequenceId，且不早于期望终点。

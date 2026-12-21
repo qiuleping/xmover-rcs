@@ -16,7 +16,6 @@ package core
 import (
 	"context"
 	"encoding/json"
-	"sort"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -34,6 +33,8 @@ const (
 	orderErrStartUnknown   = "START_POSITION_UNKNOWN"
 	orderErrNoSegment      = "NO_AUTHORIZED_SEGMENT"
 	orderErrTargetPose     = "TARGET_POSE_UNKNOWN"
+	// orderErrPoseGeometry 表示节点只有占位位姿（地图几何未投影），现场模式拒发。
+	orderErrPoseGeometry = "POSE_GEOMETRY_PLACEHOLDER"
 )
 
 // intentStation 读取命令意图参数中的站点与层；缺失时返回空。
@@ -140,7 +141,10 @@ func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID stri
 	nodes := make([]*rcsv1.RouteNode, 0, 2)
 	edges := make([]*rcsv1.RouteEdge, 0, 1)
 	segments := make([]*rcsv1.AuthorizedSegment, 0, 1)
-	// 起点与目标相同时退化为单节点订单，避免零长度边与重复节点。
+	// 动作只能落在授权目标节点（任务站点）。起点即目标时退化为单节点订单；
+	// 否则必须存在 startNode→station 的已授权有向边，取不到即拒绝——
+	// 不允许“取任意首段出边”把动作挂到非目标节点（R04、ACC-R04-01）。
+	posePlaceholder := false
 	if startNode == station {
 		nodes = append(nodes, &rcsv1.RouteNode{NodeId: startNode, Pose: startPose})
 		segments = append(segments, &rcsv1.AuthorizedSegment{
@@ -148,19 +152,20 @@ func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID stri
 			EntryNodeId: startNode, ExitNodeId: startNode,
 		})
 	} else {
-		hop, ok, err := w.nextAuthorizedHop(ctx, startNode, station)
+		hop, ok, err := w.directAuthorizedHop(ctx, startNode, station)
 		if err != nil {
 			return nil, 0, err
 		}
 		if !ok {
 			return nil, 0, status.Errorf(codes.FailedPrecondition,
-				"ROUTE_UNAVAILABLE: %s 节点 %s 没有已授权的出边，拒绝构造伪边",
-				orderErrNoSegment, startNode)
+				"ROUTE_UNAVAILABLE: %s 节点 %s 到目标 %s 没有已授权有向段，拒绝构造伪边或跨段订单",
+				orderErrNoSegment, startNode, station)
 		}
 		nextPose, err := w.nodePose(ctx, startPose, hop.EndNode)
 		if err != nil {
 			return nil, 0, err
 		}
+		posePlaceholder = true
 		grantVersion, err := w.resourceGrantVersion(ctx, hop.ResourceID)
 		if err != nil {
 			return nil, 0, err
@@ -181,6 +186,25 @@ func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID stri
 			segment.ResourceIds = []string{hop.ResourceID}
 		}
 		segments = append(segments, segment)
+	}
+
+	// R04：非起点节点位姿目前来自车辆可信位姿占位（地图几何未投影到核心）。
+	// 现场模式（enforce）对“新下发”必须 fail-closed：没有真实地图几何不得下发；
+	// 已在途命令的续发由 reconcile 按 R05 冻结（不再构造新订单，不放大风险）。
+	// observe 只记“本应拒绝”台账后继续（兼容窗口，契约层成功判定不收窄）。
+	if posePlaceholder {
+		ledger := "would_reject"
+		if w.enforceOrderContract() {
+			ledger = "rejected"
+		}
+		w.st.recordOrderContractEvent(ctx, w.cfg.SiteID, taskID, it.commandID,
+			w.cfg.OrderContractMode, ledger, orderErrPoseGeometry)
+		if w.enforceOrderContract() && it.commandID == "" {
+			return nil, 0, status.Errorf(codes.FailedPrecondition,
+				"POSE_GEOMETRY_UNAVAILABLE: %s 节点 %s 只有占位位姿（pose_source=placeholder），"+
+					"现场模式拒绝下发订单；需先投影地图几何",
+				orderErrPoseGeometry, nodes[len(nodes)-1].GetNodeId())
+		}
 	}
 
 	targetPose := nodes[len(nodes)-1].GetPose()
@@ -317,122 +341,24 @@ func (w *Worker) nodePose(ctx context.Context, fallback *rcsv1.Pose, nodeID stri
 	return pose, nil
 }
 
-// nextAuthorizedHop 返回从当前节点出发的首个已授权有向段：
-// 优先取通往目标站点路线的第一跳；目标不可达时取代价最小的出边（首段授权），
-// 两者都只认调度图登记的方向，取不到即拒绝（禁止构造伪边/反向边）。
-func (w *Worker) nextAuthorizedHop(ctx context.Context, startNode, station string) (graphHop, bool, error) {
-	hops, err := w.outgoingHops(ctx, startNode)
-	if err != nil {
-		return graphHop{}, false, err
-	}
-	if len(hops) == 0 {
+// directAuthorizedHop 返回 startNode→station 的已授权有向边；不存在即返回 false。
+// 只认调度图登记的方向（禁止伪造 E- 边、禁止反向取边、禁止回退任意出边）。
+func (w *Worker) directAuthorizedHop(ctx context.Context, startNode, station string) (graphHop, bool, error) {
+	var hop graphHop
+	err := w.st.db.QueryRow(ctx,
+		`SELECT edge_id, start_node, end_node, cost_seconds, resource_id
+		 FROM rcs_core.scheduling_graph
+		 WHERE site_id=$1 AND start_node=$2 AND end_node=$3
+		 ORDER BY cost_seconds, edge_id
+		 LIMIT 1`, w.cfg.SiteID, startNode, station).
+		Scan(&hop.EdgeID, &hop.StartNode, &hop.EndNode, &hop.Cost, &hop.ResourceID)
+	if err == store.ErrNoRows {
 		return graphHop{}, false, nil
 	}
-	onRoute, err := w.reachableNextHops(ctx, startNode, station)
 	if err != nil {
 		return graphHop{}, false, err
 	}
-	if len(onRoute) > 0 {
-		return onRoute[0], true, nil
-	}
-	return hops[0], true, nil
-}
-
-// outgoingHops 读取节点的全部有向出边（按代价与边 ID 稳定排序）。
-func (w *Worker) outgoingHops(ctx context.Context, node string) ([]graphHop, error) {
-	rows, err := w.st.db.Query(ctx,
-		`SELECT edge_id, start_node, end_node, cost_seconds, resource_id
-		 FROM rcs_core.scheduling_graph
-		 WHERE site_id=$1 AND start_node=$2
-		 ORDER BY cost_seconds, edge_id`, w.cfg.SiteID, node)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []graphHop
-	for rows.Next() {
-		var h graphHop
-		if err := rows.Scan(&h.EdgeID, &h.StartNode, &h.EndNode, &h.Cost, &h.ResourceID); err != nil {
-			return nil, err
-		}
-		out = append(out, h)
-	}
-	return out, rows.Err()
-}
-
-// reachableNextHops 在调度图有向边上做广度优先搜索，返回通往目标站点的第一跳
-// （按代价与边 ID 排序）；目标不可达时返回空。
-func (w *Worker) reachableNextHops(ctx context.Context, startNode, station string) ([]graphHop, error) {
-	if startNode == station || station == "" {
-		return nil, nil
-	}
-	type edgeRow struct {
-		hop graphHop
-	}
-	rows, err := w.st.db.Query(ctx,
-		`SELECT edge_id, start_node, end_node, cost_seconds, resource_id
-		 FROM rcs_core.scheduling_graph
-		 WHERE site_id=$1 ORDER BY cost_seconds, edge_id`, w.cfg.SiteID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	adjacency := make(map[string][]edgeRow)
-	for rows.Next() {
-		var h graphHop
-		if err := rows.Scan(&h.EdgeID, &h.StartNode, &h.EndNode, &h.Cost, &h.ResourceID); err != nil {
-			return nil, err
-		}
-		adjacency[h.StartNode] = append(adjacency[h.StartNode], edgeRow{hop: h})
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	// BFS：只沿已登记有向边扩展，命中目标即返回其所属第一跳。
-	type queueItem struct {
-		node  string
-		first graphHop
-	}
-	visited := map[string]bool{startNode: true}
-	var queue []queueItem
-	firstHops := make([]graphHop, 0, len(adjacency[startNode]))
-	for _, e := range adjacency[startNode] {
-		if visited[e.hop.EndNode] {
-			continue
-		}
-		queue = append(queue, queueItem{node: e.hop.EndNode, first: e.hop})
-		firstHops = append(firstHops, e.hop)
-	}
-	hits := make(map[string]bool)
-	var result []graphHop
-	for len(queue) > 0 {
-		item := queue[0]
-		queue = queue[1:]
-		if visited[item.node] {
-			continue
-		}
-		visited[item.node] = true
-		if item.node == station {
-			if !hits[item.first.EdgeID] {
-				hits[item.first.EdgeID] = true
-				result = append(result, item.first)
-			}
-			continue
-		}
-		for _, e := range adjacency[item.node] {
-			if visited[e.hop.EndNode] {
-				continue
-			}
-			queue = append(queue, queueItem{node: e.hop.EndNode, first: item.first})
-		}
-	}
-	sort.Slice(result, func(i, j int) bool {
-		if result[i].Cost != result[j].Cost {
-			return result[i].Cost < result[j].Cost
-		}
-		return result[i].EdgeID < result[j].EdgeID
-	})
-	return result, nil
+	return hop, true, nil
 }
 
 // resourceGrantVersion 读取边所经资源的当前授权版本（无父行按 0，仍可下发首段）。
@@ -456,7 +382,7 @@ func (w *Worker) resourceGrantVersion(ctx context.Context, resourceID string) (u
 // RecordOrderAuthorization 持久化订单授权绑定（迁移 0024）：同一订单键重发时
 // 覆盖为最新授权版本与位姿，任务与命令维度可查（R04 核对与对账证据）。
 func (s *Store) RecordOrderAuthorization(ctx context.Context, siteID, orderKey, taskID,
-	commandID string, taskVersion int64, order *rcsv1.RobotOrder) error {
+	commandID string, taskVersion int64, order *rcsv1.RobotOrder, poseSource string) error {
 	if orderKey == "" || order == nil {
 		return nil
 	}
@@ -481,9 +407,12 @@ func (s *Store) RecordOrderAuthorization(ctx context.Context, siteID, orderKey, 
 		return err
 	}
 	pose := order.GetTargetPose()
+	// R04：非起点节点位姿来自车辆可信位姿占位时必须可辨识，供现场排查与
+	// enforce 模式 fail-closed（V1.2 地图几何投影后改为 map-geometry）。
 	poseJSON, err := orderAuthJSON(map[string]any{
 		"mapId": pose.GetMapId(), "frameId": pose.GetFrameId(),
 		"xM": pose.GetXM(), "yM": pose.GetYM(), "headingRad": pose.GetHeadingRad(),
+		"poseSource": poseSource,
 	})
 	if err != nil {
 		return err
@@ -509,6 +438,18 @@ func (s *Store) RecordOrderAuthorization(ctx context.Context, siteID, orderKey, 
 		siteID, orderKey, taskID, commandID, taskVersion, segmentsJSON,
 		poseJSON, int64(grantVersion))
 	return err
+}
+
+// orderPoseSource 标注订单节点位姿来源：单节点订单直接使用车辆可信位姿；
+// 多节点订单的后续节点当前为占位（地图几何尚未投影到核心，V1.2 改为 map-geometry）。
+func orderPoseSource(order *rcsv1.RobotOrder) string {
+	if order == nil {
+		return ""
+	}
+	if len(order.GetNodes()) <= 1 {
+		return "vehicle-trusted-pose"
+	}
+	return "placeholder"
 }
 
 // orderAuthJSON 序列化订单授权绑定（存储用 JSON，不参与线协议）。
