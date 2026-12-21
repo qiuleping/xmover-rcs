@@ -479,14 +479,14 @@ func (s *Service) redactProductionState(view *rcsv1.ProductionStateView, sensiti
 	view.RedactedFields = append(view.RedactedFields,
 		redactedGateApprovers, redactedGateScope, redactedGateTicket,
 		redactedGateActor, redactedGateBootID)
-	if view.Lease != nil {
+	if view.Lease != nil && view.Lease.Found {
 		view.Lease.HolderNode = ""
 		view.Lease.HolderInstance = ""
 		view.Lease.GrantId = ""
 		view.RedactedFields = append(view.RedactedFields,
 			redactedLeaseHolderNode, redactedLeaseHolderInst, redactedLeaseGrantID)
 	}
-	if view.DegradedGrant != nil {
+	if view.DegradedGrant != nil && view.DegradedGrant.Found {
 		view.DegradedGrant.ScopeJson = ""
 		view.DegradedGrant.ApprovedBy = nil
 		view.DegradedGrant.Ticket = ""

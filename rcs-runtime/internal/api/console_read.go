@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 )
@@ -258,18 +260,76 @@ func (h *AdminHandler) consoleListAlarms(w http.ResponseWriter, r *http.Request)
 }
 
 // consoleGetProductionState 返回 D18 六视图只读快照。
+// D-06：页面闸仍为 system.read（调度员可见），敏感字段由核心按
+// system.read.sensitive 打码；本层不写库，只在每次请求后输出一条结构化
+// access log，用 result 区分无权限（denied）与读失败（block_error）。
 func (h *AdminHandler) consoleGetProductionState(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	siteID := r.PathValue("siteId")
+	principal := h.consolePrincipalOf(r)
 	reqCtx, actor, ok := h.openConsole(w, r, "system.read")
 	if !ok {
+		h.logProductionStateAccess(r, siteID, principal,
+			w.Header().Get("X-Request-Id"), "denied", nil, time.Since(started))
 		return
 	}
 	reply, err := h.consoleClient.GetProductionState(r.Context(),
 		&rcsv1.GetProductionStateRequest{Context: reqCtx, Actor: actor})
 	if err != nil {
+		result := "block_error"
+		if status.Code(err) == codes.PermissionDenied {
+			result = "denied"
+		}
+		h.logProductionStateAccess(r, siteID, principal,
+			w.Header().Get("X-Request-Id"), result, nil, time.Since(started))
 		h.writeErr(w, err)
 		return
 	}
+	result := "ok"
+	switch {
+	case len(reply.GetBlockErrors()) > 0:
+		result = "block_error"
+	case len(reply.GetRedactedFields()) > 0 || len(reply.GetRedactedBlocks()) > 0:
+		result = "redacted"
+	}
+	h.logProductionStateAccess(r, siteID, principal,
+		w.Header().Get("X-Request-Id"), result, reply, time.Since(started))
 	h.writeConsoleJSON(w, http.StatusOK, reply, false)
+}
+
+// consolePrincipalOf 从请求令牌派生主体身份，供拒绝路径写 access log 使用。
+func (h *AdminHandler) consolePrincipalOf(r *http.Request) string {
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, "Bearer ") {
+		return "console:unknown"
+	}
+	token := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	credential, ok := h.cfg.ConsoleTokens[token]
+	if !ok {
+		return consolePrincipal(token)
+	}
+	return consoleCredentialPrincipal(token, credential)
+}
+
+// logProductionStateAccess 输出生产态势读取的结构化访问日志。
+// 只读路径不写审计表：成功读取（含打码/子块失败）仅记日志，403 拒绝仍由
+// consoleAuth 的 recordConsoleDenied 写审计事件。
+// result 取值：ok（全量）/ redacted（按字段打码）/ block_error（子块或整体读失败）
+// / denied（页面动作码未授权或令牌/站点不符）。
+func (h *AdminHandler) logProductionStateAccess(r *http.Request, siteID, principal,
+	requestID, result string, reply *rcsv1.ProductionStateView, elapsed time.Duration) {
+	attrs := []any{
+		"path", r.URL.Path, "siteId", siteID, "principalId", principal,
+		"requestId", requestID, "action", "system.read", "result", result,
+		"durationMs", elapsed.Milliseconds(),
+	}
+	if reply != nil {
+		attrs = append(attrs,
+			"redactedFields", len(reply.GetRedactedFields()),
+			"redactedBlocks", len(reply.GetRedactedBlocks()),
+			"blockErrors", len(reply.GetBlockErrors()))
+	}
+	h.logger.Info("console production-state access", attrs...)
 }
 
 // consoleQueryText 读取模糊查询参数，兼容 q 与 query 两种写法。
