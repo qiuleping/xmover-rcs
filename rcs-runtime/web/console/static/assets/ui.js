@@ -163,7 +163,102 @@ export function gapState(desc = '') {
   return emptyState(GAP_TITLE, desc);
 }
 
+// ---------- 只读接口通用格式化 / 分页 ----------
+
+// fmtAt 把 RFC3339 时间格式化成本地时间；缺省表示「未发生/未知」，显示 —。
+export function fmtAt(value, withDate = false) {
+  if (!value) return '—';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '—';
+  const p = (n) => String(n).padStart(2, '0');
+  const time = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  return withDate ? `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${time}` : `${p(d.getMonth() + 1)}-${p(d.getDate())} ${time}`;
+}
+
+// strNum 读取 64 位整数字段：protojson 输出字符串，省略（零值）时按兜底值读取。
+export function strNum(value, fallback = '0') {
+  return value === undefined || value === null || value === '' ? fallback : String(value);
+}
+
+// intNum 读取 number 字段（uint32 等），省略时按 0 兜底。
+export function intNum(value, fallback = 0) {
+  return value === undefined || value === null ? fallback : Number(value);
+}
+
+// boolOf 读取 bool 字段：protojson 省略 false，因此缺省按 false 读取。
+export function boolOf(value) {
+  return value === true;
+}
+
+// ageText 把毫秒龄期转成可读文本；"-1" 表示无快照。
+export function ageText(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < 0) return '—';
+  if (n < 1000) return `${n}ms`;
+  const s = Math.round(n / 1000);
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m${s % 60}s`;
+  return `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}m`;
+}
+
+// ---------- 不透明 pageToken 分页 ----------
+// 契约：pageToken 不可解析/拼接；其余筛选参数翻页时必须原样带上。
+export const PAGE_SIZE = 50;
+
+// newPager 维护已用游标栈，支持「上一页」。
+export function newPager() {
+  return { tokens: [''], idx: 0 };
+}
+
+// currentPageToken 返回当前页应携带的 pageToken。
+export function currentPageToken(pager) {
+  return pager.tokens[pager.idx] || '';
+}
+
+// pagerHtml 渲染分页条：totalCount 为字符串 uint64，直接展示不转数字。
+export function pagerHtml(pager, page = {}, count = 0, noun = '条') {
+  const total = strNum(page.totalCount, '0');
+  const hasMore = boolOf(page.hasMore);
+  const size = page.pageSize === undefined ? PAGE_SIZE : page.pageSize;
+  return `<div class="row pager" style="gap:10px;flex-wrap:wrap;padding:8px 4px;align-items:center">
+    <button class="btn sm ghost" data-page-prev ${pager.idx > 0 ? '' : 'disabled'}>上一页</button>
+    <span class="tiny muted-2">第 ${pager.idx + 1} 页 · 本页 ${count} ${noun}${total !== '0' ? ` · 满足筛选共 ${esc(total)}` : ''} · ${hasMore ? '还有下一页' : '已到末页'}</span>
+    <button class="btn sm ghost" data-page-next ${hasMore ? '' : 'disabled'}>下一页</button>
+    <span class="mono tiny muted-2">pageSize=${esc(size)}</span>
+  </div>`;
+}
+
+// bindPager 绑定上一页/下一页；下一页把服务端 nextPageToken 压栈后重新加载。
+export function bindPager(scope, pager, page, reload) {
+  if (!scope) return;
+  const prev = scope.querySelector('[data-page-prev]');
+  const next = scope.querySelector('[data-page-next]');
+  if (prev) {
+    prev.addEventListener('click', () => {
+      if (pager.idx === 0) return;
+      pager.idx -= 1;
+      reload();
+    });
+  }
+  if (next) {
+    const token = page.nextPageToken || '';
+    next.addEventListener('click', () => {
+      if (!boolOf(page.hasMore) || !token) return;
+      pager.tokens = pager.tokens.slice(0, pager.idx + 1);
+      pager.tokens.push(token);
+      pager.idx += 1;
+      reload();
+    });
+  }
+}
+
 // errorState 渲染接口错误：状态码/错误码/requestId/路径 + 重试入口。
+// 401/403/503 按契约给出「未登录 / 无权限 / 控制台未启用」的明确标题。
+const STATUS_TITLE = {
+  400: '参数非法', 401: '未登录', 403: '无权限', 404: '对象不存在',
+  503: '控制台未启用或依赖不可用',
+};
+
 export function errorState(err, extra = '') {
   const status = err && err.status ? `HTTP ${err.status}` : '未发出请求';
   const code = err && err.code ? err.code : '';
@@ -171,8 +266,9 @@ export function errorState(err, extra = '') {
   const requestId = err && err.requestId ? err.requestId : '';
   const path = err && err.path ? err.path : '';
   const retry = err && err.retryAfterMs ? `建议 ${err.retryAfterMs} ms 后重试` : '';
+  const prefix = STATUS_TITLE[err && err.status] ? `${STATUS_TITLE[err.status]} · ` : '';
   return `<div class="state error">
-    <div class="title">读取失败 · ${esc(err && err.message ? err.message : '未知错误')}</div>
+    <div class="title">${esc(prefix)}读取失败 · ${esc(err && err.message ? err.message : '未知错误')}</div>
     <div class="desc">${esc(status)}${code ? ` · ${esc(code)}` : ''}${reason ? ` · ${esc(reason)}` : ''}${extra ? ` · ${esc(extra)}` : ''}</div>
     ${requestId ? `<div class="desc mono tiny">requestId: ${esc(requestId)}</div>` : ''}
     ${path ? `<div class="desc mono tiny">${esc(path)}</div>` : ''}

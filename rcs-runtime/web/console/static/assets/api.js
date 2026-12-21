@@ -21,31 +21,36 @@ export class ApiError extends Error {
   }
 }
 
-// explain 在服务端未给 msg 时给出稳定原因码解释（22 §2.3）。
+// explain 在服务端未给 msg 时给出稳定原因码解释（22 / 22-1 契约）。
 function explain(status, code, reason) {
   const byReason = {
     UNAUTHORIZED: 'UNAUTHORIZED：控制台令牌缺失或未登记（RCS_API_CONSOLE_TOKENS）',
+    CONSOLE_TOKEN_INVALID: 'CONSOLE_TOKEN_INVALID：控制台令牌未登记（RCS_API_CONSOLE_TOKENS）',
     SITE_ACCESS_DENIED: 'SITE_ACCESS_DENIED：令牌站点、路径站点或服务端站点不一致',
+    SITE_MISMATCH: 'SITE_MISMATCH：令牌站点与路径站点不一致',
     ROLE_ACCESS_DENIED: 'ROLE_ACCESS_DENIED：该令牌角色不得调用控制台处置方法',
     ACTION_ACCESS_DENIED: 'ACTION_ACCESS_DENIED：缺少对应动作授权行（console_grants）',
     CONSOLE_DISABLED: 'CONSOLE_DISABLED：未配置 RCS_API_CONSOLE_TOKENS，控制台路由关闭',
+    TASK_NOT_FOUND: 'TASK_NOT_FOUND：任务不存在（可能已过保留期或 taskId 有误）',
+    INVALID_REQUEST: 'INVALID_REQUEST：枚举/布尔/数值/时间参数非法，或 pageToken 损坏',
     SITE_NOT_READY: 'SITE_NOT_READY：站点非生产/对账中/停写，控制台处置暂不可用',
     NOT_PRODUCER: 'NOT_PRODUCER：本实例不持有生产租约，不提供控制台处置',
     BACKPRESSURE: 'BACKPRESSURE：队列已满，请按 retryAfterMs 退避',
     IDEMPOTENCY_CONFLICT: 'IDEMPOTENCY_CONFLICT：同 operationId 不同业务参数',
     DEPENDENCY_UNAVAILABLE: 'DEPENDENCY_UNAVAILABLE：依赖服务不可用',
     PAYLOAD_OVERRIDE_FORBIDDEN: 'PAYLOAD_OVERRIDE_FORBIDDEN：请求包含禁止字段（禁止改报文/批量）',
+    INTERNAL: 'INTERNAL：后端内部错误，请按 requestId 追查',
   };
   if (reason && byReason[reason]) return byReason[reason];
   switch (status) {
     case 400: return 'INVALID_REQUEST：参数或报文校验未通过';
-    case 401: return 'UNAUTHORIZED：控制台令牌缺失或未登记';
-    case 403: return 'ACTION_ACCESS_DENIED：站点或动作授权不通过';
-    case 404: return 'NOT_FOUND：对象不存在、跨站点或已过保留期';
+    case 401: return '未登录：控制台令牌缺失或未登记（RCS_API_CONSOLE_TOKENS）';
+    case 403: return '无权限：令牌站点不匹配或缺少动作授权（console_grants）';
+    case 404: return 'TASK_NOT_FOUND：任务不存在（仅任务详情）';
     case 409: return 'CONFLICT：状态/版本/幂等冲突';
     case 429: return 'RESOURCE_EXHAUSTED：限频或队列满，请退避后重试';
     case 501: return 'UNIMPLEMENTED：核心版本过旧，未实现 ConsoleOps';
-    case 503: return 'DEPENDENCY_UNAVAILABLE：依赖不可用或站点未就绪';
+    case 503: return '控制台未启用或依赖不可用（CONSOLE_DISABLED / DEPENDENCY_UNAVAILABLE）';
     default: return code ? `服务端返回 ${code}` : `请求失败（HTTP ${status}）`;
   }
 }
@@ -140,6 +145,18 @@ export const consoleApi = {
   exportView: (exportId) => request(`/evidence-exports/${encodeURIComponent(exportId)}`),
   requestReevaluation: (body) => request('/dispatch-reevaluations', { method: 'POST', body }),
   reevaluation: (reevaluationId) => request(`/dispatch-reevaluations/${encodeURIComponent(reevaluationId)}`),
+};
+
+// D22 运营态势只读端点（V1.1，契约见 doc/22-1D22运营态势只读接口契约.md）。
+// 全部为 GET；路由清单不含 /console/alarms（V1.2 预留），本版不接入。
+export const consoleReadApi = {
+  tasks: (query) => request('/console/tasks', { query }),
+  taskDetail: (taskId, query) => request(`/console/tasks/${encodeURIComponent(taskId)}`, { query }),
+  devices: (query) => request('/console/devices', { query }),
+  facilities: (query) => request('/console/facilities', { query }),
+  resources: (query) => request('/console/resources', { query }),
+  waitingGraph: (query) => request('/console/waiting-graph', { query }),
+  productionState: () => request('/console/production-state'),
 };
 
 // downloadExport 以 Bearer 拉取已就绪制品并触发浏览器保存。

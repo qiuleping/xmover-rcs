@@ -54,7 +54,7 @@ export function render() {
     ${apiPanel([
       { status: 'existing', path: 'GET /api/v1/sites/{siteId}/ops/status', note: '链路与健康快照（可作为告警的弱数据源）' },
       { status: 'existing', path: 'GET /api/v1/sites/{siteId}/ops/outbox-backlog', note: '回传积压（回传类告警依据）' },
-      { status: 'none', path: 'GET /api/v1/sites/{siteId}/alarms', note: '告警查询待建，V1.1 不展示示例数据' },
+      { status: 'none', path: 'GET /api/v1/sites/{siteId}/console/alarms', note: '属 V1.2 预留（22-1 契约明确本批不含 /console/alarms），V1.1 不展示示例数据' },
       { status: 'none', path: 'POST /api/v1/sites/{siteId}/alarms/{alarmId}/ack', note: '告警确认/静默待建（Q2 未定稿）；V1.1 只读版不提供' },
     ])}`;
 }

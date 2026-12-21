@@ -1,435 +1,318 @@
-// 任务详情：V1.1 运营只读版。
+// 任务详情：对接 D22 只读接口 GET /console/tasks/{taskId}。
 //
-// 任务详情聚合接口未提供（设计说明 §7.1 第 1 条），页面不渲染任何示例任务字段：
-// 概要 / 步骤 / 回传事件改为显式缺口空态。交接与命令证据是真实只读接口（Q11），
-// 但不再按 URL 里的 taskId 自动查询：来源未确认时须人工点击后才发出只读 GET，
-// 原型样本 taskId 一律不查询、不导出。派发门禁申请复核属写操作，V1.1 全部置灰。
+// 契约见 doc/22-1D22运营态势只读接口契约.md §4：
+// - 概要/步骤/VersionSet/载荷/交接来自详情响应；子块失败时 HTTP 仍 200，
+//   通过 blockErrors[] / unavailableBlocks[] 标注，页面按子块降级，不整页报错；
+// - includePayload=false 时省略 payload，页面不显示载荷块；
+// - 64 位整数为字符串、零值字段省略、时间为 RFC3339。
+// 派发门禁申请与证据导出属写操作，V1.1 只读版继续置灰。
 
-import { TASK_SOURCE, SAMPLE_SOURCE, SAMPLE_WRITE_BLOCKED, taskSourceOf } from '../fixtures.js';
-import { consoleApi } from '../api.js';
+import { consoleReadApi, consoleApi } from '../api.js';
 import {
-  pageHead, card, kv, table, tabs, notice, apiPanel, sourceBanner, gapState, emptyState, esc,
-  outcomeBadge, badge, loadingState, errorState, bindRetry, openDrawer,
+  pageHead, card, kv, table, tabs, notice, apiPanel, sourceBanner, gapState, emptyState,
+  esc, badge, outcomeBadge, loadingState, errorState, bindRetry, openDrawer,
+  fmtAt, strNum, boolOf, taskStateBadge,
 } from '../ui.js';
 
 export const meta = {
   group: '运营',
   title: '任务详情',
-  subtitle: 'V1.1 只读版：任务主体接口未提供，只展示真实只读证据入口，不提供任何写操作。',
+  subtitle: 'D22 只读接口：概要/步骤/VersionSet/载荷/交接；子块失败按契约降级展示，写入口保持不可用。',
   perm: 'task.read',
 };
-
-function fmtTime(iso) {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  const p = (n) => String(n).padStart(2, '0');
-  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
 
 const TABS = [
   { key: 'summary', label: '概要' },
   { key: 'steps', label: '步骤' },
-  { key: 'evidence', label: '交接与证据' },
+  { key: 'payload', label: '载荷' },
+  { key: 'handover', label: '交接' },
+  { key: 'evidence', label: '命令证据' },
   { key: 'gate', label: '派发门禁' },
-  { key: 'callback', label: '回传事件' },
 ];
 
-// summaryTab：任务标识/版本组合/载荷/交接字段均无聚合出口，只给缺口空态。
-function summaryTab() {
+const BLOCK_LABEL = {
+  summary: '任务概要', versions: 'VersionSet', steps: '步骤',
+  payload: '载荷', handovers: '交接', mode: '生产模式', epoch: '派发代次',
+  lease: '租约', degradedGrant: '降级授权', reconciliation: '对账',
+};
+
+// blockNotice 渲染子块降级提示：契约 §2.4，只有概要失败才整页报错。
+function blockNotice(block, data) {
+  const errs = data.blockErrors || [];
+  const err = errs.find((e) => e.block === block);
+  const missing = (data.unavailableBlocks || []).includes(block);
+  if (!err && !missing) return '';
+  const detail = err
+    ? `${err.code || 'BLOCK_UNAVAILABLE'}：${err.message || '子块读取失败'}`
+    : '本次未取到该子块（unavailableBlocks）';
+  return notice('warn', `${BLOCK_LABEL[block] || block}暂不可用`,
+    `${detail}；其余子块正常展示，页面不因该子块失败整页报错。`);
+}
+
+// wmsProjection 统一渲染 V2.13 投影（空对象=无 WMS 投影）。
+function wmsProjection(wms) {
+  if (!wms || !wms.state) return '<span class="muted-2">—</span>';
+  return `${badge(wms.state, 'info')}`
+    + `${wms.externalStationCode ? ` · <span class="mono tiny">${esc(wms.externalStationCode)}</span>` : ''}`
+    + `${wms.layer !== undefined ? ` · 层 ${esc(wms.layer)}` : ''}`
+    + `${wms.vehicleId ? `<div class="tiny muted-2 mono">${esc(wms.vehicleId)}</div>` : ''}`;
+}
+
+// summaryPanel 概要：任务标识 + 阻塞 + 时间；summary 必有（404 已在加载层处理）。
+function summaryPanel(d) {
+  const s = d.summary || {};
+  return `<div class="grid two">
+    ${card({
+      title: '任务标识',
+      hint: 'summary',
+      body: kv([
+        ['taskId', `<span class="mono">${esc(s.taskId || '—')}</span>`],
+        ['externalTaskId', `<span class="mono">${esc(s.externalTaskId || '—')}</span>`],
+        ['来源 / 批次', `${esc(s.sourceId || '—')}${s.batchId ? ` · ${esc(s.batchId)}` : ''}`],
+        ['内部状态', taskStateBadge(s.state || '')],
+        ['V2.13 投影', wmsProjection(s.wmsStatus)],
+        ['优先级', `<span class="mono">${esc(s.priorityClass || '—')}</span>`],
+        ['taskVersion', `<span class="mono">v${esc(strNum(s.taskVersion))}</span>`],
+        ['当前步骤', `<span class="mono">${esc(s.currentStepId || '—')}</span>`],
+        ['车辆 / 车型', `${esc(s.vehicleId || '—')} · ${esc(s.machineType || '—')}`],
+        ['激活版本', `<span class="mono">${esc(s.activationId || '—')}</span>`],
+        ['创建 / 更新', `${esc(fmtAt(s.createdAt, true))} / ${esc(fmtAt(s.updatedAt, true))}`],
+        ['归档', boolOf(s.archived) ? badge('已归档', '') : '<span class="muted-2">否</span>'],
+      ]),
+    })}
+    ${card({
+      title: '阻塞与版本绑定',
+      hint: 'blockedByTaskIds / activationId',
+      body: `${
+        (s.blockedByTaskIds || []).length
+          ? `<div class="row" style="flex-wrap:wrap;gap:6px">${(s.blockedByTaskIds || []).map((id) => `<a class="mono tiny" href="#/tasks/${esc(id)}">${esc(id)}</a>`).join('、')}</div>`
+          : '<div class="tiny muted-2">未记录未终态前驱任务（blockedByTaskIds 为空）。</div>'
+      }
+      <div class="mt10 tiny muted-2">激活版本为空表示受理时未绑定激活版本；契约不提供 dueAt / 失败 reason（V1.2 补列）。</div>`,
+    })}
+  </div>
+  <div class="mt14">${versionsCard(d)}</div>`;
+}
+
+// versionsCard VersionSet：清单损坏时字段省略并进 blockErrors。
+function versionsCard(d) {
+  const degraded = blockNotice('versions', d);
+  if (degraded) return card({ title: '版本组合（VersionSet）', body: degraded });
+  const v = d.versions;
+  if (!v) return card({ title: '版本组合（VersionSet）', body: gapState('服务端未返回 versions 子块，且未声明失败原因。') });
   return card({
-    title: '任务概要',
-    hint: '无任务详情聚合接口',
-    body: gapState('任务标识、VersionSet、载荷与域交接字段没有 HTTP 聚合出口（§7.1 第 1 条）；'
-      + 'V1.1 不渲染任何示例任务字段，缺失字段不补造。'),
+    title: '版本组合（VersionSet）',
+    hint: '字段对齐 proto VersionSet',
+    body: kv([
+      ['releaseId', `<span class="mono">${esc(v.releaseId || '—')}</span>`],
+      ['mapRevision', `<span class="mono">${esc(v.mapRevision || '—')}</span>`],
+      ['domainRevision', `<span class="mono">${esc(v.domainRevision || '—')}</span>`],
+      ['deviceProfileRevision', `<span class="mono">${esc(v.deviceProfileRevision || '—')}</span>`],
+      ['workflowRevision', `<span class="mono">${esc(v.workflowRevision || '—')}</span>`],
+      ['policyRevision', `<span class="mono">${esc(v.policyRevision || '—')}</span>`],
+    ]) + '<div class="tiny muted-2 mt10">空值表示该维度未记录（契约 §4），页面不补造。</div>',
   });
 }
 
-// stepsTab：步骤表无查询出口，保持表格布局但不留示例行。
-function stepsTab() {
-  return card({
-    title: '步骤',
-    hint: '步骤表无查询出口',
-    body: gapState('步骤状态依赖任务详情接口；命令级证据可在「交接与证据」页签按 taskId 只读查询（Q11）。'),
+// stepsPanel 步骤：空数组与子块失败都表现为字段省略，用 unavailableBlocks 区分。
+function stepsPanel(d) {
+  const degraded = blockNotice('steps', d);
+  if (degraded) return degraded;
+  const steps = d.steps || [];
+  if (!steps.length) return emptyState('该任务暂无命令意图步骤', '契约：steps 省略表示没有步骤；若为子块失败，unavailableBlocks 会列出 steps。');
+  return table({
+    compact: true,
+    columns: [
+      { label: '步骤', render: (s) => `<span class="mono">${esc(s.stepId)}</span><div class="tiny muted-2">iteration ${esc(s.iteration ?? 1)}</div>` },
+      { label: '动作', render: (s) => `<span class="mono tiny">${esc(s.actionType || '—')}</span>` },
+      { label: '目标资源', cls: 'mono tiny', render: (s) => esc(s.targetResourceId || '—') },
+      { label: '状态', render: (s) => badge(s.state || '—', s.state === 'SUCCEEDED' ? 'ok' : s.state === 'FAILED' || s.state === 'REJECTED' ? 'danger' : s.state === 'UNKNOWN' ? 'warn' : 'info') },
+      { label: '命令', cls: 'mono tiny', render: (s) => esc(s.commandId || '—') },
+      { label: '设备 / 会话', render: (s) => `<span class="mono tiny">${esc(s.deviceId || '—')}</span><div class="tiny muted-2">gen ${esc(strNum(s.sessionGeneration))}</div>` },
+      { label: '提交时间', render: (s) => `<span class="tiny mono">${esc(fmtAt(s.committedAt, true))}</span>` },
+      { label: '交接', cls: 'mono tiny', render: (s) => esc(s.handoverId || '—') },
+    ],
+    rows: steps,
   });
 }
 
-// exportButton 生成禁用态导出入口：V1.1 只读版不创建导出（写），
-// 样本 taskId 额外标注「样本数据不可提交」。
-function exportButton(attr, label, sample) {
-  const tag = sample ? SAMPLE_WRITE_BLOCKED : '只读版';
-  const title = sample
-    ? `${SAMPLE_WRITE_BLOCKED}：原型样本 taskId 不创建导出`
-    : 'V1.1 只读版不创建证据导出（写操作待后续批次）';
-  return `<button class="btn sm" ${attr} disabled title="${esc(title)}">${label}<span class="stub">${esc(tag)}</span></button>`;
+// payloadPanel 载荷：includePayload=false 时不显示；子块失败时降级提示。
+function payloadPanel(d, includePayload) {
+  if (!includePayload) {
+    return notice('', '本次未读取载荷子块', '请求使用 includePayload=false，契约规定省略 payload 且不计入 unavailableBlocks；勾选「包含载荷」可重新读取。');
+  }
+  const degraded = blockNotice('payload', d);
+  if (degraded) return degraded;
+  const p = d.payload;
+  if (!p) return emptyState('没有载荷子块', '服务端未返回 payload（可能任务没有受理请求快照，或子块失败已列入 unavailableBlocks）。');
+  const actions = p.plannedActions || [];
+  return `<div class="grid two">
+    ${card({
+      title: '受理请求快照',
+      hint: 'TaskPayloadView（脱敏）',
+      body: kv([
+        ['requestedVehicleId', `<span class="mono">${esc(p.requestedVehicleId || '—')}</span>`],
+        ['requiredMachineType', `<span class="mono">${esc(p.requiredMachineType || '—')}</span>`],
+        ['vehicleSelectorRef', `<span class="mono">${esc(p.vehicleSelectorRef || '—')}</span>`],
+        ['requestDigest', `<span class="mono tiny">${esc(p.requestDigest || '—')}</span>`],
+        ['maskedFields', (p.maskedFields || []).map((f) => `<span class="mono tiny">${esc(f)}</span>`).join('、') || '<span class="muted-2">无</span>'],
+        ['carrierNosMasked', (p.carrierNosMasked || []).map((v) => `<span class="mono tiny">${esc(v)}</span>`).join('、') || '<span class="muted-2">—</span>'],
+      ]) + '<div class="tiny muted-2 mt10">requestDigest 是幂等摘要，不是明文请求体；载具号由服务端脱敏（前 2 后 2）。</div>',
+    })}
+    ${card({
+      title: '有序动作（plannedActions）',
+      hint: '受理固化的动作序列',
+      body: table({
+        compact: true,
+        columns: [
+          { label: 'seq', cls: 'num', render: (a) => esc(a.seq ?? '—') },
+          { label: 'actionType', cls: 'mono tiny', render: (a) => esc(a.actionType || '—') },
+          { label: '外部工位', cls: 'mono tiny', render: (a) => esc(a.externalStationCode || '—') },
+          { label: '层', cls: 'num', render: (a) => esc(a.layer ?? '—') },
+        ],
+        rows: actions,
+        empty: '没有计划动作',
+        emptyDesc: 'payload 中未返回 plannedActions（零值字段省略）。',
+      }),
+    })}
+  </div>`;
 }
 
-// evidenceTab：Q11 只读容器。真实接口存在，但只有非样本 taskId 才提供查询入口，
-// 且必须人工点击后才发出 GET，避免 URL 里的任意 taskId 直接触发查询。
-function evidenceTab(task) {
-  const sample = task.sample;
-  const guard = sample
-    ? notice('warn', SAMPLE_WRITE_BLOCKED,
-      '该 taskId 来自原型样本，不是真实任务；交接与命令证据查询、导出入口全部禁用，不会发出任何请求。')
-    : notice('warn', 'taskId 来源未确认',
-      '任务详情聚合接口未提供，页面无法确认该 taskId 是否真实存在；下方查询是只读 GET（Q11），'
-      + '点击按钮后才会发出，不写任何数据。');
-  const handoverBody = sample
-    ? gapState('样本 taskId 不查询证据接口。')
-    : `<div class="mb10"><button class="btn sm" data-evidence-load>按该 taskId 查询只读证据</button></div>
-       <div data-handover-slot>${emptyState('尚未查询', '点击上方按钮后读取交接明细（GET /evidence/handovers）。')}</div>
-       <div data-handover-pager></div>`;
-  const commandBody = sample
-    ? gapState('样本 taskId 不查询证据接口。')
-    : `<div data-command-slot>${emptyState('尚未查询', '点击上方按钮后读取命令执行证据（GET /evidence/commands）。')}</div>
-       <div data-command-pager></div>`;
-  return `
-    ${notice('', 'Q11 只读与脱敏口径',
-      '证据与交接明细只读；按站点鉴权（令牌站点 = 路径 siteId）；凭据永不返回，令牌引用只回末 4 位，'
-      + '载具号保留前 2 后 2。列是否展示以响应 maskedFields 为准，页面不硬编码脱敏列、不二次加工原始值。')}
-    <div class="mt14">${guard}</div>
-    <div class="mt14">${card({
-      title: '交接明细（HandoverEvidence）',
-      hint: `GET /evidence/handovers?taskId=${esc(task.taskId)}&pageSize=20&pageToken=…`,
-      right: exportButton('data-export-handover', '导出交接', sample),
-      body: handoverBody,
-    })}</div>
-    <div class="mt14">${card({
-      title: '命令执行证据（CommandEvidence）',
-      hint: `GET /evidence/commands?taskId=${esc(task.taskId)}&pageSize=20&pageToken=…`,
-      right: exportButton('data-export-command', '导出命令证据', sample),
-      body: commandBody,
-    })}</div>`;
+// handoverPanel 交接：详情响应已带脱敏后的 HandoverEvidence。
+function handoverPanel(d) {
+  const degraded = blockNotice('handovers', d);
+  if (degraded) return degraded;
+  const items = d.handovers || [];
+  return table({
+    compact: true,
+    columns: [
+      { label: 'handoverId', cls: 'mono tiny', render: (h) => esc(h.handoverId) },
+      { label: 'stepId', cls: 'mono tiny', render: (h) => esc(h.stepId || '—') },
+      { label: 'loadId', cls: 'mono tiny', render: (h) => esc(h.loadId || '—') },
+      { label: '起止点', render: (h) => `<span class="mono tiny">${esc(h.fromPointId || '—')} → ${esc(h.toPointId || '—')}</span>` },
+      { label: 'outcome', render: (h) => outcomeBadge(h.outcome) },
+      { label: '发生时间', render: (h) => `<span class="tiny mono">${esc(fmtAt(h.occurredAt, true))}</span>` },
+      { label: '确认工位', cls: 'mono tiny', render: (h) => esc(h.confirmedLoadPointId || '—') },
+      { label: '载具号（脱敏）', cls: 'mono tiny', render: (h) => (h.carrierNosMasked || []).join('、') || '—' },
+      { label: '原因', cls: 'tiny', render: (h) => esc(h.reason ? [h.reason.code, h.reason.message].filter(Boolean).join(': ') : '—') },
+    ],
+    rows: items,
+    empty: '该任务暂无交接记录',
+    emptyDesc: '契约：handovers 省略表示没有交接；子块失败会列入 unavailableBlocks。',
+  });
 }
 
-// gateTab：V1.1 不提供申请入口；样本 taskId 明确标注不可提交。
-function gateTab(task) {
-  const right = task.sample
-    ? `<button class="btn sm" disabled title="${esc(SAMPLE_WRITE_BLOCKED)}：原型样本 taskId 不能提交复核">申请重新评估<span class="stub">${esc(SAMPLE_WRITE_BLOCKED)}</span></button>`
-    : `<button class="btn sm" disabled title="任务状态不可确认（任务详情聚合接口未提供），不发起复核申请">申请重新评估<span class="stub">状态不可确认</span></button>`;
-  const gateNotice = task.sample
-    ? notice('warn', SAMPLE_WRITE_BLOCKED,
-      '该 taskId 来自原型样本，也没有真实 taskVersion；提交复核会以假 taskId 写入真实审计，因此入口禁用且不会发出请求。')
-    : notice('warn', '不能对任意 taskId 提交复核',
-      '任务状态未知（无任务详情聚合接口），无法确认该 taskId 是否处于门禁阻塞状态；为避免误提交，入口置灰。');
+// exportButton 只读版禁用导出（写操作）。
+function exportButton(attr, label) {
+  return `<button class="btn sm" ${attr} disabled title="V1.1 只读版不创建证据导出（写操作待后续批次）">${label}<span class="stub">只读版</span></button>`;
+}
+
+// gatePanel 派发门禁：V1.1 不提供申请入口，仅展示当前 taskVersion 与契约说明。
+function gatePanel(taskId, summary) {
+  const version = summary ? strNum(summary.taskVersion) : '';
   return `
     ${notice('warn', 'Q12：人工只能申请重新评估，不能绕过证据校验',
-      '核心只读执行固定检查项（含 RESOURCE_OWNERSHIP / HANDOVER_SEQUENCE），检查码与结果以响应 checks 为准，前端只展示、不复算门禁结论；'
-      + 'evidenceRefs 仅作审计引用，不作为放行依据；SATISFIED 只表示门禁通过，不代表已派发。')}
+      '核心只读执行固定检查项（含 RESOURCE_OWNERSHIP / HANDOVER_SEQUENCE）；V1.1 只读版不提供申请入口，'
+      + '页面不复算门禁结论、不伪造门禁状态。')}
     <div class="mt14">${card({
       title: '派发门禁复核',
       hint: 'POST /dispatch-reevaluations · 写操作 · V1.1 只读版不调用',
-      right,
-      body: `${gateNotice}
-        <div class="mt14">${gapState('门禁摘要与复核结果只提供按 reevaluationId 查询，没有按 taskId 读取当前门禁的接口；V1.1 不提供申请入口。')}</div>
+      right: `<button class="btn sm" disabled title="V1.1 只读版不提供复核申请">申请重新评估<span class="stub">只读版</span></button>`,
+      body: `${gapState('契约只提供按 reevaluationId 查询复核结果，没有按 taskId 读取当前门禁的接口；V1.1 不提供申请入口。')}
         <div class="mt10">${kv([
-          ['target', `<span class="mono">TASK · ${esc(task.taskId)}</span>`],
-          ['expectedTaskVersion', '<span class="tiny muted-2">—（无任务接口，不伪造版本）</span>'],
+          ['target', `<span class="mono">TASK · ${esc(taskId)}</span>`],
+          ['expectedTaskVersion', `<span class="mono">${version ? `v${esc(version)}` : '—'}</span>`],
           ['证据新鲜度/隔离证据', '<span class="tiny muted-2">由核心在复核时读取，前端不伪造</span>'],
         ])}</div>`,
-    })}</div>
-    <div class="mt14">${notice('', '状态机（契约 §6.5）',
-      '<span class="mono">PENDING → RUNNING → SATISFIED / STILL_BLOCKED / REJECTED / FAILED</span>；'
-      + 'PENDING 超 5 min 转 EXPIRED；STILL_BLOCKED 后按 nextEligibleAt 冷却（默认 30 s）才可再申请。')}</div>`;
-}
-
-// callbackTab：任务级回传事件聚合无出口，跳转真实回传事件列表（只读）。
-function callbackTab() {
-  return card({
-    title: '回传事件与投递',
-    hint: '任务级回传聚合无出口',
-    right: '<a class="btn sm ghost" href="#/wms/outbox">查看回传事件（只读）</a>',
-    body: gapState('任务级回传事件列表没有聚合出口；控制台只提供全站回传事件只读列表（GET /callback-events）。'),
-  });
+    })}</div>`;
 }
 
 export function render(ctx) {
   const taskId = ctx.taskId || '';
-  const source = taskSourceOf(taskId);
-  const task = { taskId: taskId || '（缺失 taskId）', source, sample: source === TASK_SOURCE.SAMPLE };
-
   const actions = [
+    '<label class="tiny muted" style="display:inline-flex;gap:6px;align-items:center"><input type="checkbox" id="tdPayload" checked> 包含载荷</label>',
     '<button class="btn sm" disabled title="V1.1 只读版不提供任务控制（暂停/恢复接口待接入）">暂停/恢复<span class="stub">只读版</span></button>',
     '<button class="btn sm danger" disabled title="V1.1 只读版不提供人工接管入口（接口待接入）">发起接管<span class="stub">只读版</span></button>',
     '<a class="btn sm ghost" href="#/tasks">返回列表</a>',
   ].join('');
-
   return `
-    ${pageHead(`${task.taskId} · 任务详情`, 'V1.1 运营只读版 · 任务详情聚合接口未提供 · 状态/版本/更新时间不可读', actions)}
-    ${task.sample
-      ? sourceBanner('sample', SAMPLE_SOURCE.note)
-      : sourceBanner('gap', '任务详情聚合接口未提供（§7.1 第 1 条），本页不展示示例任务字段；'
-        + '交接与命令证据是真实只读接口（Q11），样本 taskId 不查询。')}
+    ${pageHead(`${taskId || '（缺失 taskId）'} · 任务详情`, 'GET /console/tasks/{taskId} · D22 只读接口；子块失败按契约降级展示', actions)}
+    ${sourceBanner('live', '任务概要/步骤/VersionSet/载荷/交接来自 D22 只读接口；命令证据仍走 Q11 只读接口。')}
     <div class="mt14">
       ${tabs(TABS, 'summary')}
-      <div data-tab-body="summary">${summaryTab()}</div>
-      <div data-tab-body="steps" hidden>${stepsTab()}</div>
-      <div data-tab-body="evidence" hidden>${evidenceTab(task)}</div>
-      <div data-tab-body="gate" hidden>${gateTab(task)}</div>
-      <div data-tab-body="callback" hidden>${callbackTab()}</div>
+      <div data-tab-body="summary">${loadingState('正在读取任务详情…')}</div>
+      <div data-tab-body="steps" hidden>${loadingState('正在读取任务详情…')}</div>
+      <div data-tab-body="payload" hidden>${loadingState('正在读取任务详情…')}</div>
+      <div data-tab-body="handover" hidden>${loadingState('正在读取任务详情…')}</div>
+      <div data-tab-body="evidence" hidden>${evidenceShell()}</div>
+      <div data-tab-body="gate" hidden></div>
     </div>
     ${apiPanel([
-      { status: 'grpc', path: 'TaskControl.GetTask', note: '任务视图仅内部 gRPC；详情聚合接口待建，V1.1 不渲染示例字段' },
-      { status: 'existing', path: 'GET /api/v1/sites/{siteId}/evidence/handovers', note: 'Q11 交接明细（真实只读，evidence.read；非样本 taskId 需人工点击查询）' },
-      { status: 'existing', path: 'GET /api/v1/sites/{siteId}/evidence/commands', note: 'Q11 命令证据（真实只读，evidence.read；非样本 taskId 需人工点击查询）' },
+      { status: 'existing', path: 'GET /api/v1/sites/{siteId}/console/tasks/{taskId}', note: 'D22 任务详情（真实只读，task.read；支持 includePayload）' },
+      { status: 'existing', path: 'GET /api/v1/sites/{siteId}/evidence/commands', note: 'Q11 命令证据（真实只读，evidence.read；需人工点击查询）' },
       { status: 'existing', path: 'POST /api/v1/sites/{siteId}/evidence-exports', note: 'Q11 异步导出（写；V1.1 只读版不调用）' },
-      { status: 'existing', path: 'POST /api/v1/sites/{siteId}/dispatch-reevaluations', note: 'Q12 申请复核（写；V1.1 只读版不调用，样本 taskId 明确不可提交）' },
+      { status: 'existing', path: 'POST /api/v1/sites/{siteId}/dispatch-reevaluations', note: 'Q12 申请复核（写；V1.1 只读版不调用）' },
       { status: 'none', path: 'POST /api/v1/sites/{siteId}/tasks/{taskId}/control', note: '契约未覆盖（Q11 仅证据与导出，不含任务控制），待后端排期' },
-    ], { note: 'Q11 脱敏规则：凭据不返回、令牌引用只回末 4 位、载具号保留前 2 后 2；loadId 等业务键不脱敏；脱敏列按响应 maskedFields 渲染。' })}`;
+    ], { note: '子块失败语义（契约 §2.4）：versions/steps/payload/handovers 失败时 HTTP 仍 200，页面按 blockErrors / unavailableBlocks 降级。' })}`;
 }
 
-// 证据列表分页：契约用不透明 pageToken 游标，页面缓存已用令牌以支持「上一页」。
-const EVIDENCE_PAGE_SIZE = 20;
-
-function newPageState() {
-  return { tokens: [''], idx: 0 };
-}
-
-// pagerHtml 渲染游标分页控件；下一页以服务端 hasMore 为准（缺省回退 nextPageToken）。
-function pagerHtml({ state, count, nextPageToken, hasMore, pageSize, totalCount }) {
-  const cur = state.tokens[state.idx] || '';
-  const canNext = hasMore !== undefined ? Boolean(hasMore) : Boolean(nextPageToken);
-  return `<div class="row" style="gap:10px;flex-wrap:wrap;padding:8px 4px;align-items:center">
-    <button class="btn sm ghost" data-page-prev ${state.idx > 0 ? '' : 'disabled'}>上一页</button>
-    <span class="tiny muted-2">第 ${state.idx + 1} 页 · 本页 ${count} 条${totalCount ? ` · totalCount ${totalCount}` : ''}${canNext ? ' · 还有下一页' : ' · 已到末页'}</span>
-    <button class="btn sm ghost" data-page-next ${canNext ? '' : 'disabled'}>下一页</button>
-    <span class="mono tiny muted-2">pageSize=${esc(pageSize || EVIDENCE_PAGE_SIZE)}${cur ? ` · pageToken=${esc(cur)}` : ''}</span>
-  </div>`;
-}
-
-// bindPager 绑定上一页/下一页：下一页把新游标压栈，上一页回退索引。
-function bindPager(pager, { state, nextPageToken, hasMore, reload }) {
-  if (!pager) return;
-  const canNext = hasMore !== undefined ? Boolean(hasMore) : Boolean(nextPageToken);
-  const prev = pager.querySelector('[data-page-prev]');
-  const next = pager.querySelector('[data-page-next]');
-  if (prev) {
-    prev.addEventListener('click', () => {
-      if (state.idx === 0) return;
-      state.idx -= 1;
-      reload();
-    });
-  }
-  if (next) {
-    next.addEventListener('click', () => {
-      if (!canNext || !nextPageToken) return;
-      state.tokens = state.tokens.slice(0, state.idx + 1);
-      state.tokens.push(nextPageToken);
-      state.idx += 1;
-      reload();
-    });
-  }
-}
-
-// hasCarrierMask 判断服务端 maskedFields 是否声明载具号脱敏（契约值为 carrierNos，
-// 兼容历史的 carrierNo）；页面据此决定是否渲染载具号列，不在前端写死。
-function hasCarrierMask(maskedFields) {
-  return (maskedFields || []).some((f) => /^carriernos?$/i.test(String(f)));
-}
-
-// maskedNote 展示服务端声明的脱敏字段；页面据此决定脱敏列，不在前端硬编码。
-function maskedNote(maskedFields) {
-  const list = (maskedFields || []).map((f) => `<span class="mono">${esc(f)}</span>`).join('、');
-  return `<div class="tiny muted-2" style="padding:6px 4px">maskedFields（服务端声明）：${list || '无'}</div>`;
-}
-
-// openHandoverDetail 读取单条交接详情（GET /evidence/handovers/{handoverId}）。
-async function openHandoverDetail(handoverId) {
-  openDrawer({ title: `交接详情 · ${handoverId}`, body: loadingState('正在读取交接详情…') });
-  try {
-    const h = await consoleApi.handover(handoverId);
-    const body = document.querySelector('.drawer-body');
-    if (!body) return;
-    body.innerHTML = `${kv([
-      ['handoverId', `<span class="mono">${esc(h.handoverId)}</span>`],
-      ['taskId / stepId', `<span class="mono">${esc(h.taskId)}</span> / ${esc(h.stepId)}`],
-      ['loadId（不脱敏）', `<span class="mono">${esc(h.loadId || '—')}</span>`],
-      ['fromPointId → toPointId', `<span class="mono">${esc(h.fromPointId)} → ${esc(h.toPointId)}</span>`],
-      ['confirmedLoadPointId', h.confirmedLoadPointId
-        ? `<span class="mono">${esc(h.confirmedLoadPointId)}</span>`
-        : '<span class="muted-2">—（仅 CONFIRMED 交接回填）</span>'],
-      ['outcome', outcomeBadge(h.outcome)],
-      ['occurredAt', `<span class="mono tiny">${esc(fmtTime(h.occurredAt))}</span>`],
-      ['reason', esc(h.reason ? [h.reason.code, h.reason.message].filter(Boolean).join(': ') : '—')],
-      ['carrierNosMasked', (h.carrierNosMasked || []).length
-        ? (h.carrierNosMasked || []).map((v) => `<span class="mono tiny">${esc(v)}</span>`).join('、')
-        : '<span class="muted-2">—（任务程序无 carrierNos 时不脱敏）</span>'],
-      ['relatedCommandIds', (h.relatedCommandIds || []).map((v) => `<span class="mono tiny">${esc(v)}</span>`).join('、') || '—'],
-      ['relatedEventIds', (h.relatedEventIds || []).map((v) => `<span class="mono tiny">${esc(v)}</span>`).join('、') || '—'],
-    ])}
-    <div class="mt14">${notice('', '字段口径', '值直接取服务端响应：confirmedLoadPointId 由 CONFIRMED 交接回填，carrierNosMasked 按任务程序 carrierNos 由服务端脱敏；空值表示该交接无此类证据，页面不补造、不还原原始值。')}</div>`;
-  } catch (err) {
-    const body = document.querySelector('.drawer-body');
-    if (body) body.innerHTML = errorState(err, '交接详情读取失败（evidence.read）');
-  }
-}
-
-// openCommandDetail 展示列表行数据；契约无 GET /evidence/commands/{id} 单条接口，不伪造明细。
-function openCommandDetail(row) {
-  openDrawer({
-    title: `命令详情 · ${row.commandId}`,
-    body: `${notice('warn', '单条命令证据接口未提供',
-      '22 契约只定义 GET /evidence/commands 列表；本抽屉展示该列表行返回的字段，不另行拼装或编造明细。')}
-      <div class="mt14">${kv([
-        ['commandId', `<span class="mono">${esc(row.commandId)}</span>`],
-        ['taskId / stepId', `<span class="mono">${esc(row.taskId)}</span> / ${esc(row.stepId)}`],
-        ['deviceId', `<span class="mono">${esc(row.deviceId)}</span>`],
-        ['attemptNo', `#${esc(row.attemptNo)}`],
-        ['state', badge(row.state, row.state === 'RESULT_UNKNOWN' ? 'danger' : row.state === 'ATTEMPTED' ? 'info' : 'warn')],
-        ['sessionGeneration', `<span class="mono">${esc(row.sessionGeneration)}</span>`],
-        ['orderId / orderUpdateId', `<span class="mono">${esc(row.orderId || '—')} #${esc(row.orderUpdateId ?? '')}</span>`],
-        ['actionId', `<span class="mono">${esc(row.actionId || '—')}</span>`],
-        ['sentAt', `<span class="mono tiny">${esc(fmtTime(row.sentAt))}</span>`],
-        ['lastEvidenceAt', `<span class="mono tiny">${esc(fmtTime(row.lastEvidenceAt))}</span>`],
-        ['reason', esc(row.reason ? [row.reason.code, row.reason.message].filter(Boolean).join(': ') : '—')],
-      ])}</div>`,
-  });
-}
-
-// loadEvidence 并行读取交接与命令证据并填充页签容器（带 pageToken 分页与行内详情）。
-async function loadEvidence(root, taskId) {
-  const hSlot = root.querySelector('[data-handover-slot]');
-  const cSlot = root.querySelector('[data-command-slot]');
-  const hPager = root.querySelector('[data-handover-pager]');
-  const cPager = root.querySelector('[data-command-pager]');
-  const hPage = newPageState();
-  const cPage = newPageState();
-  // 命令详情没有单条接口，用当前页行数据兜底展示。
-  let commandRows = [];
-
-  const loadHandovers = async () => {
-    if (!hSlot) return;
-    hSlot.innerHTML = loadingState('正在读取交接明细…');
-    if (hPager) hPager.innerHTML = '';
-    try {
-      const reply = await consoleApi.handovers({
-        taskId, pageSize: EVIDENCE_PAGE_SIZE, pageToken: hPage.tokens[hPage.idx] || undefined,
-      });
-      const items = reply.items || [];
-      const masked = reply.maskedFields || [];
-      const columns = [
-        { label: 'handoverId', key: 'handoverId', cls: 'mono tiny' },
-        { label: 'stepId', key: 'stepId', cls: 'mono tiny' },
-        { label: 'loadId（不脱敏）', render: (h) => `<span class="mono tiny">${esc(h.loadId)}</span>` },
-        { label: '起止点', render: (h) => `<span class="mono tiny">${esc(h.fromPointId)} → ${esc(h.toPointId)}</span>` },
-        { label: 'outcome', render: (h) => outcomeBadge(h.outcome) },
-        { label: 'occurredAt', render: (h) => `<span class="tiny mono">${esc(fmtTime(h.occurredAt))}</span>` },
-        {
-          label: 'confirmedLoadPointId',
-          cls: 'mono tiny',
-          render: (h) => (h.confirmedLoadPointId
-            ? esc(h.confirmedLoadPointId)
-            : '<span class="muted-2" title="仅 CONFIRMED 交接由服务端回填；空值表示未确认或未返回">—</span>'),
-        },
-        { label: 'reason', cls: 'tiny', render: (h) => esc(h.reason ? [h.reason.code, h.reason.message].filter(Boolean).join(': ') : '—') },
-      ];
-      // 脱敏列只在服务端 maskedFields 声明载具号脱敏（carrierNos）时展示。
-      if (hasCarrierMask(masked)) {
-        columns.push({
-          label: 'carrierNosMasked',
-          cls: 'mono tiny',
-          render: (h) => ((h.carrierNosMasked || []).length
-            ? esc((h.carrierNosMasked || []).join('、'))
-            : '<span class="muted-2" title="任务程序无 carrierNos 时服务端不脱敏，返回空数组">—</span>'),
-        });
-      }
-      columns.push({
-        label: '操作',
-        render: (h) => `<button class="btn sm ghost" data-handover-detail="${esc(h.handoverId)}">详情</button>`,
-      });
-      hSlot.innerHTML = `${table({
-        compact: true,
-        columns,
-        rows: items,
-        empty: '该任务暂无交接记录',
-        emptyDesc: '可能尚未发生交接，或任务 ID 与执行域不一致。',
-      })}${maskedNote(masked)}`;
-      if (hPager) {
-        hPager.innerHTML = pagerHtml({
-          state: hPage, count: items.length, nextPageToken: reply.nextPageToken,
-          hasMore: reply.hasMore, pageSize: reply.pageSize, totalCount: reply.totalCount,
-        });
-        bindPager(hPager, {
-          state: hPage, nextPageToken: reply.nextPageToken, hasMore: reply.hasMore, reload: loadHandovers,
-        });
-      }
-    } catch (err) {
-      hSlot.innerHTML = errorState(err, '交接明细读取失败（evidence.read）');
-      bindRetry(hSlot, loadHandovers);
-    }
-  };
-
-  const loadCommands = async () => {
-    if (!cSlot) return;
-    cSlot.innerHTML = loadingState('正在读取命令证据…');
-    if (cPager) cPager.innerHTML = '';
-    try {
-      const reply = await consoleApi.commands({
-        taskId, pageSize: EVIDENCE_PAGE_SIZE, pageToken: cPage.tokens[cPage.idx] || undefined,
-      });
-      commandRows = reply.items || [];
-      const masked = reply.maskedFields || [];
-      const columns = [
-        { label: 'commandId', key: 'commandId', cls: 'mono tiny' },
-        { label: 'stepId', key: 'stepId', cls: 'mono tiny' },
-        { label: 'deviceId', key: 'deviceId', cls: 'mono tiny' },
-        { label: 'attemptNo', cls: 'num', render: (c) => `#${esc(c.attemptNo)}` },
-        { label: 'state', render: (c) => badge(c.state, c.state === 'RESULT_UNKNOWN' ? 'danger' : c.state === 'ATTEMPTED' ? 'info' : 'warn') },
-        { label: 'sessionGeneration', cls: 'mono tiny', key: 'sessionGeneration' },
-        { label: 'order / action', render: (c) => `<span class="mono tiny">${esc(c.orderId || '—')}#${esc(c.orderUpdateId ?? '')}</span><div class="tiny muted-2">${esc(c.actionId || '')}</div>` },
-        { label: 'sentAt', render: (c) => `<span class="tiny mono">${esc(fmtTime(c.sentAt))}</span>` },
-        { label: 'lastEvidenceAt', render: (c) => `<span class="tiny mono">${esc(fmtTime(c.lastEvidenceAt))}</span>` },
-        { label: 'reason', cls: 'tiny', render: (c) => esc(c.reason ? [c.reason.code, c.reason.message].filter(Boolean).join(': ') : '—') },
-        {
-          label: '操作',
-          // 同 commandId 可能多次尝试，用行号定位，避免取错证据行。
-          render: (c, i) => `<button class="btn sm ghost" data-command-detail="${esc(c.commandId)}" data-command-index="${i}">详情</button>`,
-        },
-      ];
-      cSlot.innerHTML = `${table({
-        compact: true,
-        columns,
-        rows: commandRows,
-        empty: '该任务暂无命令证据',
-        emptyDesc: '命令意图与执行证据由核心 D13 落库；无记录时检查 taskId/deviceId。',
-      })}${maskedNote(masked)}`;
-      if (cPager) {
-        cPager.innerHTML = pagerHtml({
-          state: cPage, count: commandRows.length, nextPageToken: reply.nextPageToken,
-          hasMore: reply.hasMore, pageSize: reply.pageSize, totalCount: reply.totalCount,
-        });
-        bindPager(cPager, {
-          state: cPage, nextPageToken: reply.nextPageToken, hasMore: reply.hasMore, reload: loadCommands,
-        });
-      }
-    } catch (err) {
-      cSlot.innerHTML = errorState(err, '命令证据读取失败（evidence.read）');
-      bindRetry(cSlot, loadCommands);
-    }
-  };
-
-  // 行内详情入口：交接读单条接口，命令用当前页行数据。
-  root.addEventListener('click', (e) => {
-    const hBtn = e.target.closest('[data-handover-detail]');
-    if (hBtn) {
-      openHandoverDetail(hBtn.getAttribute('data-handover-detail'));
-      return;
-    }
-    const cBtn = e.target.closest('[data-command-detail]');
-    if (cBtn) {
-      const commandId = cBtn.getAttribute('data-command-detail');
-      const index = Number(cBtn.getAttribute('data-command-index'));
-      const row = Number.isInteger(index) && commandRows[index] ? commandRows[index] : { commandId };
-      openCommandDetail(row);
-    }
-  });
-
-  await Promise.all([loadHandovers(), loadCommands()]);
+// evidenceShell 命令证据：Q11 只读，需人工点击才查询（避免 URL taskId 自动触发）。
+function evidenceShell() {
+  return `${notice('', 'Q11 只读与脱敏口径',
+    '命令证据只读；按站点鉴权；列是否展示以响应 maskedFields 为准，页面不硬编码脱敏列。'
+    + '<strong>本版不自动查询</strong>：点击下方按钮后才发出只读 GET。')}
+    <div class="mt14">${card({
+    title: '命令执行证据（CommandEvidence）',
+    hint: 'GET /evidence/commands · evidence.read',
+    right: exportButton('data-export-command', '导出命令证据'),
+    body: `<div class="mb10"><button class="btn sm" data-evidence-load>按该 taskId 查询只读证据</button></div>
+      <div data-command-slot>${emptyState('尚未查询', '点击上方按钮后读取命令执行证据。')}</div>
+      <div data-command-pager></div>`,
+  })}</div>`;
 }
 
 export async function mount(root, ctx) {
   const taskId = ctx.taskId || '';
-  const sample = taskSourceOf(taskId) === TASK_SOURCE.SAMPLE;
-  let evidenceLoaded = false;
+  const payloadToggle = root.querySelector('#tdPayload');
+  let summary = null;
+  let includePayload = true;
+
+  const setPanel = (name, html) => {
+    const el = root.querySelector(`[data-tab-body="${name}"]`);
+    if (el) el.innerHTML = html;
+  };
+  const setAllLoading = () => {
+    ['summary', 'steps', 'payload', 'handover'].forEach((k) => setPanel(k, loadingState('正在读取任务详情…')));
+    setPanel('gate', loadingState('正在读取任务详情…'));
+  };
+
+  const loadDetail = async () => {
+    setAllLoading();
+    try {
+      const query = includePayload ? {} : { includePayload: 'false' };
+      const d = await consoleReadApi.taskDetail(taskId, query);
+      summary = d.summary || null;
+      setPanel('summary', summaryPanel(d));
+      setPanel('steps', stepsPanel(d));
+      setPanel('payload', payloadPanel(d, includePayload));
+      setPanel('handover', handoverPanel(d));
+      setPanel('gate', summary ? gatePanel(taskId, summary) : gapState('任务概要未返回，无法展示 taskVersion。'));
+      // 顶层降级：列出本次未取到的子块，避免用户误以为数据完整。
+      if ((d.blockErrors || []).length || (d.unavailableBlocks || []).length) {
+        const blocks = (d.blockErrors || []).map((e) => `${e.block}(${e.code || 'BLOCK_UNAVAILABLE'})`)
+          .concat((d.unavailableBlocks || []).map((b) => `${b}(未取到)`));
+        const slot = root.querySelector('[data-tab-body="summary"]');
+        if (slot) slot.insertAdjacentHTML('afterbegin', `<div class="mb10">${notice('warn', '部分子块降级展示', `本次异常子块：<span class="mono">${esc([...new Set(blocks)].join('、'))}</span>；各页签内已按子块标注，不影响其余字段。`)}</div>`);
+      }
+    } catch (err) {
+      const hint = err.status === 404
+        ? emptyState('任务不存在', '契约返回 TASK_NOT_FOUND：taskId 可能已过保留期或输入有误；请回到任务列表重新选择。', '<a class="btn sm" href="#/tasks">返回任务列表</a>')
+        : errorState(err, '任务详情读取失败（task.read）');
+      setPanel('summary', hint);
+      ['steps', 'payload', 'handover', 'gate'].forEach((k) => setPanel(k, gapState('任务概要读取失败，子块未加载。')));
+      bindRetry(root.querySelector('[data-tab-body="summary"]'), loadDetail);
+    }
+  };
 
   root.querySelectorAll('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -441,13 +324,100 @@ export async function mount(root, ctx) {
     });
   });
 
+  if (payloadToggle) {
+    payloadToggle.addEventListener('change', () => {
+      includePayload = payloadToggle.checked;
+      loadDetail();
+    });
+  }
+
+  // 命令证据：点击后才查询，带游标分页。
+  let evidencePage = { tokens: [''], idx: 0 };
+  let commandRows = [];
+  const commandSlot = root.querySelector('[data-command-slot]');
+  const commandPager = root.querySelector('[data-command-pager]');
+
+  const loadCommands = async () => {
+    if (!commandSlot) return;
+    commandSlot.innerHTML = loadingState('正在读取命令证据…');
+    commandPager.innerHTML = '';
+    try {
+      const reply = await consoleApi.commands({
+        taskId,
+        pageSize: 20,
+        pageToken: evidencePage.tokens[evidencePage.idx] || undefined,
+      });
+      commandRows = reply.items || [];
+      const masked = reply.maskedFields || [];
+      commandSlot.innerHTML = `${table({
+        compact: true,
+        columns: [
+          { label: 'commandId', cls: 'mono tiny', render: (c) => esc(c.commandId) },
+          { label: 'stepId', cls: 'mono tiny', render: (c) => esc(c.stepId || '—') },
+          { label: 'deviceId', cls: 'mono tiny', render: (c) => esc(c.deviceId || '—') },
+          { label: 'attemptNo', cls: 'num', render: (c) => `#${esc(c.attemptNo ?? 1)}` },
+          { label: 'state', render: (c) => badge(c.state || '—', c.state === 'RESULT_UNKNOWN' ? 'danger' : c.state === 'ATTEMPTED' ? 'info' : 'warn') },
+          { label: 'sessionGeneration', cls: 'mono tiny', render: (c) => esc(strNum(c.sessionGeneration)) },
+          { label: 'order / action', render: (c) => `<span class="mono tiny">${esc(c.orderId || '—')}#${esc(c.orderUpdateId ?? '')}</span><div class="tiny muted-2">${esc(c.actionId || '')}</div>` },
+          { label: 'sentAt', render: (c) => `<span class="tiny mono">${esc(fmtAt(c.sentAt, true))}</span>` },
+          { label: 'lastEvidenceAt', render: (c) => `<span class="tiny mono">${esc(fmtAt(c.lastEvidenceAt, true))}</span>` },
+          { label: 'reason', cls: 'tiny', render: (c) => esc(c.reason ? [c.reason.code, c.reason.message].filter(Boolean).join(': ') : '—') },
+          { label: '操作', render: (c, i) => `<button class="btn sm ghost" data-command-detail="${esc(c.commandId)}" data-command-index="${i}">详情</button>` },
+        ],
+        rows: commandRows,
+        empty: '该任务暂无命令证据',
+        emptyDesc: '命令意图与执行证据由核心落库；无记录时检查 taskId/deviceId。',
+      })}
+      <div class="tiny muted-2" style="padding:6px 4px">maskedFields：${masked.map((f) => `<span class="mono">${esc(f)}</span>`).join('、') || '无'}</div>`;
+      if (commandPager) {
+        commandPager.innerHTML = `<div class="row" style="gap:10px;padding:6px 4px">
+          <button class="btn sm ghost" data-cmd-prev ${evidencePage.idx > 0 ? '' : 'disabled'}>上一页</button>
+          <span class="tiny muted-2">第 ${evidencePage.idx + 1} 页 · 本页 ${commandRows.length} 条${reply.hasMore ? ' · 还有下一页' : ' · 已到末页'}</span>
+          <button class="btn sm ghost" data-cmd-next ${reply.hasMore && reply.nextPageToken ? '' : 'disabled'}>下一页</button>
+        </div>`;
+        const prev = commandPager.querySelector('[data-cmd-prev]');
+        const next = commandPager.querySelector('[data-cmd-next]');
+        if (prev) prev.addEventListener('click', () => { if (evidencePage.idx === 0) return; evidencePage.idx -= 1; loadCommands(); });
+        if (next) next.addEventListener('click', () => {
+          if (!reply.hasMore || !reply.nextPageToken) return;
+          evidencePage.tokens = evidencePage.tokens.slice(0, evidencePage.idx + 1);
+          evidencePage.tokens.push(reply.nextPageToken);
+          evidencePage.idx += 1;
+          loadCommands();
+        });
+      }
+    } catch (err) {
+      commandSlot.innerHTML = errorState(err, '命令证据读取失败（evidence.read）');
+      bindRetry(commandSlot, loadCommands);
+    }
+  };
+
   const loadBtn = root.querySelector('[data-evidence-load]');
   if (loadBtn) {
     loadBtn.addEventListener('click', () => {
-      if (evidenceLoaded || sample) return;
-      evidenceLoaded = true;
       loadBtn.disabled = true;
-      loadEvidence(root, taskId);
+      evidencePage = { tokens: [''], idx: 0 };
+      loadCommands();
     });
   }
+
+  root.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-command-detail]');
+    if (!btn) return;
+    const index = Number(btn.getAttribute('data-command-index'));
+    const row = Number.isInteger(index) && commandRows[index] ? commandRows[index] : { commandId: btn.getAttribute('data-command-detail') };
+    openDrawer({ title: `命令详情 · ${row.commandId}`, body: kv([
+      ['commandId', `<span class="mono">${esc(row.commandId)}</span>`],
+      ['taskId / stepId', `<span class="mono">${esc(row.taskId || '—')}</span> / ${esc(row.stepId || '—')}`],
+      ['deviceId', `<span class="mono">${esc(row.deviceId || '—')}</span>`],
+      ['attemptNo', `#${esc(row.attemptNo ?? 1)}`],
+      ['state', badge(row.state || '—', row.state === 'RESULT_UNKNOWN' ? 'danger' : 'warn')],
+      ['sessionGeneration', `<span class="mono">${esc(strNum(row.sessionGeneration))}</span>`],
+      ['sentAt', `<span class="mono tiny">${esc(fmtAt(row.sentAt, true))}</span>`],
+      ['lastEvidenceAt', `<span class="mono tiny">${esc(fmtAt(row.lastEvidenceAt, true))}</span>`],
+      ['reason', esc(row.reason ? [row.reason.code, row.reason.message].filter(Boolean).join(': ') : '—')],
+    ]) });
+  });
+
+  await loadDetail();
 }
