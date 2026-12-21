@@ -1,0 +1,633 @@
+package integration
+
+// D22 运营态势只读端到端验证（真 PostgreSQL + 真实 HTTP 入口 + gRPC 核心）。
+//
+// 覆盖用户验收要求的四类情况：分页、筛选、部分失败（子块降级）、空数据；
+// 并逐条验证 8 个只读路由的字段可用性与"无写入口"（全部为 GET）。
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// readJSON 解析只读响应并断言成功状态码。
+func readJSON(t *testing.T, status int, raw []byte) map[string]any {
+	t.Helper()
+	if status != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d: %s", status, string(raw))
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v (%s)", err, string(raw))
+	}
+	return out
+}
+
+// jsonList 返回数组字段（缺省为空数组）。
+func jsonList(value map[string]any, key string) []any {
+	raw, ok := value[key].([]any)
+	if !ok {
+		return nil
+	}
+	return raw
+}
+
+// jsonMap 返回对象字段。
+func jsonMap(value map[string]any, key string) map[string]any {
+	raw, _ := value[key].(map[string]any)
+	return raw
+}
+
+// jsonStr 返回字符串字段（protojson 的 64 位整数也是字符串）。
+func jsonStr(value map[string]any, key string) string {
+	raw, _ := value[key].(string)
+	return raw
+}
+
+// jsonBool 返回布尔字段。
+func jsonBool(value map[string]any, key string) bool {
+	raw, _ := value[key].(bool)
+	return raw
+}
+
+// jsonNumber 返回数值字段。
+func jsonNumber(value map[string]any, key string) float64 {
+	raw, _ := value[key].(float64)
+	return raw
+}
+
+// seedConsoleTaskFull 写入一条带创建时间、程序与状态的任务。
+func seedConsoleTaskFull(t *testing.T, url, taskID string, state int32, createdAt time.Time,
+	program string) {
+	t.Helper()
+	conn := pgxMustConn(t, url)
+	defer conn.Close(context.Background())
+	if _, err := conn.Exec(context.Background(),
+		`INSERT INTO rcs_core.tasks
+		 (task_id, site_id, source_id, external_task_id, state, priority_class, task_version,
+		  request_digest, program, created_at, updated_at)
+		 VALUES ($1,$2,'wms','EXT-'||$1,$3,1,1,'digest',$4::jsonb,$5,$5)
+		 ON CONFLICT (task_id) DO UPDATE
+		 SET state=EXCLUDED.state, program=EXCLUDED.program,
+		     created_at=EXCLUDED.created_at, updated_at=EXCLUDED.updated_at`,
+		taskID, consoleSite, state, program, createdAt); err != nil {
+		t.Fatalf("写任务 %s 失败: %v", taskID, err)
+	}
+}
+
+// TestConsoleReadTasksPaginationAndFilters 覆盖任务列表分页、筛选与总数。
+func TestConsoleReadTasksPaginationAndFilters(t *testing.T) {
+	h := newConsoleE2E(t, false)
+	h.seedGrant(t, consoleE2EPrincipal, "task.read")
+	base := time.Now().UTC().Add(-time.Hour)
+	states := []int32{5, 5, 5, 9, 9}
+	for i := 0; i < 5; i++ {
+		program := `{}`
+		switch i {
+		case 0:
+			program = `{"requestedVehicleId":"V-1"}`
+		case 1:
+			program = `{"requestedVehicleId":"V-1"}`
+		}
+		seedConsoleTaskFull(t, h.url, fmt.Sprintf("task-page-%d", i), states[i],
+			base.Add(time.Duration(i)*time.Second), program)
+	}
+	// WMS 投影车辆与车辆表分配车辆各覆盖一条筛选分支。
+	if _, err := h.conn.Exec(context.Background(),
+		`UPDATE rcs_core.tasks SET wms_vehicle_id='V-2' WHERE task_id='task-page-2'`); err != nil {
+		t.Fatalf("更新 WMS 车辆失败: %v", err)
+	}
+	if _, err := h.conn.Exec(context.Background(),
+		`INSERT INTO rcs_core.vehicles (vehicle_id, site_id, current_domain_id, assigned_task_id)
+		 VALUES ('V-3',$1,'dom-read','task-page-3')`, consoleSite); err != nil {
+		t.Fatalf("写车辆失败: %v", err)
+	}
+
+	// 分页：3 页取完 5 条，ID 不重复。
+	seen := map[string]bool{}
+	token := ""
+	pages := 0
+	for {
+		path := "/api/v1/sites/" + consoleSite + "/console/tasks?pageSize=2"
+		if token != "" {
+			path += "&pageToken=" + token
+		}
+		status, _, raw := h.request(http.MethodGet, path, "console-ok", "", nil)
+		body := readJSON(t, status, raw)
+		page := jsonMap(body, "page")
+		if total := jsonStr(page, "totalCount"); total != "5" {
+			t.Fatalf("totalCount 期望 5，实际 %q", total)
+		}
+		for _, item := range jsonList(body, "items") {
+			taskID := jsonStr(item.(map[string]any), "taskId")
+			if seen[taskID] {
+				t.Fatalf("分页出现重复任务 %s", taskID)
+			}
+			seen[taskID] = true
+		}
+		pages++
+		token = jsonStr(page, "nextPageToken")
+		if token == "" {
+			if jsonBool(page, "hasMore") {
+				t.Fatal("没有下一页时 hasMore 必须为 false")
+			}
+			break
+		}
+		if pages > 5 {
+			t.Fatal("分页未终止")
+		}
+	}
+	if len(seen) != 5 || pages != 3 {
+		t.Fatalf("期望 3 页 5 条，实际 %d 页 %d 条", pages, len(seen))
+	}
+
+	// 筛选：状态、车辆（请求/投影/分配）、时间窗。
+	cases := []struct {
+		name  string
+		path  string
+		total string
+	}{
+		{"状态", "/console/tasks?state=TASK_RUNNING", "3"},
+		{"请求车辆", "/console/tasks?vehicleId=V-1", "2"},
+		{"投影车辆", "/console/tasks?vehicleId=V-2", "1"},
+		{"分配车辆", "/console/tasks?vehicleId=V-3", "1"},
+		{"时间窗", "/console/tasks?from=" + base.Add(2*time.Second).Format(time.RFC3339Nano) +
+			"&to=" + base.Add(3*time.Second).Format(time.RFC3339Nano), "2"},
+	}
+	for _, tc := range cases {
+		status, _, raw := h.request(http.MethodGet,
+			"/api/v1/sites/"+consoleSite+tc.path, "console-ok", "", nil)
+		body := readJSON(t, status, raw)
+		if got := jsonStr(jsonMap(body, "page"), "totalCount"); got != tc.total {
+			t.Fatalf("%s 筛选 totalCount 期望 %s，实际 %s", tc.name, tc.total, got)
+		}
+	}
+	// 非法状态必须 400 且稳定 reason。
+	status, _, raw := h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/tasks?state=TASK_NOPE", "console-ok", "", nil)
+	if status != http.StatusBadRequest {
+		t.Fatalf("非法 state 期望 400，实际 %d: %s", status, string(raw))
+	}
+}
+
+// TestConsoleReadTaskDetailPartialFailure 覆盖详情聚合与子块部分失败。
+func TestConsoleReadTaskDetailPartialFailure(t *testing.T) {
+	h := newConsoleE2E(t, false)
+	h.seedGrant(t, consoleE2EPrincipal, "task.read")
+	ctx := context.Background()
+	taskID := "task-detail-1"
+	seedConsoleTaskFull(t, h.url, taskID, 5, time.Now().UTC().Add(-time.Minute),
+		`{"requestedVehicleId":"V-9","carrierNos":["AB123456CD","X"],`+
+			`"actions":[{"type":3,"externalStationCode":"ST-1","layer":2}]}`)
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.task_actions (task_id, seq, action_type, external_station_code, layer)
+		 VALUES ($1,1,3,'ST-1',2)`, taskID); err != nil {
+		t.Fatalf("写有序动作失败: %v", err)
+	}
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.command_intents
+		 (intent_id, site_id, task_id, step_key, iteration, action_type, target_resource_id,
+		  parameters, state, command_id, device_id, session_generation, result_state, committed_at)
+		 VALUES ('intent-1',$1,$2,'STEP-01',1,'load','RACK-1','{}','succeeded','CMD-1','V-9',3,'succeeded',now())`,
+		consoleSite, taskID); err != nil {
+		t.Fatalf("写命令意图失败: %v", err)
+	}
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.handovers
+		 (handover_id, site_id, task_id, step_id, load_id, from_point_id, to_point_id,
+		  outcome, occurred_at)
+		 VALUES ('ho-detail-1',$1,$2,'STEP-01','L-1','P-1','P-1',1,now())`,
+		consoleSite, taskID); err != nil {
+		t.Fatalf("写交接失败: %v", err)
+	}
+	// 激活清单损坏：versions 子块失败，其余子块必须照常返回。
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.activations
+		 (activation_id, site_id, release_id, manifest, state, requested_by)
+		 VALUES ('act-broken',$1,'REL-1','{"versions":"broken"}'::jsonb,'active','test')`,
+		consoleSite); err != nil {
+		t.Fatalf("写激活失败: %v", err)
+	}
+	if _, err := h.conn.Exec(ctx,
+		`UPDATE rcs_core.tasks SET activation_id='act-broken', policy_revision=7
+		 WHERE task_id=$1`, taskID); err != nil {
+		t.Fatalf("绑定激活失败: %v", err)
+	}
+
+	status, _, raw := h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/tasks/"+taskID, "console-ok", "", nil)
+	body := readJSON(t, status, raw)
+	if got := jsonStr(jsonMap(body, "summary"), "taskId"); got != taskID {
+		t.Fatalf("summary.taskId 期望 %s，实际 %q", taskID, got)
+	}
+	if len(jsonList(body, "steps")) != 1 {
+		t.Fatalf("steps 应有 1 条: %s", string(raw))
+	}
+	if len(jsonList(body, "handovers")) != 1 {
+		t.Fatalf("handovers 应有 1 条: %s", string(raw))
+	}
+	payload := jsonMap(body, "payload")
+	if len(jsonList(payload, "plannedActions")) != 1 {
+		t.Fatalf("payload.plannedActions 应有 1 条")
+	}
+	carriers := jsonList(payload, "carrierNosMasked")
+	if len(carriers) != 2 || carriers[0] != "AB****CD" || carriers[1] != "****" {
+		t.Fatalf("载具号脱敏不符合 Q11 口径: %v", carriers)
+	}
+	blocks := jsonList(body, "blockErrors")
+	if len(blocks) != 1 || jsonStr(blocks[0].(map[string]any), "block") != "versions" {
+		t.Fatalf("期望 versions 子块失败，实际 %s", string(raw))
+	}
+	if jsonMap(body, "versions") != nil {
+		t.Fatalf("versions 子块失败时不应返回版本组合")
+	}
+
+	// 不存在任务返回 404 + 稳定 reason。
+	status, _, raw = h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/tasks/task-missing", "console-ok", "", nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("不存在任务期望 404，实际 %d: %s", status, string(raw))
+	}
+}
+
+// TestConsoleReadEmptyData 覆盖全部只读路由的空数据语义。
+func TestConsoleReadEmptyData(t *testing.T) {
+	h := newConsoleE2E(t, false)
+	h.seedGrant(t, consoleE2EPrincipal, "task.read", "fleet.read", "alarm.read", "system.read")
+	paths := []string{
+		"/console/tasks", "/console/devices", "/console/facilities",
+		"/console/resources", "/console/waiting-graph", "/console/alarms",
+	}
+	for _, path := range paths {
+		status, _, raw := h.request(http.MethodGet,
+			"/api/v1/sites/"+consoleSite+path, "console-ok", "", nil)
+		body := readJSON(t, status, raw)
+		if len(jsonList(body, "items")) != 0 && len(jsonList(body, "edges")) != 0 {
+			t.Fatalf("%s 空库应返回空列表: %s", path, string(raw))
+		}
+		page := jsonMap(body, "page")
+		if got := jsonStr(page, "totalCount"); got != "" && got != "0" {
+			t.Fatalf("%s 空库 totalCount 期望 0，实际 %q", path, got)
+		}
+		if jsonBool(page, "hasMore") {
+			t.Fatalf("%s 空库 hasMore 必须为 false", path)
+		}
+	}
+	// 生产控制面无状态行：200 且 mode.exists=false，不是 404/500。
+	status, _, raw := h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/production-state", "console-ok", "", nil)
+	body := readJSON(t, status, raw)
+	if jsonBool(jsonMap(body, "mode"), "exists") {
+		t.Fatalf("空库不应存在生产状态行: %s", string(raw))
+	}
+	if jsonBool(body, "haEnabled") {
+		t.Fatalf("未启用 HA 时 haEnabled 应为 false")
+	}
+}
+
+// TestConsoleReadDevicesGateAndPose 覆盖车辆清单、位姿与派发门禁只读值。
+func TestConsoleReadDevicesGateAndPose(t *testing.T) {
+	h := newConsoleE2E(t, false)
+	h.seedGrant(t, consoleE2EPrincipal, "fleet.read")
+	ctx := context.Background()
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.vehicles (vehicle_id, site_id, current_domain_id, machine_type)
+		 VALUES ('V-OK',$1,'dom-1','XQE201'), ('V-MANUAL',$1,'dom-1','XQE201')`,
+		consoleSite); err != nil {
+		t.Fatalf("写车辆失败: %v", err)
+	}
+	for _, device := range []string{"V-OK", "V-MANUAL"} {
+		if _, err := h.conn.Exec(ctx,
+			`INSERT INTO rcs_core.device_sessions
+			 (device_id, site_id, session_generation, connection_id)
+			 VALUES ($1,$2,1,'conn')`, device, consoleSite); err != nil {
+			t.Fatalf("写会话失败: %v", err)
+		}
+	}
+	snapshotOK := `{"session":{"deviceId":"V-OK","sessionGeneration":"1"},"snapshotSeq":"1",` +
+		`"mode":"AUTOMATIC","pose":{"mapId":"m1","xM":1.5,"yM":2.5},"socPercent":63}`
+	snapshotManual := `{"session":{"deviceId":"V-MANUAL","sessionGeneration":"1"},` +
+		`"snapshotSeq":"1","mode":"MANUAL","pose":{"mapId":"m1","xM":0,"yM":0},"socPercent":40}`
+	for device, snapshot := range map[string]string{"V-OK": snapshotOK, "V-MANUAL": snapshotManual} {
+		if _, err := h.conn.Exec(ctx,
+			`INSERT INTO rcs_core.device_states
+			 (device_id, site_id, session_generation, snapshot_seq, snapshot, updated_at)
+			 VALUES ($1,$2,1,1,$3::jsonb,now())`, device, consoleSite, snapshot); err != nil {
+			t.Fatalf("写快照失败: %v", err)
+		}
+	}
+
+	status, _, raw := h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/devices", "console-ok", "", nil)
+	body := readJSON(t, status, raw)
+	items := jsonList(body, "items")
+	if len(items) != 2 {
+		t.Fatalf("期望 2 台车辆，实际 %d: %s", len(items), string(raw))
+	}
+	byID := map[string]map[string]any{}
+	for _, item := range items {
+		device := item.(map[string]any)
+		byID[jsonStr(device, "deviceId")] = device
+	}
+	ok := byID["V-OK"]
+	if ok == nil || !jsonBool(ok, "online") {
+		t.Fatalf("V-OK 应在线: %s", string(raw))
+	}
+	if pose := jsonMap(ok, "pose"); jsonNumber(pose, "xM") != 1.5 {
+		t.Fatalf("V-OK 位姿未返回: %s", string(raw))
+	}
+	if gate := jsonMap(ok, "gate"); !jsonBool(gate, "dispatchable") {
+		t.Fatalf("V-OK 应可派发: %s", string(raw))
+	}
+	manualGate := jsonMap(byID["V-MANUAL"], "gate")
+	if jsonBool(manualGate, "dispatchable") {
+		t.Fatalf("人工接管车辆不应可派发")
+	}
+	reasons := jsonList(manualGate, "blockReasons")
+	if len(reasons) != 1 || reasons[0] != "MANUAL_TAKEOVER" {
+		t.Fatalf("期望 MANUAL_TAKEOVER，实际 %v", reasons)
+	}
+	// 按派发门禁筛选：只返回被阻断车辆。
+	status, _, raw = h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/devices?dispatchable=false", "console-ok", "", nil)
+	body = readJSON(t, status, raw)
+	if len(jsonList(body, "items")) != 1 {
+		t.Fatalf("dispatchable=false 应只返回 1 台: %s", string(raw))
+	}
+}
+
+// TestConsoleReadFacilitiesResourcesWaitingGraph 覆盖设施/资源/等待图派生。
+func TestConsoleReadFacilitiesResourcesWaitingGraph(t *testing.T) {
+	h := newConsoleE2E(t, false)
+	h.seedGrant(t, consoleE2EPrincipal, "fleet.read")
+	ctx := context.Background()
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := h.conn.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("SQL 失败: %v\n%s", err, sql)
+		}
+	}
+	exec(`INSERT INTO rcs_core.chargers (charger_id, site_id, resource_id, machine_types)
+	      VALUES ('CH-1',$1,'RES-CH-1','{XQE201}')`, consoleSite)
+	// command_intents 对 tasks 有外键：先补齐设施动作涉及的四个任务。
+	for _, taskID := range []string{"task-lift", "task-a", "task-b"} {
+		seedConsoleTaskFull(t, h.url, taskID, 5, time.Now().UTC().Add(-time.Minute), `{}`)
+	}
+	exec(`INSERT INTO rcs_core.resource_authorizations
+	      (site_id, physical_resource_id, authorization_version, state, capacity_unit)
+	      VALUES ($1,'RES-CH-1',3,'RESERVED',1), ($1,'RES-LIFT-1',9,'UNKNOWN',1)`, consoleSite)
+	exec(`INSERT INTO rcs_core.device_occupancy
+	      (site_id, physical_resource_id, device_id, occupancy, authorization_version, observed_at)
+	      VALUES ($1,'RES-LIFT-1','LIFT-1','unknown',9,now())`, consoleSite)
+	exec(`INSERT INTO rcs_core.command_intents
+	      (intent_id, site_id, task_id, step_key, iteration, action_type, target_resource_id,
+	       parameters, state, command_id, device_id, session_generation, result_state, committed_at)
+	      VALUES ('intent-lift',$1,'task-lift','STEP-02',1,'lift.request_floor','RES-LIFT-1',
+	              '{}','committed','CMD-LIFT','LIFT-1',1,NULL,now())`, consoleSite)
+	exec(`INSERT INTO rcs_core.resource_reservations
+	      (reservation_id, site_id, domain_id, physical_resource_id, conflict_group_id,
+	       task_id, vehicle_id, capacity_unit, window_start, window_end, state, authorization_version)
+	      VALUES ('resv-1',$1,'dom-1','RES-LIFT-1','cg-1','task-lift','V-9',1,
+	              now()-interval '1 minute', now()+interval '5 minutes','RESERVED',9)`, consoleSite)
+	exec(`INSERT INTO rcs_core.wait_edges
+	      (edge_id, site_id, domain_id, waiter_task_id, resource_id, blocker_task_id, reason)
+	      VALUES ('edge-a',$1,'dom-1','task-a','RES-LIFT-1','task-b','等待电梯'),
+	             ('edge-b',$1,'dom-1','task-b','RES-LIFT-1','task-a','等待对方释放')`, consoleSite)
+
+	status, _, raw := h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/facilities", "console-ok", "", nil)
+	body := readJSON(t, status, raw)
+	items := jsonList(body, "items")
+	if len(items) != 2 {
+		t.Fatalf("设施清单期望 2 条（充电桩 + 电梯资源），实际 %d: %s", len(items), string(raw))
+	}
+	var lift map[string]any
+	for _, item := range items {
+		facility := item.(map[string]any)
+		if jsonStr(facility, "resourceId") == "RES-LIFT-1" {
+			lift = facility
+		}
+	}
+	if lift == nil || jsonStr(lift, "kind") != "LIFT" {
+		t.Fatalf("RES-LIFT-1 类型应由设施动作推导为 LIFT: %s", string(raw))
+	}
+	if len(jsonList(lift, "pendingActions")) != 1 {
+		t.Fatalf("电梯应有 1 条未决动作: %s", string(raw))
+	}
+	if !jsonBool(lift, "frozen") {
+		t.Fatalf("未知占用应标记冻结: %s", string(raw))
+	}
+	if gaps := jsonList(body, "gaps"); len(gaps) == 0 {
+		t.Fatalf("设施清单必须显式标注数据缺口")
+	}
+
+	status, _, raw = h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/resources", "console-ok", "", nil)
+	body = readJSON(t, status, raw)
+	if len(jsonList(body, "items")) != 2 {
+		t.Fatalf("资源账本期望 2 条: %s", string(raw))
+	}
+	if jsonNumber(body, "frozenCount") != 1 || jsonNumber(body, "unknownCount") != 1 {
+		t.Fatalf("冻结/未知计数不符: %s", string(raw))
+	}
+	for _, item := range jsonList(body, "items") {
+		resource := item.(map[string]any)
+		if jsonStr(resource, "resourceId") == "RES-LIFT-1" &&
+			len(jsonList(resource, "reservations")) != 1 {
+			t.Fatalf("RES-LIFT-1 应有 1 条有效预约: %s", string(raw))
+		}
+	}
+	// 授权状态筛选（大写枚举，避免大小写不一致导致空结果）。
+	status, _, raw = h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/resources?state=UNKNOWN", "console-ok", "", nil)
+	body = readJSON(t, status, raw)
+	if len(jsonList(body, "items")) != 1 {
+		t.Fatalf("state=UNKNOWN 应只返回 1 条: %s", string(raw))
+	}
+
+	status, _, raw = h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/waiting-graph", "console-ok", "", nil)
+	body = readJSON(t, status, raw)
+	if len(jsonList(body, "edges")) != 2 {
+		t.Fatalf("等待图期望 2 条边: %s", string(raw))
+	}
+	if len(jsonList(body, "cycleRiskEdgeIds")) != 2 {
+		t.Fatalf("双向等待应标记 2 条 2 环风险边: %s", string(raw))
+	}
+}
+
+// TestConsoleReadAlarmsDerived 覆盖四类告警派生、三态与责任人缺口。
+func TestConsoleReadAlarmsDerived(t *testing.T) {
+	h := newConsoleE2E(t, false)
+	h.seedGrant(t, consoleE2EPrincipal, "alarm.read")
+	ctx := context.Background()
+	// 设备离线：有会话、快照超过判定窗。
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.vehicles (vehicle_id, site_id, current_domain_id)
+		 VALUES ('V-OFFLINE',$1,'dom-1'), ('V-LOW',$1,'dom-1')`, consoleSite); err != nil {
+		t.Fatalf("写车辆失败: %v", err)
+	}
+	for _, device := range []string{"V-OFFLINE", "V-LOW"} {
+		if _, err := h.conn.Exec(ctx,
+			`INSERT INTO rcs_core.device_sessions
+			 (device_id, site_id, session_generation, connection_id)
+			 VALUES ($1,$2,1,'conn')`, device, consoleSite); err != nil {
+			t.Fatalf("写会话失败: %v", err)
+		}
+	}
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.device_states
+		 (device_id, site_id, session_generation, snapshot_seq, snapshot, updated_at)
+		 VALUES ('V-OFFLINE',$1,1,1,'{"mode":"AUTOMATIC"}'::jsonb,now()-interval '10 minutes')`,
+		consoleSite); err != nil {
+		t.Fatalf("写离线快照失败: %v", err)
+	}
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.device_states
+		 (device_id, site_id, session_generation, snapshot_seq, snapshot, updated_at)
+		 VALUES ('V-LOW',$1,1,1,'{"mode":"AUTOMATIC","socPercent":8}'::jsonb,now())`,
+		consoleSite); err != nil {
+		t.Fatalf("写低电量快照失败: %v", err)
+	}
+	// 任务等待超时：未终态且长时间未推进。
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.tasks
+		 (task_id, site_id, source_id, external_task_id, state, priority_class, task_version,
+		  request_digest, program, updated_at)
+		 VALUES ('task-stuck',$1,'wms','EXT-STUCK',3,1,1,'digest','{}'::jsonb,
+		         now()-interval '30 minutes')`, consoleSite); err != nil {
+		t.Fatalf("写卡滞任务失败: %v", err)
+	}
+	// 回传积压：待修复事件存在即告警（阈值 1）。
+	h.seedOutbox(t, outboxSeed{
+		eventKey: "evt-backlog", destination: "wms-1", status: "review", attempt: 9,
+		payload: []byte(`{"eventId":"evt-backlog"}`),
+	})
+
+	status, _, raw := h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/alarms?backlogThreshold=1", "console-ok", "", nil)
+	body := readJSON(t, status, raw)
+	categories := map[string]bool{}
+	for _, item := range jsonList(body, "items") {
+		alarm := item.(map[string]any)
+		categories[jsonStr(alarm, "category")] = true
+		if jsonStr(alarm, "state") != "PRODUCED" {
+			t.Fatalf("当前只应派生 PRODUCED: %s", string(raw))
+		}
+		if jsonStr(alarm, "owner") != "" {
+			t.Fatalf("现有模型无告警责任人，owner 必须为空: %s", string(raw))
+		}
+		if jsonStr(alarm, "alarmId") == "" {
+			t.Fatalf("告警 ID 不能为空: %s", string(raw))
+		}
+	}
+	for _, want := range []string{"DEVICE_OFFLINE", "TASK_WAIT_TIMEOUT", "OUTBOX_BACKLOG", "BATTERY_CHARGER"} {
+		if !categories[want] {
+			t.Fatalf("缺少 %s 告警: %s", want, string(raw))
+		}
+	}
+	if len(jsonList(body, "gaps")) == 0 {
+		t.Fatalf("告警必须标注实体/确认/桩故障缺口")
+	}
+	// 告警分页：pageSize=2 取两页，游标不重复且末页不再签游标。
+	seenAlarms := map[string]bool{}
+	token := ""
+	for page := 0; page < 4; page++ {
+		path := "/api/v1/sites/" + consoleSite + "/console/alarms?pageSize=2&backlogThreshold=1"
+		if token != "" {
+			path += "&pageToken=" + token
+		}
+		status, _, raw = h.request(http.MethodGet, path, "console-ok", "", nil)
+		body = readJSON(t, status, raw)
+		for _, item := range jsonList(body, "items") {
+			id := jsonStr(item.(map[string]any), "alarmId")
+			if seenAlarms[id] {
+				t.Fatalf("告警分页重复 %s", id)
+			}
+			seenAlarms[id] = true
+		}
+		token = jsonStr(jsonMap(body, "page"), "nextPageToken")
+		if token == "" {
+			break
+		}
+	}
+	if len(seenAlarms) != 4 {
+		t.Fatalf("告警分页应覆盖 4 条，实际 %d", len(seenAlarms))
+	}
+	// 确认/恢复态无持久化来源：返回空结果而不是伪造。
+	status, _, raw = h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/alarms?state=ACKNOWLEDGED", "console-ok", "", nil)
+	body = readJSON(t, status, raw)
+	if len(jsonList(body, "items")) != 0 {
+		t.Fatalf("无告警实体时 ACKNOWLEDGED 必须为空: %s", string(raw))
+	}
+}
+
+// TestConsoleReadProductionStateAndPermissions 覆盖 D18 六视图与只读鉴权。
+func TestConsoleReadProductionStateAndPermissions(t *testing.T) {
+	h := newConsoleE2E(t, true)
+	h.seedGrant(t, consoleE2EPrincipal, "system.read")
+	// 隔离证据文件存在时应返回内容。
+	evidence := []byte(`{"method":"BMC","target":"node-a","approvedBy":["ops-a","ops-b"]}`)
+	if err := os.WriteFile(filepath.Join(h.gateDir, "fence-evidence.json"), evidence, 0o600); err != nil {
+		t.Fatalf("写隔离证据失败: %v", err)
+	}
+
+	status, _, raw := h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/production-state", "console-ok", "", nil)
+	body := readJSON(t, status, raw)
+	if !jsonBool(body, "haEnabled") {
+		t.Fatalf("启用 HA 时 haEnabled 应为 true: %s", string(raw))
+	}
+	mode := jsonMap(body, "mode")
+	if !jsonBool(mode, "exists") || jsonStr(mode, "mode") != "ACTIVE_SYNC" {
+		t.Fatalf("生产模式期望 ACTIVE_SYNC: %s", string(raw))
+	}
+	if jsonStr(mode, "leaseToken") != "" {
+		t.Fatalf("不得返回租约令牌原文")
+	}
+	epoch := jsonMap(body, "epoch")
+	if !jsonBool(epoch, "hasEpoch") || jsonStr(epoch, "epoch") == "" {
+		t.Fatalf("站点代次视图缺失: %s", string(raw))
+	}
+	gates := jsonList(body, "gates")
+	if len(gates) != 2 {
+		t.Fatalf("三重门禁应返回 ingress/dispatch 两条: %s", string(raw))
+	}
+	for _, item := range gates {
+		if !jsonBool(item.(map[string]any), "approved") {
+			t.Fatalf("门禁应已批准: %s", string(raw))
+		}
+	}
+	if lease := jsonMap(body, "lease"); !jsonBool(lease, "found") || !jsonBool(lease, "active") {
+		t.Fatalf("生产租约视图缺失: %s", string(raw))
+	}
+	if evidenceView := jsonMap(body, "isolationEvidence"); !jsonBool(evidenceView, "present") ||
+		jsonStr(evidenceView, "contentJson") == "" {
+		t.Fatalf("隔离证据未返回: %s", string(raw))
+	}
+	if jsonMap(body, "reconciliation") == nil {
+		t.Fatalf("在途对账视图缺失: %s", string(raw))
+	}
+
+	// 鉴权：无令牌 401、令牌无授权 403（fail-closed），处置路由不因只读扩展而放开。
+	if status, _, _ := h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/tasks", "", "", nil); status != http.StatusUnauthorized {
+		t.Fatalf("无令牌期望 401，实际 %d", status)
+	}
+	if status, _, raw := h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/tasks", "console-nogrant", "", nil); status != http.StatusForbidden {
+		t.Fatalf("无授权期望 403，实际 %d: %s", status, string(raw))
+	}
+	// 站点不匹配：403。
+	if status, _, _ := h.request(http.MethodGet,
+		"/api/v1/sites/other-site/console/tasks", "console-ok", "", nil); status != http.StatusForbidden {
+		t.Fatalf("站点不符期望 403，实际 %d", status)
+	}
+}
