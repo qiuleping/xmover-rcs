@@ -18,7 +18,6 @@ export const meta = {
   title: '系统与权限',
   subtitle: '服务健康、D18 控制面、权限服务端映射、审计与留存。',
   perm: 'system.read',
-  mock: false,
 };
 
 const SUBS = {
@@ -83,7 +82,7 @@ function takeoverBody() {
   return `
     ${notice('warn', '生产控制面只读状态仍无接口',
       '生产模式、三重门禁（ingress/write/dispatch）、站点代次、隔离证据、降级授权、对账进度均无查询出口；'
-      + 'Q12「申请重新评估」已接入（仅任务详情 · 派发门禁页签），本页不显示模拟门禁值，状态一律标「未知」。')}
+      + 'Q12「申请重新评估」属写操作，V1.1 只读版不提供，本页不显示模拟门禁值，状态一律标「未知」。')}
     <div class="mt14">${card({
       title: '生产模式与门禁（状态未知）',
       body: `<div class="grid three">
@@ -104,9 +103,8 @@ function takeoverBody() {
         </div></div>
       </div>
       <div class="mt14">${notice('', 'Q12 入口位置（契约 §6.10）',
-        '「申请重新评估」只在<strong>任务详情 · 派发门禁</strong>页签展示，且仅当任务处于门禁阻塞状态；'
-        + '本页不提供站点级门禁开关，避免让人以为可以绕过证据校验。'
-        + '<a href="#/tasks/T-20261218-0008">打开门禁阻塞任务 T-20261218-0008 →</a>')}</div>`,
+        '「申请重新评估」只在<strong>任务详情 · 派发门禁</strong>页签展示；V1.1 只读版不开放该写入口（按钮置灰，样本 taskId 标注「样本数据不可提交」）。'
+        + '本页不提供站点级门禁开关，避免让人以为可以绕过证据校验。')}</div>`,
     })}</div>
     <div class="grid two mt14">
       ${card({
@@ -150,7 +148,8 @@ function rbacBody() {
       + '控制台路由拒绝后两者。动作码授权行由迁移或运维脚本预置，本期<strong>不提供在线授权管理</strong>；'
       + '<span class="mono">scope_type=SITE + scope_id=\'\'</span> 是唯一参与鉴权的组合，'
       + '<span class="mono">DOMAIN/AREA</span> 行允许建但不会放宽权限，区域级数据过滤本版不做。'
-      + '本页角色矩阵仅用于前端演示按钮收敛，最终以服务端 403 ACTION_ACCESS_DENIED 为准。')}
+      + '本页角色矩阵仅用于前端演示按钮收敛，最终以服务端 403 ACTION_ACCESS_DENIED 为准。'
+      + 'V1.1 运营只读版只使用读动作码（*.read），写动作码仅用于后续批次规划，界面不提供对应入口。')}
     <div class="mt14">${card({
       title: '角色与数据范围（Q10）',
       right: `<span class="badge info">当前角色：${esc(current.name)}</span>`,

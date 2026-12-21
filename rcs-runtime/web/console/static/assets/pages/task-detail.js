@@ -1,26 +1,22 @@
-// 任务详情：任务全生命周期单一事实页。
+// 任务详情：V1.1 运营只读版。
 //
-// 任务/步骤字段仍无 HTTP 聚合出口（设计说明 §7.1），用原型样本兜底并标注；
-// Q11 交接/命令证据与 Q12 派发门禁复核对接 ConsoleOps 真实接口（22 契约），
-// 列表返回的 maskedFields 与页面展示一致，凭据不返回、载具号保留前 2 后 2。
+// 任务详情聚合接口未提供（设计说明 §7.1 第 1 条），页面不渲染任何示例任务字段：
+// 概要 / 步骤 / 回传事件改为显式缺口空态。交接与命令证据是真实只读接口（Q11），
+// 但不再按 URL 里的 taskId 自动查询：来源未确认时须人工点击后才发出只读 GET，
+// 原型样本 taskId 一律不查询、不导出。派发门禁申请复核属写操作，V1.1 全部置灰。
 
-import { TASKS, FIXTURE_SOURCE } from '../fixtures.js';
+import { TASK_SOURCE, SAMPLE_SOURCE, SAMPLE_WRITE_BLOCKED, taskSourceOf } from '../fixtures.js';
 import { consoleApi } from '../api.js';
-import { openEvidenceExport, openDispatchReevaluation, notInContract } from '../actions.js';
-import { role } from '../state.js';
-import { can } from '../roles.js';
 import {
-  pageHead, card, kv, table, tabs, notice, apiPanel, sourceBanner, emptyState, esc,
-  taskStateBadge, outcomeBadge, handoffBadge, badge, loadingState, errorState, bindRetry,
-  openDrawer, toast,
+  pageHead, card, kv, table, tabs, notice, apiPanel, sourceBanner, gapState, emptyState, esc,
+  outcomeBadge, badge, loadingState, errorState, bindRetry, openDrawer,
 } from '../ui.js';
 
 export const meta = {
   group: '运营',
   title: '任务详情',
-  subtitle: '任务全生命周期单一事实页；证据与交接只读并按 Q11 脱敏，派发门禁按 Q12 申请复核。',
+  subtitle: 'V1.1 只读版：任务主体接口未提供，只展示真实只读证据入口，不提供任何写操作。',
   perm: 'task.read',
-  mock: true,
 };
 
 function fmtTime(iso) {
@@ -38,163 +34,96 @@ const TABS = [
   { key: 'callback', label: '回传事件' },
 ];
 
-function summaryTab(t) {
-  const reason = t.reason
-    ? notice('danger', `异常原因 ${esc(t.reason.code)}`, esc(t.reason.message))
-    : notice('ok', '无阻塞原因', '任务当前未记录 reason / blockedByTaskIds。');
-  return `<div class="grid two">
-    ${card({
-      title: '任务标识',
-      body: kv([
-        ['taskId', `<span class="mono">${esc(t.taskId)}</span>`],
-        ['externalTaskId', `<span class="mono">${esc(t.externalTaskId)}</span>`],
-        ['来源 / 批次', `${esc(t.sourceId)}${t.batchId ? ` · ${esc(t.batchId)}` : ''}`],
-        ['内部状态', taskStateBadge(t.state)],
-        ['V2.13 投影', `<span class="badge mono">${esc(t.wmsStatus.state)}</span> · ${esc(t.wmsStatus.externalStationCode)} / 层 ${esc(t.wmsStatus.layer)}`],
-        ['优先级', `<span class="mono">${esc(t.priorityClass)}</span>`],
-        ['taskVersion', `<span class="mono">v${esc(t.taskVersion)}</span>`],
-        ['当前步骤', `<span class="mono">${esc(t.currentStepId)}</span>`],
-        ['车辆 / 车型', `${esc(t.vehicleId || '—')} · ${esc(t.machineType || '—')}`],
-        ['截止 / 更新', `${esc(fmtTime(t.dueAt))} / ${esc(fmtTime(t.updatedAt))}`],
-      ]),
-    })}
-    ${card({
-      title: '版本组合（VersionSet）',
-      hint: '字段对齐 proto VersionSet',
-      body: kv([
-        ['releaseId', `<span class="mono">${esc(t.versions.releaseId)}</span>`],
-        ['mapRevision', `<span class="mono">${esc(t.versions.mapRevision)}</span>`],
-        ['domainRevision', `<span class="mono">${esc(t.versions.domainRevision)}</span>`],
-        ['deviceProfileRevision', `<span class="mono">${esc(t.versions.deviceProfileRevision)}</span>`],
-        ['workflowRevision', `<span class="mono">${esc(t.versions.workflowRevision)}</span>`],
-        ['policyRevision', `<span class="mono">${esc(t.versions.policyRevision)}</span>`],
-      ]),
-    })}
-  </div>
-  <div class="mt14">${reason}</div>
-  <div class="grid two mt14">
-    ${card({
-      title: '载荷',
-      body: kv([
-        ['loadId', `<span class="mono">${esc(t.load.loadId)}</span>`],
-        ['loadType', esc(t.load.loadType)],
-        ['massKg', esc(t.load.massKg)],
-      ]) + '<div class="tiny muted-2 mt10">按 Q11 §5.3，loadId 属业务键不脱敏；载具号（carrierNos）才脱敏。</div>',
-    })}
-    ${card({
-      title: '调度域与交接（只读）',
-      body: kv([
-        ['handoffId', `<span class="mono">${esc(t.handoff.handoffId)}</span>`],
-        ['交接状态', handoffBadge(t.handoff.state)],
-        ['域', `${esc(t.handoff.fromDomainId)} → ${esc(t.handoff.toDomainId)}`],
-        ['controlVersion', `<span class="mono">${esc(t.handoff.controlVersion)}</span>`],
-        ['preparedAt', `<span class="mono">${esc(fmtTime(t.handoff.preparedAt))}</span>`],
-        ['committedAt', `<span class="mono">${esc(fmtTime(t.handoff.committedAt))}</span>`],
-      ]),
-    })}
-  </div>`;
-}
-
-function stepsTab(t) {
-  const stepRows = table({
-    compact: true,
-    columns: [
-      { label: '步骤', render: (s) => `<span class="mono">${esc(s.stepId)}</span><div class="tiny muted-2">${esc(s.kind)}</div>` },
-      { label: '说明', key: 'title' },
-      { label: '状态', render: (s) => badge(s.state, s.state === 'SUCCEEDED' ? 'ok' : s.state === 'RUNNING' ? 'info' : s.state === 'UNKNOWN' ? 'danger' : '') },
-      { label: '开始', render: (s) => `<span class="tiny mono">${esc(fmtTime(s.startedAt))}</span>` },
-      { label: '结束', render: (s) => `<span class="tiny mono">${esc(fmtTime(s.endedAt))}</span>` },
-      { label: '命令 / 交接', render: (s) => `<span class="tiny mono">${esc(s.commandId || '—')}</span><div class="tiny muted-2">${esc(s.handoverId || '')}</div>` },
-    ],
-    rows: t.steps,
+// summaryTab：任务标识/版本组合/载荷/交接字段均无聚合出口，只给缺口空态。
+function summaryTab() {
+  return card({
+    title: '任务概要',
+    hint: '无任务详情聚合接口',
+    body: gapState('任务标识、VersionSet、载荷与域交接字段没有 HTTP 聚合出口（§7.1 第 1 条）；'
+      + 'V1.1 不渲染任何示例任务字段，缺失字段不补造。'),
   });
-  return card({ title: '步骤', hint: '步骤表无查询出口，字段来自原型样本；命令证据见「交接与证据」', body: stepRows, flush: true });
 }
 
-// 导出按钮按 evidence.export 动作码收敛：无授权时置灰并说明缺哪个动作码。
-function exportButton(attr, label) {
-  const allowed = can(role(), 'evidence.export');
-  return `<button class="btn sm" ${attr} ${allowed ? '' : 'disabled title="需要动作码 evidence.export（服务端 console_grants）"'}>${label}${allowed ? '' : '<span class="stub">无权限</span>'}</button>`;
+// stepsTab：步骤表无查询出口，保持表格布局但不留示例行。
+function stepsTab() {
+  return card({
+    title: '步骤',
+    hint: '步骤表无查询出口',
+    body: gapState('步骤状态依赖任务详情接口；命令级证据可在「交接与证据」页签按 taskId 只读查询（Q11）。'),
+  });
 }
 
-// evidenceTab：Q11 只读容器；数据由 mount 调用 /evidence/handovers 与 /evidence/commands 填充。
-function evidenceTab(t) {
+// exportButton 生成禁用态导出入口：V1.1 只读版不创建导出（写），
+// 样本 taskId 额外标注「样本数据不可提交」。
+function exportButton(attr, label, sample) {
+  const tag = sample ? SAMPLE_WRITE_BLOCKED : '只读版';
+  const title = sample
+    ? `${SAMPLE_WRITE_BLOCKED}：原型样本 taskId 不创建导出`
+    : 'V1.1 只读版不创建证据导出（写操作待后续批次）';
+  return `<button class="btn sm" ${attr} disabled title="${esc(title)}">${label}<span class="stub">${esc(tag)}</span></button>`;
+}
+
+// evidenceTab：Q11 只读容器。真实接口存在，但只有非样本 taskId 才提供查询入口，
+// 且必须人工点击后才发出 GET，避免 URL 里的任意 taskId 直接触发查询。
+function evidenceTab(task) {
+  const sample = task.sample;
+  const guard = sample
+    ? notice('warn', SAMPLE_WRITE_BLOCKED,
+      '该 taskId 来自原型样本，不是真实任务；交接与命令证据查询、导出入口全部禁用，不会发出任何请求。')
+    : notice('warn', 'taskId 来源未确认',
+      '任务详情聚合接口未提供，页面无法确认该 taskId 是否真实存在；下方查询是只读 GET（Q11），'
+      + '点击按钮后才会发出，不写任何数据。');
+  const handoverBody = sample
+    ? gapState('样本 taskId 不查询证据接口。')
+    : `<div class="mb10"><button class="btn sm" data-evidence-load>按该 taskId 查询只读证据</button></div>
+       <div data-handover-slot>${emptyState('尚未查询', '点击上方按钮后读取交接明细（GET /evidence/handovers）。')}</div>
+       <div data-handover-pager></div>`;
+  const commandBody = sample
+    ? gapState('样本 taskId 不查询证据接口。')
+    : `<div data-command-slot>${emptyState('尚未查询', '点击上方按钮后读取命令执行证据（GET /evidence/commands）。')}</div>
+       <div data-command-pager></div>`;
   return `
     ${notice('', 'Q11 只读与脱敏口径',
       '证据与交接明细只读；按站点鉴权（令牌站点 = 路径 siteId）；凭据永不返回，令牌引用只回末 4 位，'
       + '载具号保留前 2 后 2。列是否展示以响应 maskedFields 为准，页面不硬编码脱敏列、不二次加工原始值。')}
+    <div class="mt14">${guard}</div>
     <div class="mt14">${card({
       title: '交接明细（HandoverEvidence）',
-      hint: `GET /evidence/handovers?taskId=${esc(t.taskId)}&pageSize=20&pageToken=…`,
-      right: exportButton('data-export-handover', '导出交接（记审计）'),
-      body: `<div data-handover-slot>${loadingState('切换到此页签后加载…')}</div><div data-handover-pager></div>`,
+      hint: `GET /evidence/handovers?taskId=${esc(task.taskId)}&pageSize=20&pageToken=…`,
+      right: exportButton('data-export-handover', '导出交接', sample),
+      body: handoverBody,
     })}</div>
     <div class="mt14">${card({
       title: '命令执行证据（CommandEvidence）',
-      hint: `GET /evidence/commands?taskId=${esc(t.taskId)}&pageSize=20&pageToken=…`,
-      right: exportButton('data-export-command', '导出命令证据（记审计）'),
-      body: `<div data-command-slot>${loadingState('切换到此页签后加载…')}</div><div data-command-pager></div>`,
+      hint: `GET /evidence/commands?taskId=${esc(task.taskId)}&pageSize=20&pageToken=…`,
+      right: exportButton('data-export-command', '导出命令证据', sample),
+      body: commandBody,
     })}</div>`;
 }
 
-// gateBlockingStates 是允许申请重新评估的门禁阻塞状态（契约 §6.2）。
-const GATE_BLOCKING_STATES = ['TASK_RECONCILING', 'TASK_FAILED', 'TASK_WAITING_DEPENDENCY'];
-
-// gateAvailability 判定按钮可用性：状态未知或非门禁阻塞一律不可申请。
-function gateAvailability(t) {
-  const stateKnown = !t.fallback && Boolean(t.state) && t.state !== 'TASK_STATE_UNSPECIFIED';
-  const blocked = stateKnown && GATE_BLOCKING_STATES.includes(t.state);
-  const allowed = can(role(), 'dispatch.reevaluate');
-  if (!stateKnown) {
-    return {
-      enabled: false, blocked, reason: 'unknown',
-      hint: '任务状态未知（无任务详情聚合接口），无法确认该 taskId 是否处于门禁阻塞状态',
-    };
-  }
-  if (!blocked) {
-    return {
-      enabled: false, blocked, reason: 'state',
-      hint: `当前状态 ${t.state} 非门禁阻塞（仅 TASK_RECONCILING / TASK_FAILED / TASK_WAITING_DEPENDENCY 可申请）`,
-    };
-  }
-  if (!allowed) {
-    return { enabled: false, blocked, reason: 'perm', hint: '缺少动作码 dispatch.reevaluate' };
-  }
-  return { enabled: true, blocked, reason: '', hint: '' };
-}
-
-// gateTab：Q12 说明与申请入口；复核结果由 actions 弹窗轮询展示。
-function gateTab(t) {
-  const gate = gateAvailability(t);
-  let right;
-  if (gate.enabled) {
-    right = '<button class="btn sm primary" data-reeval>申请重新评估</button>';
-  } else {
-    right = `<button class="btn sm" disabled title="${esc(gate.hint)}">申请重新评估<span class="stub">${gate.reason === 'perm' ? '无权限' : gate.reason === 'unknown' ? '状态未知' : '不适用'}</span></button>`;
-  }
-  const gateNotice = gate.reason === 'unknown'
-    ? notice('warn', '不能对任意 taskId 提交复核', `${gate.hint}；为避免误提交，入口置灰。补齐任务状态查询接口后才按状态放行。`)
-    : gate.reason === 'state'
-      ? notice('', '当前状态不适用重新评估', `${gate.hint}。`)
-      : gate.reason === 'perm'
-        ? notice('warn', '缺少动作码 dispatch.reevaluate', '切换具备该动作码的角色，或由管理员在 console_grants 授权后重试。')
-        : '';
+// gateTab：V1.1 不提供申请入口；样本 taskId 明确标注不可提交。
+function gateTab(task) {
+  const right = task.sample
+    ? `<button class="btn sm" disabled title="${esc(SAMPLE_WRITE_BLOCKED)}：原型样本 taskId 不能提交复核">申请重新评估<span class="stub">${esc(SAMPLE_WRITE_BLOCKED)}</span></button>`
+    : `<button class="btn sm" disabled title="任务状态不可确认（任务详情聚合接口未提供），不发起复核申请">申请重新评估<span class="stub">状态不可确认</span></button>`;
+  const gateNotice = task.sample
+    ? notice('warn', SAMPLE_WRITE_BLOCKED,
+      '该 taskId 来自原型样本，也没有真实 taskVersion；提交复核会以假 taskId 写入真实审计，因此入口禁用且不会发出请求。')
+    : notice('warn', '不能对任意 taskId 提交复核',
+      '任务状态未知（无任务详情聚合接口），无法确认该 taskId 是否处于门禁阻塞状态；为避免误提交，入口置灰。');
   return `
     ${notice('warn', 'Q12：人工只能申请重新评估，不能绕过证据校验',
       '核心只读执行固定检查项（含 RESOURCE_OWNERSHIP / HANDOVER_SEQUENCE），检查码与结果以响应 checks 为准，前端只展示、不复算门禁结论；'
       + 'evidenceRefs 仅作审计引用，不作为放行依据；SATISFIED 只表示门禁通过，不代表已派发。')}
     <div class="mt14">${card({
       title: '派发门禁复核',
-      hint: 'POST /dispatch-reevaluations · dispatch.reevaluate',
+      hint: 'POST /dispatch-reevaluations · 写操作 · V1.1 只读版不调用',
       right,
-      body: `${gateNotice ? `<div class="mb10">${gateNotice}</div>` : ''}
-        ${emptyState('当前门禁摘要不可直接查询',
-        '契约只提供按 reevaluationId 查询复核结果，没有按 taskId 读取当前门禁的接口；提交后响应返回 gate/checks，'
-        + '页面按 2 s 轮询该 reevaluationId 直到 SATISFIED / STILL_BLOCKED / REJECTED。',
-        '')}
+      body: `${gateNotice}
+        <div class="mt14">${gapState('门禁摘要与复核结果只提供按 reevaluationId 查询，没有按 taskId 读取当前门禁的接口；V1.1 不提供申请入口。')}</div>
         <div class="mt10">${kv([
-          ['target', `<span class="mono">TASK · ${esc(t.taskId)}</span>`],
-          ['expectedTaskVersion', `<span class="mono">${esc(t.taskVersion)}</span>`],
+          ['target', `<span class="mono">TASK · ${esc(task.taskId)}</span>`],
+          ['expectedTaskVersion', '<span class="tiny muted-2">—（无任务接口，不伪造版本）</span>'],
           ['证据新鲜度/隔离证据', '<span class="tiny muted-2">由核心在复核时读取，前端不伪造</span>'],
         ])}</div>`,
     })}</div>
@@ -203,100 +132,47 @@ function gateTab(t) {
       + 'PENDING 超 5 min 转 EXPIRED；STILL_BLOCKED 后按 nextEligibleAt 冷却（默认 30 s）才可再申请。')}</div>`;
 }
 
-function callbackTab(t) {
-  const rows = table({
-    compact: true,
-    columns: [
-      { label: 'eventId', key: 'eventId', cls: 'mono tiny' },
-      { label: 'taskVersion', cls: 'num', render: (c) => `v${esc(c.taskVersion)}` },
-      { label: '类型', cls: 'tiny', key: 'type' },
-      { label: '投递状态', render: (c) => outcomeBadge(c.delivery.state) },
-      { label: 'ReqId', render: (c) => `<span class="mono tiny">${esc(c.delivery.reqId)}</span>` },
-      { label: '尝试', cls: 'num', render: (c) => esc(c.delivery.attempt) },
-      { label: '发生时间', render: (c) => `<span class="tiny mono">${esc(fmtTime(c.occurredAt))}</span>` },
-    ],
-    rows: t.callbacks,
-    empty: '该任务暂无回传事件',
-    emptyDesc: '回传事件按任务查询走 GET /callback-events?taskId=（Q9，真实接口）。',
-  });
-  return `${card({
+// callbackTab：任务级回传事件聚合无出口，跳转真实回传事件列表（只读）。
+function callbackTab() {
+  return card({
     title: '回传事件与投递',
-    hint: '原型样本；Q9 列表见「WMS 接入与回传」',
-    right: `<a class="btn sm" href="#/wms/outbox">去回传处置</a>`,
-    body: rows,
-    flush: true,
-  })}`;
-}
-
-// fallbackTask 为无任务查询接口时的最小外壳：仅承载 taskId，证据/门禁页签走真实接口。
-function fallbackTask(taskId) {
-  return {
-    taskId,
-    externalTaskId: taskId,
-    sourceId: '—',
-    batchId: '',
-    priorityClass: '—',
-    taskVersion: 0,
-    state: 'TASK_STATE_UNSPECIFIED',
-    currentStepId: '—',
-    wmsStatus: { state: '—', externalStationCode: '—', layer: '—' },
-    reason: null,
-    blockedByTaskIds: [],
-    createdAt: null,
-    updatedAt: null,
-    dueAt: null,
-    vehicleId: '',
-    machineType: '',
-    versions: {
-      releaseId: '—', mapRevision: '—', domainRevision: '—',
-      deviceProfileRevision: '—', workflowRevision: '—', policyRevision: '—',
-    },
-    load: { loadId: '—', loadType: '—', massKg: '' },
-    steps: [],
-    callbacks: [],
-    handoff: {
-      handoffId: '—', state: 'STATE_UNSPECIFIED', fromDomainId: '—', toDomainId: '—',
-      controlVersion: '—', preparedAt: null, committedAt: null,
-    },
-    fallback: true,
-  };
+    hint: '任务级回传聚合无出口',
+    right: '<a class="btn sm ghost" href="#/wms/outbox">查看回传事件（只读）</a>',
+    body: gapState('任务级回传事件列表没有聚合出口；控制台只提供全站回传事件只读列表（GET /callback-events）。'),
+  });
 }
 
 export function render(ctx) {
-  const task = TASKS.find((t) => t.taskId === ctx.taskId) || fallbackTask(ctx.taskId || '（缺失）');
-  const isFallback = Boolean(task.fallback);
+  const taskId = ctx.taskId || '';
+  const source = taskSourceOf(taskId);
+  const task = { taskId: taskId || '（缺失 taskId）', source, sample: source === TASK_SOURCE.SAMPLE };
 
   const actions = [
-    '<button class="btn sm" disabled title="契约未覆盖：22 契约 Q11 仅证据与导出，不含任务控制">暂停/恢复<span class="stub">待接入</span></button>',
-    '<button class="btn sm danger" disabled title="契约未覆盖：人工接管流程接口待落地">发起接管<span class="stub">待接入</span></button>',
+    '<button class="btn sm" disabled title="V1.1 只读版不提供任务控制（暂停/恢复接口待接入）">暂停/恢复<span class="stub">只读版</span></button>',
+    '<button class="btn sm danger" disabled title="V1.1 只读版不提供人工接管入口（接口待接入）">发起接管<span class="stub">只读版</span></button>',
     '<a class="btn sm ghost" href="#/tasks">返回列表</a>',
   ].join('');
 
   return `
-    ${pageHead(`${task.externalTaskId} · 任务详情`, `${task.taskId} · 版本 ${task.taskVersion ? `v${task.taskVersion}` : '未知'} · 更新 ${fmtTime(task.updatedAt)}`, actions)}
-    ${isFallback
-      ? sourceBanner('mock', '任务基础字段无 HTTP 聚合接口（沿用 §7.1 缺口），本页只按 taskId 加载真实证据与门禁；缺失字段显示 —。')
-      : sourceBanner('mock', `${FIXTURE_SOURCE.note} 交接、命令证据与门禁复核来自真实接口。`)}
+    ${pageHead(`${task.taskId} · 任务详情`, 'V1.1 运营只读版 · 任务详情聚合接口未提供 · 状态/版本/更新时间不可读', actions)}
+    ${task.sample
+      ? sourceBanner('sample', SAMPLE_SOURCE.note)
+      : sourceBanner('gap', '任务详情聚合接口未提供（§7.1 第 1 条），本页不展示示例任务字段；'
+        + '交接与命令证据是真实只读接口（Q11），样本 taskId 不查询。')}
     <div class="mt14">
-      <div class="row mb10" style="flex-wrap:wrap;gap:10px">
-        ${taskStateBadge(task.state)}
-        <span class="badge mono">wms ${esc(task.wmsStatus.state)}</span>
-        <span class="badge mono">${esc(task.vehicleId || '—')}</span>
-        ${task.reason ? `<span class="badge danger mono">${esc(task.reason.code)}</span>` : ''}
-      </div>
       ${tabs(TABS, 'summary')}
-      <div data-tab-body="summary">${summaryTab(task)}</div>
-      <div data-tab-body="steps" hidden>${stepsTab(task)}</div>
+      <div data-tab-body="summary">${summaryTab()}</div>
+      <div data-tab-body="steps" hidden>${stepsTab()}</div>
       <div data-tab-body="evidence" hidden>${evidenceTab(task)}</div>
       <div data-tab-body="gate" hidden>${gateTab(task)}</div>
-      <div data-tab-body="callback" hidden>${callbackTab(task)}</div>
+      <div data-tab-body="callback" hidden>${callbackTab()}</div>
     </div>
     ${apiPanel([
-      { status: 'grpc', path: 'TaskControl.GetTask', note: '任务视图仅内部 gRPC；详情聚合接口待建' },
-      { status: 'existing', path: 'GET /api/v1/sites/{siteId}/evidence/handovers', note: 'Q11 交接明细（真实，evidence.read）' },
-      { status: 'existing', path: 'GET /api/v1/sites/{siteId}/evidence/commands', note: 'Q11 命令证据（真实，evidence.read）' },
-      { status: 'existing', path: 'POST /api/v1/sites/{siteId}/evidence-exports', note: 'Q11 异步导出（真实，evidence.export）' },
-      { status: 'existing', path: 'POST /api/v1/sites/{siteId}/dispatch-reevaluations', note: 'Q12 申请复核（真实，dispatch.reevaluate）' },
+      { status: 'grpc', path: 'TaskControl.GetTask', note: '任务视图仅内部 gRPC；详情聚合接口待建，V1.1 不渲染示例字段' },
+      { status: 'existing', path: 'GET /api/v1/sites/{siteId}/evidence/handovers', note: 'Q11 交接明细（真实只读，evidence.read；非样本 taskId 需人工点击查询）' },
+      { status: 'existing', path: 'GET /api/v1/sites/{siteId}/evidence/commands', note: 'Q11 命令证据（真实只读，evidence.read；非样本 taskId 需人工点击查询）' },
+      { status: 'existing', path: 'POST /api/v1/sites/{siteId}/evidence-exports', note: 'Q11 异步导出（写；V1.1 只读版不调用）' },
+      { status: 'existing', path: 'POST /api/v1/sites/{siteId}/dispatch-reevaluations', note: 'Q12 申请复核（写；V1.1 只读版不调用，样本 taskId 明确不可提交）' },
       { status: 'none', path: 'POST /api/v1/sites/{siteId}/tasks/{taskId}/control', note: '契约未覆盖（Q11 仅证据与导出，不含任务控制），待后端排期' },
     ], { note: 'Q11 脱敏规则：凭据不返回、令牌引用只回末 4 位、载具号保留前 2 后 2；loadId 等业务键不脱敏；脱敏列按响应 maskedFields 渲染。' })}`;
 }
@@ -551,9 +427,9 @@ async function loadEvidence(root, taskId) {
 }
 
 export async function mount(root, ctx) {
+  const taskId = ctx.taskId || '';
+  const sample = taskSourceOf(taskId) === TASK_SOURCE.SAMPLE;
   let evidenceLoaded = false;
-  // 无任务查询接口时用最小外壳承载 taskId，保证证据/门禁页签可查。
-  const task = TASKS.find((t) => t.taskId === ctx.taskId) || fallbackTask(ctx.taskId);
 
   root.querySelectorAll('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -562,47 +438,16 @@ export async function mount(root, ctx) {
       root.querySelectorAll('[data-tab-body]').forEach((body) => {
         body.hidden = body.getAttribute('data-tab-body') !== key;
       });
-      if (key === 'evidence' && !evidenceLoaded && task) {
-        evidenceLoaded = true;
-        loadEvidence(root, task.taskId);
-      }
     });
   });
 
-  const handoverExport = root.querySelector('[data-export-handover]');
-  if (handoverExport && !handoverExport.disabled) {
-    handoverExport.addEventListener('click', () => {
-      if (!task) return;
-      openEvidenceExport({ kind: 'HANDOVER', taskId: task.taskId, filters: {} });
+  const loadBtn = root.querySelector('[data-evidence-load]');
+  if (loadBtn) {
+    loadBtn.addEventListener('click', () => {
+      if (evidenceLoaded || sample) return;
+      evidenceLoaded = true;
+      loadBtn.disabled = true;
+      loadEvidence(root, taskId);
     });
   }
-  const commandExport = root.querySelector('[data-export-command]');
-  if (commandExport && !commandExport.disabled) {
-    commandExport.addEventListener('click', () => {
-      if (!task) return;
-      openEvidenceExport({ kind: 'COMMAND', taskId: task.taskId, filters: {} });
-    });
-  }
-  const reevalBtn = root.querySelector('[data-reeval]');
-  if (reevalBtn) {
-    reevalBtn.addEventListener('click', () => {
-      // 入口只在对角状态可用；actions 里再做一次防御，避免外部直接调用。
-      if (task) openDispatchReevaluation(task);
-    });
-  }
-
-  root.addEventListener('click', (e) => {
-    const btn = e.target.closest('button[disabled]');
-    if (!btn) return;
-    // 禁用原因不同：导出按钮是动作码缺失，其余是契约未覆盖。
-    if (btn.hasAttribute('data-export-handover') || btn.hasAttribute('data-export-command')) {
-      toast('权限不足', '证据导出需要动作码 <span class="mono">evidence.export</span>；服务端将返回 403 ACTION_ACCESS_DENIED', 'danger');
-      return;
-    }
-    if (btn.hasAttribute('data-reeval')) {
-      toast('不能申请重新评估', esc(btn.getAttribute('title') || ''), 'warn');
-      return;
-    }
-    notInContract(btn.textContent.replace('待接入', '').replace('无权限', '').trim());
-  });
 }
