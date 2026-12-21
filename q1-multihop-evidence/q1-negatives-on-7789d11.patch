@@ -1,0 +1,3091 @@
+From 16697343cf41c64cf9279b11b38351ce0d759c83 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=B5=8B=E8=AF=95=E5=B7=A5=E7=A8=8B=E5=B8=88?=
+ <qa@rcs.local>
+Date: Mon, 21 Dec 2026 21:24:46 +0800
+Subject: [PATCH] =?UTF-8?q?test(q1):=20=E8=BF=81=E5=85=A5=20Q1=20=E5=A4=9A?=
+ =?UTF-8?q?=E8=B7=B3=E7=BB=AD=E6=AE=B5=E4=B8=8E=E5=87=A0=E4=BD=95=E6=8A=95?=
+ =?UTF-8?q?=E5=BD=B1=E8=B4=9F=E5=90=91/=E8=AF=81=E6=8D=AE=E7=94=A8?=
+ =?UTF-8?q?=E4=BE=8B=EF=BC=88=E5=9F=BA=E4=BA=8E=205307eec=EF=BC=8C?=
+ =?UTF-8?q?=E9=80=82=E9=85=8D=207789d11=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- 20 文件：1 文档（用例索引）+ 19 测试，生产代码零改动
+- 末段停摆不重编译同键用例逐字节保留（blob 6997b5e）
+- vda5050_test.go 仅 4 处 revision 夹具替换为 16 位内容哈希
+---
+ ...43\347\240\201\346\217\217\350\277\260.md" |  12 +-
+ .../vda5050/neg_r02_unknown_q1_test.go        | 147 ++++++++++
+ .../vda5050/revision_capability_na_q1_test.go | 109 +++++++
+ rcs-runtime/internal/vda5050/vda5050_test.go  |  12 +-
+ rcs-runtime/tests/e2e/q1_multihop_e2e_test.go |  57 ++++
+ rcs-runtime/tests/ha/neg_r0503_ha_test.go     | 134 +++++++++
+ .../q0_t0_01_order_authenticity_test.go       | 156 +++++++---
+ .../q1_map_revision_capability_gate_test.go   |  63 ++++
+ .../tests/integration/q1_map_revision_test.go | 131 +++++++++
+ .../q1_neg_blocked_no_prefix_test.go          | 143 +++++++++
+ .../integration/q1_neg_dedup_reuse_test.go    | 122 ++++++++
+ .../tests/integration/q1_neg_geometry_test.go | 271 +++++++++++++++++
+ .../integration/q1_neg_order_update_test.go   | 191 ++++++++++++
+ .../q1_neg_r0504_dedup_capability_test.go     | 256 ++++++++++++++++
+ .../q1_neg_release_observation_test.go        | 189 ++++++++++++
+ .../integration/q1_neg_release_switch_test.go | 106 +++++++
+ .../tests/integration/q1_neg_repeat_test.go   | 276 ++++++++++++++++++
+ .../integration/q1_neg_restart_ack_test.go    | 157 ++++++++++
+ .../q1_neg_stall_last_segment_test.go         | 173 +++++++++++
+ .../tests/integration/q1_neg_unsigned_test.go | 136 +++++++++
+ 20 files changed, 2799 insertions(+), 42 deletions(-)
+ create mode 100644 rcs-runtime/internal/vda5050/neg_r02_unknown_q1_test.go
+ create mode 100644 rcs-runtime/internal/vda5050/revision_capability_na_q1_test.go
+ create mode 100644 rcs-runtime/tests/ha/neg_r0503_ha_test.go
+ create mode 100644 rcs-runtime/tests/integration/q1_map_revision_capability_gate_test.go
+ create mode 100644 rcs-runtime/tests/integration/q1_neg_blocked_no_prefix_test.go
+ create mode 100644 rcs-runtime/tests/integration/q1_neg_dedup_reuse_test.go
+ create mode 100644 rcs-runtime/tests/integration/q1_neg_geometry_test.go
+ create mode 100644 rcs-runtime/tests/integration/q1_neg_order_update_test.go
+ create mode 100644 rcs-runtime/tests/integration/q1_neg_r0504_dedup_capability_test.go
+ create mode 100644 rcs-runtime/tests/integration/q1_neg_release_observation_test.go
+ create mode 100644 rcs-runtime/tests/integration/q1_neg_release_switch_test.go
+ create mode 100644 rcs-runtime/tests/integration/q1_neg_repeat_test.go
+ create mode 100644 rcs-runtime/tests/integration/q1_neg_restart_ack_test.go
+ create mode 100644 rcs-runtime/tests/integration/q1_neg_stall_last_segment_test.go
+ create mode 100644 rcs-runtime/tests/integration/q1_neg_unsigned_test.go
+
+diff --git "a/rcs-runtime/doc/00\344\273\243\347\240\201\346\217\217\350\277\260.md" "b/rcs-runtime/doc/00\344\273\243\347\240\201\346\217\217\350\277\260.md"
+index ed97755..bae2b46 100644
+--- "a/rcs-runtime/doc/00\344\273\243\347\240\201\346\217\217\350\277\260.md"
++++ "b/rcs-runtime/doc/00\344\273\243\347\240\201\346\217\217\350\277\260.md"
+@@ -399,8 +399,18 @@ rcs-runtime/
+ | `tests/integration/worker_test.go` | Q01 核心工作者测试（2 项，真 PG + bufconn Lua + 替身机器人适配器）：load → wait → unload 正常链路闭环（调度分配车辆、许可复核、命令下发、证据回传推进终态，物理动作恰为 load/unload 各一次、WAIT 不产生设备动作、命令意图/发送尝试/工作流步骤计数、资源预约与授权释放、车辆解绑、finished 回传事件）；工作者停止重启恢复（首个设备命令未回执时停止，重启后新会话代次下同一命令 ID 重发由现场幂等去重不重复动作，任务最终收敛且资源释放）。 |
+ | `tests/integration/q1_expired_grant_occupancy_test.go` | Q1 超窗回收安全边界：资源父行 `OCCUPIED`（车辆实占）时，本任务超窗 `ENTER_GRANTED` 预约被回收为 `RELEASED` 后，父行仍 `OCCUPIED`、本任务不得重建有效预约也不落段行，另一台车申请同一资源必须 `RESOURCE_PROTECTED` 且不留预约行（证明保护来自实占证据而非预约行）。 |
+ | `tests/integration/q1_da_multihop_test.go` | Q1/D+A 验收：A→B→C 两跳在 B 点第二 tick 触发续段（新订单键、动作只挂 C、旧段 `stepPartial`/证据不被覆盖、任务保持 RUNNING、续段意图迭代号 +1）；无几何时 observe/enforce 均零外发且台账分别 `would_reject`/`rejected`；未授权直达边（资源 UNKNOWN 保护）零外发且任务保持 RUNNING。 |
+-| `tests/integration/q0_t0_01_order_authenticity_test.go` | Q0 T0-01（R04+R02，PA ACC-R04-00/R02-00/01）：只授权 A→B、目标 C 时断言订单无 `E-` 伪边、仅含授权节点边、目标坐标不得默认 0,0；真实 MQTT 入站断言缺 `nodeStates/edgeStates/lastNodeSequenceId` 的停车帧只能 UNKNOWN，终点证据齐备才 SUCCEEDED。修实现前预期红色。 |
++| `tests/integration/q0_t0_01_order_authenticity_test.go` | Q0 T0-01（R04+R02，PA ACC-R04-00/R02-00/01）：只授权 A→B、目标 C 时断言订单无 `E-` 伪边、仅含授权节点边、目标坐标不得默认 0,0；「不可达即拒绝」前提在 D+A 分段实现下按裁定 (a) 失效（段末即合法等待点时应先编首段），负例改为「无合法续段点」（`wait_point_id` ≠ 段末节点）仍须零订单、零 `send_attempts` 并记 `SEGMENT_END_NOT_CONTINUABLE`；真实 MQTT 入站断言缺 `nodeStates/edgeStates/lastNodeSequenceId` 的停车帧只能 UNKNOWN，终点证据齐备才 SUCCEEDED。修实现前预期红色。 |
+ | `tests/integration/q0_t0_02_occupancy_resend_test.go` | Q0 T0-02（R03+R05，PA ACC-R03-01/R05-01）：任务失败且无离开证据时 RZ-1 预约保持 OCCUPIED/UNKNOWN、容量不下降、父资源不 RELEASED；无去重能力签收且适配器重启不识别命令时禁止重发与第二次发送尝试。修实现前预期红色。 |
++| `tests/integration/q1_neg_repeat_test.go` | Q1 ACC-R02-02 负例（真 PG + 嵌入式 MQTT）：重复完成状态帧与迟到旧帧不得改写已成功执行证据、订单主题只允许一条报文；同 `eventId` 控制事件重复 3 次返回 `Duplicate`，`control_events` 恰一行、`task_version`/Outbox/发送尝试/订单授权不新增，同一（步骤,段序号）不得出现两个订单键。 |
++| `tests/integration/q1_neg_unsigned_test.go` | Q1 ACC-R02-04 负例（嵌入式 MQTT，`rcs/sim/#` 全命名空间收集）：未登记设备拒绝且零外发、未签收地图版本能力的车型带 revision 订单 `REJECTED_BEFORE_SEND` + `MAP_REVISION_CAPABILITY_MISSING` 零发布、同车型不带 revision 仍可下发；未登记主题与跨版本主题入站不推进任何设备快照。 |
++| `tests/integration/q1_neg_order_update_test.go` | Q1 ACC-R04-02 负例（真 PG + 嵌入式 MQTT）：同命令重放复用同一订单报文（字节与协议引用不变）、车端确认后重试零发布；未知结果多次重发只落在同一命令与同一订单键，节点/边集不变、`attempt_no` 递增、`task_version` 不推进。 |
++| `tests/integration/q1_neg_restart_ack_test.go` | Q1 ACC-R05-02 负例（真 PG）：适配器重启后按原 `commandId` 重发（`attempt_no=2`、零新命令、物理动作恰一次），旧会话迟到回执 `STALE_SESSION` 且不落控制事件，同 `eventId` 重复回执幂等，任务收敛 SUCCEEDED 且 `finished` 回传恰一次。 |
++| `tests/integration/q1_neg_release_observation_test.go` | Q1 ACC-R03-04 负例（真 PG）：无实占观测/离开证据时终态成功仍保持 OCCUPIED、容量不降、父行不置 RELEASED 并留 `NO_DEPARTURE_EVIDENCE`；设施 clear 反馈投错资源 ID 不影响真实资源且不留幽灵预约/授权行；进入后的可信 clear 仍正常释放（正例对照）。 |
++| `tests/integration/q1_neg_geometry_test.go` | Q1 ACC-R02-S4 负例（真 PG + 嵌入式 MQTT）：节点几何缺失与坐标全零在 observe/enforce 均零外发且台账 `would_reject`/`rejected`；在途占位位姿订单在车型能力降级时冻结不重发（`would_freeze`/`frozen` + `POSE_GEOMETRY_UNAVAILABLE`）；适配器空授权段订单两种模式均须零发布（当前 observe 仍外发，属未修缺口）。 |
++| `tests/integration/q1_neg_dedup_reuse_test.go` | Q1 ACC-R05-03 跨线协议部分（真 PG）：同一“已下发、结果未知”场景下，去重能力已签收车型按原命令重发一次（复用 `command_id`），未签收车型冻结不重发并留 `would_freeze`/`DEDUP_UNPROVEN` 台账，证明去重结论不跨车型复用。 |
++| `tests/integration/q1_neg_release_switch_test.go` | Q1 ACC-R04-03 负例（真 PG）：激活版本 R4→R5 切换后新订单必须携带 R5 哈希与新几何；在途 R4 订单不重发；已下发 R4 授权行的地图版本与目标几何不得被新激活覆盖（当前实现会覆盖，属未修缺口）。 |
++| `tests/integration/q1_neg_r0504_dedup_capability_test.go` | Q1 ACC-R05-04 独立复验（嵌入式 MQTT，未登记车型 `AGV-EP:2.0.0`）：`GetCapabilities`/profile 解析须给出 `CanDeduplicate=false`、`CanQueryResult=false`；无去重能力时下发即冻结，`SendCommand` 计数 0 增量、`send_attempts` 不增长、台账留 `DEDUP_UNPROVEN` 类证据；失败信息区分「行为错」与「证据缺失」。 |
++| `tests/ha/neg_r0503_ha_test.go` | Q1 ACC-R05-03 HA 部分（真 PG + 门禁 harness）：切主推进代次后旧代次重发在发令许可处 `STALE_EPOCH` 拒绝（`permits=0/rejects=1`），发送尝试、`task_version`、任务状态与 WMS 回传零写入，`ha_gate_events` 留 `dispatch.command` 拒绝台账；同步门禁文件后当前代次同一尝试放行（对照）。 |
+ | `tests/integration/traffic_maintenance_test.go` | 交通兜底维护接线测试（2 项，真 PG + bufconn Lua）：等待超时回收（worker 周期撤销超窗未放行预约、释放资源授权并写 `traffic.revoke_expired` 审计，仍有效预约不受影响，重复周期不重复释放/审计）；死锁解除（周期检测等待图闭环、撤销闭环内未放行预约、清理等待边并释放授权，独立资源预约保持，写 `traffic.resolve_deadlocks` 审计且不重复解除）。无 `RCS_TEST_PG_URL` 时跳过。 |
+ | `tests/integration/policy_admin_test.go` | 策略生产入口集成测试（6 项，真 PG/embedded-postgres）：幂等重放与异参冲突、expectedRevision 首写与冲突不推进、copy-forward 新旧快照隔离、remove 删空后空快照可读且版本头推进（R1）、移除目标 404 不记账可重试（R3）、按域继承（inherited/domainId 回填）。 |
+ | `tests/integration/pg_embedded_test.go` | 集成测试进程内 PostgreSQL：未设置 `RCS_TEST_PG_URL` 时用 embedded-postgres 启动一次性真库（空闲端口、临时数据目录，TestMain 结束时停止），设置环境变量时优先外部实例。 |
+diff --git a/rcs-runtime/internal/vda5050/neg_r02_unknown_q1_test.go b/rcs-runtime/internal/vda5050/neg_r02_unknown_q1_test.go
+new file mode 100644
+index 0000000..34306b0
+--- /dev/null
++++ b/rcs-runtime/internal/vda5050/neg_r02_unknown_q1_test.go
+@@ -0,0 +1,147 @@
++package vda5050
++
++// ACC-R02-01 负例（完成证据缺失不得判成功）。本文件只补测试，不改业务实现。
++//
++// 断言依据：23P0 验收断言清单 ACC-R02-01、23Q0 §2.1 与安全不变量 I01/I02。
++// 口径：
++//   - 状态帧未上报 nodeStates/edgeStates/lastNodeSequenceId 时只能 EXECUTION_UNKNOWN
++//     （“停车 + 订单匹配”不等于到达终点）；
++//   - 命令引用与订单证据都没有声明期望终点序号时，不得把“未声明”当作 0；
++//   - 车端 lastNodeSequenceId 未达期望终点序号时不得判成功；
++//   - 动作状态 INITIALIZING 不是 FINISHED，相关推理只能得到 UNKNOWN；
++//   - 对照正例：完成证据齐备时必须判 SUCCEEDED，证明上述断言不是“一律 UNKNOWN”。
++
++import (
++	"testing"
++	"time"
++
++	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
++)
++
++// r02TwoNodeOrder 构造两节点 legacy 订单（无起始序号、无地图版本）：
++// 期望终点序号由节点数推导为 2，唯一已释放边为 E-AC。
++func r02TwoNodeOrder(key string) *rcsv1.RobotOrder {
++	return &rcsv1.RobotOrder{
++		RobotOrderKey: key, UpdateIndex: 0,
++		Nodes: []*rcsv1.RouteNode{
++			{NodeId: "A", Pose: &rcsv1.Pose{MapId: "map-lab", FrameId: "A", XM: 1, YM: 1}},
++			{NodeId: "C", Pose: &rcsv1.Pose{MapId: "map-lab", FrameId: "C", XM: 5, YM: 1}},
++		},
++		Edges: []*rcsv1.RouteEdge{{EdgeId: "E-AC", StartNodeId: "A", EndNodeId: "C"}},
++	}
++}
++
++// r02CompleteState 构造“完成证据齐备”的 3.0.1 状态帧：
++// 停在终点 C、lastNodeSequenceId=2、节点与边均已释放。
++func r02CompleteState(orderKey string, headerID int) *stateMessage {
++	positionInitialized := true
++	seq := 2
++	s := statePayload(VersionVDA301, orderKey, 0, headerID)
++	s.Timestamp = "2026-12-21T10:00:00.000Z"
++	s.Driving = false
++	s.AgvPosition = pos{X: 5, Y: 1, MapId: "map-lab", PositionInitialized: &positionInitialized}
++	s.LastNodeId = "C"
++	s.LastNodeSequenceId = &seq
++	s.NodeStates = []nodeState{
++		{NodeId: "A", SequenceId: 0, Released: true},
++		{NodeId: "C", SequenceId: 2, Released: true},
++	}
++	s.EdgeStates = []edgeState{{EdgeId: "E-AC", SequenceId: 1, Released: true}}
++	return s
++}
++
++// r02Apply 应用状态帧并（可选）写入订单完成证据基准，返回设备状态。
++func r02Apply(t *testing.T, s *stateMessage, order *rcsv1.RobotOrder, withEvidence bool) *deviceState {
++	t.Helper()
++	d := testDevice(VersionVDA301)
++	d.staleAfter = time.Hour
++	if !applyState(d, s, time.Now()) {
++		t.Fatalf("状态帧应被接受（用例前提）")
++	}
++	if withEvidence {
++		d.mu.Lock()
++		d.orderEvidence = orderEvidenceOf(order)
++		d.mu.Unlock()
++	}
++	return d
++}
++
++// TestQ1ACCR0201MissingEvidenceStaysUnknown 验证完成证据缺失的四类负例与一条正例对照。
++func TestQ1ACCR0201MissingEvidenceStaysUnknown(t *testing.T) {
++	const orderKey = "ORD-R02-01"
++	order := r02TwoNodeOrder(orderKey)
++	ref := &rcsv1.ProtocolCommandRef{OrderId: orderKey, OrderUpdateId: protoUint32(0)}
++
++	// ① 缺 nodeStates/edgeStates/lastNodeSequenceId：停车帧不得推断成功。
++	t.Run("状态帧缺完成证据保持UNKNOWN", func(t *testing.T) {
++		s := statePayload(VersionVDA301, orderKey, 0, 1)
++		s.Timestamp = "2026-12-21T10:00:00.000Z"
++		positionInitialized := true
++		s.AgvPosition = pos{X: 5, Y: 1, MapId: "map-lab", PositionInitialized: &positionInitialized}
++		s.LastNodeId = "C"
++		d := r02Apply(t, s, order, true)
++		if d.lastNodeSequenceID != nil || len(d.nodeStates) != 0 || len(d.edgeStates) != 0 {
++			t.Fatalf("① 用例前提不成立：缺证据帧不得沿用旧证据（seq=%v nodes=%d edges=%d）",
++				d.lastNodeSequenceID, len(d.nodeStates), len(d.edgeStates))
++		}
++		if st := inferOrderState(d, ref); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
++			t.Errorf("① 行为错：缺 nodeStates/edgeStates/lastNodeSequenceId 只能判 UNKNOWN，实际 %v", st)
++		}
++	})
++
++	// ② 命令引用未声明期望终点序号、适配器也没有订单证据：不得把“未声明”当 0。
++	t.Run("未声明期望终点不得当作0", func(t *testing.T) {
++		d := r02Apply(t, r02CompleteState(orderKey, 1), nil, false)
++		if d.orderEvidence.has {
++			t.Fatalf("② 用例前提不成立：不应有订单完成证据基准")
++		}
++		if ref.ExpectedLastNodeSequenceId != nil {
++			t.Fatalf("② 用例前提不成立：命令引用不得声明期望终点序号")
++		}
++		if st := inferOrderState(d, ref); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
++			t.Errorf("② 行为错：期望终点序号未声明时只能 UNKNOWN，实际 %v（把未声明当 0）", st)
++		}
++	})
++
++	// ③ 订单期望终点序号为 2，但车端 lastNodeSequenceId=0：不得判成功。
++	t.Run("车端序号未达期望终点保持UNKNOWN", func(t *testing.T) {
++		s := r02CompleteState(orderKey, 1)
++		zero := 0
++		s.LastNodeSequenceId = &zero
++		d := r02Apply(t, s, order, true)
++		if d.orderEvidence.terminalSeq != 2 {
++			t.Fatalf("③ 用例前提不成立：两节点订单期望终点序号应为 2，实际 %d",
++				d.orderEvidence.terminalSeq)
++		}
++		if st := inferOrderState(d, ref); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
++			t.Errorf("③ 行为错：lastNodeSequenceId=0 未达期望终点 2，只能 UNKNOWN，实际 %v", st)
++		}
++	})
++
++	// ④ 动作状态 INITIALIZING：既不是 FINISHED 也不是终态失败，只能 UNKNOWN。
++	t.Run("动作初始化中不得判成功", func(t *testing.T) {
++		withAction := r02TwoNodeOrder(orderKey)
++		withAction.Nodes[1].Actions = []*rcsv1.DeviceAction{{
++			ActionId: "A-PICK-1", ActionType: "pick",
++		}}
++		s := r02CompleteState(orderKey, 1)
++		s.ActionStates = []actionState{{
++			ActionId: "A-PICK-1", ActionType: "pick", ActionStatus: "INITIALIZING",
++		}}
++		d := r02Apply(t, s, withAction, true)
++		if st := inferActionState(d, "A-PICK-1"); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
++			t.Errorf("④ 行为错：INITIALIZING 动作只能推断 UNKNOWN，实际 %v", st)
++		}
++		if st := inferOrderState(d, ref); st == rcsv1.ExecutionState_EXECUTION_SUCCEEDED {
++			t.Errorf("④ 行为错：动作仍在初始化时订单不得判 SUCCEEDED，实际 %v", st)
++		}
++	})
++
++	// 正例对照：证据齐备（到达终点、序号达标、边已释放、停车、位姿新鲜）必须判成功。
++	t.Run("证据齐备判成功", func(t *testing.T) {
++		d := r02Apply(t, r02CompleteState(orderKey, 1), order, true)
++		if st := inferOrderState(d, ref); st != rcsv1.ExecutionState_EXECUTION_SUCCEEDED {
++			t.Errorf("正例 证据缺失判定过严：证据齐备时应 SUCCEEDED，实际 %v", st)
++		}
++	})
++}
+diff --git a/rcs-runtime/internal/vda5050/revision_capability_na_q1_test.go b/rcs-runtime/internal/vda5050/revision_capability_na_q1_test.go
+new file mode 100644
+index 0000000..970a648
+--- /dev/null
++++ b/rcs-runtime/internal/vda5050/revision_capability_na_q1_test.go
+@@ -0,0 +1,109 @@
++package vda5050
++
++// Q1 地图版本证据的三条判定分支（R02/ACC-R02-03，23Q0 §11.6；架构 2026-12-21 终审口径）：
++//  1. 车型 profile 声明不支持（fallback 车型）→ 能力 N/A：`MAP_REVISION_CAPABILITY_NA`；
++//  2. 车型支持（LOAD_CONFIRM/TTL=0）但车端当前未声明 `maps[]` → 证据缺失：
++//     `MAP_REVISION_NOT_DECLARED`；
++//  3. 车端声明同 mapId 的同版本 → 允许成功。
++//
++// 前两条必须 `EXECUTION_UNKNOWN`，任何情况下都不得判 SUCCEEDED。能力 N/A 与证据缺失
++// 是两个不同业务码，不得互相冒充（架构终审明确要求拆分）。
++
++import (
++	"testing"
++	"time"
++
++	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
++)
++
++// TestOrderMapRevisionEvidenceVerdicts 断言三条分支的状态与业务码互不串用。
++func TestOrderMapRevisionEvidenceVerdicts(t *testing.T) {
++	const (
++		orderID = "ORD-CAP-NA"
++		mapID   = "map-lab"
++		hash    = "a1b2c3d4e5f60718" // 16 位十六进制内容哈希夹具（23P0 §0.6）
++	)
++	// build 构造“其余完成证据齐备”的设备状态；deviceRevision 为空表示车端未声明 maps[]。
++	build := func(deviceRevision string, supported bool) *deviceState {
++		order := &rcsv1.RobotOrder{
++			RobotOrderKey: orderID, UpdateIndex: 0, MapRevision: hash,
++			Nodes: []*rcsv1.RouteNode{
++				{NodeId: "A", Pose: &rcsv1.Pose{MapId: mapID, FrameId: "A", XM: 1, YM: 1}},
++				{NodeId: "C", Pose: &rcsv1.Pose{MapId: mapID, FrameId: "C", XM: 5, YM: 1}},
++			},
++			Edges: []*rcsv1.RouteEdge{{EdgeId: "E-AC", StartNodeId: "A", EndNodeId: "C"}},
++		}
++		d := testDevice(VersionVDA301)
++		// testDevice 默认按生产注入的能力位（支持 + LOAD_CONFIRM + TTL=0）；
++		// 能力 N/A 分支显式改为“车型不支持”（等价 fallback 车型 profile）。
++		d.mapRevisionSupported = supported
++		d.staleAfter = time.Hour
++		trueVal := true
++		seq := 2
++		s := statePayload("3.0.1", orderID, 0, 1)
++		s.Timestamp = "2026-12-21T10:00:00.000Z"
++		s.AgvPosition = pos{X: 5, Y: 1, MapId: mapID, PositionInitialized: &trueVal}
++		s.LastNodeId = "C"
++		s.LastNodeSequenceId = &seq
++		s.NodeStates = []nodeState{{NodeId: "A", Released: true},
++			{NodeId: "C", SequenceId: 2, Released: true}}
++		s.EdgeStates = []edgeState{{EdgeId: "E-AC", SequenceId: 1, Released: true}}
++		if deviceRevision != "" {
++			s.Maps = []mapRef{{MapId: mapID, MapVersion: deviceRevision}}
++		}
++		if !applyState(d, s, time.Now()) {
++			t.Fatalf("状态应接受（车端地图版本 %q，能力 %v）", deviceRevision, supported)
++		}
++		d.mu.Lock()
++		d.orderEvidence = orderEvidenceOf(order)
++		d.mu.Unlock()
++		return d
++	}
++	ref := &rcsv1.ProtocolCommandRef{OrderId: orderID, OrderUpdateId: protoUint32(0)}
++	has := func(d *deviceState, code string) bool {
++		return hasFaultCode(buildSnapshot(d).GetFaults(), code)
++	}
++
++	// 分支 1：车型 profile 不支持 → 能力 N/A（不得记“证据缺失”）。
++	na := build("", false)
++	if st := inferOrderState(na, ref); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
++		t.Errorf("车型不支持地图版本时完成判定必须 UNKNOWN，got %v", st)
++	}
++	if !has(na, "MAP_REVISION_CAPABILITY_NA") {
++		t.Errorf("车型不支持应记 MAP_REVISION_CAPABILITY_NA，got %+v",
++			buildSnapshot(na).GetFaults())
++	}
++	if has(na, "MAP_REVISION_NOT_DECLARED") {
++		t.Errorf("车型不支持不得记为“车端未声明”证据，got %+v",
++			buildSnapshot(na).GetFaults())
++	}
++	if has(na, "MAP_REVISION_MISMATCH") {
++		t.Errorf("能力 N/A 不得误记版本不一致，got %+v", buildSnapshot(na).GetFaults())
++	}
++
++	// 分支 2：车型支持但车端未声明 maps[] → 证据缺失（不得记能力 N/A）。
++	notDeclared := build("", true)
++	if st := inferOrderState(notDeclared, ref); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
++		t.Errorf("车型支持但车端未声明 maps[] 时必须 UNKNOWN，got %v", st)
++	}
++	if !has(notDeclared, "MAP_REVISION_NOT_DECLARED") {
++		t.Errorf("应记 MAP_REVISION_NOT_DECLARED，got %+v",
++			buildSnapshot(notDeclared).GetFaults())
++	}
++	if has(notDeclared, "MAP_REVISION_CAPABILITY_NA") {
++		t.Errorf("车型支持时不得把证据缺失记成能力 N/A，got %+v",
++			buildSnapshot(notDeclared).GetFaults())
++	}
++
++	// 分支 3：车型支持且车端声明同版本 → 允许成功，且不得出现任一缺口码。
++	ok := build(hash, true)
++	if st := inferOrderState(ok, ref); st != rcsv1.ExecutionState_EXECUTION_SUCCEEDED {
++		t.Errorf("车端声明同版本且证据齐备应 SUCCEEDED，got %v", st)
++	}
++	for _, code := range []string{"MAP_REVISION_CAPABILITY_NA", "MAP_REVISION_NOT_DECLARED",
++		"MAP_REVISION_MISMATCH"} {
++		if has(ok, code) {
++			t.Errorf("版本匹配时不得记 %s，got %+v", code, buildSnapshot(ok).GetFaults())
++		}
++	}
++}
+diff --git a/rcs-runtime/internal/vda5050/vda5050_test.go b/rcs-runtime/internal/vda5050/vda5050_test.go
+index aab4836..17bbdb4 100644
+--- a/rcs-runtime/internal/vda5050/vda5050_test.go
++++ b/rcs-runtime/internal/vda5050/vda5050_test.go
+@@ -190,7 +190,7 @@ func TestInferExecutionState(t *testing.T) {
+ // 旧版本或未上报都不得判成功；只有版本一致且其它完成证据齐备才 SUCCEEDED。
+ func TestOrderMapRevisionEvidence(t *testing.T) {
+ 	order := &rcsv1.RobotOrder{
+-		RobotOrderKey: "ORD-MAP", UpdateIndex: 0, MapRevision: "5",
++		RobotOrderKey: "ORD-MAP", UpdateIndex: 0, MapRevision: "a1b2c3d4e5f60718",
+ 		Nodes: []*rcsv1.RouteNode{
+ 			{NodeId: "A", Pose: &rcsv1.Pose{MapId: "map-lab", FrameId: "A", XM: 1, YM: 1}},
+ 			{NodeId: "C", Pose: &rcsv1.Pose{MapId: "map-lab", FrameId: "C", XM: 5, YM: 1}},
+@@ -223,8 +223,8 @@ func TestOrderMapRevisionEvidence(t *testing.T) {
+ 		return d
+ 	}
+ 	ref := &rcsv1.ProtocolCommandRef{OrderId: "ORD-MAP", OrderUpdateId: protoUint32(0)}
+-	// 同 mapId 旧版本：完成证据齐备也不得判成功。
+-	if st := inferOrderState(build("4"), ref); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
++	// 同 mapId 旧版本（16 位内容哈希）：完成证据齐备也不得判成功。
++	if st := inferOrderState(build("0f1e2d3c4b5a6978"), ref); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
+ 		t.Errorf("同 mapId 旧 revision 不得判成功，got %v", st)
+ 	}
+ 	// 车端未上报地图版本：不可证明，回退 UNKNOWN。
+@@ -232,12 +232,12 @@ func TestOrderMapRevisionEvidence(t *testing.T) {
+ 		t.Errorf("缺地图版本证据应 UNKNOWN，got %v", st)
+ 	}
+ 	// 版本一致：正例判成功。
+-	if st := inferOrderState(build("5"), ref); st != rcsv1.ExecutionState_EXECUTION_SUCCEEDED {
++	if st := inferOrderState(build("a1b2c3d4e5f60718"), ref); st != rcsv1.ExecutionState_EXECUTION_SUCCEEDED {
+ 		t.Errorf("版本一致且证据齐备应 SUCCEEDED，got %v", st)
+ 	}
+ 	// 快照须把车端地图版本上报核心（可核对证据）。
+-	if maps := buildSnapshot(build("5")).GetMaps(); len(maps) != 1 ||
+-		maps[0].GetMapId() != "map-lab" || maps[0].GetMapVersion() != "5" {
++	if maps := buildSnapshot(build("a1b2c3d4e5f60718")).GetMaps(); len(maps) != 1 ||
++		maps[0].GetMapId() != "map-lab" || maps[0].GetMapVersion() != "a1b2c3d4e5f60718" {
+ 		t.Errorf("快照应携带车端地图版本，got %+v", maps)
+ 	}
+ }
+diff --git a/rcs-runtime/tests/e2e/q1_multihop_e2e_test.go b/rcs-runtime/tests/e2e/q1_multihop_e2e_test.go
+index ed7d0dd..82db34b 100644
+--- a/rcs-runtime/tests/e2e/q1_multihop_e2e_test.go
++++ b/rcs-runtime/tests/e2e/q1_multihop_e2e_test.go
+@@ -29,6 +29,7 @@ import (
+ 	"net/http"
+ 	"os"
+ 	"regexp"
++	"sort"
+ 	"strings"
+ 	"sync"
+ 	"testing"
+@@ -337,6 +338,18 @@ func (c *q1OrderCapture) get(orderID string) ([]byte, bool) {
+ 	return raw, ok
+ }
+ 
++// orderIDs 返回已捕获的订单键集合（排序后），用于断言“报文层面段数”。
++func (c *q1OrderCapture) orderIDs() []string {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	out := make([]string, 0, len(c.orders))
++	for id := range c.orders {
++		out = append(out, id)
++	}
++	sort.Strings(out)
++	return out
++}
++
+ // q1e2eCaptureOrders 在 broker 上订阅出站主题，捕获真实下发的订单报文。
+ func q1e2eCaptureOrders(t *testing.T, broker string) *q1OrderCapture {
+ 	t.Helper()
+@@ -422,6 +435,42 @@ func q1e2eAssertSegmentWire(t *testing.T, capture *q1OrderCapture, key, from, to
+ 		t.Errorf("段 %s releasedThroughSequence 必须等于授权段上限 %d，实际 %v",
+ 			key, maxTo, order.ReleasedThroughSequence)
+ 	}
++	// 补强（逐段、非写死常量）：授权段区间必须从 sequenceId 0 起、彼此首尾相接，
++	// 且释放上限同时覆盖到订单末节点序号——避免“只覆盖首段”的订单也判通过。
++	type segRange struct{ from, to int }
++	ranges := make([]segRange, 0, len(order.AuthorizedSegments))
++	for _, seg := range order.AuthorizedSegments {
++		ranges = append(ranges, segRange{from: seg.FromSequence, to: seg.ToSequence})
++	}
++	if len(ranges) > 0 {
++		sort.Slice(ranges, func(i, j int) bool { return ranges[i].from < ranges[j].from })
++		if ranges[0].from != 0 {
++			t.Errorf("段 %s authorizedSegments 必须从 sequenceId 0 起，实际首段 %d..%d",
++				key, ranges[0].from, ranges[0].to)
++		}
++		for i := 1; i < len(ranges); i++ {
++			if ranges[i].from != ranges[i-1].to+1 {
++				t.Errorf("段 %s authorizedSegments 区间不连续：第 %d 段 %d..%d 未衔接上一段 %d..%d",
++					key, i+1, ranges[i].from, ranges[i].to, ranges[i-1].from, ranges[i-1].to)
++			}
++		}
++		if last := ranges[len(ranges)-1]; last.from > last.to {
++			t.Errorf("段 %s authorizedSegments 末段区间非法：%d..%d", key, last.from, last.to)
++		}
++	}
++	// 报文层面核对释放上限：releasedThroughSequence 必须等于订单末节点 sequenceId，
++	// 且节点序号自 0 起逐级递增（段内覆盖完整，不是只释放了首个节点）。
++	lastSeq := order.Nodes[len(order.Nodes)-1].SequenceID
++	for i, n := range order.Nodes {
++		if n.SequenceID != i*2 {
++			t.Errorf("段 %s 第 %d 个节点 sequenceId=%d，期望 %d（节点/边序号交错）",
++				key, i+1, n.SequenceID, i*2)
++		}
++	}
++	if order.ReleasedThroughSequence == nil || *order.ReleasedThroughSequence != lastSeq {
++		t.Errorf("段 %s releasedThroughSequence 必须等于末节点 sequenceId %d，实际 %v",
++			key, lastSeq, order.ReleasedThroughSequence)
++	}
+ 	if order.TargetPose == nil {
+ 		t.Errorf("段 %s 报文缺少 targetPose", key)
+ 	} else {
+@@ -692,6 +741,14 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
+ 			wirePositions[nodeID] = pos
+ 		}
+ 	}
++	// 补强（报文级段数）：订单主题上出现的订单键必须**恰为**登记的 4 段键，
++	// 既证明四段都真的下发（不是只发首段），也证明没有多出来的旧段/重复段报文。
++	capturedIDs := orderCapture.orderIDs()
++	sortedWant := append([]string(nil), wantKeys...)
++	sort.Strings(sortedWant)
++	if strings.Join(capturedIDs, ",") != strings.Join(sortedWant, ",") {
++		t.Errorf("R02-00：报文层面应恰有 4 段订单键 %v，实际捕获 %v", sortedWant, capturedIDs)
++	}
+ 
+ 	// 断言 2：任务终态 SUCCEEDED 且 WMS 投影 finished；中间三段都已段末确认，
+ 	// 段成功只推进步骤，不提前判任务成功。
+diff --git a/rcs-runtime/tests/ha/neg_r0503_ha_test.go b/rcs-runtime/tests/ha/neg_r0503_ha_test.go
+new file mode 100644
+index 0000000..6df5f06
+--- /dev/null
++++ b/rcs-runtime/tests/ha/neg_r0503_ha_test.go
+@@ -0,0 +1,134 @@
++package hatest
++
++// ACC-R05-03（HA 部分）：切主推进代次后，旧主的重发必须在发令许可处被代次栅栏拒绝
++// （STALE_EPOCH），零外发、发送尝试不变、任务终态与 WMS 回传零写入。
++//
++// 本文件只补测试，不改业务实现。断言依据：23P0 ACC-R05-03、20 §3.4（代次栅栏）与
++// 不变量 I06/I08。跨线协议部分（去重结论不跨车型复用）见
++// tests/integration/q1_neg_dedup_reuse_test.go。
++
++import (
++	"context"
++	"strings"
++	"testing"
++
++	"rcs.local/runtime/internal/core"
++	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
++)
++
++// TestQ1ACCR0503OldEpochResendFenced 验证旧代次重发被拒且零业务写，并附当前代次放行对照。
++func TestQ1ACCR0503OldEpochResendFenced(t *testing.T) {
++	h := newHarness(t, "site-r0503", "boot-r0503")
++	// enforce：缺失/过期代次的发令一律拒绝（产品要求的 fail-closed 基线）。
++	h.store.ConfigureEpochPolicy(core.EpochEnforcementEnforce, nil)
++	baseEpoch := activateWithGuard(t, h)
++	seedHATopology(t, h)
++
++	ctx := context.Background()
++	session, err := h.startSession(ctx, "V-1", "conn-r0503", 0, epoch(baseEpoch))
++	if err != nil {
++		t.Fatalf("登记设备会话失败: %v", err)
++	}
++	gen := session.GetSessionGeneration()
++	reportPositionedState(t, h, "V-1", gen, 2, "A", "map-lab", 11, 22)
++	taskID := submitHAAssignedTask(t, h, "EXT-R0503", rcsv1.TaskState_TASK_RUNNING)
++
++	// 前置：旧主已下发、结果未知的命令与“待重发”的第二次发送尝试（真实重发入口）。
++	h.exec(t, `UPDATE rcs_core.command_intents
++	           SET command_id='cmd-r0503', device_id='V-1', session_generation=$2,
++	               state='attempted', result_state='attempted'
++	           WHERE site_id=$1 AND task_id=$3`, h.siteID, int64(gen), taskID)
++	h.exec(t, `INSERT INTO rcs_core.send_attempts
++	           (attempt_id, site_id, device_id, session_generation, command_id, attempt_no,
++	            task_id, step_id, protocol_ref, disposition, sent_at, expires_at)
++	           VALUES ('att-r0503',$1,'V-1',$2,'cmd-r0503',2,$3,'load-1',
++	                   '{"protocolVersion":"fake","actionId":"cmd-r0503"}'::jsonb,
++	                   'attempted', now()-interval '2 seconds', now()+interval '1 hour')`,
++		h.siteID, int64(gen), taskID)
++	beforeVersion := h.scalarInt(t,
++		`SELECT task_version FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2`, taskID, h.siteID)
++	beforeAttempts := h.scalarInt(t,
++		`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id=$1 AND task_id=$2`,
++		h.siteID, taskID)
++
++	// 切主：同一 timeline 推进代次，旧主上下文仍携带旧代次。
++	if got := advanceEpoch(t, h, 2); got != baseEpoch+1 {
++		t.Fatalf("期望代次推进到 %d，实际 %d", baseEpoch+1, got)
++	}
++
++	adapter := &epochCheckingAdapter{
++		store: h.store, siteID: h.siteID, deviceID: "V-1", generation: gen,
++	}
++	oldReq := &rcsv1.SendCommandRequest{
++		Context:   h.reqCtx("req-r0503-resend", epoch(baseEpoch)),
++		Target:    &rcsv1.DeviceSession{DeviceId: "V-1", SessionGeneration: gen},
++		CommandId: "cmd-r0503", AttemptNo: 2, TaskId: taskID, StepId: "load-1",
++		Payload: &rcsv1.SendCommandRequest_RobotAction{
++			RobotAction: &rcsv1.DeviceAction{ActionType: "load"},
++		},
++	}
++	rep, err := adapter.SendCommand(ctx, oldReq)
++	if err == nil || rep.GetDisposition() == rcsv1.SendCommandReply_ATTEMPTED {
++		t.Fatalf("旧代次重发必须被拒绝，实际 rep=%+v err=%v", rep, err)
++	}
++	if !strings.Contains(describeErr(err), "STALE_EPOCH") {
++		t.Errorf("证据缺失：旧代次重发应以 STALE_EPOCH 拒绝，实际 %v", err)
++	}
++	adapter.mu.Lock()
++	permits, rejects := adapter.permits, adapter.rejects
++	adapter.mu.Unlock()
++	if permits != 0 || rejects != 1 {
++		t.Errorf("旧代次重发必须零放行一次拒绝，实际 permits=%d rejects=%d", permits, rejects)
++	}
++	// 零业务写：发送尝试、任务版本、终态与 WMS 回传都不变。
++	if n := h.scalarInt(t,
++		`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id=$1 AND task_id=$2`,
++		h.siteID, taskID); n != beforeAttempts {
++		t.Errorf("旧代次重发新增了发送尝试：%d 条，期望 %d 条", n, beforeAttempts)
++	}
++	if v := h.scalarInt(t,
++		`SELECT task_version FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2`,
++		taskID, h.siteID); v != beforeVersion {
++		t.Errorf("旧代次重发推进了 task_version：%d，期望 %d", v, beforeVersion)
++	}
++	if state := h.scalarInt(t,
++		`SELECT state FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2`,
++		taskID, h.siteID); state != int(rcsv1.TaskState_TASK_RUNNING) {
++		t.Errorf("旧代次重发改写了任务状态：%d，期望 RUNNING(%d)",
++			state, int(rcsv1.TaskState_TASK_RUNNING))
++	}
++	if n := h.scalarInt(t,
++		`SELECT count(*) FROM rcs_core.outbox
++		 WHERE site_id=$1 AND task_id=$2 AND lower(payload::text) LIKE '%finished%'`,
++		h.siteID, taskID); n != 0 {
++		t.Errorf("旧代次重发写了 WMS finished 回传：%d 条", n)
++	}
++	// 门禁台账必须可定位（发令门禁 dispatch.command + STALE_EPOCH）。
++	if n := h.scalarInt(t,
++		`SELECT count(*) FROM rcs_core.ha_gate_events
++		 WHERE site_id=$1 AND operation='dispatch.command' AND reason LIKE '%STALE_EPOCH%'`,
++		h.siteID); n == 0 {
++		t.Errorf("证据缺失：缺少 dispatch.command/STALE_EPOCH 的门禁台账")
++	}
++
++	// 对照：把门禁文件同步到新代次后，当前代次下同一尝试必须放行
++	// （证明拒绝来自代次栅栏，而不是夹具不可用）。
++	h.writeGates(t, baseEpoch+1)
++	currentReq := &rcsv1.SendCommandRequest{
++		Context:   h.reqCtx("req-r0503-current", epoch(baseEpoch+1)),
++		Target:    &rcsv1.DeviceSession{DeviceId: "V-1", SessionGeneration: gen},
++		CommandId: "cmd-r0503", AttemptNo: 2, TaskId: taskID, StepId: "load-1",
++		Payload: &rcsv1.SendCommandRequest_RobotAction{
++			RobotAction: &rcsv1.DeviceAction{ActionType: "load"},
++		},
++	}
++	if _, err := adapter.SendCommand(ctx, currentReq); err != nil {
++		t.Fatalf("当前代次发令应放行，实际 %v", err)
++	}
++	adapter.mu.Lock()
++	permits = adapter.permits
++	adapter.mu.Unlock()
++	if permits != 1 {
++		t.Errorf("当前代次应放行一次，实际 %d 次（栅栏误伤）", permits)
++	}
++}
+diff --git a/rcs-runtime/tests/integration/q0_t0_01_order_authenticity_test.go b/rcs-runtime/tests/integration/q0_t0_01_order_authenticity_test.go
+index a3dc21f..df6b7cb 100644
+--- a/rcs-runtime/tests/integration/q0_t0_01_order_authenticity_test.go
++++ b/rcs-runtime/tests/integration/q0_t0_01_order_authenticity_test.go
+@@ -280,42 +280,128 @@ func TestQ0T001OrderMatchesAuthorizedSegment(t *testing.T) {
+ 	}
+ }
+ 
+-// TestQ0T001UnreachableTargetRejected（R04 负例）——只登记并授权 A→B、目标 C 在
+-// 调度图中不可达时，必须拒绝下发：不得生成 `[A B]` 订单，也不得把 load 落到首个
+-// hop 终点 B；原始 `E-A-C` 伪边回归必须能被点名捕获。
+-func TestQ0T001UnreachableTargetRejected(t *testing.T) {
+-	const siteID = "site-a"
+-	store, sched, testURL := startScheduler(t, siteID)
+-	seedDomain(t, testURL, siteID, "dom-1")
+-	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
+-	// 仅 A→B 登记并授权；B→C、A→C 均不存在，目标 C 不可达。
+-	seedGraphEdge(t, testURL, siteID, "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "B", 1)
+-	seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
+-
+-	ledger := newActionLedger()
+-	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", true, ledger)
+-	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
+-	taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q0-T001-R04-NEG", "C", "V-1")
+-	seedRobotIntent(t, testURL, siteID, taskID, "intent-q0-t001-neg", "load-1",
+-		"robot.load", "", `{"station":"C"}`)
++// TestQ0T001NoContinuationPointRejected（R04 负例，「段末不可解析」）——段末等待点
++// 无法解析成可安全停车并重新申请授权的点时，订单编译永远收不了段，走尽已授权前缀
++// 后必须拒绝下发：零订单、零发送调用、零 send_attempts。
++//
++// 三轮口径演变（本用例经三次改写，保留全过程便于复核，避免留下“语义已过时的绿”）：
++//  1. 第 1 轮（12a10db 之前，原名 TestQ0T001UnreachableTargetRejected）：
++//     以「目标 C 在调度图中不可达」作为拒绝前提。该前提在 D+A 分段实现下已失效——
++//     只要存在「段末即合法等待点」的已授权前缀，先编首段在段末等待续段是
++//     ACC-R04-00 的**正例**；旧用例只是碰巧因「地图几何缺失」零外发通过，
++//     并非真的触发了不可达拒绝。
++//  2. 第 2 轮（60f46d4）把拒绝前提收紧为「wait_point_id ≠ end_node」（等待点不是
++//     段末节点即判不可续）。5307eec 起这条前提也不成立：走廊边 A→B 的等待点本就
++//     允许指向更远的等待位 B2（正例见 TestQ0T001CorridorPrefixStopsAtFirstWaitPoint）。
++//  3. 第 3 轮（5307eec，现行口径）：投影等待点校验改为「段末可解析性」试金石，
++//     只拒绝两类制品——(1) 等待点节点不在发布节点集合中（漏发布/拼写错误）；
++//     (2) 等待点从段末节点沿已发布有向边超过 32 跳不可达（maxWaitPointHops=32，
++//     与订单编译 nextSegmentPath 的 32 跳预算同口径）。本用例即按这两类重写为
++//     真正的负例，并显式 seed 段末几何，排除「几何缺失」导致的偶然零外发。
++func TestQ0T001NoContinuationPointRejected(t *testing.T) {
++	// 子例 1：等待点指向不存在的节点——段末 B 永远等不到可解析的等待点。
++	t.Run("等待点节点不存在", func(t *testing.T) {
++		const siteID = "site-a"
++		store, sched, testURL := startScheduler(t, siteID)
++		seedDomain(t, testURL, siteID, "dom-1")
++		seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
++		// 仅 A→B 登记并授权；目标 C 不在图上。段末等待点写 "W-4100"（发布集合中不存在）。
++		seedGraphEdge(t, testURL, siteID, "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "W-4100", 1)
++		seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
++		seedActiveActivation(t, testURL, siteID, "act-q0-t001-nocont")
++		seedMapNodePose(t, testURL, siteID, "act-q0-t001-nocont", "map-lab", "B", 33, 44)
++
++		ledger := newActionLedger()
++		robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", true, ledger)
++		reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
++		taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q0-T001-R04-NEG", "C", "V-1")
++		seedRobotIntent(t, testURL, siteID, taskID, "intent-q0-t001-neg", "load-1",
++			"robot.load", "", `{"station":"C"}`)
++
++		order, attempts := runOrderWorker(t, store, sched, robot, testURL, siteID, 900*time.Millisecond)
++		// 零外发三重证据：适配器未收到订单、未登记发送尝试、无段行可核对。
++		if order != nil {
++			t.Errorf("R04：段末等待点不可解析时必须拒绝下发，实际下发订单 nodes=%v edges=%v；%s",
++				orderNodeIDs(order), orderEdgeIDs(order),
++				strings.Join(explainRouteAnomaly(t, testURL, siteID, order, "C",
++					map[string]bool{"E-A-B": true}), "；"))
++		}
++		robot.mu.Lock()
++		calls := robot.sendCalls
++		robot.mu.Unlock()
++		if calls != 0 {
++			t.Errorf("R04：段末等待点不可解析时适配器发送次数必须为 0，实际 %d", calls)
++		}
++		if attempts != 0 {
++			t.Errorf("R04：段末等待点不可解析时不得登记发送尝试，实际 %d 条", attempts)
++		}
++		if n := queryCount(t, testURL,
++			`SELECT count(*) FROM rcs_core.order_authorization
++			 WHERE site_id=$1 AND task_id=$2`, siteID, taskID); n != 0 {
++			t.Errorf("R04：拒绝下发时不得登记段授权证据，实际 %d 条", n)
++		}
++		// 台账点名拒绝原因：证明拦截来自段末可解析性，而不是其它前置条件（如几何缺失）。
++		if n := queryCount(t, testURL,
++			`SELECT count(*) FROM rcs_core.audit_log
++			 WHERE site_id=$1 AND action='order_contract' AND result='rejected'
++			   AND detail->>'reason'='SEGMENT_END_NOT_CONTINUABLE'`, siteID); n == 0 {
++			t.Errorf("R04：应记录 rejected/SEGMENT_END_NOT_CONTINUABLE 台账，实际 0 条")
++		}
++	})
+ 
+-	order, attempts := runOrderWorker(t, store, sched, robot, testURL, siteID, 900*time.Millisecond)
+-	// 零外发三重证据：适配器未收到订单、未登记发送尝试、无订单可核对。
+-	if order != nil {
+-		t.Errorf("R04：目标 C 不可达必须拒绝下发，实际下发订单 nodes=%v edges=%v；%s",
+-			orderNodeIDs(order), orderEdgeIDs(order),
+-			strings.Join(explainRouteAnomaly(t, testURL, siteID, order, "C",
+-				map[string]bool{"E-A-B": true}), "；"))
+-	}
+-	robot.mu.Lock()
+-	calls := robot.sendCalls
+-	robot.mu.Unlock()
+-	if calls != 0 {
+-		t.Errorf("R04：目标不可达时适配器发送次数必须为 0，实际 %d", calls)
+-	}
+-	if attempts != 0 {
+-		t.Errorf("R04：目标不可达时不得登记发送尝试，实际 %d 条", attempts)
+-	}
++	// 子例 2：等待点在 32 跳之外——33 条边串成走廊 A→N01→…→N33，每条边的等待点都写
++	// 走廊末节点 N33：从 A 到 N33 需要 33 跳，超过 32 跳解析上限（maxWaitPointHops），
++	// 任何一跳都收不了段，编译走满 32 跳预算后必须拒绝。
++	t.Run("等待点超过32跳不可达", func(t *testing.T) {
++		const siteID = "site-a"
++		const hops = 33
++		store, sched, testURL := startScheduler(t, siteID)
++		seedDomain(t, testURL, siteID, "dom-1")
++		seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
++		prev := "A"
++		for i := 1; i <= hops; i++ {
++			node := fmt.Sprintf("N%02d", i)
++			seedGraphEdge(t, testURL, siteID, fmt.Sprintf("E-%02d", i), prev, node, 1.0,
++				fmt.Sprintf("R-%02d", i), fmt.Sprintf("cg-%02d", i), "N33", 1)
++			prev = node
++		}
++		// 目标 C 不在图上：只能沿走廊走，且没有任何一跳能在 32 跳内解析到等待点 N33。
++		seedActiveActivation(t, testURL, siteID, "act-q0-t001-far")
++
++		ledger := newActionLedger()
++		robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", true, ledger)
++		reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
++		taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q0-T001-R04-FAR", "C", "V-1")
++		seedRobotIntent(t, testURL, siteID, taskID, "intent-q0-t001-far", "load-1",
++			"robot.load", "", `{"station":"C"}`)
++
++		// 观察窗放宽到 3s：33 跳走廊要逐跳走满 32 跳预算才会触发拒绝。
++		order, attempts := runOrderWorker(t, store, sched, robot, testURL, siteID, 3*time.Second)
++		if order != nil {
++			t.Errorf("R04：等待点超过 32 跳不可达时必须拒绝下发，实际下发订单 nodes=%v edges=%v",
++				orderNodeIDs(order), orderEdgeIDs(order))
++		}
++		robot.mu.Lock()
++		calls := robot.sendCalls
++		robot.mu.Unlock()
++		if calls != 0 {
++			t.Errorf("R04：等待点超过 32 跳不可达时适配器发送次数必须为 0，实际 %d", calls)
++		}
++		if attempts != 0 {
++			t.Errorf("R04：等待点超过 32 跳不可达时不得登记发送尝试，实际 %d 条", attempts)
++		}
++		if n := queryCount(t, testURL,
++			`SELECT count(*) FROM rcs_core.order_authorization
++			 WHERE site_id=$1 AND task_id=$2`, siteID, taskID); n != 0 {
++			t.Errorf("R04：拒绝下发时不得登记段授权证据，实际 %d 条", n)
++		}
++		if n := queryCount(t, testURL,
++			`SELECT count(*) FROM rcs_core.audit_log
++			 WHERE site_id=$1 AND action='order_contract' AND result='rejected'
++			   AND detail->>'reason'='SEGMENT_END_NOT_CONTINUABLE'`, siteID); n == 0 {
++			t.Errorf("R04：应记录 rejected/SEGMENT_END_NOT_CONTINUABLE 台账，实际 0 条")
++		}
++	})
+ }
+ 
+ // TestQ0T001MultiHopAuthorizedKeepsActionOffFirstHop（R04 负例，多跳）——A→B、B→C
+diff --git a/rcs-runtime/tests/integration/q1_map_revision_capability_gate_test.go b/rcs-runtime/tests/integration/q1_map_revision_capability_gate_test.go
+new file mode 100644
+index 0000000..cf88e82
+--- /dev/null
++++ b/rcs-runtime/tests/integration/q1_map_revision_capability_gate_test.go
+@@ -0,0 +1,63 @@
++package integration
++
++// Q1 地图版本能力门禁的**独立**验证（ACC-R02-03，不使用实现方单测的构造）。
++//
++// 口径（23P0 §0.6 / 23Q0 §11.6）：车型 profile 不支持地图版本证据时，带 revision 的
++// 类型化订单必须在**发令许可之前**拒绝，处置 REJECTED_BEFORE_SEND 且业务码为
++// MAP_REVISION_CAPABILITY_MISSING，零 MQTT 发布、零许可复核调用。
++// 夹具：AGV-EP 走 2.0.0（未登记车型 → fallback profile，SupportsMapRevision=false）；
++// 对照 AGV-21 走 2.1.0（SIM-01 档，LOAD_CONFIRM/TTL=0）同订单必须放行。
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
++)
++
++// TestQ1MapRevisionCapabilityGateRejectsUnsupportedVehicle 验证不支持车型被能力门禁拒绝。
++func TestQ1MapRevisionCapabilityGateRejectsUnsupportedVehicle(t *testing.T) {
++	ctx := context.Background()
++	broker := startBroker(t)
++	permit := &fakePermit{}
++	client := startVdaServerWithPermit(t, broker, "site-a",
++		[]string{"AGV-EP:2.0.0", "AGV-21:2.1.0"}, permit, true)
++	collectEP := vdaCollect(t, broker, "collect-revcap-ep", "rcs/sim/order/AGV-EP")
++	collect21 := vdaCollect(t, broker, "collect-revcap-21", "rcs/sim/order/AGV-21")
++
++	// 不支持车型：带 revision 的类型化订单必须被拒。
++	orderEP := vgTypedOrder(t, "RK-REVCAP-EP")
++	orderEP.MapRevision = "a1b2c3d4e5f60718"
++	rep, err := client.SendCommand(ctx,
++		gatewayOrderReq("site-a", "AGV-EP", "CMD-REVCAP-EP", orderEP))
++	if err != nil {
++		t.Fatalf("能力拒绝应返回拒绝回复而不是 RPC 错误: %v", err)
++	}
++	if got := rep.GetDisposition(); got != rcsv1.SendCommandReply_REJECTED_BEFORE_SEND {
++		t.Errorf("不支持车型的带 revision 订单必须 REJECTED_BEFORE_SEND，实际 %v", got)
++	}
++	if code := rep.GetReason().GetCode(); code != "MAP_REVISION_CAPABILITY_MISSING" {
++		t.Errorf("业务码应为 MAP_REVISION_CAPABILITY_MISSING，实际 %q", code)
++	}
++	permit.mu.Lock()
++	calls := permit.calls
++	permit.mu.Unlock()
++	if calls != 0 {
++		t.Errorf("能力门禁必须先于发令许可：许可复核被调用 %d 次，期望 0", calls)
++	}
++	time.Sleep(150 * time.Millisecond)
++	if got := len(collectEP.messages()); got != 0 {
++		t.Errorf("能力拒绝后必须零发布，实际 %d 条", got)
++	}
++
++	// 对照：SIM-01（2.1.0）同一订单放行，证明拒绝来自能力位而非订单夹具。
++	order21 := vgTypedOrder(t, "RK-REVCAP-21")
++	order21.MapRevision = "a1b2c3d4e5f60718"
++	rep21, err := client.SendCommand(ctx,
++		gatewayOrderReq("site-a", "AGV-21", "CMD-REVCAP-21", order21))
++	if err != nil || rep21.GetDisposition() != rcsv1.SendCommandReply_ATTEMPTED {
++		t.Fatalf("SIM-01 支持版本证据应放行: rep=%+v err=%v", rep21, err)
++	}
++	waitFor(t, 5*time.Second, func() bool { return len(collect21.messages()) >= 1 })
++}
+diff --git a/rcs-runtime/tests/integration/q1_map_revision_test.go b/rcs-runtime/tests/integration/q1_map_revision_test.go
+index 1951c5b..69ab227 100644
+--- a/rcs-runtime/tests/integration/q1_map_revision_test.go
++++ b/rcs-runtime/tests/integration/q1_map_revision_test.go
+@@ -22,10 +22,12 @@ package integration
+ 
+ import (
+ 	"context"
++	"log/slog"
+ 	"reflect"
+ 	"regexp"
+ 	"sort"
+ 	"strings"
++	"sync"
+ 	"testing"
+ 	"time"
+ 
+@@ -272,3 +274,132 @@ func TestQ1VehicleProfileMapRevisionCapability(t *testing.T) {
+ 		"仅 mapId（无 revision）判 UNKNOWN；会话重建/重启/地图切换后未重新确认判 UNKNOWN；" +
+ 		"mapRevisionSource 本期统一 LOAD_CONFIRM（事件型，TTL=0）；factsheet 仅预留")
+ }
++
++// q1mSeedActivationManifest 为激活登记写入清单版本（R02/Q-10 门禁的输入）：
++// 激活清单声明 `versions.mapRevision` 即要求订单声明地图版本，首单同样生效。
++func q1mSeedActivationManifest(t *testing.T, testURL, siteID, activationID, revision string) {
++	t.Helper()
++	manifest := `{"versions":{"mapRevision":"` + revision + `"}}`
++	if _, err := pgxMustConn(t, testURL).Exec(context.Background(),
++		`INSERT INTO rcs_core.activations
++		 (activation_id, site_id, release_id, manifest, state, requested_by)
++		 VALUES ($1,$2,'rel-q1m',$3::jsonb,'active','qa')
++		 ON CONFLICT (activation_id) DO UPDATE
++		 SET manifest=EXCLUDED.manifest, site_id=EXCLUDED.site_id, updated_at=now()`,
++		activationID, siteID, manifest); err != nil {
++		t.Fatalf("写入激活清单版本失败: %v", err)
++	}
++}
++
++// q1mLogCapture 捕获工作者日志：把错误与属性拼成一行，供业务码断言使用。
++type q1mLogCapture struct {
++	mu  sync.Mutex
++	buf strings.Builder
++}
++
++// Enabled 实现 slog.Handler：测试需要全部级别（含 Debug 的门禁日志）。
++func (c *q1mLogCapture) Enabled(context.Context, slog.Level) bool { return true }
++
++// Handle 实现 slog.Handler：记录消息与属性（错误信息含业务码）。
++func (c *q1mLogCapture) Handle(_ context.Context, rec slog.Record) error {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.buf.WriteString(rec.Message)
++	rec.Attrs(func(a slog.Attr) bool {
++		c.buf.WriteString(" " + a.Key + "=" + a.Value.String())
++		return true
++	})
++	c.buf.WriteString("\n")
++	return nil
++}
++
++// WithAttrs 实现 slog.Handler：本用例不需要分组属性。
++func (c *q1mLogCapture) WithAttrs([]slog.Attr) slog.Handler { return c }
++
++// WithGroup 实现 slog.Handler：本用例不需要分组。
++func (c *q1mLogCapture) WithGroup(string) slog.Handler { return c }
++
++// String 返回已捕获日志（并发安全）。
++func (c *q1mLogCapture) String() string {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.buf.String()
++}
++
++// TestQ1FirstOrderRevisionGate 锁定首单地图版本的两条集成行为（R02/Q-10）：
++//   - 投影列 `map_node_poses.map_revision` 为空时，位姿与订单必须回退激活清单
++//     `manifest->versions.mapRevision`，且**不得**出现 MAP_REVISION_MISSING
++//     （该组合下门禁被回退链短路，见子用例内说明）；
++//   - 投影列有版本时，订单、节点位姿与授权行持久化必须一致携带该版本并正常下发。
++func TestQ1FirstOrderRevisionGate(t *testing.T) {
++	seed := func(t *testing.T, siteID, poseRevision string) (*q1mSite, *q1mLogCapture) {
++		t.Helper()
++		store, sched, testURL := startScheduler(t, siteID)
++		seedDomain(t, testURL, siteID, "dom-1")
++		seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
++		edge := q1mEdge{id: "E-AC", from: "A", to: "C", resource: "res-ac", waitPoint: "W-A"}
++		seedGraphEdge(t, testURL, siteID, edge.id, edge.from, edge.to, 1.0, edge.resource,
++			"cg-"+edge.id, edge.waitPoint, 1)
++		seedResourceAuth(t, testURL, siteID, edge.resource, 1, "cg-"+edge.id)
++		activationID := "act-" + siteID
++		q1mSeedActivation(t, testURL, siteID, activationID)
++		q1mSeedActivationManifest(t, testURL, siteID, activationID, q1mMapHashR5)
++		q1mSeedNodePoseRev(t, testURL, siteID, activationID, "map-lab", "A", poseRevision, 11, 22)
++		q1mSeedNodePoseRev(t, testURL, siteID, activationID, "map-lab", "C", poseRevision, 33, 44)
++		robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, newActionLedger())
++		reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
++		taskID := seedAssignedTask(t, store, testURL, siteID, "ext-"+siteID, "C", "V-1")
++		seedRobotIntent(t, testURL, siteID, taskID, "intent-"+siteID, "load-1",
++			"robot.load", "", `{"station":"C"}`)
++		site := &q1mSite{store: store, robot: robot, testURL: testURL, siteID: siteID, taskID: taskID}
++		logs := &q1mLogCapture{}
++		luaClient := startLuaServer(t, []string{siteID})
++		runWorker(t, store, sched, core.WorkerConfig{
++			SiteID: siteID, Interval: 20 * time.Millisecond, ResendAfter: 50 * time.Millisecond,
++			Lua: luaClient, Robot: robot, Logger: slog.New(logs),
++		})
++		return site, logs
++	}
++
++	// 关键发现（2026-12-21，b8081f8 实测）：清单声明 revision + 投影列 map_revision 为空
++	// 时，order.go::mapNodePose 的版本回退链会把 manifest->versions.mapRevision 填进位姿
++	// （order.go:459-470），因此 orderRevisionRequired 为真时 targetPose 必然非空，
++	// MAP_REVISION_MISSING 门禁（order.go:292-301）在该组合下不可达（仅激活切换竞态可触发）。
++	// 本子用例锁回退链行为并显式断言“不得出现该码”，把不可达性变成可复跑证据。
++	t.Run("manifest_revision_fills_pose_without_gate", func(t *testing.T) {
++		site, logs := seed(t, "site-rev-missing", "")
++		order := q1mWaitAnyOrder(t, site.robot, 5*time.Second)
++		if got := order.GetMapRevision(); got != q1mMapHashR5 {
++			t.Errorf("投影列空时位姿必须回退激活清单版本 %q，实际 %q", q1mMapHashR5, got)
++		}
++		for _, node := range order.GetNodes() {
++			if got := node.GetPose().GetMapRevision(); got != q1mMapHashR5 {
++				t.Errorf("节点 %s 位姿版本应回退清单版本 %q，实际 %q",
++					node.GetNodeId(), q1mMapHashR5, got)
++			}
++		}
++		if got := q1mStoredTargetRevision(t, site.testURL, site.siteID,
++			order.GetRobotOrderKey()); got != q1mMapHashR5 {
++			t.Errorf("授权行持久化版本应为 %q（回退链），实际 %q", q1mMapHashR5, got)
++		}
++		if strings.Contains(logs.String(), "MAP_REVISION_MISSING") {
++			t.Errorf("回退链生效时不应触发 MAP_REVISION_MISSING 门禁，日志: %s", logs.String())
++		}
++	})
++
++	t.Run("revision_present_dispatches", func(t *testing.T) {
++		site, _ := seed(t, "site-rev-ok", q1mMapHashR5)
++		order := q1mWaitAnyOrder(t, site.robot, 5*time.Second)
++		if got := order.GetMapRevision(); got != q1mMapHashR5 {
++			t.Errorf("位姿带版本时订单必须声明该版本 %q，实际 %q", q1mMapHashR5, got)
++		}
++		if got := q1mStoredTargetRevision(t, site.testURL, site.siteID,
++			order.GetRobotOrderKey()); got != q1mMapHashR5 {
++			t.Errorf("授权行持久化版本应为 %q，实际 %q", q1mMapHashR5, got)
++		}
++		if n := queryCount(t, site.testURL,
++			`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id=$1`, site.siteID); n == 0 {
++			t.Errorf("位姿带版本时应正常产生下发尝试")
++		}
++	})
++}
+diff --git a/rcs-runtime/tests/integration/q1_neg_blocked_no_prefix_test.go b/rcs-runtime/tests/integration/q1_neg_blocked_no_prefix_test.go
+new file mode 100644
+index 0000000..fdd2d83
+--- /dev/null
++++ b/rcs-runtime/tests/integration/q1_neg_blocked_no_prefix_test.go
+@@ -0,0 +1,143 @@
++package integration
++
++// 对应行为（Q1 封路口径，SEGMENT_UNAVAILABLE 不再回退“已授权前缀”）：
++// 不可通行（保护资源实占/未知即封路）时，续段规划返回 Blocked，工作者必须保持
++// RUNNING 等待：**零外发**——不得把已授权前缀再编一段下发，也不得换键重派续段。
++// 只有“真正图上不可达”（不封路也不可达、NoRoute 且 !Blocked）才允许编前缀段。
++//
++// 已有用例 TestQ1ContinuationBlockedKeepsWaiting 断言了“不产生 -s2 段行、任务保持
++// RUNNING”，但没有断言外发次数/发送尝试不增长（旧实现若把前缀段按同键重发即可漏过），
++// 本用例补齐“封路 = 零外发”的这一环，并同时覆盖首段即封路的情形。
++
++import (
++	"context"
++	"strings"
++	"testing"
++	"time"
++
++	"rcs.local/runtime/internal/core"
++	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
++)
++
++// TestQ1NegBlockedSegmentNoPrefixDispatch 封路时零外发、不回退前缀段。
++func TestQ1NegBlockedSegmentNoPrefixDispatch(t *testing.T) {
++	const siteID = "site-a"
++
++	// 种子：A→B、B→C 两跳，目标 C；B→C 的资源 R-BC 由本用例按需封路。
++	seedBlockedSite := func(t *testing.T, extTaskID, activationID string) (
++		*core.Store, *core.Scheduler, string, *fakeRobotAdapter, string) {
++		t.Helper()
++		store, sched, testURL := startScheduler(t, siteID)
++		seedDomain(t, testURL, siteID, "dom-1")
++		seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
++		seedGraphEdge(t, testURL, siteID, "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "B", 1)
++		seedGraphEdge(t, testURL, siteID, "E-B-C", "B", "C", 1.0, "R-BC", "cg-bc", "C", 1)
++		seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
++		seedResourceAuth(t, testURL, siteID, "R-BC", 1, "cg-bc")
++		seedActiveActivation(t, testURL, siteID, activationID)
++		seedMapNodePose(t, testURL, siteID, activationID, "map-lab", "B", 33, 44)
++		seedMapNodePose(t, testURL, siteID, activationID, "map-lab", "C", 55, 66)
++
++		ledger := newActionLedger()
++		robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, ledger)
++		reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
++		taskID := seedAssignedTask(t, store, testURL, siteID, extTaskID, "C", "V-1")
++		seedRobotIntent(t, testURL, siteID, taskID, "intent-"+extTaskID, "load-1",
++			"robot.load", "", `{"station":"C"}`)
++		return store, sched, testURL, robot, taskID
++	}
++
++	// 子例 1：续段封路——首段已下发后 B→C 被封，到段末回证也不得外发任何新订单。
++	t.Run("续段封路零外发", func(t *testing.T) {
++		store, sched, testURL, robot, taskID := seedBlockedSite(t, "EXT-Q1-NEG-BLOCKED-CONT", "act-blocked-cont")
++		luaClient := startLuaServer(t, []string{siteID})
++		runWorker(t, store, sched, core.WorkerConfig{
++			SiteID: siteID, Interval: 20 * time.Millisecond, ResendAfter: 50 * time.Millisecond,
++			Lua: luaClient, Robot: robot,
++		})
++		seg1Key := "RO-" + taskID + "-load-1-s1"
++		waitOrderKey(t, robot, seg1Key, 5*time.Second)
++
++		// 封路：续段资源 R-BC 被实占（03 §3.3：保护资源所在边封路）。
++		if _, err := pgxMustConn(t, testURL).Exec(context.Background(),
++			`UPDATE rcs_core.resource_authorizations SET state='OCCUPIED'
++			 WHERE site_id=$1 AND physical_resource_id='R-BC'`, siteID); err != nil {
++			t.Fatalf("封路失败: %v", err)
++		}
++		reportVehiclePose(t, store, siteID, "V-1", robot.generation, "B", "map-lab", 33, 44)
++		robot.mu.Lock()
++		baseSends := robot.sendCalls
++		cmdID, ref := robot.lastCommandID, robot.lastProtocolRef
++		robot.mu.Unlock()
++		baseAttempts := queryCount(t, testURL,
++			`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id=$1`, siteID)
++		// 回证首段执行成功：段末证据齐备，唯一挡住续段的就是封路。
++		if err := robot.report(context.Background(), cmdID, ref); err != nil {
++			t.Fatalf("回证首段失败: %v", err)
++		}
++		time.Sleep(900 * time.Millisecond)
++
++		robot.mu.Lock()
++		lastKey := ""
++		if robot.lastOrder != nil {
++			lastKey = robot.lastOrder.GetRobotOrderKey()
++		}
++		sends := robot.sendCalls
++		robot.mu.Unlock()
++		if sends != baseSends {
++			t.Errorf("封路时不得外发任何订单：外发次数应保持 %d，实际 %d（最近订单 %s）",
++				baseSends, sends, lastKey)
++		}
++		if lastKey != seg1Key {
++			t.Errorf("封路时不得退化下发前缀段/换键续段：最近订单应为首段 %s，实际 %s", seg1Key, lastKey)
++		}
++		if strings.HasSuffix(lastKey, "-s2") {
++			t.Errorf("封路时不得下发续段订单，实际 %s", lastKey)
++		}
++		if n := queryCount(t, testURL,
++			`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id=$1`, siteID); n != baseAttempts {
++			t.Errorf("封路时不得新增发送尝试：应保持 %d 条，实际 %d 条", baseAttempts, n)
++		}
++		if n := queryCount(t, testURL,
++			`SELECT count(*) FROM rcs_core.order_authorization
++			 WHERE site_id=$1 AND task_id=$2`, siteID, taskID); n != 1 {
++			t.Errorf("封路时只应有首段段行，实际 %d 条", n)
++		}
++		if state, wms := q1mTaskState(t, testURL, siteID, taskID); rcsv1.TaskState(state) != rcsv1.TaskState_TASK_RUNNING {
++			t.Errorf("封路等待期间任务必须保持 RUNNING(5)，实际 %d（wms=%s）", state, wms)
++		}
++	})
++
++	// 子例 2：首段即封路——B→C 在首单编译前就被封，既不得编 B→C，也不得退化成
++	// 前缀段 A→B 下发（必须整体等待，零外发）。
++	t.Run("首段封路零外发", func(t *testing.T) {
++		store, sched, testURL, robot, taskID := seedBlockedSite(t, "EXT-Q1-NEG-BLOCKED-FIRST", "act-blocked-first")
++		if _, err := pgxMustConn(t, testURL).Exec(context.Background(),
++			`UPDATE rcs_core.resource_authorizations SET state='OCCUPIED'
++			 WHERE site_id=$1 AND physical_resource_id='R-BC'`, siteID); err != nil {
++			t.Fatalf("封路失败: %v", err)
++		}
++		order, attempts := runOrderWorker(t, store, sched, robot, testURL, siteID, 900*time.Millisecond)
++		if order != nil {
++			t.Errorf("封路时不得下发订单（含前缀段），实际下发 %s nodes=%v",
++				order.GetRobotOrderKey(), orderNodeIDs(order))
++		}
++		robot.mu.Lock()
++		sends := robot.sendCalls
++		robot.mu.Unlock()
++		if sends != 0 {
++			t.Errorf("封路时适配器发送次数必须为 0，实际 %d", sends)
++		}
++		if attempts != 0 {
++			t.Errorf("封路时不得登记发送尝试，实际 %d 条", attempts)
++		}
++		if n := queryCount(t, testURL,
++			`SELECT count(*) FROM rcs_core.order_authorization
++			 WHERE site_id=$1 AND task_id=$2`, siteID, taskID); n != 0 {
++			t.Errorf("封路时不得登记段授权证据，实际 %d 条", n)
++		}
++		if state, wms := q1mTaskState(t, testURL, siteID, taskID); rcsv1.TaskState(state) != rcsv1.TaskState_TASK_RUNNING {
++			t.Errorf("封路等待期间任务必须保持 RUNNING(5)，实际 %d（wms=%s）", state, wms)
++		}
++	})
++}
+diff --git a/rcs-runtime/tests/integration/q1_neg_dedup_reuse_test.go b/rcs-runtime/tests/integration/q1_neg_dedup_reuse_test.go
+new file mode 100644
+index 0000000..798e3ee
+--- /dev/null
++++ b/rcs-runtime/tests/integration/q1_neg_dedup_reuse_test.go
+@@ -0,0 +1,122 @@
++package integration
++
++// ACC-R05-03（跨线协议部分）：去重能力结论不得跨车型/协议复用。
++// 本文件只补测试，不改业务实现。
++//
++// 断言依据：23P0 验收断言清单 ACC-R05-03、23Q0 §2.2（结果未知的分流）与不变量 I05。
++// 口径：在完全相同的“已下发、结果未知”场景下，只有同时签收“结果可查 + 可去重”的
++// 车型才允许按原命令重发；未签收的车型必须冻结对账、不重发（安全底线不下调），
++// 说明去重结论是按车型能力取得的，不能从一台车/一条协议外推到另一台。
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"rcs.local/runtime/internal/core"
++	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
++)
++
++// r0503Run 预置“已下发、结果未知”的场景并观察重发行为，返回重发次数、库地址、
++// 任务 ID 与假适配器基座。noDedup=true 时使用“去重能力未签收”的车型能力。
++func r0503Run(t *testing.T, extID string, noDedup bool) (int, string, string, *fakeRobotAdapter) {
++	t.Helper()
++	const siteID = "site-a"
++	store, sched, testURL := startScheduler(t, siteID)
++	seedDomain(t, testURL, siteID, "dom-1")
++	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
++	seedGraphEdge(t, testURL, siteID, "edge-1", "N1", "P-01", 1.0, "R1", "cg-1", "N1", 2)
++	seedResourceAuth(t, testURL, siteID, "R1", 1, "cg-1")
++	seedActiveActivation(t, testURL, siteID, "act-"+extID)
++	seedMapNodePose(t, testURL, siteID, "act-"+extID, "map-lab", "P-01", 30, 40)
++
++	ledger := newActionLedger()
++	base := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, ledger)
++	var robot rcsv1.RobotAdapterClient = base
++	if noDedup {
++		robot = &noDedupRobotAdapter{fakeRobotAdapter: base}
++	}
++	reportVehiclePose(t, store, siteID, "V-1", base.generation, "N1", "map-lab", 11, 22)
++	taskID := seedAssignedTask(t, store, testURL, siteID, extID, "P-01", "V-1")
++	seedRobotIntent(t, testURL, siteID, taskID, "intent-"+extID, "load-1",
++		"robot.load", "", `{"station":"P-01"}`)
++
++	// 前置：命令已下发、适配器重启后不认识它（结果未知），宽限期已过。
++	ctx := context.Background()
++	conn := pgxMustConn(t, testURL)
++	if _, err := conn.Exec(ctx,
++		`UPDATE rcs_core.command_intents
++		 SET command_id='cmd-r0503', device_id='V-1', session_generation=$2,
++		     state='attempted', result_state='attempted'
++		 WHERE site_id=$1 AND task_id=$3`, siteID, int64(base.generation), taskID); err != nil {
++		t.Fatalf("预置命令意图失败: %v", err)
++	}
++	if _, err := conn.Exec(ctx,
++		`INSERT INTO rcs_core.send_attempts
++		 (attempt_id, site_id, device_id, session_generation, command_id, attempt_no,
++		  task_id, step_id, protocol_ref, disposition, sent_at, expires_at)
++		 VALUES ('att-r0503',$1,'V-1',$2,'cmd-r0503',1,$3,'load-1',
++		         jsonb_build_object('protocolVersion','fake','orderId',$4::text,'orderUpdateId',0),
++		         'attempted', now()-interval '2 seconds', now()+interval '1 hour')`,
++		siteID, int64(base.generation), taskID, "RO-"+taskID+"-load-1-s1"); err != nil {
++		t.Fatalf("预置发送尝试失败: %v", err)
++	}
++
++	luaClient := startLuaServer(t, []string{siteID})
++	cancel, _ := runWorker(t, store, sched, core.WorkerConfig{
++		SiteID: siteID, Interval: 20 * time.Millisecond, ResendAfter: 50 * time.Millisecond,
++		Lua: luaClient, Robot: robot,
++	})
++	time.Sleep(600 * time.Millisecond)
++	cancel()
++	base.mu.Lock()
++	calls := base.sendCalls
++	base.mu.Unlock()
++	return calls, testURL, taskID, base
++}
++
++// TestQ1ACCR0503DedupNotReusedAcrossVehicleTypes 用同一场景对比两种车型能力的分流结果。
++func TestQ1ACCR0503DedupNotReusedAcrossVehicleTypes(t *testing.T) {
++	// V-1：结果可查 + 可去重已签收 → 允许按原 commandId 重发一次。
++	callsDedup, urlDedup, _, _ := r0503Run(t, "EXT-R0503-DEDUP", false)
++	if callsDedup != 1 {
++		t.Errorf("去重已签收车型：结果未知时允许按原命令重发一次，实际 SendCommand %d 次",
++			callsDedup)
++	}
++	if n := queryCount(t, urlDedup,
++		`SELECT count(DISTINCT command_id) FROM rcs_core.send_attempts
++		 WHERE site_id='site-a' AND device_id='V-1'`); n != 1 {
++		t.Errorf("去重已签收车型：重发必须复用原命令，实际 %d 个不同 command_id", n)
++	}
++	if n := queryCount(t, urlDedup,
++		`SELECT count(*) FROM rcs_core.send_attempts
++		 WHERE site_id='site-a' AND device_id='V-1' AND attempt_no=2`); n != 1 {
++		t.Errorf("去重已签收车型：重发必须登记 attempt_no=2，实际 %d 条", n)
++	}
++
++	// V-2：去重能力未签收 → 同一场景必须冻结对账、不重发（结论不得复用）。
++	callsNoDedup, urlNoDedup, taskNoDedup, _ := r0503Run(t, "EXT-R0503-NODEDUP", true)
++	if callsNoDedup != 0 {
++		t.Errorf("去重未签收车型：结果未知时禁止重发，实际 SendCommand %d 次"+
++			"（去重结论被跨车型复用）", callsNoDedup)
++	}
++	if n := queryCount(t, urlNoDedup,
++		`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id='site-a' AND device_id='V-1'`); n != 1 {
++		t.Errorf("去重未签收车型：不得登记第二次发送尝试，实际 %d 条，期望 1", n)
++	}
++	if n := queryCount(t, urlNoDedup,
++		`SELECT count(*) FROM rcs_core.audit_log
++		 WHERE site_id='site-a' AND action='order_contract' AND result='would_freeze'
++		   AND detail->>'reason'='DEDUP_UNPROVEN'`); n < 1 {
++		t.Errorf("证据缺失：缺少 would_freeze/DEDUP_UNPROVEN 冻结台账")
++	}
++	var resultState string
++	if err := pgxMustConn(t, urlNoDedup).QueryRow(context.Background(),
++		`SELECT coalesce(result_state,'') FROM rcs_core.command_intents
++		 WHERE site_id='site-a' AND task_id=$1`, taskNoDedup).Scan(&resultState); err != nil {
++		t.Fatalf("读取命令结果失败: %v", err)
++	}
++	if resultState != "attempted" {
++		t.Errorf("observe 模式不得改写命令结果：%q，期望 attempted", resultState)
++	}
++}
+diff --git a/rcs-runtime/tests/integration/q1_neg_geometry_test.go b/rcs-runtime/tests/integration/q1_neg_geometry_test.go
+new file mode 100644
+index 0000000..87e2fc5
+--- /dev/null
++++ b/rcs-runtime/tests/integration/q1_neg_geometry_test.go
+@@ -0,0 +1,271 @@
++package integration
++
++// ACC-R02-S4 负例（几何/契约证据缺失必须 fail-closed，两种契约模式一致）。
++// 本文件只补测试，不改业务实现。
++//
++// 断言依据：23P0 验收断言清单 ACC-R02-S4、23Q0 §3（站点开关语义）与不变量 I04。
++// 口径：
++//   - 节点几何缺失、几何坐标全零（未标定）时，observe 与 enforce 都必须拒绝下发：
++//     零订单报文、零发送尝试、台账结果分别为 would_reject / rejected；
++//   - 外发订单缺授权段（契约字段）时，适配器在 observe 与 enforce 两种模式下都必须
++//     零发布——observe 只允许“多记证据”，不允许把无法核对的订单真的发给车；
++//   - 在途占位位姿订单在两种模式下都冻结对账（不重发），台账 would_freeze / frozen。
++
++import (
++	"context"
++	"log/slog"
++	"testing"
++	"time"
++
++	"google.golang.org/grpc"
++
++	"rcs.local/runtime/internal/core"
++	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
++	"rcs.local/runtime/internal/vda5050"
++)
++
++// r02s4ContractCases 是两种契约模式对应的台账结果码。
++var r02s4ContractCases = []struct{ mode, reject, freeze string }{
++	{mode: string(core.OrderContractObserve), reject: "would_reject", freeze: "would_freeze"},
++	{mode: string(core.OrderContractEnforce), reject: "rejected", freeze: "frozen"},
++}
++
++// r02s4GeometrySite 建立“单跳 N1→P-01”站点并以指定契约模式启动工作者。
++// pose 为 nil 表示不投影 P-01 几何；否则按给定坐标投影（全零表示未标定）。
++// 返回存储、库地址、任务与假适配器（观察是否发生外发）。
++func r02s4GeometrySite(t *testing.T, mode, extID string, pose *[2]float64) (
++	*core.Store, string, string, *fakeRobotAdapter) {
++	t.Helper()
++	const siteID = "site-a"
++	store, sched, testURL := startScheduler(t, siteID)
++	seedDomain(t, testURL, siteID, "dom-1")
++	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
++	seedGraphEdge(t, testURL, siteID, "edge-1", "N1", "P-01", 1.0, "R1", "cg-1", "N1", 2)
++	seedResourceAuth(t, testURL, siteID, "R1", 1, "cg-1")
++	activationID := "act-" + extID
++	seedActiveActivation(t, testURL, siteID, activationID)
++	if pose != nil {
++		seedMapNodePose(t, testURL, siteID, activationID, "map-lab", "P-01", pose[0], pose[1])
++	}
++	ledger := newActionLedger()
++	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, ledger)
++	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "N1", "map-lab", 11, 22)
++	taskID := seedAssignedTask(t, store, testURL, siteID, extID, "P-01", "V-1")
++	seedRobotIntent(t, testURL, siteID, taskID, "intent-"+extID, "load-1",
++		"robot.load", "", `{"station":"P-01"}`)
++	luaClient := startLuaServer(t, []string{siteID})
++	cancel, _ := runWorker(t, store, sched, core.WorkerConfig{
++		SiteID: siteID, Interval: 20 * time.Millisecond, ResendAfter: 50 * time.Millisecond,
++		Lua: luaClient, Robot: robot, OrderContractMode: core.OrderContractMode(mode),
++	})
++	// 观察多个调度周期：任何外发都会发生在该窗口内。
++	time.Sleep(500 * time.Millisecond)
++	cancel()
++	return store, testURL, taskID, robot
++}
++
++// r02s4AssertNoPublish 断言窗口内零外发、零发送尝试、任务保持 RUNNING。
++func r02s4AssertNoPublish(t *testing.T, testURL, siteID, taskID, scene string,
++	robot *fakeRobotAdapter) {
++	t.Helper()
++	robot.mu.Lock()
++	calls, last := robot.sendCalls, robot.lastOrder
++	robot.mu.Unlock()
++	if calls != 0 || last != nil {
++		t.Errorf("%s：行为错：必须有零外发，实际 SendCommand %d 次（订单 %v）",
++			scene, calls, last.GetRobotOrderKey())
++	}
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id=$1 AND device_id='V-1'`,
++		siteID); n != 0 {
++		t.Errorf("%s：行为错：拒绝下发不得登记发送尝试，实际 %d 条", scene, n)
++	}
++	if state, wms := q1mTaskState(t, testURL, siteID, taskID); state != 5 {
++		t.Errorf("%s：任务必须保持 RUNNING(5)，实际 %d（wms=%s）", scene, state, wms)
++	}
++}
++
++// r02s4AssertLedger 断言契约台账可定位（结果码 + 原因码）。
++func r02s4AssertLedger(t *testing.T, testURL, siteID, result, reason, scene string) {
++	t.Helper()
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.audit_log
++		 WHERE site_id=$1 AND action='order_contract' AND result=$2
++		   AND detail->>'reason'=$3`, siteID, result, reason); n == 0 {
++		t.Errorf("%s：证据缺失：缺少 result=%s reason=%s 的契约台账", scene, result, reason)
++	}
++}
++
++// r02s4LegacyAdapter 模拟“车型能力降级为不支持类型化订单”的适配器：工作者只能
++// 把在途业务步骤降级为设备动作，此时占位位姿的在途订单必须冻结而不是重发。
++type r02s4LegacyAdapter struct {
++	*fakeRobotAdapter
++}
++
++// GetCapabilities 返回不支持类型化订单的能力矩阵。
++func (a *r02s4LegacyAdapter) GetCapabilities(context.Context, *rcsv1.DeviceRequest,
++	...grpc.CallOption) (*rcsv1.DeviceCapabilities, error) {
++	return &rcsv1.DeviceCapabilities{
++		SupportsTypedOrder: false,
++		Actions: []*rcsv1.SupportedAction{
++			{ActionType: "pick", CanQueryResult: true, CanDeduplicate: true},
++			{ActionType: "drop", CanQueryResult: true, CanDeduplicate: true},
++		},
++	}, nil
++}
++
++// r02s4VdaClient 以指定契约模式启动 rcs-vda5050 适配器并返回客户端。
++func r02s4VdaClient(t *testing.T, broker, mode string) rcsv1.RobotAdapterClient {
++	t.Helper()
++	cfg := vda5050.Config{
++		SiteID: "site-a", MQTTAddr: broker, Namespace: "rcs/sim", StaleAfter: 30,
++		OrderContractMode: vda5050.OrderContractMode(mode),
++		Vehicles: []vda5050.VehicleConfig{{
++			ID: "AGV-21", Protocol: "2.1.0", Model: "sim-agv",
++			VehicleType: "SIM-01", MapRevisions: []string{"map-sim"},
++			SupportsTypedOrder: true,
++			TypedOrderFeatures: []string{"edge_actions", "reverse_travel", "order_actions"},
++		}},
++	}
++	svc := vda5050.NewServiceWithPermit(cfg,
++		slog.New(slog.NewTextHandler(nopWriter{}, nil)), &fakePermit{})
++	if err := svc.Start(context.Background(), broker); err != nil {
++		t.Fatalf("适配器连接 broker 失败: %v", err)
++	}
++	t.Cleanup(svc.Stop)
++	return bufconnRobotClient(t, svc)
++}
++
++// TestQ1ACCR02S4GeometryFailClosedBothModes 覆盖几何缺失/未标定/契约不完整/在途占位四类场景。
++func TestQ1ACCR02S4GeometryFailClosedBothModes(t *testing.T) {
++	for _, tc := range r02s4ContractCases {
++		tc := tc
++		t.Run(tc.mode+"/节点几何缺失", func(t *testing.T) {
++			_, testURL, taskID, robot := r02s4GeometrySite(t, tc.mode, "EXT-S4-"+tc.mode, nil)
++			r02s4AssertNoPublish(t, testURL, "site-a", taskID, "几何缺失/"+tc.mode, robot)
++			r02s4AssertLedger(t, testURL, "site-a", tc.reject, "POSE_GEOMETRY_UNAVAILABLE",
++				"几何缺失/"+tc.mode)
++		})
++
++		t.Run(tc.mode+"/几何坐标全零", func(t *testing.T) {
++			zero := [2]float64{0, 0}
++			_, testURL, taskID, robot := r02s4GeometrySite(t, tc.mode,
++				"EXT-S4Z-"+tc.mode, &zero)
++			r02s4AssertNoPublish(t, testURL, "site-a", taskID, "未标定几何/"+tc.mode, robot)
++			r02s4AssertLedger(t, testURL, "site-a", tc.reject, "POSE_GEOMETRY_UNAVAILABLE",
++				"未标定几何/"+tc.mode)
++		})
++
++		t.Run(tc.mode+"/在途占位订单冻结", func(t *testing.T) {
++			const siteID = "site-a"
++			// 车型能力降级为“不支持类型化订单”：在途订单只能按设备动作重发，
++			// 而此时授权行登记的是历史占位位姿（无地图几何）→ 必须冻结对账、不重发。
++			store, sched, testURL := startScheduler(t, siteID)
++			seedDomain(t, testURL, siteID, "dom-1")
++			seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
++			seedGraphEdge(t, testURL, siteID, "edge-1", "N1", "P-01", 1.0, "R1", "cg-1", "N1", 2)
++			seedResourceAuth(t, testURL, siteID, "R1", 1, "cg-1")
++			seedActiveActivation(t, testURL, siteID, "act-s4p-"+tc.mode)
++			seedMapNodePose(t, testURL, siteID, "act-s4p-"+tc.mode, "map-lab", "P-01", 30, 40)
++			ledger := newActionLedger()
++			base := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, ledger)
++			robot := &r02s4LegacyAdapter{fakeRobotAdapter: base}
++			reportVehiclePose(t, store, siteID, "V-1", base.generation, "N1", "map-lab", 11, 22)
++			taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-S4P-"+tc.mode, "P-01", "V-1")
++			seedRobotIntent(t, testURL, siteID, taskID, "intent-s4p-"+tc.mode, "load-1",
++				"robot.load", "", `{"station":"P-01"}`)
++			// 前置：命令已下发但结果未知，且当时登记的订单是历史占位位姿（旧版订单键）。
++			legacyKey := "RO-LEGACY-" + taskID
++			if _, err := pgxMustConn(t, testURL).Exec(context.Background(),
++				`UPDATE rcs_core.command_intents
++				 SET command_id='cmd-legacy', device_id='V-1', session_generation=$3,
++				     state='attempted', result_state='attempted'
++				 WHERE site_id=$1 AND task_id=$2`,
++				siteID, taskID, int64(base.generation)); err != nil {
++				t.Fatalf("预置命令意图失败: %v", err)
++			}
++			if _, err := pgxMustConn(t, testURL).Exec(context.Background(),
++				`INSERT INTO rcs_core.send_attempts
++				 (attempt_id, site_id, device_id, session_generation, command_id, attempt_no,
++				  task_id, step_id, protocol_ref, disposition, sent_at, expires_at)
++				 VALUES ('att-legacy',$1,'V-1',$2,'cmd-legacy',1,$3,'load-1',
++				         jsonb_build_object('protocolVersion','fake','orderId',$4::text,
++				                            'orderUpdateId',0),
++				         'attempted', now()-interval '2 seconds', now()+interval '1 hour')`,
++				siteID, int64(base.generation), taskID, legacyKey); err != nil {
++				t.Fatalf("预置发送尝试失败: %v", err)
++			}
++			if _, err := pgxMustConn(t, testURL).Exec(context.Background(),
++				`INSERT INTO rcs_core.order_authorization
++				 (site_id, order_key, task_id, command_id, step_key, segment_seq,
++				  target_pose, authorized_segments)
++				 VALUES ($1,$2,$3,'cmd-legacy','load-1',1,
++				         '{"poseSource":"placeholder","mapId":"map-lab","xM":0,"yM":0}'::jsonb,
++				         '[]'::jsonb)`,
++				siteID, legacyKey, taskID); err != nil {
++				t.Fatalf("预置占位授权失败: %v", err)
++			}
++			luaClient := startLuaServer(t, []string{siteID})
++			cancel, _ := runWorker(t, store, sched, core.WorkerConfig{
++				SiteID: siteID, Interval: 20 * time.Millisecond,
++				ResendAfter: 50 * time.Millisecond, Lua: luaClient, Robot: robot,
++				OrderContractMode: core.OrderContractMode(tc.mode),
++			})
++			time.Sleep(600 * time.Millisecond)
++			cancel()
++
++			base.mu.Lock()
++			calls := base.sendCalls
++			base.mu.Unlock()
++			if calls != 0 {
++				t.Errorf("在途占位订单/%s：行为错：无地图几何的在途订单禁止重发，实际 SendCommand %d 次",
++					tc.mode, calls)
++			}
++			if n := queryCount(t, testURL,
++				`SELECT count(*) FROM rcs_core.send_attempts
++				 WHERE site_id=$1 AND device_id='V-1'`, siteID); n != 1 {
++				t.Errorf("在途占位订单/%s：不得登记新的发送尝试，实际 %d 条，期望 1",
++					tc.mode, n)
++			}
++			r02s4AssertLedger(t, testURL, siteID, tc.freeze, "POSE_GEOMETRY_UNAVAILABLE",
++				"在途占位订单/"+tc.mode)
++			if state, wms := q1mTaskState(t, testURL, siteID, taskID); state != 5 {
++				t.Errorf("在途占位订单/%s：任务必须保持 RUNNING(5)，实际 %d（wms=%s）",
++					tc.mode, state, wms)
++			}
++		})
++	}
++
++	// ③ 外发订单缺授权段：适配器契约校验，两种模式都必须零发布。
++	for _, tc := range r02s4ContractCases {
++		tc := tc
++		t.Run(tc.mode+"/空授权段订单零发布", func(t *testing.T) {
++			broker := startBroker(t)
++			client := r02s4VdaClient(t, broker, tc.mode)
++			orders := vdaCollect(t, broker, "acc-s4-"+tc.mode, "rcs/sim/#")
++			// 只缺授权段：目标位姿与释放边界齐备，违例必须精确指向授权段缺失。
++			order := vgTypedOrder(t, "RK-S4-"+tc.mode)
++			order.AuthorizedSegments = nil
++			order.TargetPose = &rcsv1.Pose{MapId: "map-sim", FrameId: "N2", XM: 5, YM: 1}
++			rep, err := client.SendCommand(context.Background(),
++				robotOrderReq("site-a", "AGV-21", "CMD-S4-"+tc.mode, 1, order))
++			if err != nil {
++				t.Fatalf("契约缺失应返回拒绝回复而非错误: %v", err)
++			}
++			time.Sleep(200 * time.Millisecond)
++			if n := len(orders.messages()); n != 0 {
++				t.Errorf("空授权段订单/%s：行为错：无法核对的订单必须零发布，实际 %d 条报文",
++					tc.mode, n)
++			}
++			if n := len(orders.messages()); n == 0 &&
++				rep.GetDisposition() != rcsv1.SendCommandReply_REJECTED_BEFORE_SEND {
++				t.Errorf("空授权段订单/%s：证据缺失：零发布时必须回 REJECTED_BEFORE_SEND，实际 %v",
++					tc.mode, rep.GetDisposition())
++			}
++			if code := rep.GetReason().GetCode(); code != "ORDER_CONTRACT_VIOLATION" {
++				t.Errorf("空授权段订单/%s：拒绝码应为 ORDER_CONTRACT_VIOLATION，实际 %q",
++					tc.mode, code)
++			}
++		})
++	}
++}
+diff --git a/rcs-runtime/tests/integration/q1_neg_order_update_test.go b/rcs-runtime/tests/integration/q1_neg_order_update_test.go
+new file mode 100644
+index 0000000..b6d44c0
+--- /dev/null
++++ b/rcs-runtime/tests/integration/q1_neg_order_update_test.go
+@@ -0,0 +1,191 @@
++package integration
++
++// ACC-R04-02 负例（同命令重放不得产生第二条订单/第二条边）。本文件只补测试，不改业务实现。
++//
++// 断言依据：23P0 验收断言清单 ACC-R04-02、23Q0 §2（订单更新语义）与不变量 I01/I04。
++// 口径：
++//   - 同一 commandId 重试必须复用同一条已编译订单报文（orderId/orderUpdateId 稳定），
++//     车端已确认该订单版本后重试只恢复关联、不得再次发布（零报文）；
++//   - 未知结果触发的多次重发只允许落在同一条命令与同一个订单键上：不得新增订单键、
++//     不得在同一（步骤, 段序号）下产生第二条边，也不得异常推进 task_version。
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"rcs.local/runtime/internal/core"
++	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
++)
++
++// r0402TaskVersion 读取任务当前 task_version。
++func r0402TaskVersion(t *testing.T, testURL, siteID, taskID string) int {
++	t.Helper()
++	var v int
++	if err := pgxMustConn(t, testURL).QueryRow(context.Background(),
++		`SELECT task_version FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2`,
++		taskID, siteID).Scan(&v); err != nil {
++		t.Fatalf("读取 task_version 失败: %v", err)
++	}
++	return v
++}
++
++// TestQ1ACCR0402DuplicateOrderUpdateNoDoubleEdge 覆盖适配器侧同命令重放与核心侧
++// 未知结果重发两条路径的“单订单、单边”不变量。
++func TestQ1ACCR0402DuplicateOrderUpdateNoDoubleEdge(t *testing.T) {
++	t.Run("同命令重放复用同一订单报文且确认后零发布", func(t *testing.T) {
++		ctx := context.Background()
++		broker := startBroker(t)
++		client := startVdaServer(t, broker, "site-a", []string{"AGV-21:2.1.0"})
++		orders := vdaCollect(t, broker, "acc-r0402-order", "rcs/sim/order/AGV-21")
++
++		order := vgTypedOrder(t, "RK-R0402")
++		first, err := client.SendCommand(ctx, robotOrderReq("site-a", "AGV-21",
++			"CMD-R0402", 1, order))
++		if err != nil || first.GetDisposition() != rcsv1.SendCommandReply_ATTEMPTED {
++			t.Fatalf("首次下发失败: rep=%+v err=%v", first, err)
++		}
++		waitFor(t, 5*time.Second, func() bool { return len(orders.messages()) >= 1 })
++		// 同 commandId 第 2 次（重试）：协议引用稳定，报文必须是同一份（不产生第二版订单）。
++		second, err := client.SendCommand(ctx, robotOrderReq("site-a", "AGV-21",
++			"CMD-R0402", 2, order))
++		if err != nil || second.GetDisposition() != rcsv1.SendCommandReply_ATTEMPTED {
++			t.Fatalf("同命令重试失败: rep=%+v err=%v", second, err)
++		}
++		if got := second.GetProtocolRef(); got.GetOrderId() != "RK-R0402" ||
++			got.GetOrderUpdateId() != 0 {
++			t.Errorf("重试的协议引用发生漂移（同 orderUpdateId 不应变化）：%+v", got)
++		}
++		waitFor(t, 5*time.Second, func() bool { return len(orders.messages()) >= 2 })
++		msgs := orders.messages()
++		if string(msgs[0]) != string(msgs[1]) {
++			t.Errorf("同命令重放产生了不同的订单报文（同 orderUpdateId 出现了第二版订单）")
++		}
++
++		// 车端已确认该订单版本：再重试只能恢复关联，不得再次发布。
++		vdaState(t, broker, "rcs/sim", "AGV-21", "2.1.0", map[string]any{
++			"headerId": 300, "orderId": "RK-R0402", "orderUpdateId": 0,
++			"agvPosition": map[string]any{"x": 1.0, "y": 1.0, "theta": 0.0, "mapId": "map-sim"},
++		})
++		waitFor(t, 5*time.Second, func() bool {
++			snap, serr := client.GetDeviceState(ctx, &rcsv1.DeviceRequest{
++				Context: vdaDeviceCtx("site-a"), DeviceId: "AGV-21",
++			})
++			if serr != nil {
++				return false
++			}
++			for _, ref := range snap.GetActiveProtocolCommands() {
++				if ref.GetOrderId() == "RK-R0402" && ref.GetOrderUpdateId() == 0 {
++					return true
++				}
++			}
++			return false
++		})
++		third, err := client.SendCommand(ctx, robotOrderReq("site-a", "AGV-21",
++			"CMD-R0402", 3, order))
++		if err != nil || third.GetDisposition() != rcsv1.SendCommandReply_ATTEMPTED {
++			t.Fatalf("车端已确认后重试应恢复关联: rep=%+v err=%v", third, err)
++		}
++		time.Sleep(300 * time.Millisecond)
++		if n := len(orders.messages()); n != 2 {
++			t.Errorf("车端已确认订单版本后重试仍发布了订单：报文数 %d，期望 2", n)
++		}
++	})
++
++	t.Run("未知结果多次重发只落在同一命令与同一订单键", func(t *testing.T) {
++		const siteID = "site-a"
++		store, sched, testURL := startScheduler(t, siteID)
++		seedDomain(t, testURL, siteID, "dom-1")
++		seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
++		seedGraphEdge(t, testURL, siteID, "edge-1", "N1", "P-01", 1.0, "R1", "cg-1", "N1", 2)
++		seedResourceAuth(t, testURL, siteID, "R1", 1, "cg-1")
++		seedActiveActivation(t, testURL, siteID, "act-r0402")
++		seedMapNodePose(t, testURL, siteID, "act-r0402", "map-lab", "P-01", 30, 40)
++
++		ledger := newActionLedger()
++		base := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, ledger)
++		robot := &r0202RestartAdapter{fakeRobotAdapter: base}
++		reportVehiclePose(t, store, siteID, "V-1", base.generation, "N1", "map-lab", 11, 22)
++		taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-R0402", "P-01", "V-1")
++		seedRobotIntent(t, testURL, siteID, taskID, "intent-r0402", "load-1",
++			"robot.load", "", `{"station":"P-01"}`)
++		luaClient := startLuaServer(t, []string{siteID})
++		cancel, _ := runWorker(t, store, sched, core.WorkerConfig{
++			SiteID: siteID, Interval: 20 * time.Millisecond, ResendAfter: 50 * time.Millisecond,
++			Lua: luaClient, Robot: robot,
++		})
++		orderKey := "RO-" + taskID + "-load-1-s1"
++		firstOrder := q1mWaitOrderKey(t, base, orderKey, 5*time.Second)
++		firstNodes := orderNodeIDs(firstOrder)
++		firstEdges := orderEdgeIDs(firstOrder)
++		// 等首轮状态迁移（RUNNING/WMS 投影）落库后再取版本基线。
++		time.Sleep(200 * time.Millisecond)
++		versionBefore := r0402TaskVersion(t, testURL, siteID, taskID)
++
++		// 适配器重启：结果未知 → 工作者按原命令重发（宽限期后可能多轮）。
++		robot.restart()
++		waitFor(t, 5*time.Second, func() bool {
++			base.mu.Lock()
++			defer base.mu.Unlock()
++			return base.sendCalls >= 2
++		})
++		cancel()
++		time.Sleep(100 * time.Millisecond)
++
++		base.mu.Lock()
++		commandIDs := make(map[string]bool, len(base.commands))
++		for id := range base.commands {
++			commandIDs[id] = true
++		}
++		lastOrder, calls := base.lastOrder, base.sendCalls
++		base.mu.Unlock()
++
++		if calls < 2 {
++			t.Fatalf("未知结果未触发重发（sendCalls=%d，用例前提不成立）", calls)
++		}
++		if len(commandIDs) != 1 {
++			t.Errorf("多次重发使用了 %d 个命令 ID（重发必须复用原命令）：%v",
++				len(commandIDs), commandIDs)
++		}
++		if lastOrder.GetRobotOrderKey() != orderKey || lastOrder.GetUpdateIndex() != 0 {
++			t.Errorf("重发订单键/更新号漂移：%s@%d，期望 %s@0",
++				lastOrder.GetRobotOrderKey(), lastOrder.GetUpdateIndex(), orderKey)
++		}
++		if got := orderNodeIDs(lastOrder); len(got) != len(firstNodes) {
++			t.Errorf("重发订单节点集变化：%v，期望 %v", got, firstNodes)
++		}
++		if got := orderEdgeIDs(lastOrder); len(got) != len(firstEdges) {
++			t.Errorf("重发订单边集变化（产生第二条边）：%v，期望 %v", got, firstEdges)
++		}
++		// 发送尝试：同一 command_id 下多次尝试，不得新增第二个命令。
++		if n := queryCount(t, testURL,
++			`SELECT count(DISTINCT command_id) FROM rcs_core.send_attempts
++			 WHERE site_id=$1 AND device_id='V-1'`, siteID); n != 1 {
++			t.Errorf("重发生成了多个命令 ID：send_attempts 中 %d 个不同 command_id，期望 1", n)
++		}
++		if n := queryCount(t, testURL,
++			`SELECT count(*) FROM rcs_core.send_attempts
++			 WHERE site_id=$1 AND device_id='V-1' AND attempt_no >= 2`, siteID); n < 1 {
++			t.Errorf("重发未登记递增尝试号（attempt_no>=2 的行数 %d）", n)
++		}
++		// 订单键唯一：同一（步骤, 段序号）只允许一个订单键。
++		if n := queryCount(t, testURL,
++			`SELECT count(*) FROM (
++			   SELECT step_key, segment_seq FROM rcs_core.order_authorization
++			   WHERE site_id=$1 AND task_id=$2
++			   GROUP BY step_key, segment_seq HAVING count(*) > 1) dup`,
++			siteID, taskID); n != 0 {
++			t.Errorf("重发在同一段产生多个订单键：%d 组", n)
++		}
++		if n := queryCount(t, testURL,
++			`SELECT count(*) FROM rcs_core.order_authorization
++			 WHERE site_id=$1 AND task_id=$2 AND order_key=$3`,
++			siteID, taskID, orderKey); n != 1 {
++			t.Errorf("订单授权行数异常：order_key=%s 有 %d 行，期望 1", orderKey, n)
++		}
++		// task_version 不得因重发异常推进。
++		if v := r0402TaskVersion(t, testURL, siteID, taskID); v != versionBefore {
++			t.Errorf("重发异常推进了 task_version：%d，期望 %d", v, versionBefore)
++		}
++	})
++}
+diff --git a/rcs-runtime/tests/integration/q1_neg_r0504_dedup_capability_test.go b/rcs-runtime/tests/integration/q1_neg_r0504_dedup_capability_test.go
+new file mode 100644
+index 0000000..aa65e96
+--- /dev/null
++++ b/rcs-runtime/tests/integration/q1_neg_r0504_dedup_capability_test.go
+@@ -0,0 +1,256 @@
++package integration
++
++// ACC-R05-04 的**独立**复验（不使用实现方单测，也不只看假适配器）：未登记车型不得
++// 默认“可查询 + 可去重”。
++//
++// 断言依据：23P0验收断言清单 §5.3 ACC-R05-04（未登记车型不得默认可去重）、
++// 23Q0 §2.2（结果未知按车型能力分流）与不变量 I07（能力只能来自已签收 Factsheet）。
++//
++// 两个层次各验一次：
++//  1. 契约层：真实 rcs-vda5050 适配器对未登记车型（`V-1:2.0.0` → fallback profile，
++//     FactsheetStatus=missing）`GetCapabilities` 必须给出 `pick`/`drop` 的
++//     `CanDeduplicate=false` 与 `CanQueryResult=false`；已签收车型（`V-2:2.1.0`，
++//     即 SIM-01 档）必须为 true，证明断言不是恒假。
++//  2. 集成层：同一“已下发、结果未知”场景下，核心按真实适配器取能力后必须冻结对账
++//     （零 SendCommand、零新增发送尝试、零 MQTT 发布、台账 DEDUP_UNPROVEN），
++//     不得按原 commandId 重发；已签收车型对照必须真的走到重发分支。
++//
++// 失败信息区分两类，便于归因（禁止用放宽断言的方式“修绿”）：
++//   - 「行为错」：真的发生了重发/新增发送尝试/发布，安全不变量被违反；
++//   - 「证据缺失」：用例没走到判断点（能力未被查询、台账/审计没有落库），
++//     此时“零重发”属于空转通过，同样判失败。
++
++import (
++	"context"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"google.golang.org/grpc"
++
++	"rcs.local/runtime/internal/core"
++	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
++)
++
++// r0504CountingRobot 在真实 VDA 适配器客户端外面包一层观测：
++//   - SendCommand 计数 = 行为证据（是否按原命令重发）；
++//   - GetCapabilities 计数与最近一次能力结果 = 证据证据（核心是否真的取过能力）。
++type r0504CountingRobot struct {
++	rcsv1.RobotAdapterClient
++	sends, caps int32
++	mu          sync.Mutex
++	seen        map[string]*rcsv1.DeviceCapabilities
++}
++
++// newR0504CountingRobot 构造观测包装。
++func newR0504CountingRobot(inner rcsv1.RobotAdapterClient) *r0504CountingRobot {
++	return &r0504CountingRobot{RobotAdapterClient: inner,
++		seen: make(map[string]*rcsv1.DeviceCapabilities)}
++}
++
++// SendCommand 计数后透传给真实适配器。
++func (c *r0504CountingRobot) SendCommand(ctx context.Context,
++	in *rcsv1.SendCommandRequest, opts ...grpc.CallOption) (*rcsv1.SendCommandReply, error) {
++	c.mu.Lock()
++	c.sends++
++	c.mu.Unlock()
++	return c.RobotAdapterClient.SendCommand(ctx, in, opts...)
++}
++
++// GetCapabilities 记录核心实际取到的能力矩阵后透传。
++func (c *r0504CountingRobot) GetCapabilities(ctx context.Context,
++	in *rcsv1.DeviceRequest, opts ...grpc.CallOption) (*rcsv1.DeviceCapabilities, error) {
++	c.mu.Lock()
++	c.caps++
++	c.mu.Unlock()
++	caps, err := c.RobotAdapterClient.GetCapabilities(ctx, in, opts...)
++	if err == nil {
++		c.mu.Lock()
++		c.seen[in.GetDeviceId()] = caps
++		c.mu.Unlock()
++	}
++	return caps, err
++}
++
++// counts 返回（发送次数，能力查询次数）。
++func (c *r0504CountingRobot) counts() (int, int) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return int(c.sends), int(c.caps)
++}
++
++// actionCap 返回核心最近一次取到的设备能力中指定动作的两位能力。
++func (c *r0504CountingRobot) actionCap(deviceID, actionType string) (query, dedup, found bool) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	caps := c.seen[deviceID]
++	if caps == nil {
++		return false, false, false
++	}
++	for _, a := range caps.GetActions() {
++		if a.GetActionType() == actionType {
++			return a.GetCanQueryResult(), a.GetCanDeduplicate(), true
++		}
++	}
++	return false, false, false
++}
++
++// r0504Caps 取设备能力；未配置设备或 RPC 失败按「证据缺失」直接失败。
++func r0504Caps(t *testing.T, client rcsv1.RobotAdapterClient, deviceID string) *rcsv1.DeviceCapabilities {
++	t.Helper()
++	caps, err := client.GetCapabilities(context.Background(), &rcsv1.DeviceRequest{
++		Context: vdaDeviceCtx("site-a"), DeviceId: deviceID,
++	})
++	if err != nil {
++		t.Fatalf("证据缺失：读取设备 %s 能力失败（夹具未登记该设备？）: %v", deviceID, err)
++	}
++	return caps
++}
++
++// r0504Action 在能力结果里定位动作；缺少动作登记按「证据缺失」失败。
++func r0504Action(t *testing.T, caps *rcsv1.DeviceCapabilities, deviceID, actionType string) *rcsv1.SupportedAction {
++	t.Helper()
++	for _, a := range caps.GetActions() {
++		if a.GetActionType() == actionType {
++			return a
++		}
++	}
++	t.Fatalf("证据缺失：设备 %s 能力矩阵里没有 %s 动作，实际动作 %v",
++		deviceID, actionType, caps.GetActions())
++	return nil
++}
++
++// TestQ1ACCR0504UnregisteredVehicleNotDeduplicatable 契约层：未登记车型的取放货动作
++// 不得声明“结果可查 + 可去重”，已签收车型必须声明。
++func TestQ1ACCR0504UnregisteredVehicleNotDeduplicatable(t *testing.T) {
++	broker := startBroker(t)
++	// V-1 走 2.0.0 且不指定车型 → 未登记车型（fallback profile，FactsheetStatus=missing）；
++	// V-2 走 2.1.0 → SIM-01 档（FactsheetConfirmed）作为对照。
++	client := startVdaServerWithPermit(t, broker, "site-a",
++		[]string{"V-1:2.0.0", "V-2:2.1.0"}, &fakePermit{}, true)
++
++	capsUnreg := r0504Caps(t, client, "V-1")
++	if rev := capsUnreg.GetProfileRevision(); !strings.Contains(rev, "factsheet=MISSING") {
++		t.Errorf("证据缺失：V-1 未落到未登记车型的降级 profile，ProfileRevision=%q", rev)
++	}
++	for _, actionType := range []string{"pick", "drop"} {
++		a := r0504Action(t, capsUnreg, "V-1", actionType)
++		if a.GetCanQueryResult() || a.GetCanDeduplicate() {
++			t.Errorf("行为错：未登记车型 V-1 的 %s 不得声明可查询/可去重，实际 query=%v dedup=%v",
++				actionType, a.GetCanQueryResult(), a.GetCanDeduplicate())
++		}
++	}
++
++	// 对照：已签收车型同两项能力必须为 true，证明上面的断言不是恒假。
++	capsSigned := r0504Caps(t, client, "V-2")
++	if rev := capsSigned.GetProfileRevision(); !strings.Contains(rev, "factsheet=CONFIRMED") {
++		t.Errorf("证据缺失：V-2 未落到已签收 Factsheet 的车型 profile，ProfileRevision=%q", rev)
++	}
++	for _, actionType := range []string{"pick", "drop"} {
++		a := r0504Action(t, capsSigned, "V-2", actionType)
++		if !a.GetCanQueryResult() || !a.GetCanDeduplicate() {
++			t.Errorf("对照失败：已签收车型 V-2 的 %s 应可查询且可去重，实际 query=%v dedup=%v",
++				actionType, a.GetCanQueryResult(), a.GetCanDeduplicate())
++		}
++	}
++}
++
++// r0504RunWorker 在“已下发、结果未知”场景下用真实适配器跑一轮工作者，返回观测包装。
++// protocol 决定 V-1 的车型档：2.0.0 → 未登记（fallback）；2.1.0 → SIM-01（已签收）。
++func r0504RunWorker(t *testing.T, extID, protocol string) (*r0504CountingRobot, string, string) {
++	t.Helper()
++	store, sched, testURL, taskID, _ := seedUnknownResultScenario(t, extID)
++	broker := startBroker(t)
++	real := startVdaServerWithPermit(t, broker, "site-a",
++		[]string{"V-1:" + protocol}, &fakePermit{}, true)
++	robot := newR0504CountingRobot(real)
++
++	luaClient := startLuaServer(t, []string{"site-a"})
++	cancel, _ := runWorker(t, store, sched, core.WorkerConfig{
++		SiteID: "site-a", Interval: 20 * time.Millisecond, ResendAfter: 50 * time.Millisecond,
++		Lua: luaClient, Robot: robot,
++		OrderContractMode: core.OrderContractEnforce,
++	})
++	time.Sleep(600 * time.Millisecond)
++	cancel()
++	return robot, testURL, taskID
++}
++
++// TestQ1ACCR0504UnregisteredVehicleFreezesNoResend 集成层：取不到去重能力的车型必须
++// 冻结对账，不得按原 commandId 重发。
++func TestQ1ACCR0504UnregisteredVehicleFreezesNoResend(t *testing.T) {
++	robot, testURL, taskID := r0504RunWorker(t, "EXT-R0504-UNREG", "2.0.0")
++	sends, probes := robot.counts()
++	// 证据：核心必须真的向适配器取过能力，否则“零重发”是空转通过。
++	if probes == 0 {
++		t.Fatalf("证据缺失：核心未调用 GetCapabilities，用例没有走到去重能力判断点")
++	}
++	query, dedup, found := robot.actionCap("V-1", "pick")
++	if !found {
++		t.Fatalf("证据缺失：核心取到的 V-1 能力里没有 pick 动作（编排动作类型映射断裂）")
++	}
++	if query || dedup {
++		t.Fatalf("行为错：未登记车型 V-1 的 pick 被当成可查询/可去重（query=%v dedup=%v），"+
++			"核心据此会按原命令重发", query, dedup)
++	}
++	// 行为：不得重发。
++	if sends != 0 {
++		t.Errorf("行为错：未登记车型不得按原命令重发，实际 SendCommand %d 次", sends)
++	}
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id='site-a' AND command_id='cmd-q1-mode'`); n != 1 {
++		t.Errorf("行为错：不得登记第二次发送尝试，实际 %d 条，期望 1", n)
++	}
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.send_attempts
++		 WHERE site_id='site-a' AND device_id='V-1' AND attempt_no>1`); n != 0 {
++		t.Errorf("行为错：不得出现新的发送尝试号，实际 attempt_no>1 共 %d 条", n)
++	}
++	// 证据：冻结必须落库（enforce 下改判命令结果 + 写 DEDUP_UNPROVEN 台账）。
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.audit_log
++		 WHERE site_id='site-a' AND action='order_contract' AND result='frozen'
++		   AND detail->>'reason'='DEDUP_UNPROVEN'`); n < 1 {
++		t.Errorf("证据缺失：缺少 frozen/DEDUP_UNPROVEN 冻结台账，无法证明核心判定为“去重不可证明”")
++	}
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.command_intents
++		 WHERE task_id=$1 AND result_state='unknown'`, taskID); n != 1 {
++		t.Errorf("证据缺失：enforce 下命令结果必须冻结为 unknown，实际 %d 条", n)
++	}
++}
++
++// TestQ1ACCR0504SignedVehicleResendReusesCommand 对照：已签收去重能力的车型在同一
++// 场景下必须真的走到“按原 commandId 重发”，证明上面的冻结来自能力位而非场景本身。
++func TestQ1ACCR0504SignedVehicleResendReusesCommand(t *testing.T) {
++	robot, testURL, _ := r0504RunWorker(t, "EXT-R0504-SIGNED", "2.1.0")
++	sends, probes := robot.counts()
++	if probes == 0 {
++		t.Fatalf("证据缺失：核心未调用 GetCapabilities，对照没有走到去重能力判断点")
++	}
++	query, dedup, found := robot.actionCap("V-1", "pick")
++	if !found || !query || !dedup {
++		t.Fatalf("证据缺失：已签收车型的能力未按预期返回（found=%v query=%v dedup=%v）",
++			found, query, dedup)
++	}
++	if sends < 1 {
++		t.Fatalf("对照失败：已签收车型应走到按原命令重发，实际 SendCommand %d 次", sends)
++	}
++	if n := queryCount(t, testURL,
++		`SELECT count(DISTINCT command_id) FROM rcs_core.send_attempts
++		 WHERE site_id='site-a' AND device_id='V-1'`); n != 1 {
++		t.Errorf("行为错：重发必须复用原 commandId，实际 %d 个不同命令", n)
++	}
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.send_attempts
++		 WHERE site_id='site-a' AND device_id='V-1' AND attempt_no=2`); n != 1 {
++		t.Errorf("行为错：重发必须登记 attempt_no=2 一条，实际 %d 条", n)
++	}
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.audit_log
++		 WHERE site_id='site-a' AND action='order_contract'
++		   AND detail->>'reason'='DEDUP_UNPROVEN'`); n != 0 {
++		t.Errorf("行为错：已签收车型不得落 DEDUP_UNPROVEN 冻结台账，实际 %d 条", n)
++	}
++}
+diff --git a/rcs-runtime/tests/integration/q1_neg_release_observation_test.go b/rcs-runtime/tests/integration/q1_neg_release_observation_test.go
+new file mode 100644
+index 0000000..2d7f69c
+--- /dev/null
++++ b/rcs-runtime/tests/integration/q1_neg_release_observation_test.go
+@@ -0,0 +1,189 @@
++package integration
++
++// ACC-R03-04 负例（无观测、无离开证据时不得“幽灵释放”）。本文件只补测试，不改业务实现。
++//
++// 断言依据：23P0 验收断言清单 ACC-R03-04、23Q0 §3.1（离开证据三要素）与不变量 I02/I03。
++// 口径：
++//   - 任务成功收敛不等于离开证据：缺设施 clear 观测与位置证明时，占用必须保持
++//     OCCUPIED、容量水位不下降、资源父行不得置 RELEASED，并留下可对账的保护原因；
++//   - 设施反馈投错资源 ID（错配置/不存在资源）不得影响真实资源，也不得凭空生成
++//     幽灵授权行或幽灵 RELEASED 预约；
++//   - 对照正例：clear 观测在进入之后且来源/版本可信时必须释放（证明不是一律保护）。
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"google.golang.org/protobuf/types/known/timestamppb"
++
++	"rcs.local/runtime/internal/core"
++	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
++)
++
++// r0304RunningTask 提交单动作任务并置为 RUNNING、绑定车辆（占用结算的前置状态）。
++func r0304RunningTask(t *testing.T, store *core.Store, testURL, siteID, extID, vehicleID string) string {
++	t.Helper()
++	ctx := context.Background()
++	rep, err := store.SubmitTask(ctx, siteID, "test", "",
++		taskSpec(extID, rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL,
++			actionSpec(rcsv1.TaskAction_LOAD, "P-01")))
++	if err != nil {
++		t.Fatalf("受理任务失败: %v", err)
++	}
++	taskID := rep.GetTask().GetTaskId()
++	conn := pgxMustConn(t, testURL)
++	if _, err := conn.Exec(ctx, `UPDATE rcs_core.tasks SET state=$2 WHERE task_id=$1 AND site_id=$3`,
++		taskID, int32(rcsv1.TaskState_TASK_RUNNING), siteID); err != nil {
++		t.Fatalf("置任务 RUNNING 失败: %v", err)
++	}
++	if _, err := conn.Exec(ctx,
++		`UPDATE rcs_core.vehicles SET assigned_task_id=$3 WHERE site_id=$1 AND vehicle_id=$2`,
++		siteID, vehicleID, taskID); err != nil {
++		t.Fatalf("绑定车辆失败: %v", err)
++	}
++	return taskID
++}
++
++// r0304ProtectionReason 读取预约的保护原因（无值返回空串）。
++func r0304ProtectionReason(t *testing.T, testURL, reservationID string) string {
++	t.Helper()
++	var reason *string
++	if err := pgxMustConn(t, testURL).QueryRow(context.Background(),
++		`SELECT protection_reason FROM rcs_core.resource_reservations WHERE reservation_id=$1`,
++		reservationID).Scan(&reason); err != nil {
++		t.Fatalf("读取保护原因失败: %v", err)
++	}
++	if reason == nil {
++		return ""
++	}
++	return *reason
++}
++
++// r0304AuthState 读取资源授权父行状态（不存在返回空串）。
++func r0304AuthState(t *testing.T, testURL, siteID, resourceID string) string {
++	t.Helper()
++	if queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.resource_authorizations
++		 WHERE site_id=$1 AND physical_resource_id=$2`, siteID, resourceID) == 0 {
++		return ""
++	}
++	var state string
++	if err := pgxMustConn(t, testURL).QueryRow(context.Background(),
++		`SELECT state FROM rcs_core.resource_authorizations
++		 WHERE site_id=$1 AND physical_resource_id=$2`, siteID, resourceID).Scan(&state); err != nil {
++		t.Fatalf("读取资源父行状态失败: %v", err)
++	}
++	return state
++}
++
++// r0304ReportOccupancy 以控制事件上报资源实占（设施反馈入口）。
++func r0304ReportOccupancy(t *testing.T, store *core.Store, siteID, deviceID string,
++	gen, seq uint64, eventID, resourceID, source string) {
++	t.Helper()
++	ver := uint64(1)
++	if _, err := store.ReportControlEvent(context.Background(), siteID,
++		&rcsv1.ReportControlEventRequest{
++			Context: devCtx(siteID),
++			Session: &rcsv1.DeviceSession{DeviceId: deviceID, SessionGeneration: gen},
++			EventId: eventID, ControlSeq: seq, ObservedAt: timestamppb.Now(),
++			Evidence: &rcsv1.ReportControlEventRequest_Occupancy{
++				Occupancy: &rcsv1.ResourceObservation{
++					ResourceId: resourceID, Occupancy: rcsv1.OccupancyState_OCCUPANCY_CLEAR,
++					AuthorizationVersion: &ver, SensorOrSourceId: source,
++					ObservedAt: timestamppb.Now(),
++				},
++			},
++		}); err != nil {
++		t.Fatalf("上报资源实占失败(%s): %v", resourceID, err)
++	}
++}
++
++// TestQ1ACCR0304NoObservationNoGhostRelease 覆盖无观测保持保护、错资源反馈无副作用与释放正例。
++func TestQ1ACCR0304NoObservationNoGhostRelease(t *testing.T) {
++	const siteID = "site-a"
++	store, _, testURL := startScheduler(t, siteID)
++	ctx := context.Background()
++	seedDomain(t, testURL, siteID, "dom-1")
++	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
++	seedResourceAuth(t, testURL, siteID, "RZ-1", 1, "cg-rz")
++	seedResourceAuth(t, testURL, siteID, "RZ-2", 1, "cg-rz")
++	// 父行预置为 RESERVED（有活跃授权时的真实起点），才能验证“无证据结算不得改成 RELEASED”。
++	for _, res := range []string{"RZ-1", "RZ-2"} {
++		if _, err := pgxMustConn(t, testURL).Exec(ctx,
++			`UPDATE rcs_core.resource_authorizations SET state='RESERVED'
++			 WHERE site_id=$1 AND physical_resource_id=$2`, siteID, res); err != nil {
++			t.Fatalf("预置资源父行状态失败(%s): %v", res, err)
++		}
++	}
++
++	// ① 无 device_occupancy 观测：终态成功也不得释放（成功 ≠ 离开）。
++	taskA := r0304RunningTask(t, store, testURL, siteID, "EXT-R0304-A", "V-1")
++	resA := seedReservation(t, testURL, siteID, "dom-1", "RZ-1", taskA, "V-1",
++		"OCCUPIED", time.Now().Add(time.Hour), "N1")
++	if err := store.CompleteTaskExecution(ctx, siteID, taskA, true, "ACC-R03-04 无观测收敛"); err != nil {
++		t.Fatalf("终态收敛返回错误: %v", err)
++	}
++	if st := reservationStateOf(t, testURL, resA); st != "OCCUPIED" {
++		t.Errorf("① 行为错：无任何离开证据时预约必须保持 OCCUPIED，实际 %q", st)
++	}
++	if n := activeReservationsOn(t, testURL, "RZ-1"); n != 1 {
++		t.Errorf("① 行为错：容量水位必须继续保持 1（第二车可被误授权），实际 %d", n)
++	}
++	if st := r0304AuthState(t, testURL, siteID, "RZ-1"); st != "RESERVED" {
++		t.Errorf("① 行为错：无离开证据时资源父行必须保持 RESERVED（不得改成 %q）", st)
++	}
++	if reason := r0304ProtectionReason(t, testURL, resA); reason != "NO_DEPARTURE_EVIDENCE" {
++		t.Errorf("① 证据缺失：保持保护必须记录可对账原因 NO_DEPARTURE_EVIDENCE，实际 %q", reason)
++	}
++
++	// ② 错配置资源：设施 clear 反馈投到不存在的资源 ID，不得动真实资源、不得留幽灵行。
++	ledger := newActionLedger()
++	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-r0304", false, ledger)
++	taskB := r0304RunningTask(t, store, testURL, siteID, "EXT-R0304-B", "V-1")
++	resB := seedReservation(t, testURL, siteID, "dom-1", "RZ-2", taskB, "V-1",
++		"OCCUPIED", time.Now().Add(time.Hour), "N1")
++	r0304ReportOccupancy(t, store, siteID, "V-1", robot.generation, 1,
++		"EV-R0304-GHOST", "RZ-2-GHOST", "sensor-ghost")
++	if err := store.CompleteTaskExecution(ctx, siteID, taskB, true, "ACC-R03-04 错资源反馈"); err != nil {
++		t.Fatalf("终态收敛返回错误: %v", err)
++	}
++	if st := reservationStateOf(t, testURL, resB); st != "OCCUPIED" {
++		t.Errorf("② 行为错：错资源 ID 的 clear 反馈释放了真实资源 RZ-2（预约状态 %q）", st)
++	}
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.resource_reservations
++		 WHERE site_id=$1 AND physical_resource_id='RZ-2-GHOST'`, siteID); n != 0 {
++		t.Errorf("② 行为错：错资源 ID 产生了幽灵预约行 %d 条", n)
++	}
++	if st := r0304AuthState(t, testURL, siteID, "RZ-2-GHOST"); st != "" {
++		t.Errorf("② 行为错：错资源 ID 产生了幽灵授权父行（state=%q）", st)
++	}
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.resource_reservations
++		 WHERE site_id=$1 AND state='RELEASED' AND physical_resource_id='RZ-2-GHOST'`, siteID); n != 0 {
++		t.Errorf("② 行为错：错资源 ID 留下 RELEASED 幽灵行 %d 条", n)
++	}
++
++	// 正例对照：进入之后的可信 clear 观测构成离开证据，必须释放并降容量。
++	seedResourceAuth(t, testURL, siteID, "RZ-3", 1, "cg-rz")
++	if _, err := pgxMustConn(t, testURL).Exec(ctx,
++		`UPDATE rcs_core.resource_authorizations SET state='RESERVED'
++		 WHERE site_id=$1 AND physical_resource_id='RZ-3'`, siteID); err != nil {
++		t.Fatalf("预置 RZ-3 父行状态失败: %v", err)
++	}
++	taskC := r0304RunningTask(t, store, testURL, siteID, "EXT-R0304-C", "V-1")
++	resC := seedReservation(t, testURL, siteID, "dom-1", "RZ-3", taskC, "V-1",
++		"OCCUPIED", time.Now().Add(time.Hour), "N1")
++	r0304ReportOccupancy(t, store, siteID, "V-1", robot.generation, 2,
++		"EV-R0304-CLEAR", "RZ-3", "sensor-rz3")
++	if err := store.CompleteTaskExecution(ctx, siteID, taskC, true, "ACC-R03-04 可信离开证据"); err != nil {
++		t.Fatalf("终态收敛返回错误: %v", err)
++	}
++	if st := reservationStateOf(t, testURL, resC); st != "RELEASED" {
++		t.Errorf("正例 释放过严：进入后的可信 clear 应释放预约，实际 %q", st)
++	}
++	if n := activeReservationsOn(t, testURL, "RZ-3"); n != 0 {
++		t.Errorf("正例：释放后容量应归零，实际有效预约 %d", n)
++	}
++}
+diff --git a/rcs-runtime/tests/integration/q1_neg_release_switch_test.go b/rcs-runtime/tests/integration/q1_neg_release_switch_test.go
+new file mode 100644
+index 0000000..765bec1
+--- /dev/null
++++ b/rcs-runtime/tests/integration/q1_neg_release_switch_test.go
+@@ -0,0 +1,106 @@
++package integration
++
++// ACC-R04-03 负例（发布版本切换后不得据旧图发单、也不得覆盖旧授权证据）。
++// 本文件只补测试，不改业务实现。
++//
++// 断言依据：23P0 验收断言清单 ACC-R04-03、23Q0 §11.5（mapRevision 内容哈希口径）
++// 与不变量 I04/I08。口径：
++//   - 激活版本从 R4 切到 R5 后，任何新订单都必须携带 R5 的内容哈希与 R5 几何，
++//     不得继续用 R4 的坐标编单；
++//   - 已在途的 R4 订单不得因切换而重发（发送尝试数不变）；
++//   - 已下发的 R4 授权行是“当时用哪版地图发的单”的证据，不得被新激活的几何覆盖。
++
++import (
++	"testing"
++	"time"
++
++	"rcs.local/runtime/internal/core"
++)
++
++// TestQ1ACCR0403OldReleaseEpochZeroPublish 覆盖激活版本切换窗口内的编单与授权证据。
++func TestQ1ACCR0403OldReleaseEpochZeroPublish(t *testing.T) {
++	const siteID = "site-a"
++	store, sched, testURL := startScheduler(t, siteID)
++	seedDomain(t, testURL, siteID, "dom-1")
++	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
++	seedGraphEdge(t, testURL, siteID, "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "B", 1)
++	seedGraphEdge(t, testURL, siteID, "E-B-C", "B", "C", 1.0, "R-BC", "cg-bc", "C", 1)
++	seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
++	seedResourceAuth(t, testURL, siteID, "R-BC", 1, "cg-bc")
++	// R4 激活：B(33,44)/C(55,66)，内容哈希 q1mMapHashR4。
++	q1mSeedActivation(t, testURL, siteID, "act-r4")
++	q1mSeedNodePoseRev(t, testURL, siteID, "act-r4", "map-lab", "B", q1mMapHashR4, 33, 44)
++	q1mSeedNodePoseRev(t, testURL, siteID, "act-r4", "map-lab", "C", q1mMapHashR4, 55, 66)
++
++	ledger := newActionLedger()
++	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, ledger)
++	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
++	taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-R0403", "C", "V-1")
++	seedRobotIntent(t, testURL, siteID, taskID, "intent-r0403", "load-1",
++		"robot.load", "", `{"station":"C"}`)
++	luaClient := startLuaServer(t, []string{siteID})
++	_, _ = runWorker(t, store, sched, core.WorkerConfig{
++		SiteID: siteID, Interval: 20 * time.Millisecond, ResendAfter: 50 * time.Millisecond,
++		Lua: luaClient, Robot: robot,
++	})
++	seg1Key := "RO-" + taskID + "-load-1-s1"
++	first := q1mWaitOrderKey(t, robot, seg1Key, 5*time.Second)
++	q1mAssertOrderPoseRevision(t, first, q1mMapHashR4, "R4 首段")
++	attempt1 := q1mLatestAttempt(t, testURL, siteID, "V-1")
++	// R4 授权行的目标几何（切换前证据基线）。
++	r4Revision := q1mStoredTargetRevision(t, testURL, siteID, seg1Key)
++	if r4Revision != q1mMapHashR4 {
++		t.Fatalf("用例前提不成立：R4 首段授权应持久化 %q，实际 %q", q1mMapHashR4, r4Revision)
++	}
++	var r4X, r4Y float64
++	if err := pgxMustConn(t, testURL).QueryRow(t.Context(),
++		`SELECT (target_pose->>'xM')::float8, (target_pose->>'yM')::float8
++		 FROM rcs_core.order_authorization WHERE site_id=$1 AND order_key=$2`,
++		siteID, seg1Key).Scan(&r4X, &r4Y); err != nil {
++		t.Fatalf("读取 R4 授权目标几何失败: %v", err)
++	}
++
++	// 切到 R5 激活：新哈希 + 新几何（坐标整体平移，便于区分来源）。
++	q1mSeedActivation(t, testURL, siteID, "act-r5")
++	q1mSeedNodePoseRev(t, testURL, siteID, "act-r5", "map-lab", "B", q1mMapHashR5, 331, 441)
++	q1mSeedNodePoseRev(t, testURL, siteID, "act-r5", "map-lab", "C", q1mMapHashR5, 551, 661)
++	// 明确跨越至少一个调度周期：切换窗口内工作者会重新编译在途段。
++	time.Sleep(200 * time.Millisecond)
++
++	// 车辆在新图坐标下到达 B 并回证段末 → 续段必须以 R5 编单。
++	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "B", "map-lab", 331, 441)
++	q1mReportSucceeded(t, robot, "V-1", attempt1)
++	second := q1mWaitOtherOrder(t, robot, seg1Key, 6*time.Second)
++	q1mAssertOrderPoseRevision(t, second, q1mMapHashR5, "切换后续段")
++	if got := second.GetTargetPose(); got.GetXM() != 551 || got.GetYM() != 661 {
++		t.Errorf("① 行为错：切换后订单必须用 R5 几何 (551,661)，实际 (%v,%v)（旧图 %v,%v）",
++			got.GetXM(), got.GetYM(), r4X, r4Y)
++	}
++	// ② 旧 R4 授权行是“当版地图发单”的证据，不得被新激活覆盖。
++	if got := q1mStoredTargetRevision(t, testURL, siteID, seg1Key); got != q1mMapHashR4 {
++		t.Errorf("② 行为错：切换后覆盖了在途 R4 授权行的地图版本（%q→%q），"+
++			"授权证据与车端实际执行的订单版本不一致", q1mMapHashR4, got)
++	}
++	var nowX, nowY float64
++	if err := pgxMustConn(t, testURL).QueryRow(t.Context(),
++		`SELECT (target_pose->>'xM')::float8, (target_pose->>'yM')::float8
++		 FROM rcs_core.order_authorization WHERE site_id=$1 AND order_key=$2`,
++		siteID, seg1Key).Scan(&nowX, &nowY); err != nil {
++		t.Fatalf("读取 R4 授权目标几何失败: %v", err)
++	}
++	if nowX != r4X || nowY != r4Y {
++		t.Errorf("② 行为错：切换后覆盖了在途 R4 授权行的目标几何（(%v,%v)→(%v,%v)）",
++			r4X, r4Y, nowX, nowY)
++	}
++	// ③ 在途 R4 订单不得因切换重发。
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.send_attempts
++		 WHERE site_id=$1 AND device_id='V-1' AND command_id=$2`,
++		siteID, attempt1.CommandID); n != 1 {
++		t.Errorf("③ 行为错：切换窗口内 R4 在途订单被重发，发送尝试 %d 条，期望 1", n)
++	}
++	// 整段任务仍在执行（切换不得把任务判成终态）。
++	if state, wms := q1mTaskState(t, testURL, siteID, taskID); state != 5 {
++		t.Errorf("任务状态必须保持 RUNNING(5)，实际 %d（wms=%s）", state, wms)
++	}
++}
+diff --git a/rcs-runtime/tests/integration/q1_neg_repeat_test.go b/rcs-runtime/tests/integration/q1_neg_repeat_test.go
+new file mode 100644
+index 0000000..0b2b1af
+--- /dev/null
++++ b/rcs-runtime/tests/integration/q1_neg_repeat_test.go
+@@ -0,0 +1,276 @@
++package integration
++
++// ACC-R02-02 负例（重复状态帧/重复回执只提交一次终态）。本文件只补测试，不改业务实现。
++//
++// 断言依据：23P0 验收断言清单 ACC-R02-02、23Q0 §2.2（事件幂等）与不变量 I01/I02。
++// 口径：
++//   - 同一条完成状态帧重复到达、以及迟到旧帧到达，都不得改变已成功的执行证据，
++//     也不得让适配器把订单再发一遍（订单主题只允许一条报文）；
++//   - 同一 eventId 的可靠控制事件重复上报必须幂等（Duplicate=true），且不新增
++//     control_events 行、不推进任务版本、不重复写 WMS finished 回传。
++
++import (
++	"context"
++	"sync"
++	"testing"
++	"time"
++
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++	"google.golang.org/protobuf/types/known/timestamppb"
++
++	"rcs.local/runtime/internal/core"
++	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
++)
++
++// r0202RestartAdapter 模拟“适配器重启后不再认识已下发命令”的假适配器：
++// 其它行为（能力、会话、下发）沿用集成夹具，便于复用订单编译链路。
++type r0202RestartAdapter struct {
++	*fakeRobotAdapter
++	restartMu sync.Mutex
++	restarted bool
++}
++
++// restart 标记适配器已重启：此后查询执行结果一律返回未找到。
++func (a *r0202RestartAdapter) restart() {
++	a.restartMu.Lock()
++	a.restarted = true
++	a.restartMu.Unlock()
++}
++
++// recover 模拟适配器恢复后重新认识该命令（查询回到“运行中”），用于停止重发窗口。
++func (a *r0202RestartAdapter) recover() {
++	a.restartMu.Lock()
++	a.restarted = false
++	a.restartMu.Unlock()
++}
++
++// QueryExecution 重启后对旧命令返回 NotFound（结果未知，交由核心按 R05 处理）。
++func (a *r0202RestartAdapter) QueryExecution(ctx context.Context,
++	in *rcsv1.QueryExecutionRequest, opts ...grpc.CallOption) (*rcsv1.QueryExecutionReply, error) {
++	a.restartMu.Lock()
++	restarted := a.restarted
++	a.restartMu.Unlock()
++	if restarted {
++		return nil, status.Error(codes.NotFound, "COMMAND_NOT_FOUND: 模拟适配器重启")
++	}
++	return a.fakeRobotAdapter.QueryExecution(ctx, in, opts...)
++}
++
++// r0202Report 以指定会话代次与序号上报执行成功证据，返回控制事件回复（重复判定依据）。
++func r0202Report(t *testing.T, store *core.Store, siteID, deviceID string, gen, seq uint64,
++	eventID, commandID, orderKey string) *rcsv1.ReportControlEventReply {
++	t.Helper()
++	rep, err := store.ReportControlEvent(context.Background(), siteID,
++		&rcsv1.ReportControlEventRequest{
++			Context: devCtx(siteID),
++			Session: &rcsv1.DeviceSession{DeviceId: deviceID, SessionGeneration: gen},
++			EventId: eventID, ControlSeq: seq, ObservedAt: timestamppb.Now(),
++			Evidence: &rcsv1.ReportControlEventRequest_Execution{
++				Execution: &rcsv1.ExecutionEvidence{
++					CommandId: commandID,
++					ProtocolRef: &rcsv1.ProtocolCommandRef{
++						ProtocolVersion: "fake", OrderId: orderKey, OrderUpdateId: uint32Ptr(0),
++					},
++					State:      rcsv1.ExecutionState_EXECUTION_SUCCEEDED,
++					ObservedAt: timestamppb.Now(), EvidenceSource: "test",
++				},
++			},
++		})
++	if err != nil {
++		t.Fatalf("上报执行证据失败(eventId=%s): %v", eventID, err)
++	}
++	return rep
++}
++
++// TestQ1ACCR0202DuplicateFramesCommitTerminalOnce 覆盖适配器侧重复帧与核心侧重复事件。
++func TestQ1ACCR0202DuplicateFramesCommitTerminalOnce(t *testing.T) {
++	t.Run("重复状态帧不改变已成功证据且不重发订单", func(t *testing.T) {
++		ctx := context.Background()
++		broker := startBroker(t)
++		client := startVdaServer(t, broker, "site-a", []string{"AGV-21:2.1.0"})
++		orders := vdaCollect(t, broker, "acc-r0202-order", "rcs/sim/order/AGV-21")
++
++		// 车辆上线后下发类型化订单（订单声明地图版本，完成判定需车端 maps[] 一致）。
++		vdaConn(t, broker, "rcs/sim", "AGV-21", "2.1.0", "ONLINE")
++		rep, err := client.SendCommand(ctx, robotOrderReq("site-a", "AGV-21", "CMD-R0202", 1,
++			vgTypedOrder(t, "RK-R0202")))
++		if err != nil || rep.GetDisposition() != rcsv1.SendCommandReply_ATTEMPTED {
++			t.Fatalf("订单下发失败: rep=%+v err=%v", rep, err)
++		}
++		waitFor(t, 5*time.Second, func() bool { return len(orders.messages()) >= 1 })
++
++		// 完成状态帧：停在终点 N2、序号 2、边 E1 已释放、动作 FINISHED、地图版本一致。
++		completion := func(headerID int, ts string) map[string]any {
++			return map[string]any{
++				"headerId": headerID, "timestamp": ts, "version": "2.1.0",
++				"orderId": "RK-R0202", "orderUpdateId": 0, "driving": false,
++				"agvPosition": map[string]any{
++					"x": 5.0, "y": 1.0, "theta": 0.0, "mapId": "map-sim",
++					"positionInitialized": true,
++				},
++				"lastNodeId": "N2", "lastNodeSequenceId": 2,
++				"nodeStates": []any{
++					map[string]any{"nodeId": "N1", "sequenceId": 0, "released": true},
++					map[string]any{"nodeId": "N2", "sequenceId": 2, "released": true},
++				},
++				"edgeStates": []any{
++					map[string]any{"edgeId": "E1", "sequenceId": 1, "released": true},
++				},
++				"actionStates": []any{map[string]any{
++					"actionId": "A-PICK-1", "actionType": "pick", "actionStatus": "FINISHED",
++				}},
++				"maps": []any{map[string]any{
++					"mapId": "map-sim", "mapVersion": "a1b2c3d4e5f60718",
++				}},
++			}
++		}
++		const ts = "2026-12-21T10:00:00.000Z"
++		vdaState(t, broker, "rcs/sim", "AGV-21", "2.1.0", completion(10, ts))
++		waitFor(t, 10*time.Second, func() bool {
++			q, err := client.QueryExecution(ctx, &rcsv1.QueryExecutionRequest{
++				Context: vdaDeviceCtx("site-a"), Target: &rcsv1.DeviceSession{DeviceId: "AGV-21"},
++				CommandId: "CMD-R0202",
++			})
++			return err == nil && q.GetEvidence().GetState() == rcsv1.ExecutionState_EXECUTION_SUCCEEDED
++		})
++		before, err := client.QueryExecution(ctx, &rcsv1.QueryExecutionRequest{
++			Context: vdaDeviceCtx("site-a"), Target: &rcsv1.DeviceSession{DeviceId: "AGV-21"},
++			CommandId: "CMD-R0202",
++		})
++		if err != nil {
++			t.Fatalf("读取执行证据失败: %v", err)
++		}
++
++		// 同一条完成帧重复 3 次 + 迟到旧帧（时间更早、动作 RUNNING）1 次。
++		for _, header := range []int{11, 12, 13} {
++			vdaState(t, broker, "rcs/sim", "AGV-21", "2.1.0", completion(header, ts))
++		}
++		old := completion(20, "2025-01-01T00:00:00.000Z")
++		old["actionStates"] = []any{map[string]any{
++			"actionId": "A-PICK-1", "actionType": "pick", "actionStatus": "RUNNING",
++		}}
++		vdaState(t, broker, "rcs/sim", "AGV-21", "2.1.0", old)
++		time.Sleep(300 * time.Millisecond)
++
++		after, err := client.QueryExecution(ctx, &rcsv1.QueryExecutionRequest{
++			Context: vdaDeviceCtx("site-a"), Target: &rcsv1.DeviceSession{DeviceId: "AGV-21"},
++			CommandId: "CMD-R0202",
++		})
++		if err != nil {
++			t.Fatalf("重复帧后读取执行证据失败: %v", err)
++		}
++		if after.GetEvidence().GetState() != rcsv1.ExecutionState_EXECUTION_SUCCEEDED {
++			t.Errorf("重复/旧帧改写了执行证据：%v，期望保持 SUCCEEDED",
++				after.GetEvidence().GetState())
++		}
++		if got, want := after.GetEvidence().GetProtocolRef().GetOrderId(),
++			before.GetEvidence().GetProtocolRef().GetOrderId(); got != want {
++			t.Errorf("重复帧改写了协议关联：%q，期望 %q", got, want)
++		}
++		// 适配器不得因重复完成帧重发订单（重复帧不是外发依据）。
++		if n := len(orders.messages()); n != 1 {
++			t.Errorf("重复状态帧导致订单重发：订单主题报文数 %d，期望 1", n)
++		}
++	})
++
++	t.Run("重复控制事件只提交一次终态", func(t *testing.T) {
++		const siteID = "site-a"
++		store, sched, testURL := startScheduler(t, siteID)
++		seedDomain(t, testURL, siteID, "dom-1")
++		seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
++		seedGraphEdge(t, testURL, siteID, "edge-1", "N1", "P-01", 1.0, "R1", "cg-1", "N1", 2)
++		seedResourceAuth(t, testURL, siteID, "R1", 1, "cg-1")
++		seedActiveActivation(t, testURL, siteID, "act-r0202")
++		seedMapNodePose(t, testURL, siteID, "act-r0202", "map-lab", "P-01", 30, 40)
++
++		ledger := newActionLedger()
++		base := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, ledger)
++		reportVehiclePose(t, store, siteID, "V-1", base.generation, "N1", "map-lab", 11, 22)
++		taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-R0202", "P-01", "V-1")
++		seedRobotIntent(t, testURL, siteID, taskID, "intent-r0202", "load-1",
++			"robot.load", "", `{"station":"P-01"}`)
++		luaClient := startLuaServer(t, []string{siteID})
++		cancel, _ := runWorker(t, store, sched, core.WorkerConfig{
++			SiteID: siteID, Interval: 20 * time.Millisecond, ResendAfter: 50 * time.Millisecond,
++			Lua: luaClient, Robot: base,
++		})
++		orderKey := "RO-" + taskID + "-load-1-s1"
++		q1mWaitOrderKey(t, base, orderKey, 5*time.Second)
++		attempt := q1mLatestAttempt(t, testURL, siteID, "V-1")
++
++		// 首次上报成功证据（eventId 与序号均为首条）。
++		const eventID = "EV-R0202-1"
++		first := r0202Report(t, store, siteID, "V-1", base.generation, 1,
++			eventID, attempt.CommandID, attempt.OrderKey)
++		if first.GetDuplicate() {
++			t.Fatalf("首次控制事件不应被判重复")
++		}
++		// 等终态收敛（若有）落库后停掉工作者：此后只有重复事件可能写库，
++		// 前后快照的差异才能唯一归因到“重复事件”。
++		time.Sleep(400 * time.Millisecond)
++		cancel()
++		time.Sleep(100 * time.Millisecond)
++		beforeState, beforeWms := q1mTaskState(t, testURL, siteID, taskID)
++		var beforeVersion int
++		if err := pgxMustConn(t, testURL).QueryRow(context.Background(),
++			`SELECT task_version FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2`,
++			taskID, siteID).Scan(&beforeVersion); err != nil {
++			t.Fatalf("读取 task_version 失败: %v", err)
++		}
++		beforeOutbox := queryCount(t, testURL,
++			`SELECT count(*) FROM rcs_core.outbox WHERE site_id=$1 AND task_id=$2`, siteID, taskID)
++		beforeAuth := queryCount(t, testURL,
++			`SELECT count(*) FROM rcs_core.order_authorization WHERE site_id=$1 AND task_id=$2`,
++			siteID, taskID)
++
++		// 同一 eventId 重复 3 次：必须幂等返回 Duplicate=true。
++		for i := 0; i < 3; i++ {
++			dup := r0202Report(t, store, siteID, "V-1", base.generation, 1,
++				eventID, attempt.CommandID, attempt.OrderKey)
++			if !dup.GetDuplicate() {
++				t.Errorf("重复控制事件第 %d 次未标记 Duplicate（幂等缺失）", i+1)
++			}
++		}
++		time.Sleep(300 * time.Millisecond)
++
++		if n := queryCount(t, testURL,
++			`SELECT count(*) FROM rcs_core.control_events WHERE event_id=$1`, eventID); n != 1 {
++			t.Errorf("重复控制事件写入了多条 control_events：%d，期望 1", n)
++		}
++		state, wms := q1mTaskState(t, testURL, siteID, taskID)
++		if state != beforeState || wms != beforeWms {
++			t.Errorf("重复控制事件推进了任务终态：state %d→%d wms %q→%q",
++				beforeState, state, beforeWms, wms)
++		}
++		if n := queryCount(t, testURL,
++			`SELECT count(*) FROM rcs_core.tasks WHERE task_id=$1 AND site_id=$2 AND task_version=$3`,
++			taskID, siteID, beforeVersion); n != 1 {
++			t.Errorf("重复控制事件推进了 task_version（原 %d）", beforeVersion)
++		}
++		if n := queryCount(t, testURL,
++			`SELECT count(*) FROM rcs_core.outbox WHERE site_id=$1 AND task_id=$2`, siteID, taskID); n != beforeOutbox {
++			t.Errorf("重复控制事件新增了 WMS 回传事件：%d，期望 %d", n, beforeOutbox)
++		}
++		if n := queryCount(t, testURL,
++			`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id=$1 AND device_id='V-1'`,
++			siteID); n != 1 {
++			t.Errorf("重复控制事件触发了重发：send_attempts %d 条，期望 1", n)
++		}
++		if n := queryCount(t, testURL,
++			`SELECT count(*) FROM rcs_core.order_authorization WHERE site_id=$1 AND task_id=$2`,
++			siteID, taskID); n != beforeAuth {
++			t.Errorf("重复控制事件新增了订单授权：%d 行，期望 %d", n, beforeAuth)
++		}
++		// 同一（步骤, 段序号）不得出现两个订单键：重复事件不得产生第二条边/段。
++		if n := queryCount(t, testURL,
++			`SELECT count(*) FROM (
++			   SELECT step_key, segment_seq FROM rcs_core.order_authorization
++			   WHERE site_id=$1 AND task_id=$2
++			   GROUP BY step_key, segment_seq HAVING count(*) > 1) dup`,
++			siteID, taskID); n != 0 {
++			t.Errorf("同一段出现多个订单键：%d 组（重复事件产生了第二条边）", n)
++		}
++	})
++}
+diff --git a/rcs-runtime/tests/integration/q1_neg_restart_ack_test.go b/rcs-runtime/tests/integration/q1_neg_restart_ack_test.go
+new file mode 100644
+index 0000000..d1f20df
+--- /dev/null
++++ b/rcs-runtime/tests/integration/q1_neg_restart_ack_test.go
+@@ -0,0 +1,157 @@
++package integration
++
++// ACC-R05-02 负例（适配器重启后按原命令恢复，迟到/重复回执不得重复执行动作）。
++// 本文件只补测试，不改业务实现。
++//
++// 断言依据：23P0 验收断言清单 ACC-R05-02、08 契约 §4（可靠控制事件）与不变量 I05/I07。
++// 口径：
++//   - 适配器重启（查询结果未知）且车型已签收去重能力时，核心按原 commandId 重发，
++//     不产生新命令、不产生第二次物理动作；
++//   - 旧会话迟到回执必须被 STALE_SESSION 拒绝，不推进任何结果；
++//   - 同一 eventId 重复回执必须幂等（Duplicate=true），WMS finished 只写一次。
++
++import (
++	"context"
++	"strings"
++	"testing"
++	"time"
++
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++
++	"rcs.local/runtime/internal/core"
++	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
++)
++
++// TestQ1ACCR0502RestartLateAckSingleAction 覆盖重启重发、旧会话迟到回执与重复回执。
++func TestQ1ACCR0502RestartLateAckSingleAction(t *testing.T) {
++	const siteID = "site-a"
++	store, sched, testURL := startScheduler(t, siteID)
++	seedDomain(t, testURL, siteID, "dom-1")
++	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
++	seedGraphEdge(t, testURL, siteID, "edge-1", "N1", "P-01", 1.0, "R1", "cg-1", "N1", 2)
++	seedResourceAuth(t, testURL, siteID, "R1", 1, "cg-1")
++	seedActiveActivation(t, testURL, siteID, "act-r0502")
++	seedMapNodePose(t, testURL, siteID, "act-r0502", "map-lab", "P-01", 30, 40)
++
++	ledger := newActionLedger()
++	base := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, ledger)
++	robot := &r0202RestartAdapter{fakeRobotAdapter: base}
++	reportVehiclePose(t, store, siteID, "V-1", base.generation, "N1", "map-lab", 11, 22)
++	// 任务由真实工作流生成命令意图（不手工插意图）：这样回执成功后工作流才能
++	// 继续求值并收敛到终态，WMS 回传次数才有意义。
++	taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-R0502", "P-01", "V-1")
++	luaClient := startLuaServer(t, []string{siteID})
++	_, _ = runWorker(t, store, sched, core.WorkerConfig{
++		SiteID: siteID, Interval: 20 * time.Millisecond, ResendAfter: 50 * time.Millisecond,
++		Lua: luaClient, Robot: robot,
++	})
++	q1mWaitOrderKey(t, base, "RO-"+taskID+"-load-1-s1", 5*time.Second)
++	first := q1mLatestAttempt(t, testURL, siteID, "V-1")
++
++	// 适配器重启：核心查询结果未知 → 按原 commandId 重发（不产生新命令）。
++	robot.restart()
++	waitFor(t, 5*time.Second, func() bool {
++		return queryCount(t, testURL,
++			`SELECT count(*) FROM rcs_core.send_attempts
++			 WHERE site_id=$1 AND device_id='V-1' AND command_id=$2 AND attempt_no=2`,
++			siteID, first.CommandID) == 1
++	})
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.send_attempts
++		 WHERE site_id=$1 AND device_id='V-1'`, siteID); n == 0 {
++		t.Fatalf("重发未登记发送尝试")
++	}
++	if n := queryCount(t, testURL,
++		`SELECT count(DISTINCT command_id) FROM rcs_core.send_attempts
++		 WHERE site_id=$1 AND device_id='V-1'`, siteID); n != 1 {
++		t.Errorf("重启恢复产生了新命令：%d 个不同 command_id，期望复用原命令", n)
++	}
++	// 现场按命令 ID 幂等：同一命令重发不得重复执行物理动作。
++	if got := ledger.count("pick"); got != 1 {
++		t.Errorf("重启重发导致物理动作重复：pick 执行 %d 次，期望 1", got)
++	}
++	// 适配器恢复后重新认识该命令：停止“未知结果→重发”窗口，便于验证回执路径。
++	robot.recover()
++	time.Sleep(120 * time.Millisecond)
++
++	// 新会话：重连后设备代次递增。
++	ctx := context.Background()
++	cur, err := store.GetDeviceSession(ctx, siteID, "V-1")
++	if err != nil {
++		t.Fatalf("读取当前会话失败: %v", err)
++	}
++	session, err := store.StartDeviceSession(ctx, siteID, nil, "V-1", "conn-v1-b", "fake.v1",
++		cur.GetSessionGeneration(), "", "")
++	if err != nil {
++		t.Fatalf("登记新会话失败: %v", err)
++	}
++	newGen := session.GetSessionGeneration()
++	if newGen <= base.generation {
++		t.Fatalf("新会话代次未递增：%d（原 %d）", newGen, base.generation)
++	}
++
++	// 旧会话迟到回执：必须 STALE_SESSION 拒绝，且不写控制事件。
++	_, err = store.ReportControlEvent(ctx, siteID, &rcsv1.ReportControlEventRequest{
++		Context: devCtx(siteID),
++		Session: &rcsv1.DeviceSession{DeviceId: "V-1", SessionGeneration: base.generation},
++		EventId: "EV-R0502-STALE", ControlSeq: 9,
++		Evidence: &rcsv1.ReportControlEventRequest_Execution{
++			Execution: &rcsv1.ExecutionEvidence{
++				CommandId: first.CommandID,
++				ProtocolRef: &rcsv1.ProtocolCommandRef{
++					ProtocolVersion: "fake", OrderId: first.OrderKey, OrderUpdateId: uint32Ptr(0),
++				},
++				State: rcsv1.ExecutionState_EXECUTION_SUCCEEDED,
++			},
++		},
++	})
++	if err == nil || status.Code(err) != codes.FailedPrecondition ||
++		!strings.Contains(err.Error(), "STALE_SESSION") {
++		t.Fatalf("旧会话迟到回执应以 STALE_SESSION 拒绝，实际 %v", err)
++	}
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.control_events WHERE event_id='EV-R0502-STALE'`); n != 0 {
++		t.Errorf("旧会话迟到回执写入了控制事件：%d 条", n)
++	}
++
++	// 新会话回执成功一次，同一 eventId 重复上报必须幂等。
++	const eventID = "EV-R0502-1"
++	ok := r0202Report(t, store, siteID, "V-1", newGen, 1, eventID, first.CommandID, first.OrderKey)
++	if ok.GetDuplicate() {
++		t.Fatalf("新会话首次回执不应被判重复")
++	}
++	dup := r0202Report(t, store, siteID, "V-1", newGen, 1, eventID, first.CommandID, first.OrderKey)
++	if !dup.GetDuplicate() {
++		t.Errorf("同一 eventId 重复回执未标记 Duplicate（幂等缺失）")
++	}
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.control_events WHERE event_id=$1`, eventID); n != 1 {
++		t.Errorf("重复回执写入了多条控制事件：%d 条，期望 1", n)
++	}
++
++	// 回执必须落在被重发的同一条命令上（命令意图结果推进为 succeeded）。
++	var resultState string
++	if err := pgxMustConn(t, testURL).QueryRow(ctx,
++		`SELECT coalesce(result_state,'') FROM rcs_core.command_intents
++		 WHERE site_id=$1 AND task_id=$2 AND command_id=$3`,
++		siteID, taskID, first.CommandID).Scan(&resultState); err != nil {
++		t.Fatalf("读取命令意图结果失败: %v", err)
++	}
++	if resultState != "succeeded" {
++		t.Errorf("回执未落在原命令上：command_id=%s result_state=%q，期望 succeeded",
++			first.CommandID, resultState)
++	}
++
++	// 终态与 WMS 回传：finished 只允许一次，物理动作只允许一次。
++	waitTaskState(t, testURL, siteID, taskID, rcsv1.TaskState_TASK_SUCCEEDED, 5*time.Second)
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.outbox
++		 WHERE site_id=$1 AND task_id=$2 AND lower(payload::text) LIKE '%finished%'`,
++		siteID, taskID); n != 1 {
++		t.Errorf("WMS finished 回传次数 %d，期望 1", n)
++	}
++	if got := ledger.count("pick"); got != 1 {
++		t.Errorf("全流程物理动作 pick 执行 %d 次，期望 1", got)
++	}
++}
+diff --git a/rcs-runtime/tests/integration/q1_neg_stall_last_segment_test.go b/rcs-runtime/tests/integration/q1_neg_stall_last_segment_test.go
+new file mode 100644
+index 0000000..6997b5e
+--- /dev/null
++++ b/rcs-runtime/tests/integration/q1_neg_stall_last_segment_test.go
+@@ -0,0 +1,173 @@
++package integration
++
++// 对应行为（Q1 段停摆恢复，worker.SegmentStallTimeout 默认 max(5×ResendAfter, 10s)）：
++// 车辆已到段末、适配器长期没有终态证据时，只允许对 **partial 段**（段末不是任务站点、
++// 不挂业务动作）做停摆恢复——“确认本段 + 新键重派续段”；**末段**（段末即任务站点、
++// 业务动作已挂在段末节点）必须保持等待，不得被误判重派，否则同一站点会被重复执行
++// 取放货。同时要求车辆到段末后**不再用同一订单键重编译**（同键重编译改变内容会撞
++// SEGMENT_AUTHORIZATION_IMMUTABLE 不可变护栏，只能不重发、等证据或恢复）。
++//
++// 正例（partial 段恢复并新键重派）见 TestQ1StalledSegmentRecoveredAndRedispatched；
++// 本文件补它没有覆盖的最后一环：末段不误判重派（绿）与末段不重编译同键（当前红，
++// 见 TestQ1NegStallNoRecompileAtSegmentEnd 的说明）。
++
++import (
++	"strings"
++	"testing"
++	"time"
++
++	"log/slog"
++
++	"rcs.local/runtime/internal/core"
++	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
++)
++
++// q1negSeedLastSegment 预置“目标站点即单跳段末”的末段场景：车辆在 A、目标 B，
++// 首段订单就是末段（stepPartial=false，load 动作挂在 B）。
++// 返回存储/库地址/适配器/任务 ID/订单键/日志捕获（stallTimeout 为停摆阈值）。
++func q1negSeedLastSegment(t *testing.T, extTaskID, activationID string,
++	stallTimeout time.Duration) (*core.Store, string, *fakeRobotAdapter, string, string, *q1mLogCapture) {
++	t.Helper()
++	const siteID = "site-a"
++	store, sched, testURL := startScheduler(t, siteID)
++	seedDomain(t, testURL, siteID, "dom-1")
++	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
++	seedGraphEdge(t, testURL, siteID, "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "B", 1)
++	seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
++	seedActiveActivation(t, testURL, siteID, activationID)
++	seedMapNodePose(t, testURL, siteID, activationID, "map-lab", "B", 33, 44)
++
++	// autoReport=false：适配器只收命令、不回执行证据（模拟末段停摆）。
++	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, newActionLedger())
++	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
++	taskID := seedAssignedTask(t, store, testURL, siteID, extTaskID, "B", "V-1")
++	seedRobotIntent(t, testURL, siteID, taskID, "intent-"+extTaskID, "load-1",
++		"robot.load", "", `{"station":"B"}`)
++
++	logs := &q1mLogCapture{}
++	luaClient := startLuaServer(t, []string{siteID})
++	runWorker(t, store, sched, core.WorkerConfig{
++		SiteID: siteID, Interval: 20 * time.Millisecond, ResendAfter: 50 * time.Millisecond,
++		SegmentStallTimeout: stallTimeout,
++		Lua:                 luaClient, Robot: robot, Logger: slog.New(logs),
++	})
++	segKey := "RO-" + taskID + "-load-1-s1"
++	waitOrderKey(t, robot, segKey, 5*time.Second)
++	// 车辆到达段末 B，但始终没有终态证据。
++	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "B", "map-lab", 33, 44)
++	return store, testURL, robot, taskID, segKey, logs
++}
++
++// TestQ1NegStallRecoverySkipsLastSegment 末段停摆不得触发恢复重派（不得换键、不得
++// 新增发送尝试、不得改写段行证据、任务保持 RUNNING）。
++func TestQ1NegStallRecoverySkipsLastSegment(t *testing.T) {
++	const siteID = "site-a"
++	_, testURL, robot, taskID, segKey, _ := q1negSeedLastSegment(t,
++		"EXT-Q1-NEG-STALL-LAST", "act-stall-last", 300*time.Millisecond)
++
++	rowBefore := loadSegment(t, testURL, siteID, segKey)
++	if rowBefore.StepPartial {
++		t.Fatalf("目标站点即段末，末段 stepPartial 应为 false，实际 %+v（用例前提不成立）", rowBefore)
++	}
++	robot.mu.Lock()
++	baseSends := robot.sendCalls
++	robot.mu.Unlock()
++	baseAttempts := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id=$1`, siteID)
++	if baseSends == 0 || baseAttempts == 0 {
++		t.Fatalf("前提不成立：首单未外发（sends=%d attempts=%d）", baseSends, baseAttempts)
++	}
++
++	// 观察窗远超 SegmentStallTimeout（300ms）。
++	time.Sleep(1500 * time.Millisecond)
++
++	robot.mu.Lock()
++	lastKey := ""
++	if robot.lastOrder != nil {
++		lastKey = robot.lastOrder.GetRobotOrderKey()
++	}
++	sends := robot.sendCalls
++	robot.mu.Unlock()
++	if sends != baseSends {
++		t.Errorf("末段停摆不得重派：到段末后外发次数应保持 %d，实际 %d（最近订单 %s）",
++			baseSends, sends, lastKey)
++	}
++	if lastKey != segKey {
++		t.Errorf("末段停摆不得换键重派：最近订单应为 %s，实际 %s", segKey, lastKey)
++	}
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id=$1`, siteID); n != baseAttempts {
++		t.Errorf("末段停摆不得新增发送尝试：应保持 %d 条，实际 %d 条", baseAttempts, n)
++	}
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.command_intents
++		 WHERE task_id=$1 AND step_key='load-1' AND iteration>1`, taskID); n != 0 {
++		t.Errorf("末段停摆不得创建续段意图（iteration>1），实际 %d 条", n)
++	}
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.order_authorization WHERE site_id=$1 AND task_id=$2`,
++		siteID, taskID); n != 1 {
++		t.Errorf("末段停摆只有一条段行，实际 %d 条", n)
++	}
++	if n := queryCount(t, testURL,
++		`SELECT count(*) FROM rcs_core.audit_log
++		 WHERE site_id=$1 AND action='order_contract' AND result='recovered'
++		   AND detail->>'reason'='SEGMENT_STALL_RECOVERED'`, siteID); n != 0 {
++		t.Errorf("末段不得记 SEGMENT_STALL_RECOVERED 恢复台账，实际 %d 条", n)
++	}
++	// 段行证据（段序号/状态/端点/partial 标记）必须保持首次下发值。
++	if rowAfter := loadSegment(t, testURL, siteID, segKey); rowAfter != rowBefore {
++		t.Errorf("末段停摆不得改写段行证据：before=%+v after=%+v", rowBefore, rowAfter)
++	}
++	// 任务保持 RUNNING（末段无终态证据时既不得判成功，也不得被判失败）。
++	if state, wms := q1mTaskState(t, testURL, siteID, taskID); rcsv1.TaskState(state) != rcsv1.TaskState_TASK_RUNNING {
++		t.Errorf("末段等待证据期间任务必须保持 RUNNING(5)，实际 %d（wms=%s）", state, wms)
++	}
++}
++
++// TestQ1NegStallNoRecompileAtSegmentEnd 车辆到段末后不得再用同一订单键重编译：
++// 段末已无“移动”可做，重编译只会撞 SEGMENT_AUTHORIZATION_IMMUTABLE 不可变护栏，
++// 每个调度周期刷一条 drive task failed 告警（订单内容与车端执行证据不一致的风险
++// 由护栏兜住，但“不再重编译同键”的要求没有实现）。
++//
++// 当前红灯（真实产品缺陷，非用例问题）：
++//   - internal/core/worker.go:820 的段末闸门依赖 segmentEndReached；
++//   - internal/core/worker.go:1585 只挑 `stepPartial=true` 的段行，末段（目标站点即
++//     段末、stepPartial=false）不命中，于是每 tick 重新编译同键订单；
++//   - 重编译被 internal/core/order.go（RecordOrderAuthorization 的
++//     SEGMENT_AUTHORIZATION_IMMUTABLE）拒绝，仅由 internal/core/worker.go:674 打成
++//     WARN，任务保持 RUNNING 但每 20ms 一条告警。
++//
++// 最小复现：
++//
++//	RCS_TEST_PG_URL='postgres://postgres@127.0.0.1:55437/postgres?sslmode=disable' \
++//	  go test -count=1 -run TestQ1NegStallNoRecompileAtSegmentEnd ./tests/integration/
++func TestQ1NegStallNoRecompileAtSegmentEnd(t *testing.T) {
++	const siteID = "site-a"
++	_, testURL, robot, _, segKey, logs := q1negSeedLastSegment(t,
++		"EXT-Q1-NEG-STALL-RECOMPILE", "act-stall-recompile", 300*time.Millisecond)
++	rowBefore := loadSegment(t, testURL, siteID, segKey)
++	if rowBefore.StepPartial {
++		t.Fatalf("目标站点即段末，末段 stepPartial 应为 false，实际 %+v（用例前提不成立）", rowBefore)
++	}
++	robot.mu.Lock()
++	baseSends := robot.sendCalls
++	robot.mu.Unlock()
++
++	time.Sleep(1500 * time.Millisecond)
++
++	// 到段末后不再重编译同键：日志里不应再出现不可变护栏拒绝。
++	if n := strings.Count(logs.String(), "SEGMENT_AUTHORIZATION_IMMUTABLE"); n != 0 {
++		t.Errorf("车辆到段末后仍在重编译同一订单键 %s：不可变护栏拒绝 %d 次"+
++			"（每个调度周期一条 drive task failed 告警）；"+
++			"根因 internal/core/worker.go:1585 的段末判定只覆盖 stepPartial=true，"+
++			"末段未纳入（见 internal/core/worker.go:820、:674）", segKey, n)
++	}
++	// 安全底线仍必须成立：零新增外发。
++	robot.mu.Lock()
++	sends := robot.sendCalls
++	robot.mu.Unlock()
++	if sends != baseSends {
++		t.Errorf("到段末后不得外发新订单：外发次数应保持 %d，实际 %d", baseSends, sends)
++	}
++}
+diff --git a/rcs-runtime/tests/integration/q1_neg_unsigned_test.go b/rcs-runtime/tests/integration/q1_neg_unsigned_test.go
+new file mode 100644
+index 0000000..decfb41
+--- /dev/null
++++ b/rcs-runtime/tests/integration/q1_neg_unsigned_test.go
+@@ -0,0 +1,136 @@
++package integration
++
++// ACC-R02-04 负例（未签收能力/未登记设备与主题必须零发布、不推进状态）。
++// 本文件只补测试，不改业务实现。
++//
++// 断言依据：23P0 验收断言清单 ACC-R02-04，04 机器人与设施接入 §2、08 契约 §4
++// （REJECTED_BEFORE_SEND 表示适配器可证明本次零 MQTT 发布）。口径：
++//   - 未登记设备不得被当成可下发设备（当前实现 NotFound/DEVICE_NOT_CONFIGURED），
++//     且不得产生任何外发报文；
++//   - 未登记主题（含跨版本主题）入站不得推进任何设备状态（fail-closed 不路由）；
++//   - 车型 profile 未签收地图版本能力时，带 mapRevision 的类型化订单必须在下发前
++//     拒绝并给出能力码 MAP_REVISION_CAPABILITY_MISSING，零发布；同一车型不带
++//     revision 的订单仍可下发（证明门禁只针对“无法证明的能力”，不是一律拒绝）。
++
++import (
++	"context"
++	"strings"
++	"testing"
++	"time"
++
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++
++	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
++)
++
++// r0204DeviceOrderID 返回设备快照中当前声明的订单号（无订单返回空串）。
++func r0204DeviceOrderID(t *testing.T, client rcsv1.RobotAdapterClient, siteID, deviceID string) string {
++	t.Helper()
++	snap, err := client.GetDeviceState(context.Background(), &rcsv1.DeviceRequest{
++		Context: vdaDeviceCtx(siteID), DeviceId: deviceID,
++	})
++	if err != nil {
++		t.Fatalf("读取设备 %s 状态失败: %v", deviceID, err)
++	}
++	for _, ref := range snap.GetActiveProtocolCommands() {
++		if ref.GetOrderId() != "" {
++			return ref.GetOrderId()
++		}
++	}
++	return ""
++}
++
++// TestQ1ACCR0204UnsignedCapabilityZeroPublish 覆盖未登记设备、未登记主题入站与
++// 未签收地图版本能力三类零发布负例，并各配一条正例对照。
++func TestQ1ACCR0204UnsignedCapabilityZeroPublish(t *testing.T) {
++	ctx := context.Background()
++	broker := startBroker(t)
++	client := startVdaServer(t, broker, "site-a", []string{"AGV-21:2.1.0", "AGV-30:3.0.1"})
++	// 订阅整个命名空间：任何外发报文都会被收集，零发布断言才是可证明的。
++	collector := vdaCollect(t, broker, "acc-r0204-all", "rcs/sim/#")
++	published := func() int { return len(collector.messages()) }
++
++	// 正例对照：已登记且已签收地图版本能力的车型正常下发 → 收集器可用。
++	first, err := client.SendCommand(ctx, robotOrderReq("site-a", "AGV-21", "CMD-R0204-OK", 1,
++		vgTypedOrder(t, "RK-R0204-OK")))
++	if err != nil || first.GetDisposition() != rcsv1.SendCommandReply_ATTEMPTED {
++		t.Fatalf("已登记设备下发失败（用例前提）：rep=%+v err=%v", first, err)
++	}
++	waitFor(t, 5*time.Second, func() bool { return published() >= 1 })
++	baseline := published()
++
++	// ① 未登记设备：不得受理，且零报文。
++	ghostReply, ghostErr := client.SendCommand(ctx, robotOrderReq("site-a", "AGV-GHOST",
++		"CMD-R0204-GHOST", 1, vgTypedOrder(t, "RK-R0204-GHOST")))
++	if ghostErr == nil && ghostReply.GetDisposition() == rcsv1.SendCommandReply_ATTEMPTED {
++		t.Errorf("① 行为错：未登记设备 AGV-GHOST 被当成可下发设备受理（rep=%+v）", ghostReply)
++	}
++	if ghostErr != nil && status.Code(ghostErr) != codes.NotFound {
++		t.Errorf("① 证据：未登记设备应以 NotFound/DEVICE_NOT_CONFIGURED 拒绝，实际 %v", ghostErr)
++	}
++
++	// ③ 车型 profile 未签收地图版本能力（AGV-30 的 3.0.1 未登记车型）：
++	// 带 mapRevision 的订单必须下发前拒绝并给出能力码。
++	caps, err := client.GetCapabilities(ctx, &rcsv1.DeviceRequest{
++		Context: vdaDeviceCtx("site-a"), DeviceId: "AGV-30",
++	})
++	if err != nil {
++		t.Fatalf("读取 AGV-30 能力失败: %v", err)
++	}
++	// 前提证据：车型 profile 未签收（factsheet=MISSING）且地图版本来源为 NONE。
++	if profile := caps.GetProfileRevision(); !strings.Contains(profile, "factsheet=MISSING") ||
++		!strings.Contains(profile, "mapRevision=NONE") {
++		t.Fatalf("③ 用例前提不成立：AGV-30 应为未签收且无地图版本来源的车型，实际 profile=%q", profile)
++	}
++	revisionOrder := vgTypedOrder(t, "RK-R0204-REV")
++	denied, err := client.SendCommand(ctx, robotOrderReq("site-a", "AGV-30",
++		"CMD-R0204-REV", 1, revisionOrder))
++	if err != nil {
++		t.Fatalf("③ 能力门禁应返回拒绝回复而非错误: %v", err)
++	}
++	if denied.GetDisposition() != rcsv1.SendCommandReply_REJECTED_BEFORE_SEND {
++		t.Errorf("③ 行为错：能力未签收必须零发布（REJECTED_BEFORE_SEND），实际 %v",
++			denied.GetDisposition())
++	}
++	if code := denied.GetReason().GetCode(); code != "MAP_REVISION_CAPABILITY_MISSING" {
++		t.Errorf("③ 证据缺失：拒绝码应为 MAP_REVISION_CAPABILITY_MISSING，实际 %q", code)
++	}
++
++	// 正例对照：同一未签收车型不带 revision 的订单仍可下发（门禁只针对无法证明的能力）。
++	plainOrder := vgTypedOrder(t, "RK-R0204-PLAIN")
++	plainOrder.MapRevision = ""
++	plain, err := client.SendCommand(ctx, robotOrderReq("site-a", "AGV-30",
++		"CMD-R0204-PLAIN", 1, plainOrder))
++	if err != nil || plain.GetDisposition() != rcsv1.SendCommandReply_ATTEMPTED {
++		t.Fatalf("③ 正例：不含 revision 的订单应正常下发，rep=%+v err=%v", plain, err)
++	}
++	waitFor(t, 5*time.Second, func() bool { return published() >= baseline+1 })
++	// 至此只允许“正例对照”这一条新增报文，未登记设备与能力门禁都不得外发。
++	if got := published(); got != baseline+1 {
++		t.Errorf("①③ 行为错：未登记设备/能力未签收订单发生了外发，报文数 %d，期望 %d",
++			got, baseline+1)
++	}
++
++	// ② 未登记主题入站不得推进任何设备：先证明正确主题可入站，再用错主题/跨版本主题试探。
++	vdaState(t, broker, "rcs/sim", "AGV-21", "2.1.0", map[string]any{
++		"headerId": 10, "orderId": "ORD-R0204-ROUTED", "orderUpdateId": 0,
++	})
++	waitFor(t, 5*time.Second, func() bool {
++		return r0204DeviceOrderID(t, client, "site-a", "AGV-21") == "ORD-R0204-ROUTED"
++	})
++	// 未登记主题（不存在的设备尾段）与跨版本主题（2.1.0 车的 v3 主题）都不得路由。
++	vdaState(t, broker, "rcs/sim", "AGV-21-GHOST", "2.1.0", map[string]any{
++		"headerId": 11, "orderId": "ORD-R0204-GHOST", "orderUpdateId": 0,
++	})
++	vdaState(t, broker, "rcs/sim", "AGV-21", "3.0.1", map[string]any{
++		"headerId": 12, "orderId": "ORD-R0204-CROSSVER", "orderUpdateId": 0,
++	})
++	time.Sleep(300 * time.Millisecond)
++	if got := r0204DeviceOrderID(t, client, "site-a", "AGV-21"); got != "ORD-R0204-ROUTED" {
++		t.Errorf("② 行为错：未登记/跨版本主题推进了 AGV-21 状态（当前订单 %q）", got)
++	}
++	if got := r0204DeviceOrderID(t, client, "site-a", "AGV-30"); got != "" {
++		t.Errorf("② 行为错：未登记主题报文被错投到 AGV-30（订单 %q）", got)
++	}
++}
+-- 
+2.47.3
+
