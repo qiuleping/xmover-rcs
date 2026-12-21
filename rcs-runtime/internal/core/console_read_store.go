@@ -193,9 +193,15 @@ func (s *Store) listConsoleTasks(ctx context.Context, siteID string,
 }
 
 // wmsStatusView 由任务投影列组装 WMS 状态视图。
+// rawState 保留数据库原串（不做大小写归一），state 无法识别时前端以 rawState 为准；
+// 库中为空时不设置 rawState（JSON 中省略）。
 func wmsStatusView(state string, station *string, layer *int32, vehicle *string,
 	opTime *time.Time) *rcsv1.WmsTaskStatus {
 	out := &rcsv1.WmsTaskStatus{State: rcsv1.WmsTaskStatus_State(wmsStateEnum(state))}
+	if state != "" {
+		raw := state
+		out.RawState = &raw
+	}
 	if station != nil {
 		out.ExternalStationCode = station
 	}

@@ -215,6 +215,10 @@ message WmsTaskStatus {
   optional uint32 layer = 3;
   optional string vehicleId = 4;
   google.protobuf.Timestamp operationAt = 5;
+  // 数据库中的 WMS 状态原值（未做大小写归一）。state 无法识别时该字段保留原串，
+  // 前端优先展示 rawState，避免未知枚举被静默降级为 STATE_UNSPECIFIED。
+  // 库中为空/NULL 时不下发。
+  optional string rawState = 6;
 }
 
 message TaskView {
