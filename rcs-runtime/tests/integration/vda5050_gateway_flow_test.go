@@ -444,6 +444,109 @@ func TestVDA5050GatewayActionCapabilityGate(t *testing.T) {
 	waitFor(t, 5*time.Second, func() bool { return len(orders.messages()) >= 1 })
 }
 
+// TestVDA5050ProfileInboundStateRouting 覆盖 R01：现场 profile 主题入站时
+// 设备 ID 与 serialNumber 不同（主题尾段是 state/connection），状态必须按
+// 完整主题归位到正确设备；未知主题与跨车错投不推进任何设备状态。
+func TestVDA5050ProfileInboundStateRouting(t *testing.T) {
+	ctx := context.Background()
+	broker := startBroker(t)
+	cfg := vda5050.Config{
+		SiteID: "site-a", MQTTAddr: broker, Namespace: "rcs/sim",
+		StaleAfter: 30, TopicLayout: "profile",
+		Vehicles: []vda5050.VehicleConfig{
+			{ID: "EP-1", Protocol: "2.0.0", Model: "XQE201", VehicleType: "XQE201",
+				VehicleFamily: "XQE", SerialNumber: "SN-EP-1", SupportsTypedOrder: true},
+			{ID: "EP-2", Protocol: "2.0.0", Model: "XQE201", VehicleType: "XQE201",
+				VehicleFamily: "XQE", SerialNumber: "SN-EP-2", SupportsTypedOrder: true},
+			{ID: "AGV-21", Protocol: "2.1.0", Model: "sim-agv",
+				SerialNumber: "SN-21", SupportsTypedOrder: true},
+			{ID: "AGV-30", Protocol: "3.0.1", Model: "sim-agv",
+				SerialNumber: "SN-30", SupportsTypedOrder: true},
+		},
+	}
+	svc := vda5050.NewServiceWithPermit(cfg,
+		slog.New(slog.NewTextHandler(nopWriter{}, nil)), &fakePermit{})
+	if err := svc.Start(ctx, broker); err != nil {
+		t.Fatalf("适配器连接 broker 失败: %v", err)
+	}
+	t.Cleanup(svc.Stop)
+	client := bufconnRobotClient(t, svc)
+
+	deviceOrder := func(deviceID string) string {
+		snap, err := client.GetDeviceState(ctx, &rcsv1.DeviceRequest{
+			Context: vdaDeviceCtx("site-a"), DeviceId: deviceID,
+		})
+		if err != nil {
+			return ""
+		}
+		for _, c := range snap.GetActiveProtocolCommands() {
+			if c.GetOrderId() != "" {
+				return c.GetOrderId()
+			}
+		}
+		return ""
+	}
+	// publish 按现场 profile 主题发布状态（serial 为空表示报文不带身份字段）。
+	publish := func(clientID, topic, version, orderID, serial string, header int) {
+		st := map[string]any{
+			"headerId": header, "timestamp": "2026-12-20T00:00:00.000Z", "version": version,
+			"orderId": orderID, "orderUpdateId": 0, "driving": false,
+			"agvPosition":   map[string]any{"x": 1.5, "y": 2.5, "theta": 0.0, "mapId": "map-sim"},
+			"load":          map[string]any{"loads": []any{}, "loadState": "EMPTY"},
+			"operatingMode": "AUTOMATIC", "errors": []any{}, "paused": false,
+		}
+		if serial != "" {
+			st["serialNumber"] = serial
+		}
+		vdaPublish(t, broker, clientID, topic, st)
+	}
+
+	// 四车型各自发布 state：设备 ID 与序列号不同，主题尾段均为 state。
+	routes := []struct{ topic, deviceID, version string }{
+		{"XQE/v2/EP/SN-EP-1/state", "EP-1", "2.0.0"},
+		{"XQE/v2/EP/SN-EP-2/state", "EP-2", "2.0.0"},
+		{"uagv/v2/LAB/SN-21/state", "AGV-21", "2.1.0"},
+		{"uagv/v3/LAB/SN-30/state", "AGV-30", "3.0.1"},
+	}
+	for i, r := range routes {
+		publish("r01-state-"+r.deviceID, r.topic, r.version, "ORD-"+r.deviceID, "", 10+i)
+	}
+	for _, r := range routes {
+		want := "ORD-" + r.deviceID
+		waitFor(t, 5*time.Second, func() bool { return deviceOrder(r.deviceID) == want })
+		if got := deviceOrder(r.deviceID); got != want {
+			t.Fatalf("主题 %q 未归位到设备 %s（订单 %q）", r.topic, r.deviceID, got)
+		}
+		snap, err := client.GetDeviceState(ctx, &rcsv1.DeviceRequest{
+			Context: vdaDeviceCtx("site-a"), DeviceId: r.deviceID,
+		})
+		if err != nil {
+			t.Fatalf("读取设备 %s 状态失败: %v", r.deviceID, err)
+		}
+		if snap.GetMode() != rcsv1.DeviceSnapshot_AUTOMATIC || snap.GetPose().GetXM() != 1.5 {
+			t.Errorf("设备 %s 状态/位姿错误: mode=%v pose=%+v",
+				r.deviceID, snap.GetMode(), snap.GetPose())
+		}
+	}
+
+	// 跨车错投：EP-1 主题携带 EP-2 序列号 → 身份核对拒绝，两车状态均不推进。
+	publish("r01-cross", "XQE/v2/EP/SN-EP-1/state", "2.0.0", "ORD-CROSS", "SN-EP-2", 90)
+	// 未登记主题：任何设备都不接收。
+	publish("r01-ghost", "XQE/v2/EP/SN-GHOST/state", "2.0.0", "ORD-GHOST", "", 91)
+	time.Sleep(300 * time.Millisecond)
+	if got := deviceOrder("EP-1"); got != "ORD-EP-1" {
+		t.Errorf("跨车错投推进了 EP-1 状态: %q", got)
+	}
+	if got := deviceOrder("EP-2"); got != "ORD-EP-2" {
+		t.Errorf("跨车错投推进了 EP-2 状态: %q", got)
+	}
+	for _, r := range routes {
+		if got := deviceOrder(r.deviceID); got == "ORD-GHOST" {
+			t.Errorf("未登记主题被记入设备 %s", r.deviceID)
+		}
+	}
+}
+
 // TestVDA5050GatewayEPProfile 校验 XMover EP 2.0.0：
 // profile 主题、首单更新号映射、未释放尾段裁剪、endnode 与数组型参数、
 // 单数 instantAction 主题。
