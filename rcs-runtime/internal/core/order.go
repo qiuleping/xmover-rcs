@@ -17,6 +17,8 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"strconv"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -34,9 +36,16 @@ const (
 	orderErrStartUnknown   = "START_POSITION_UNKNOWN"
 	orderErrNoSegment      = "NO_AUTHORIZED_SEGMENT"
 	orderErrTargetPose     = "TARGET_POSE_UNKNOWN"
+	// orderErrSegmentEnd 表示已授权前缀的终点不是合法续段点（无法安全停车与重新授权）。
+	orderErrSegmentEnd = "SEGMENT_END_NOT_CONTINUABLE"
+	// orderErrGrantExpired 表示段资源的授权时窗已过期，不得按旧窗口下发。
+	orderErrGrantExpired = "SEGMENT_AUTHORIZATION_EXPIRED"
 	// orderErrPoseGeometry 表示节点只有占位位姿（地图几何未投影），现场模式拒发。
 	orderErrPoseGeometry = "POSE_GEOMETRY_PLACEHOLDER"
 )
+
+// orderSegmentMaxDepth 限制首段追踪的最大跳数，避免环路与超长查询。
+const orderSegmentMaxDepth = 32
 
 // intentStation 读取命令意图参数中的站点与层；缺失时返回空。
 func intentStation(params map[string]any) (string, int32) {
@@ -56,6 +65,29 @@ func intentStation(params map[string]any) (string, int32) {
 // robotOrderKey 生成任务步骤的稳定机器人订单键（同一命令重试保持不变）。
 func robotOrderKey(taskID, stepKey string) string {
 	return "RO-" + taskID + "-" + stepKey
+}
+
+// robotSegmentOrderKey 生成一步内第 seq 段的订单键：order_key 即段键
+// （RO-<task>-<step>-s<N>，23Q0 §11）。同一段重试复用同一键，续段必须换新键，
+// 不得用同一键覆盖已下发段的授权证据。
+func robotSegmentOrderKey(taskID, stepKey string, seq int) string {
+	if seq < 1 {
+		seq = 1
+	}
+	return robotOrderKey(taskID, stepKey) + "-s" + strconv.Itoa(seq)
+}
+
+// orderSegmentSeq 从订单键解析段序号（-s<N> 后缀）；无后缀按首段 1 处理。
+func orderSegmentSeq(orderKey string) int {
+	idx := strings.LastIndex(orderKey, "-s")
+	if idx < 0 {
+		return 1
+	}
+	n, err := strconv.Atoi(orderKey[idx+2:])
+	if err != nil || n < 1 {
+		return 1
+	}
+	return n
 }
 
 // businessPhaseFor 把设备动作映射为订单业务阶段（订单级取放拆单）。
@@ -118,6 +150,16 @@ type graphHop struct {
 	EndNode    string
 	Cost       float64
 	ResourceID string
+	// WaitPointID 是该边段末的合法等待点（09 §1：wait_point_id）；只有段末为合法
+	// 续段点时才允许把首段截止在该节点。
+	WaitPointID string
+}
+
+// orderSegmentPlan 是订单首段计划：连续已授权前缀的节点链与边链。
+type orderSegmentPlan struct {
+	Nodes        []string
+	Hops         []graphHop
+	EndsAtTarget bool
 }
 
 // robotOrderForIntent 为机器人命令意图构造类型化订单：起点来自车辆可信位姿，
@@ -142,52 +184,77 @@ func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID stri
 	nodes := make([]*rcsv1.RouteNode, 0, 2)
 	edges := make([]*rcsv1.RouteEdge, 0, 1)
 	segments := make([]*rcsv1.AuthorizedSegment, 0, 1)
-	// 动作只能落在授权目标节点（任务站点）。起点即目标时退化为单节点订单；
-	// 否则必须存在 startNode→station 的已授权有向边，取不到即拒绝——
-	// 不允许“取任意首段出边”把动作挂到非目标节点（R04、ACC-R04-01）。
+	// D+A 分段授权（23Q0 §11）：order_key 即段键，先按“已授权的连续前缀”切出首段。
+	// 只有空集（完全无已授权边）才拒绝；授权不覆盖全程是分段执行的正常入口。
+	plan, reason, err := w.firstAuthorizedSegment(ctx, startNode, station)
+	if err != nil {
+		return nil, 0, err
+	}
+	if reason != "" {
+		code := orderErrSegmentEnd
+		if reason == "empty" {
+			code = orderErrNoSegment
+		}
+		w.st.recordOrderContractEvent(ctx, w.cfg.SiteID, taskID, it.commandID,
+			w.cfg.OrderContractMode, "rejected", code)
+		return nil, 0, status.Errorf(codes.FailedPrecondition,
+			"ROUTE_UNAVAILABLE: %s 节点 %s 到目标 %s 的已授权段不可用（%s），拒绝下发",
+			code, startNode, station, reason)
+	}
+	nodes = append(nodes, &rcsv1.RouteNode{NodeId: startNode, Pose: startPose})
 	posePlaceholder := false
-	if startNode == station {
-		nodes = append(nodes, &rcsv1.RouteNode{NodeId: startNode, Pose: startPose})
-		segments = append(segments, &rcsv1.AuthorizedSegment{
-			SegmentId: "SEG-" + startNode, FromSequence: 0, ToSequence: 0,
-			EntryNodeId: startNode, ExitNodeId: startNode,
-		})
-	} else {
-		hop, ok, err := w.directAuthorizedHop(ctx, startNode, station)
-		if err != nil {
-			return nil, 0, err
+	for _, hop := range plan.Hops {
+		nextPose, perr := w.nodePose(ctx, startPose, hop.EndNode)
+		if perr != nil {
+			return nil, 0, perr
 		}
-		if !ok {
-			return nil, 0, status.Errorf(codes.FailedPrecondition,
-				"ROUTE_UNAVAILABLE: %s 节点 %s 到目标 %s 没有已授权有向段，拒绝构造伪边或跨段订单",
-				orderErrNoSegment, startNode, station)
-		}
-		nextPose, err := w.nodePose(ctx, startPose, hop.EndNode)
-		if err != nil {
-			return nil, 0, err
-		}
-		posePlaceholder = true
-		grantVersion, err := w.resourceGrantVersion(ctx, hop.ResourceID)
-		if err != nil {
-			return nil, 0, err
-		}
-		nodes = append(nodes,
-			&rcsv1.RouteNode{NodeId: startNode, Pose: startPose},
-			&rcsv1.RouteNode{NodeId: hop.EndNode, Pose: nextPose})
+		nodes = append(nodes, &rcsv1.RouteNode{NodeId: hop.EndNode, Pose: nextPose})
 		edges = append(edges, &rcsv1.RouteEdge{
 			EdgeId: hop.EdgeID, StartNodeId: hop.StartNode, EndNodeId: hop.EndNode,
 			TravelDirection: rcsv1.RouteEdge_TRAVEL_DIRECTION_FORWARD,
 		})
-		segment := &rcsv1.AuthorizedSegment{
-			SegmentId: "SEG-" + hop.EdgeID, FromSequence: 0, ToSequence: 2,
-			EntryNodeId: hop.StartNode, ExitNodeId: hop.EndNode,
-			GrantVersion: grantVersion,
-		}
-		if hop.ResourceID != "" {
-			segment.ResourceIds = []string{hop.ResourceID}
-		}
-		segments = append(segments, segment)
+		posePlaceholder = true
 	}
+	// 授权段 = 本次已授权的连续前缀；资源授权版本取段内最大值，资源 ID 去重。
+	grantVersion := uint64(0)
+	resourceIDs := make([]string, 0, len(plan.Hops))
+	seenResource := make(map[string]bool, len(plan.Hops))
+	for _, hop := range plan.Hops {
+		if hop.ResourceID == "" || seenResource[hop.ResourceID] {
+			continue
+		}
+		seenResource[hop.ResourceID] = true
+		expired, eerr := w.segmentGrantExpired(ctx, hop.ResourceID, vehicleID)
+		if eerr != nil {
+			return nil, 0, eerr
+		}
+		if expired {
+			w.st.recordOrderContractEvent(ctx, w.cfg.SiteID, taskID, it.commandID,
+				w.cfg.OrderContractMode, "rejected", orderErrGrantExpired)
+			return nil, 0, status.Errorf(codes.FailedPrecondition,
+				"SEGMENT_AUTHORIZATION_EXPIRED: 节点 %s→%s 的资源 %s 授权时窗已过期，拒绝下发",
+				hop.StartNode, hop.EndNode, hop.ResourceID)
+		}
+		v, verr := w.resourceGrantVersion(ctx, hop.ResourceID)
+		if verr != nil {
+			return nil, 0, verr
+		}
+		if v > grantVersion {
+			grantVersion = v
+		}
+		resourceIDs = append(resourceIDs, hop.ResourceID)
+	}
+	// 释放边界 = 首段末端序号（2×跳数）；单节点订单恒为 0。
+	tail := uint32(2 * len(plan.Hops))
+	segmentID := "SEG-" + startNode
+	if len(plan.Hops) > 0 {
+		segmentID = "SEG-" + plan.Hops[0].EdgeID
+	}
+	segments = append(segments, &rcsv1.AuthorizedSegment{
+		SegmentId: segmentID, FromSequence: 0, ToSequence: tail,
+		EntryNodeId: startNode, ExitNodeId: nodes[len(nodes)-1].GetNodeId(),
+		GrantVersion: grantVersion, ResourceIds: resourceIDs,
+	})
 
 	// R04：非起点节点位姿目前来自车辆可信位姿占位（地图几何未投影到核心）。
 	// 现场模式（enforce）必须 fail-closed：没有真实地图几何不得下发；observe 记录
@@ -212,50 +279,174 @@ func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID stri
 			"POSITION_UNKNOWN: %s 目标节点 %s 缺少可信位姿", orderErrTargetPose,
 			nodes[len(nodes)-1].GetNodeId())
 	}
-	actionParams := vehicleActionParams(deviceAction, params)
-	actionStruct, err := structpb.NewStruct(actionParams)
-	if err != nil {
-		return nil, 0, status.Errorf(codes.InvalidArgument,
-			"INVALID_REQUEST: 机器人动作参数非法: %v", err)
+	// 动作只挂在首段终点且首段已到目标站点时：部分授权段只执行移动，不提前执行
+	// 取放动作（B-04：动作绝不挂到非目标节点）。
+	if plan.EndsAtTarget {
+		actionParams := vehicleActionParams(deviceAction, params)
+		actionStruct, err := structpb.NewStruct(actionParams)
+		if err != nil {
+			return nil, 0, status.Errorf(codes.InvalidArgument,
+				"INVALID_REQUEST: 机器人动作参数非法: %v", err)
+		}
+		last := nodes[len(nodes)-1]
+		last.Actions = []*rcsv1.DeviceAction{{
+			ActionId:     "cmd-" + it.intentID,
+			ActionType:   nodeActionTypeFor(deviceAction),
+			BlockingType: rcsv1.DeviceAction_BLOCKING_TYPE_HARD,
+			Parameters:   actionStruct,
+		}}
 	}
-	action := &rcsv1.DeviceAction{
-		ActionId:     "cmd-" + it.intentID,
-		ActionType:   nodeActionTypeFor(deviceAction),
-		BlockingType: rcsv1.DeviceAction_BLOCKING_TYPE_HARD,
-		Parameters:   actionStruct,
-	}
-	last := nodes[len(nodes)-1]
-	last.Actions = []*rcsv1.DeviceAction{action}
 
-	start := uint32(0)
-	// 释放边界只覆盖已授权段末端：未授权续段必须在到达后重新授权。
-	tail := maxSegmentToSequence(segments)
-	if len(edges) > 0 {
-		tail = uint32(2 * (len(nodes) - 1))
+	segSeq, err := w.nextSegmentSeq(ctx, taskID, it.stepKey, startNode)
+	if err != nil {
+		return nil, 0, err
 	}
+	phase := rcsv1.BusinessPhase_BUSINESS_PHASE_TRAVEL
+	if plan.EndsAtTarget {
+		phase = businessPhaseFor(deviceAction)
+	}
+	start := uint32(0)
 	order := &rcsv1.RobotOrder{
-		RobotOrderKey:           robotOrderKey(taskID, it.stepKey),
+		RobotOrderKey:           robotSegmentOrderKey(taskID, it.stepKey, segSeq),
 		UpdateIndex:             0,
 		Nodes:                   nodes,
 		Edges:                   edges,
 		StartSequence:           &start,
 		ReleasedThroughSequence: &tail,
-		BusinessPhase:           businessPhaseFor(deviceAction),
+		BusinessPhase:           phase,
 		AuthorizedSegments:      segments,
 		TargetPose:              targetPose,
 	}
 	return order, int(tail), nil
 }
 
-// maxSegmentToSequence 返回授权段末端序号的最大值（releasedThroughSequence 上界）。
-func maxSegmentToSequence(segments []*rcsv1.AuthorizedSegment) uint32 {
-	var out uint32
-	for _, s := range segments {
-		if s.GetToSequence() > out {
-			out = s.GetToSequence()
+// firstAuthorizedSegment 追踪从 startNode 出发的已授权连续前缀：
+//   - 能到达目标站点时返回全程（首段即到站，动作可挂终点）；
+//   - 否则返回最靠近起点、段末为合法等待点（wait_point_id == end_node）的前缀，
+//     供 D+A 按段执行并在段末重新授权；
+//   - 完全没有出边返回 reason="empty"；有出边但无合法段末返回
+//     reason="end_not_continuable"。
+func (w *Worker) firstAuthorizedSegment(ctx context.Context, startNode, station string) (orderSegmentPlan, string, error) {
+	if startNode == station {
+		return orderSegmentPlan{Nodes: []string{startNode}, EndsAtTarget: true}, "", nil
+	}
+	type walk struct {
+		node  string
+		nodes []string
+		hops  []graphHop
+	}
+	visited := map[string]bool{startNode: true}
+	frontier := []walk{{node: startNode, nodes: []string{startNode}}}
+	var fallback *orderSegmentPlan
+	hasEdge := false
+	for depth := 0; depth < orderSegmentMaxDepth && len(frontier) > 0; depth++ {
+		next := make([]walk, 0, len(frontier))
+		for _, cur := range frontier {
+			hops, err := w.outgoingHops(ctx, cur.node)
+			if err != nil {
+				return orderSegmentPlan{}, "", err
+			}
+			for _, hop := range hops {
+				hasEdge = true
+				if visited[hop.EndNode] {
+					continue
+				}
+				nodes := append(append([]string(nil), cur.nodes...), hop.EndNode)
+				path := append(append([]graphHop(nil), cur.hops...), hop)
+				if hop.EndNode == station {
+					return orderSegmentPlan{Nodes: nodes, Hops: path, EndsAtTarget: true}, "", nil
+				}
+				if fallback == nil && hop.WaitPointID == hop.EndNode {
+					fallback = &orderSegmentPlan{Nodes: nodes, Hops: path}
+				}
+				visited[hop.EndNode] = true
+				next = append(next, walk{node: hop.EndNode, nodes: nodes, hops: path})
+			}
+		}
+		frontier = next
+	}
+	if fallback != nil {
+		return *fallback, "", nil
+	}
+	if !hasEdge {
+		return orderSegmentPlan{}, "empty", nil
+	}
+	return orderSegmentPlan{}, "end_not_continuable", nil
+}
+
+// outgoingHops 读取节点的全部已授权出边（按代价与边 ID 稳定排序）。
+func (w *Worker) outgoingHops(ctx context.Context, node string) ([]graphHop, error) {
+	rows, err := w.st.db.Query(ctx,
+		`SELECT edge_id, start_node, end_node, cost_seconds, resource_id, wait_point_id
+		 FROM rcs_core.scheduling_graph
+		 WHERE site_id=$1 AND start_node=$2
+		 ORDER BY cost_seconds, edge_id`, w.cfg.SiteID, node)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []graphHop
+	for rows.Next() {
+		var hop graphHop
+		if err := rows.Scan(&hop.EdgeID, &hop.StartNode, &hop.EndNode, &hop.Cost,
+			&hop.ResourceID, &hop.WaitPointID); err != nil {
+			return nil, err
+		}
+		out = append(out, hop)
+	}
+	return out, rows.Err()
+}
+
+// segmentGrantExpired 判断段资源是否存在已过期但仍处活动态的预约时窗。
+func (w *Worker) segmentGrantExpired(ctx context.Context, resourceID, vehicleID string) (bool, error) {
+	if resourceID == "" {
+		return false, nil
+	}
+	var expired bool
+	err := w.st.db.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM rcs_core.resource_reservations
+		   WHERE site_id=$1 AND physical_resource_id=$2 AND vehicle_id=$3
+		     AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED')
+		     AND window_end <= now())`,
+		w.cfg.SiteID, resourceID, vehicleID).Scan(&expired)
+	if err != nil {
+		return false, err
+	}
+	return expired, nil
+}
+
+// nextSegmentSeq 计算当前起点对应的段序号：已登记段中“段末 == 当前起点”的条数 + 1。
+// 同段重试仍落在同一序号（订单键稳定）；车辆到段末后自动推进为新段键。
+func (w *Worker) nextSegmentSeq(ctx context.Context, taskID, stepKey, startNode string) (int, error) {
+	prefix := robotOrderKey(taskID, stepKey) + "-s"
+	rows, err := w.st.db.Query(ctx,
+		`SELECT authorized_segments FROM rcs_core.order_authorization
+		 WHERE site_id=$1 AND task_id=$2 AND order_key LIKE $3
+		 ORDER BY created_at`, w.cfg.SiteID, taskID, prefix+"%")
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	seq := 0
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return 0, err
+		}
+		var segments []struct {
+			ExitNodeID string `json:"exitNodeId"`
+		}
+		if json.Unmarshal(raw, &segments) != nil {
+			continue
+		}
+		for _, seg := range segments {
+			if seg.ExitNodeID == startNode {
+				seq++
+				break
+			}
 		}
 	}
-	return out
+	return seq + 1, rows.Err()
 }
 
 // poseUsable 判断位姿是否可用于订单节点：必须带地图与真实坐标。
@@ -339,26 +530,6 @@ func (w *Worker) nodePose(ctx context.Context, fallback *rcsv1.Pose, nodeID stri
 	return pose, nil
 }
 
-// directAuthorizedHop 返回 startNode→station 的已授权有向边；不存在即返回 false。
-// 只认调度图登记的方向（禁止伪造 E- 边、禁止反向取边、禁止回退任意出边）。
-func (w *Worker) directAuthorizedHop(ctx context.Context, startNode, station string) (graphHop, bool, error) {
-	var hop graphHop
-	err := w.st.db.QueryRow(ctx,
-		`SELECT edge_id, start_node, end_node, cost_seconds, resource_id
-		 FROM rcs_core.scheduling_graph
-		 WHERE site_id=$1 AND start_node=$2 AND end_node=$3
-		 ORDER BY cost_seconds, edge_id
-		 LIMIT 1`, w.cfg.SiteID, startNode, station).
-		Scan(&hop.EdgeID, &hop.StartNode, &hop.EndNode, &hop.Cost, &hop.ResourceID)
-	if err == store.ErrNoRows {
-		return graphHop{}, false, nil
-	}
-	if err != nil {
-		return graphHop{}, false, err
-	}
-	return hop, true, nil
-}
-
 // resourceGrantVersion 读取边所经资源的当前授权版本（无父行按 0，仍可下发首段）。
 func (w *Worker) resourceGrantVersion(ctx context.Context, resourceID string) (uint64, error) {
 	if resourceID == "" {
@@ -425,7 +596,9 @@ func (s *Store) RecordOrderAuthorization(ctx context.Context, siteID, orderKey, 
 	}
 	// R04-03：已产生发送尝试或终态结果的段行属于“已下发的执行证据”，重编译绝不
 	// 能覆盖其 target_pose / 授权段集合，否则证据与车端实际执行的订单不一致。
-	// 同内容重放按幂等放行；内容不同直接拒绝（SEGMENT_AUTHORIZATION_IMMUTABLE）。
+	// 同内容重放按幂等放行（且不再写库，避免下一 tick 覆盖段行时间戳/段状态）；
+	// 段序号与订单键后缀不一致、或内容不同，一律拒绝。
+	segSeq := orderSegmentSeq(orderKey)
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -433,44 +606,54 @@ func (s *Store) RecordOrderAuthorization(ctx context.Context, siteID, orderKey, 
 	defer func() { _ = tx.Rollback(ctx) }()
 	var (
 		curPose, curSegments string
+		curSeq               int
 		attempts             int
 		resultState          *string
 	)
 	err = tx.QueryRow(ctx,
-		`SELECT oa.target_pose::text, oa.authorized_segments::text,
+		`SELECT oa.target_pose::text, oa.authorized_segments::text, oa.segment_seq,
 		        (SELECT count(*) FROM rcs_core.send_attempts sa
 		          WHERE sa.site_id=oa.site_id AND sa.command_id=oa.command_id),
 		        (SELECT ci.result_state FROM rcs_core.command_intents ci
 		          WHERE ci.site_id=oa.site_id AND ci.command_id=oa.command_id LIMIT 1)
 		 FROM rcs_core.order_authorization oa
 		 WHERE oa.site_id=$1 AND oa.order_key=$2 FOR UPDATE`,
-		siteID, orderKey).Scan(&curPose, &curSegments, &attempts, &resultState)
+		siteID, orderKey).Scan(&curPose, &curSegments, &curSeq, &attempts, &resultState)
 	if err != nil && err != store.ErrNoRows {
 		return err
 	}
-	if err == nil && (attempts > 0 || resultState != nil) {
-		if !orderAuthJSONEqual(curPose, poseJSON) || !orderAuthJSONEqual(curSegments, segmentsJSON) {
+	if err == nil {
+		if curSeq != segSeq {
+			return status.Errorf(codes.FailedPrecondition,
+				"SEGMENT_STATE_CONFLICT: 订单键 %s 的段序号 %d 与已登记段状态 %d 不一致",
+				orderKey, segSeq, curSeq)
+		}
+		if orderAuthJSONEqual(curPose, poseJSON) && orderAuthJSONEqual(curSegments, segmentsJSON) {
+			// 同一段重编译结果未变化：不覆盖段行（段证据与段状态保持不变）。
+			return nil
+		}
+		if attempts > 0 || resultState != nil {
 			return status.Errorf(codes.FailedPrecondition,
 				"SEGMENT_AUTHORIZATION_IMMUTABLE: 订单 %s 已下发（尝试 %d 次），"+
 					"授权段与目标位姿不可被重编译覆盖；请为新版本另起订单键",
 				orderKey, attempts)
 		}
-		return nil
 	}
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO rcs_core.order_authorization
 		 (site_id, order_key, task_id, command_id, task_version,
-		  authorized_segments, target_pose, authorization_version, updated_at)
-		 VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8,now())
+		  authorized_segments, target_pose, authorization_version, segment_seq, updated_at)
+		 VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8,$9,now())
 		 ON CONFLICT (site_id, order_key) DO UPDATE
 		 SET task_id=EXCLUDED.task_id, command_id=EXCLUDED.command_id,
 		     task_version=EXCLUDED.task_version,
 		     authorized_segments=EXCLUDED.authorized_segments,
 		     target_pose=EXCLUDED.target_pose,
 		     authorization_version=EXCLUDED.authorization_version,
+		     segment_seq=EXCLUDED.segment_seq,
 		     updated_at=now()`,
 		siteID, orderKey, taskID, commandID, taskVersion, segmentsJSON,
-		poseJSON, int64(grantVersion)); err != nil {
+		poseJSON, int64(grantVersion), segSeq); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
