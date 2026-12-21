@@ -409,8 +409,12 @@ func permitResendBackoff(base time.Duration, failures int) time.Duration {
 // 退避过程中保持不变（只有订单内容变化或换段才会换键），避免每次重派都换一个
 // 新命令/新尝试标识绕过重发闸。
 func (w *Worker) permitRetryGate(ctx context.Context, taskID, deviceID string,
-	it *workerIntent, commandID string) (bool, error) {
+	it *workerIntent, commandID string, probe bool) (bool, error) {
 	if commandID == "" {
+		return false, nil
+	}
+	if probe {
+		// 解冻后的受控复核：本轮只复核一次，不受退避/预算拦截；仍失败则下一轮重新冻结。
 		return false, nil
 	}
 	streak, err := w.st.AttemptFailureStreak(ctx, w.cfg.SiteID, deviceID, commandID)
@@ -430,21 +434,26 @@ func (w *Worker) permitRetryGate(ctx context.Context, taskID, deviceID string,
 	return false, nil
 }
 
-// freezePermitUnavailable 在许可失败预算用尽时冻结命令对账：写 frozen 台账、告警，
-// 并把命令结果冻结为 unknown。任务保持 RUNNING（不写失败终态），等许可/会话恢复后
-// 由对账或人工处置，而不是继续消耗发送尝试。
+// freezePermitUnavailable 在许可失败预算用尽时冻结命令对账：把命令结果置为 frozen
+// 并写 frozen 台账、告警。任务保持 RUNNING（不写失败终态），停止高频重派；冻结不是
+// 单向门，由 probeFrozenIntent 在复核时点解冻重试（许可恢复即继续派发）。
 func (w *Worker) freezePermitUnavailable(ctx context.Context, taskID, deviceID string,
 	it *workerIntent, failures int) error {
-	if w.contractLedgerAllowed(w.cfg.OrderContractMode, taskID,
+	changed, err := w.st.FreezePermitIntent(ctx, w.cfg.SiteID, taskID, it.intentID)
+	if err != nil {
+		return err
+	}
+	if changed && w.contractLedgerAllowed(w.cfg.OrderContractMode, taskID,
 		"permit-budget:"+it.commandID) {
 		w.st.recordOrderContractEvent(ctx, w.cfg.SiteID, taskID, it.commandID,
 			w.cfg.OrderContractMode, "frozen", permitResendBudgetReason)
 		w.cfg.Logger.Warn("permit unavailable resend budget exhausted; frozen for reconciliation",
 			"taskId", taskID, "deviceId", deviceID, "commandId", it.commandID,
 			"stepKey", it.stepKey, "failures", failures, "budget", w.cfg.ResendBudget,
-			"reason", permitResendBudgetReason)
+			"reason", permitResendBudgetReason,
+			"unfreezeAfter", permitUnfreezeInterval(w.cfg).String())
 	}
-	return w.st.FreezeIntentResult(ctx, w.cfg.SiteID, taskID, it.intentID)
+	return nil
 }
 
 // Run 循环执行调度与任务推进，直到上下文取消（可停止、可恢复）。
@@ -763,7 +772,7 @@ func (w *Worker) driveTask(ctx context.Context, taskID, externalID string) error
 	if err != nil {
 		return err
 	}
-	var active, failed *workerIntent
+	var active, failed, frozen *workerIntent
 	for i := range intents {
 		it := &intents[i]
 		switch it.resultState {
@@ -777,6 +786,11 @@ func (w *Worker) driveTask(ctx context.Context, taskID, externalID string) error
 		case cmdUnknown:
 			// 结果不明保持保护，等待对账流程处理，不推进后续步骤。
 			return nil
+		case cmdFrozen:
+			// 许可失败冻结：任务保持 RUNNING，不推进后续步骤；到复核时点做一次受控重派。
+			if frozen == nil {
+				frozen = it
+			}
 		}
 	}
 	if failed != nil {
@@ -784,9 +798,51 @@ func (w *Worker) driveTask(ctx context.Context, taskID, externalID string) error
 		return w.st.CompleteTaskExecution(ctx, w.cfg.SiteID, taskID, false, reason)
 	}
 	if active != nil {
-		return w.driveIntent(ctx, taskID, vehicleID, active)
+		return w.driveIntent(ctx, taskID, vehicleID, active, false)
+	}
+	if frozen != nil {
+		return w.probeFrozenIntent(ctx, taskID, vehicleID, frozen)
 	}
 	return w.evaluateWorkflow(ctx, taskID, externalID, vehicleID)
+}
+
+// probeFrozenIntent 是冻结意图的解冻出口：冻结不是单向门。许可中断恢复或会话重建后，
+// 到达复核时点（退避上限，缺省 30s）就解冻一次并按正常路径重新复核许可——复核成功
+// 即恢复正常派发（新尝试处置为 attempted，连续失败段自然清零）；仍失败则下一轮重新
+// 冻结（台账按 dedup 窗口限频），任务始终 RUNNING。
+func (w *Worker) probeFrozenIntent(ctx context.Context, taskID, vehicleID string,
+	it *workerIntent) error {
+	deviceID := it.deviceID
+	if deviceID == "" {
+		deviceID = vehicleID
+	}
+	lastAt, _, err := w.lastAttempt(ctx, deviceID, it.commandID)
+	if err != nil {
+		return err
+	}
+	// 复核周期取“预算用尽后的下一档退避”（缺省 8 次时即上限 30s），避免解冻探测本身
+	// 变成高频重派。
+	if !lastAt.IsZero() && time.Since(lastAt) < permitUnfreezeInterval(w.cfg) {
+		return nil
+	}
+	changed, err := w.st.UnfreezeIntentResult(ctx, w.cfg.SiteID, taskID, it.intentID)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return nil
+	}
+	w.cfg.Logger.Warn("permit frozen intent reprobe after recovery window",
+		"taskId", taskID, "deviceId", deviceID, "commandId", it.commandID,
+		"stepKey", it.stepKey)
+	thawed := *it
+	thawed.resultState = ""
+	return w.driveIntent(ctx, taskID, vehicleID, &thawed, true)
+}
+
+// permitUnfreezeInterval 返回冻结意图的复核周期：预算用尽后的下一档退避（上限 30s）。
+func permitUnfreezeInterval(cfg WorkerConfig) time.Duration {
+	return permitResendBackoff(cfg.ResendAfter, cfg.ResendBudget)
 }
 
 // assignedVehicle 查询任务当前绑定的车辆（车辆唯一分配是我们权威）。
@@ -857,7 +913,8 @@ func (w *Worker) taskIntents(ctx context.Context, taskID string) ([]workerIntent
 
 // driveIntent 推进单条命令意图：本地步骤直接完成；设备步骤登记尝试、
 // 复核许可后下发适配器；已有命令则按查询证据判断是否需要重发。
-func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *workerIntent) error {
+func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *workerIntent,
+	probe bool) error {
 	switch it.actionType {
 	case "task.wait":
 		// 等待步骤不产生设备动作，作为流程屏障本地完成。
@@ -901,7 +958,7 @@ func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *
 			// 车辆已到本段段末：重编译必然改变内容并撞不可变护栏；直接进入
 			// 证据核对与停摆恢复，reconcile 在无订单时也不会重发。
 			return w.reconcilePendingIntent(ctx, taskID, deviceID, deviceAction,
-				isRobot, it, nil, 0)
+				isRobot, it, nil, 0, probe)
 		}
 	}
 	// 机器人步骤生成类型化订单（序号、释放边界与业务阶段），外设步骤沿用设备动作。
@@ -948,17 +1005,17 @@ func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *
 	}
 	if it.commandID == "" {
 		return w.dispatchNewIntent(ctx, taskID, vehicleID, deviceID, deviceAction,
-			isRobot, it, order, planned)
+			isRobot, it, order, planned, probe)
 	}
 	return w.reconcilePendingIntent(ctx, taskID, deviceID, deviceAction,
-		isRobot, it, order, planned)
+		isRobot, it, order, planned, probe)
 }
 
 // dispatchNewIntent 首次下发命令意图：读取会话代次、登记发送尝试、复核许可后外发。
 // 机器人订单携带订单键/更新号/计划尾序号，协议引用与发送尝试同事务持久化。
 func (w *Worker) dispatchNewIntent(ctx context.Context, taskID, vehicleID, deviceID,
 	deviceAction string, isRobot bool, it *workerIntent, order *rcsv1.RobotOrder,
-	planned int) error {
+	planned int, probe bool) error {
 	if isRobot && w.cfg.Robot == nil {
 		return status.Error(codes.FailedPrecondition, "ROBOT_ADAPTER_UNAVAILABLE: 未配置机器人适配器")
 	}
@@ -979,7 +1036,7 @@ func (w *Worker) dispatchNewIntent(ctx context.Context, taskID, vehicleID, devic
 	commandID := "cmd-" + it.intentID
 	// 许可不可达退避：登录发送尝试之前先按同一命令的连续失败段退避，避免每 tick
 	// 用新的尝试号重派（命令 ID 稳定，不因失败换键）。
-	if skip, gerr := w.permitRetryGate(ctx, taskID, deviceID, it, commandID); gerr != nil {
+	if skip, gerr := w.permitRetryGate(ctx, taskID, deviceID, it, commandID, probe); gerr != nil {
 		return gerr
 	} else if skip {
 		return nil
@@ -1064,7 +1121,7 @@ func (w *Worker) advancePartialSegment(ctx context.Context, taskID, deviceID str
 // 递增尝试号重发（现场按协议去重不重复动作）。
 func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID string,
 	deviceAction string, isRobot bool, it *workerIntent, order *rcsv1.RobotOrder,
-	planned int) error {
+	planned int, probe bool) error {
 	if isRobot && w.cfg.Robot == nil || !isRobot && w.cfg.Periph == nil {
 		return nil
 	}
@@ -1151,7 +1208,7 @@ func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID st
 		return nil
 	}
 	// 许可失败退避：适配器发送前拒绝/许可复核中断时按指数退避，预算用尽冻结对账。
-	if skip, gerr := w.permitRetryGate(ctx, taskID, deviceID, it, it.commandID); gerr != nil {
+	if skip, gerr := w.permitRetryGate(ctx, taskID, deviceID, it, it.commandID, probe); gerr != nil {
 		return gerr
 	} else if skip {
 		return nil
@@ -1317,6 +1374,17 @@ func (w *Worker) sendDeviceCommand(ctx context.Context, deviceID, commandID stri
 	case rcsv1.SendCommandReply_ATTEMPTED, rcsv1.SendCommandReply_RESULT_UNKNOWN:
 		return nil
 	default:
+		// 适配器发送前拒绝（含许可不可达/许可窗口缺失）：核心侧记 order_contract/rejected
+		// 台账，按（模式, 任务, 命令）dedup 窗口限频，供审计定位拒绝码与调用时间。
+		reason := reply.GetReason().GetCode()
+		if reason == "" {
+			reason = "ADAPTER_REJECTED_BEFORE_SEND"
+		}
+		if w.contractLedgerAllowed(w.cfg.OrderContractMode, taskID,
+			"adapter-reject:"+commandID) {
+			w.st.recordOrderContractEvent(ctx, w.cfg.SiteID, taskID, commandID,
+				w.cfg.OrderContractMode, "rejected", reason)
+		}
 		return status.Errorf(codes.FailedPrecondition,
 			"COMMAND_REJECTED: 设备 %s 拒绝发送尝试 %d（%s）",
 			deviceID, attemptNo, reply.GetReason().GetMessage())

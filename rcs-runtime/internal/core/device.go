@@ -28,6 +28,9 @@ const (
 	cmdFailed    = "failed"
 	cmdRejected  = "rejected"
 	cmdUnknown   = "unknown"
+	// cmdFrozen 是许可失败预算用尽后的“冻结对账”结果：不是终态，任务保持 RUNNING，
+	// 由工作者按退避上限做受控复核（成功即解冻，失败继续冻结）。
+	cmdFrozen = "frozen"
 	// cmdRecovered 是“位置已到、终态未知”的停摆恢复结果：移动已由可信位置证明，
 	// 但不能记成 succeeded，保留可审计的独立终态。
 	cmdRecovered = "recovered"

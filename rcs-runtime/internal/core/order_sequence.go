@@ -162,8 +162,10 @@ func latestAttemptDispositionTx(ctx context.Context, q store.Querier, siteID, de
 //   - rejected：适配器在发送前拒绝（含许可不可达、许可窗口缺失等 fail-closed 拒绝）；
 //   - committed：已登记但从未拿到回执，典型是核心侧许可复核失败后中断。
 //
-// 遇到 attempted/unknown/终态即视为该命令已送达或已有结果，连续计数中断。Count 为 0
-// 表示没有许可失败连续段；LastAt 是最近一次尝试的登记时间（供指数退避比较）。
+// 边界：attempted/unknown 视为“已有结果”，不参与退避累计，连续段在此中断；空处置或
+// 未识别处置（旧数据/人工写入）同样按 unknown 处理，避免脏数据让连续段永不中断、
+// 退避与预算永不生效。Count 为 0 表示没有许可失败连续段；LastAt 是最近一次尝试的
+// 登记时间（供指数退避比较）。
 type AttemptFailureStreak struct {
 	Count  int
 	LastAt time.Time
@@ -197,9 +199,14 @@ func (s *Store) AttemptFailureStreak(ctx context.Context, siteID, deviceID,
 		case attemptRejected, attemptCommitted:
 			out.Count++
 			continue
+		case attemptAttempted, attemptUnknown, attemptSucceeded, attemptFailed,
+			attemptCanceled, attemptNotExecuted, "":
+			// 已有结果（unknown/空处置按已有结果处理）：连续段到此为止。
+			return out, rows.Err()
+		default:
+			// 未识别处置按 unknown 处理，不得让退避/预算因脏数据失效。
+			return out, rows.Err()
 		}
-		// 已送达（attempted/unknown）或已终态：连续失败段到此为止。
-		return out, rows.Err()
 	}
 	return out, rows.Err()
 }
