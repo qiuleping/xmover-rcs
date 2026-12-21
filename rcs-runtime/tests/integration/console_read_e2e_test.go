@@ -377,6 +377,105 @@ func TestConsoleReadDevicesGateAndPose(t *testing.T) {
 	}
 }
 
+// TestConsoleReadDevicesSiteModeUnavailable 覆盖生产模式读取失败时的门禁降级：
+// 逐项 dispatchable=false、带 SITE_MODE_UNAVAILABLE，并进 blockErrors。
+func TestConsoleReadDevicesSiteModeUnavailable(t *testing.T) {
+	h := newConsoleE2E(t, true)
+	h.seedGrant(t, consoleE2EPrincipal, "fleet.read")
+	ctx := context.Background()
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.vehicles (vehicle_id, site_id, current_domain_id, machine_type)
+		 VALUES ('V-GATE',$1,'dom-1','XQE201')`, consoleSite); err != nil {
+		t.Fatalf("写车辆失败: %v", err)
+	}
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.device_sessions
+		 (device_id, site_id, session_generation, connection_id)
+		 VALUES ('V-GATE',$1,1,'conn')`, consoleSite); err != nil {
+		t.Fatalf("写会话失败: %v", err)
+	}
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.device_states
+		 (device_id, site_id, session_generation, snapshot_seq, snapshot, updated_at)
+		 VALUES ('V-GATE',$1,1,1,'{"mode":"AUTOMATIC","pose":{"mapId":"m1"}}'::jsonb,now())`,
+		consoleSite); err != nil {
+		t.Fatalf("写快照失败: %v", err)
+	}
+	// 注入 store 错误：临时改掉生产状态表名，让 GetProductionState 真实失败。
+	if _, err := h.conn.Exec(ctx,
+		`ALTER TABLE rcs_core.site_production_states RENAME TO site_production_states_offline`); err != nil {
+		t.Fatalf("注入 store 错误失败: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := h.conn.Exec(context.Background(),
+			`ALTER TABLE rcs_core.site_production_states_offline RENAME TO site_production_states`); err != nil {
+			t.Errorf("恢复生产状态表失败: %v", err)
+		}
+	})
+
+	status, _, raw := h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/devices", "console-ok", "", nil)
+	body := readJSON(t, status, raw)
+	blocks := jsonList(body, "blockErrors")
+	if len(blocks) == 0 || jsonStr(blocks[0].(map[string]any), "block") != "siteMode" {
+		t.Fatalf("生产模式读取失败必须进 blockErrors[siteMode]: %s", string(raw))
+	}
+	items := jsonList(body, "items")
+	if len(items) != 1 {
+		t.Fatalf("期望 1 台车辆，实际 %d: %s", len(items), string(raw))
+	}
+	gate := jsonMap(items[0].(map[string]any), "gate")
+	if jsonBool(gate, "dispatchable") {
+		t.Fatalf("生产模式不可读时不得出现 dispatchable=true: %s", string(raw))
+	}
+	found := false
+	for _, reason := range jsonList(gate, "blockReasons") {
+		if reason == "SITE_MODE_UNAVAILABLE" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("缺少 SITE_MODE_UNAVAILABLE: %s", string(raw))
+	}
+	// 按可派发筛选时不应返回任何车辆（不能把未知当可派发）。
+	status, _, raw = h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/devices?dispatchable=true", "console-ok", "", nil)
+	body = readJSON(t, status, raw)
+	if len(jsonList(body, "items")) != 0 {
+		t.Fatalf("生产模式不可读时 dispatchable=true 必须为空: %s", string(raw))
+	}
+}
+
+// TestConsoleReadAuthStoreUnavailable 覆盖授权表读取失败：503 而不是 403。
+func TestConsoleReadAuthStoreUnavailable(t *testing.T) {
+	h := newConsoleE2E(t, false)
+	h.seedGrant(t, consoleE2EPrincipal, "task.read")
+	ctx := context.Background()
+	if _, err := h.conn.Exec(ctx,
+		`ALTER TABLE rcs_core.console_grants RENAME TO console_grants_offline`); err != nil {
+		t.Fatalf("注入 store 错误失败: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := h.conn.Exec(context.Background(),
+			`ALTER TABLE rcs_core.console_grants_offline RENAME TO console_grants`); err != nil {
+			t.Errorf("恢复授权表失败: %v", err)
+		}
+	})
+
+	status, _, raw := h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/tasks", "console-ok", "", nil)
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("授权表不可读期望 503，实际 %d: %s", status, string(raw))
+	}
+	var envelope map[string]any
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		t.Fatalf("错误信封不是 JSON: %v (%s)", err, string(raw))
+	}
+	if got := jsonStr(envelope, "reason"); got != "AUTH_STORE_UNAVAILABLE" {
+		t.Fatalf("reason 期望 AUTH_STORE_UNAVAILABLE，实际 %q: %s", got, string(raw))
+	}
+}
+
 // TestConsoleReadFacilitiesResourcesWaitingGraph 覆盖设施/资源/等待图派生。
 func TestConsoleReadFacilitiesResourcesWaitingGraph(t *testing.T) {
 	h := newConsoleE2E(t, false)
