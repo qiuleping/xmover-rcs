@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -531,8 +532,10 @@ func taskView(r taskRow) *rcsv1.TaskView {
 }
 
 // wmsStateEnum 映射 WMS 投影字符串为枚举数值。
+// 解析不区分大小写；未识别的值返回 STATE_UNSPECIFIED，原串由调用方通过
+// rawState 透传，不得静默丢弃。
 func wmsStateEnum(s string) int32 {
-	switch s {
+	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "wait":
 		return int32(rcsv1.WmsTaskStatus_WAIT)
 	case "dispatch":

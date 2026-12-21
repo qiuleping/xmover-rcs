@@ -963,3 +963,71 @@ func TestConsoleReadProductionStateBlockErrorNotRedacted(t *testing.T) {
 		}
 	}
 }
+
+// TestConsoleWmsRawState 覆盖 WMS 状态原值透传与大小写不敏感解析：
+// 未知值不再静默降级为 STATE_UNSPECIFIED 且能拿到原串；空值不下发 rawState。
+func TestConsoleWmsRawState(t *testing.T) {
+	h := newConsoleE2E(t, false)
+	h.seedGrant(t, consoleE2EPrincipal, "task.read")
+	ctx := context.Background()
+	seed := func(taskID string, wmsState any) {
+		t.Helper()
+		if _, err := h.conn.Exec(ctx,
+			`INSERT INTO rcs_core.tasks
+			 (task_id, site_id, source_id, external_task_id, state, priority_class,
+			  task_version, request_digest, program, wms_state, created_at, updated_at)
+			 VALUES ($1,$2,'wms','EXT-'||$1,5,1,1,'digest','{}'::jsonb,$3,now(),now())`,
+			taskID, consoleSite, wmsState); err != nil {
+			t.Fatalf("写任务 %s 失败: %v", taskID, err)
+		}
+	}
+	seed("task-wms-unknown", "WMS_UNKNOWN_X")
+	seed("task-wms-upper", "LOAD")
+	seed("task-wms-lower", "load")
+	seed("task-wms-null", "")
+
+	status, _, raw := h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/tasks?q=task-wms-", "console-ok", "", nil)
+	body := readJSON(t, status, raw)
+	items := jsonList(body, "items")
+	if len(items) != 4 {
+		t.Fatalf("期望 4 条 WMS 任务，实际 %d: %s", len(items), string(raw))
+	}
+	byID := map[string]map[string]any{}
+	for _, it := range items {
+		m := it.(map[string]any)
+		byID[jsonStr(m, "taskId")] = m
+	}
+	wms := func(id string) map[string]any { return jsonMap(byID[id], "wmsStatus") }
+
+	// 未知值：state 省略（STATE_UNSPECIFIED 零值），rawState 原样透传。
+	unknown := wms("task-wms-unknown")
+	if got := jsonStr(unknown, "rawState"); got != "WMS_UNKNOWN_X" {
+		t.Fatalf("未知枚举 rawState 期望原值，实际 %q", got)
+	}
+	if got := jsonStr(unknown, "state"); got != "" && got != "STATE_UNSPECIFIED" {
+		t.Fatalf("未知枚举 state 期望未指定，实际 %q", got)
+	}
+	// 大写与小写都应识别为 LOAD，rawState 保留各自原串。
+	if got := jsonStr(wms("task-wms-upper"), "state"); got != "LOAD" {
+		t.Fatalf("大写 LOAD 应识别为 LOAD，实际 %q", got)
+	}
+	if got := jsonStr(wms("task-wms-lower"), "state"); got != "LOAD" {
+		t.Fatalf("小写 load 应识别为 LOAD，实际 %q", got)
+	}
+	if got := jsonStr(wms("task-wms-lower"), "rawState"); got != "load" {
+		t.Fatalf("rawState 应保留库中原串，实际 %q", got)
+	}
+	// 空值：不下发 rawState（字段省略）。
+	if v, ok := wms("task-wms-null")["rawState"]; ok {
+		t.Fatalf("空 WMS 状态不得下发 rawState，实际 %v", v)
+	}
+
+	// 详情路径同样透传原值。
+	status, _, raw = h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/tasks/task-wms-unknown", "console-ok", "", nil)
+	body = readJSON(t, status, raw)
+	if got := jsonStr(jsonMap(jsonMap(body, "summary"), "wmsStatus"), "rawState"); got != "WMS_UNKNOWN_X" {
+		t.Fatalf("详情 rawState 期望原值，实际 %q: %s", got, string(raw))
+	}
+}

@@ -34,8 +34,13 @@
 --   * 不再为 device_states 建 (site_id, updated_at)：该表每次快照上报都会写，
 --     而 V1.1 的在线判定按主键逐车读快照、告警整体属 V1.2，索引收益低于写代价；
 --     V1.2 告警实体落地时再随该迁移补。
---   * tasks 的 4 个索引分别对应默认排序、状态筛选、请求车辆、WMS 车辆，
---     均有明确查询形态，不做无差别堆叠。
+--   * tasks 的 6 个索引（0030-1/2/3/4/13/14）分别对应默认排序、状态筛选、
+--     请求车辆、WMS 车辆、任务号前缀、外部任务号前缀，均有明确查询形态，
+--     不做无差别堆叠。
+--   * 重叠说明：0030-2 tasks_site_state_created_idx 与 0003 既有
+--     tasks_site_state_idx (site_id, state, updated_at) 在 (site_id, state)
+--     前缀上重叠；前者按 created_at DESC, task_id DESC 支撑键集分页，暂时保留，
+--     V1.2 随 state 查询形态统一后合并裁剪（本迁移不删既有索引）。
 --
 -- 发布与回滚：
 --   * 发布顺序：先执行本迁移，再升级 rcs-api/rcs-core 二进制；索引创建期间只读查询
@@ -50,6 +55,9 @@ CREATE INDEX IF NOT EXISTS tasks_site_created_idx
     ON rcs_core.tasks (site_id, created_at DESC, task_id DESC);
 
 -- 0030-2 状态筛选 + 主排序（覆盖等值状态与时间窗组合）。
+-- 与 0003 的 tasks_site_state_idx (site_id, state, updated_at) 在 (site_id, state)
+-- 前缀上重叠；本索引额外支撑 created_at DESC, task_id DESC 键集分页，暂保留，
+-- V1.2 合并裁剪。
 CREATE INDEX IF NOT EXISTS tasks_site_state_created_idx
     ON rcs_core.tasks (site_id, state, created_at DESC, task_id DESC);
 
