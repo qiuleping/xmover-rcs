@@ -6,7 +6,7 @@ package core
 // 索引依据：任务列表按 (site_id, created_at DESC, task_id DESC) 与
 // (site_id, state, created_at DESC, task_id DESC) 走键集分页；车辆筛选使用
 // tasks.program->>'requestedVehicleId' 表达式索引与 vehicles(assigned_task_id)
-// 部分索引。迁移见 0023_console_read_indexes.sql。
+// 部分索引。迁移见 0030_console_read_indexes.sql。
 //
 // 只读约束：本文件只有 SELECT，不含 INSERT/UPDATE/DELETE。
 
