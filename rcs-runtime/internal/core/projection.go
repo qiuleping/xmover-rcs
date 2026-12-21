@@ -323,7 +323,8 @@ func (p *releaseProjection) addMapDocument(md *rcsv1.MapDocument) {
 		if pose.GetMapId() != "" {
 			mapID = pose.GetMapId()
 		}
-		p.nodes[nodeID] = projectionNodePose{
+		// 0027/§11.10：多地图站点同 node_id 在各图下独立投影，去重键必须带 mapId。
+		p.nodes[mapID+"\x00"+nodeID] = projectionNodePose{
 			MapID: mapID, MapRevision: p.mapRevision, NodeID: nodeID, FrameID: nodeID,
 			XM: pose.GetXM(), YM: pose.GetYM(), HeadingRad: pose.GetHeadingRad(),
 		}

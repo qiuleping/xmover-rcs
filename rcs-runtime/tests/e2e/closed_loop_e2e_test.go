@@ -205,7 +205,7 @@ func seedMapGeometryE2E(t *testing.T, conn *pgx.Conn, siteID, mapRevision string
 			 (site_id, activation_id, map_id, node_id, frame_id, x_m, y_m, heading_rad,
 			  map_revision)
 			 VALUES ($1,$2,'map-sim',$3,$3,$4,$5,0,$6)
-			 ON CONFLICT (site_id, activation_id, node_id) DO UPDATE
+			 ON CONFLICT (site_id, activation_id, map_id, node_id) DO UPDATE
 			 SET x_m=$4, y_m=$5, map_revision=$6`,
 			siteID, activationID, nodeID, xy[0], xy[1], mapRevision); err != nil {
 			t.Fatalf("插入节点位姿投影失败: %v", err)

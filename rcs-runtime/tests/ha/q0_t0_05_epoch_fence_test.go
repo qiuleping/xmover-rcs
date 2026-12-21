@@ -84,7 +84,7 @@ func seedHATopology(t *testing.T, h *harness) {
 	h.exec(t, `INSERT INTO rcs_core.map_node_poses
 	           (site_id, activation_id, map_id, node_id, frame_id, x_m, y_m, heading_rad)
 	           VALUES ($1,'act-q0-t005','map-q0','P-01','P-01',10,20,0)
-	           ON CONFLICT (site_id, activation_id, node_id) DO NOTHING`, h.siteID)
+	           ON CONFLICT (site_id, activation_id, map_id, node_id) DO NOTHING`, h.siteID)
 }
 
 // reportPositionedState 上报带可信位姿的完整快照：R04 起订单编译要求起点位姿

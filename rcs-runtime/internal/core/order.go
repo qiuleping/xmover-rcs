@@ -390,14 +390,53 @@ func (w *Worker) mapNodePose(ctx context.Context, nodeID string) (*rcsv1.Pose, e
 	if nodeID == "" {
 		return nil, errPoseGeometryMissing
 	}
-	var mapID, frameID string
+	// 1) 按当前激活解析节点所属地图：单图站点唯一；多地图站点同节点多图时拒绝，
+	//    必须由订单/路由显式携带 mapId（23Q0 §11.10：core 不猜节点→地图）。
+	var activationID string
+	if err := w.st.db.QueryRow(ctx,
+		`SELECT activation_id FROM rcs_core.active_activation WHERE site_id=$1`,
+		w.cfg.SiteID).Scan(&activationID); err == store.ErrNoRows {
+		return nil, errPoseGeometryMissing
+	} else if err != nil {
+		return nil, err
+	}
+	rows, err := w.st.db.Query(ctx,
+		`SELECT DISTINCT map_id FROM rcs_core.map_node_poses
+		 WHERE site_id=$1 AND activation_id=$2 AND node_id=$3
+		 ORDER BY map_id`, w.cfg.SiteID, activationID, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	var mapIDs []string
+	for rows.Next() {
+		var mapID string
+		if err := rows.Scan(&mapID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		mapIDs = append(mapIDs, mapID)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(mapIDs) == 0 {
+		return nil, errPoseGeometryMissing
+	}
+	if len(mapIDs) > 1 {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"POSE_MAP_AMBIGUOUS: 节点 %s 在当前激活中属于多张地图 %v，订单必须显式指定 mapId",
+			nodeID, mapIDs)
+	}
+	mapID := mapIDs[0]
+
+	var frameID string
 	var mapRevision *string
 	var x, y, heading float64
-	// 地图版本回退链（R02）：投影列 → 激活清单 versions.mapRevision → 不可变 releaseId。
-	// 生产发布清单强制声明 mapRevision，前两项即命中；仅存量投影会退到 releaseId
-	// （不可变发布身份，仍能自描述“哪次发布”），车端不匹配时判定回退 UNKNOWN。
-	err := w.st.db.QueryRow(ctx,
-		`SELECT p.map_id, p.frame_id, p.x_m, p.y_m, p.heading_rad,
+	// 2) 四列精确查（站点+激活+地图+节点），不做“取最新一行”。
+	//    地图版本回退链：投影列 → 激活清单 versions.mapRevision → 不可变 releaseId。
+	err = w.st.db.QueryRow(ctx,
+		`SELECT p.frame_id, p.x_m, p.y_m, p.heading_rad,
 		        COALESCE(NULLIF(p.map_revision,''),
 		                 NULLIF(a.manifest->'versions'->>'mapRevision',''),
 		                 aa.release_id)
@@ -406,8 +445,9 @@ func (w *Worker) mapNodePose(ctx context.Context, nodeID string) (*rcsv1.Pose, e
 		   ON aa.site_id=p.site_id AND aa.activation_id=p.activation_id
 		 LEFT JOIN rcs_core.activations a
 		   ON a.site_id=p.site_id AND a.activation_id=p.activation_id
-		 WHERE p.site_id=$1 AND p.node_id=$2`, w.cfg.SiteID, nodeID).
-		Scan(&mapID, &frameID, &x, &y, &heading, &mapRevision)
+		 WHERE p.site_id=$1 AND p.activation_id=$2 AND p.map_id=$3 AND p.node_id=$4`,
+		w.cfg.SiteID, activationID, mapID, nodeID).
+		Scan(&frameID, &x, &y, &heading, &mapRevision)
 	if err == store.ErrNoRows {
 		return nil, errPoseGeometryMissing
 	}

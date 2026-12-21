@@ -74,7 +74,7 @@ func q1mSeedNodePose(t *testing.T, testURL, siteID, activationID, mapID, nodeID 
 		`INSERT INTO rcs_core.map_node_poses
 		 (site_id, activation_id, map_id, node_id, frame_id, x_m, y_m, heading_rad)
 		 VALUES ($1,$2,$3,$4,$4,$5,$6,0)
-		 ON CONFLICT (site_id, activation_id, node_id) DO UPDATE
+		 ON CONFLICT (site_id, activation_id, map_id, node_id) DO UPDATE
 		 SET map_id=$3, x_m=$5, y_m=$6`,
 		siteID, activationID, mapID, nodeID, x, y); err != nil {
 		t.Fatalf("投影节点位姿失败(%s): %v", nodeID, err)

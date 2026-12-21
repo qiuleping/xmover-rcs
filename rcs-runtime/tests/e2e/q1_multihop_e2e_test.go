@@ -54,7 +54,7 @@ func q1e2eSeedMapGeometry(t *testing.T, conn *pgx.Conn, siteID string,
 			`INSERT INTO rcs_core.map_node_poses
 			 (site_id, activation_id, map_id, node_id, frame_id, x_m, y_m, heading_rad)
 			 VALUES ($1,$2,'map-sim',$3,$3,$4,$5,0)
-			 ON CONFLICT (site_id, activation_id, node_id) DO UPDATE
+			 ON CONFLICT (site_id, activation_id, map_id, node_id) DO UPDATE
 			 SET x_m=$4, y_m=$5`,
 			siteID, activationID, nodeID, xy[0], xy[1]); err != nil {
 			t.Fatalf("插入节点位姿投影失败(%s): %v", nodeID, err)
