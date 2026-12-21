@@ -1,4 +1,4 @@
-From fcc1dd65e9c2eee0ec23f896b8fcb3810d7027af Mon Sep 17 00:00:00 2001
+From 07f7572501f08c8414c5987ffdd1443a78bfbf75 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?=E6=B5=8B=E8=AF=95=E5=B7=A5=E7=A8=8B=E5=B8=88?=
  <qa@rcs.local>
 Date: Mon, 21 Dec 2026 15:19:08 +0800
@@ -14,12 +14,12 @@ Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
 ---
- rcs-runtime/tests/e2e/q1_multihop_e2e_test.go | 353 ++++++++++
+ rcs-runtime/tests/e2e/q1_multihop_e2e_test.go | 357 ++++++++++
  .../integration/q1_contract_gaps_test.go      | 141 ++++
  .../q1_geometry_failclosed_test.go            | 105 +++
- .../tests/integration/q1_map_revision_test.go | 265 +++++++
+ .../tests/integration/q1_map_revision_test.go | 274 ++++++++
  .../integration/q1_multihop_segment_test.go   | 646 ++++++++++++++++++
- 5 files changed, 1510 insertions(+)
+ 5 files changed, 1523 insertions(+)
  create mode 100644 rcs-runtime/tests/e2e/q1_multihop_e2e_test.go
  create mode 100644 rcs-runtime/tests/integration/q1_contract_gaps_test.go
  create mode 100644 rcs-runtime/tests/integration/q1_geometry_failclosed_test.go
@@ -28,10 +28,10 @@ Content-Transfer-Encoding: 8bit
 
 diff --git a/rcs-runtime/tests/e2e/q1_multihop_e2e_test.go b/rcs-runtime/tests/e2e/q1_multihop_e2e_test.go
 new file mode 100644
-index 0000000..2d9860a
+index 0000000..463f86c
 --- /dev/null
 +++ b/rcs-runtime/tests/e2e/q1_multihop_e2e_test.go
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,357 @@
 +package e2e
 +
 +// Q1 多跳续段六服务进程级闭环（⑧⑩）：真 PG + 嵌入式 MQTT + 六个独立二进制
@@ -42,6 +42,10 @@ index 0000000..2d9860a
 +//   - 业务动作（pick）只在最后一段的目标工位执行一次，未在中间节点重复/
 +//     也未被“段成功”提前吞掉；
 +//   - 任务最终 SUCCEEDED、WMS finished 回传**恰一次**（段成功不得判任务成功）。
++//
++// 进程集口径（23P0 v4）：6 服务（api／core／map／lua／vda5050／periph）+ simulator 共 7 进程，
++// map 不得被 simulator 顶替；本文件当前只起 6 进程（缺 rcs-map），进程集与几何来源由后端
++// W3 改造，为避免并行冲突此处不动，仅保留断言。
 +//
 +// P0 放行门禁（23P0 §7.1）：这是 B2 放行的 e2e 门禁用例，**release 0 skip**——放行时
 +// 任一用例 skip 即不可放行。门禁运行时置 `RCS_E2E_RELEASE_GATE=1`：缺少真 PG 直接失败，
@@ -645,10 +649,10 @@ index 0000000..8ceb31c
 +}
 diff --git a/rcs-runtime/tests/integration/q1_map_revision_test.go b/rcs-runtime/tests/integration/q1_map_revision_test.go
 new file mode 100644
-index 0000000..d0771f3
+index 0000000..1951c5b
 --- /dev/null
 +++ b/rcs-runtime/tests/integration/q1_map_revision_test.go
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,274 @@
 +package integration
 +
 +// Q1 地图修订（mapRevision）契约用例（⑪：ACC-R02-S3／S5，ACC-R02-03 夹具）。
@@ -663,6 +667,10 @@ index 0000000..d0771f3
 +//   - 单节点段（取货／卸货，S5）同样必须由已发布地图几何生成，禁裸 `actions` 报文。
 +//   - 车端 revision 的判定与 N/A／来源／TTL 证据在网关 `VehicleProfile` 与 `inferOrderState`
 +//     内完成，见 TestQ1VehicleProfileMapRevisionCapability；本文件只断言编单侧与能力契约。
++//   - v4 口径：`mapRevisionSource` 统一 `LOAD_CONFIRM`（事件型证据，`TTL=0`——有效期到会话/
++//     重启/地图切换）；factsheet `maps[].mapVersion` 本期顺延、仅预留，不作为入口；
++//     会话重建/重启/地图切换后未重新确认视为不可信；`supportsMapRevision=false` 且订单
++//     要求 revision 时必须在**下发前拒绝**并记能力码，不得以 `N/A` 放行。
 +//
 +// 基线：c417014／5000781 上均为红（编单不填 mapRevision），等后端新 tip 后复跑转绿；
 +// ⑨a／⑨b 仍按阻塞项处理（见 q1_contract_gaps_test.go）。
@@ -875,9 +883,9 @@ index 0000000..d0771f3
 +
 +// TestQ1VehicleProfileMapRevisionCapability（ACC-R02-03 能力证据）：
 +// 车端 revision 能力与来源必须落在 VehicleProfile：supportsMapRevision（bool）、
-+// mapRevisionSource（来源枚举，装载确认 > 新鲜 factsheet maps[].mapVersion > 仅 mapId）、
-+// TTL（过期视为不可信）；车端不上报 revision 时按 N/A 记录并保留 profile 证据，
-+// 不得默认等于订单哈希，也不得据推断判段成功。
++// mapRevisionSource（本期统一 LOAD_CONFIRM，事件型；factsheet 仅预留）、
++// TTL（`TTL=0`：有效期到会话/重启/地图切换，不用 300s）；车端不上报 revision 时按 N/A
++// 记录并保留 profile 证据，不得默认等于订单哈希，也不得据推断判段成功。
 +func TestQ1VehicleProfileMapRevisionCapability(t *testing.T) {
 +	typ := reflect.TypeOf(gateway.VehicleProfile{})
 +
@@ -891,10 +899,11 @@ index 0000000..d0771f3
 +
 +	source, ok := typ.FieldByName("MapRevisionSource")
 +	if !ok {
-+		t.Fatalf("ACC-R02-03：VehicleProfile 缺 MapRevisionSource（来源优先级 装载确认 > factsheet > 仅 mapId 无法取证）")
++		t.Fatalf("ACC-R02-03：VehicleProfile 缺 MapRevisionSource（本期须统一 LOAD_CONFIRM 事件型来源，N/A/来源无法取证）")
 +	}
-+	if source.Type.Kind() == reflect.Bool {
-+		t.Errorf("ACC-R02-03：MapRevisionSource 应是来源枚举/字符串，不能是 bool，实际 %s", source.Type)
++	if source.Type.Kind() != reflect.String {
++		t.Errorf("ACC-R02-03：MapRevisionSource 应是来源枚举（字符串，本期取值 LOAD_CONFIRM），实际 %s",
++			source.Type)
 +	}
 +
 +	hasTTL := false
@@ -906,13 +915,17 @@ index 0000000..d0771f3
 +		}
 +	}
 +	if !hasTTL {
-+		t.Errorf("ACC-R02-03：VehicleProfile 缺 mapRevision TTL（TTL 过期必须视为不可信并判 UNKNOWN）")
++		t.Errorf("ACC-R02-03：VehicleProfile 缺 mapRevision TTL（TTL=0 事件型：会话/重启/地图切换即失效）")
 +	}
 +
-+	// 证据字段要求（审计口径）：拒绝/未知时必须能定位 order_key、mapRevisionSource、
-+	// TTL 判定时间与来源值；此处只固化要求，具体落库位置随后端实现。
++	// 审计与行为要求（v4）：拒绝/未知时必须能定位 order_key、mapRevisionSource、TTL 判定
++	// 时间与来源值；TTL=0 表示有效期到会话/重启/地图切换，不用 300s；factsheet 本期顺延。
++	// 以下两条行为断言依赖后端提供能力注入口（GetCapabilities 的 mapRevisions/profile），
++	// 待实现后补：①仅 mapId（N/A）判 UNKNOWN；②supportsMapRevision=false 且订单要求
++	// revision 时下发前拒绝并记能力码，不得以 N/A 放行。
 +	t.Logf("ACC-R02-03 审计要求：不支持 revision 的车型记 N/A 并保留 profile 证据；" +
-+		"仅 mapId（无 revision）判 UNKNOWN；TTL 过期判 UNKNOWN；来源优先级 装载确认 > 新鲜 factsheet maps[].mapVersion > 仅 mapId")
++		"仅 mapId（无 revision）判 UNKNOWN；会话重建/重启/地图切换后未重新确认判 UNKNOWN；" +
++		"mapRevisionSource 本期统一 LOAD_CONFIRM（事件型，TTL=0）；factsheet 仅预留")
 +}
 diff --git a/rcs-runtime/tests/integration/q1_multihop_segment_test.go b/rcs-runtime/tests/integration/q1_multihop_segment_test.go
 new file mode 100644
