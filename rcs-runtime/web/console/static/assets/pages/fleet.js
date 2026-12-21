@@ -84,6 +84,8 @@ function deviceRows(items) {
     // 前端不得把它显示成可派发（即使字段被错误置 true 也按不可派发渲染）。
     const modeUnavailable = (gate.blockReasons || []).includes('SITE_MODE_UNAVAILABLE');
     const dispatchable = boolOf(gate.dispatchable) && !modeUnavailable;
+    // 契约：没有 observedAt 表示从未收到快照；此时不能把 stale=false 解读为「新鲜」。
+    const hasSnapshot = Boolean(d.observedAt);
     const pose = d.pose;
     const load = d.load || {};
     const faults = d.faults || [];
@@ -99,8 +101,10 @@ function deviceRows(items) {
       <td class="tiny">${load.state ? badge(load.state, load.state === 'PRESENT' ? 'info' : '') : '<span class="muted-2">—</span>'}
         ${load.load && load.load.loadId ? `<div class="mono tiny">${esc(load.load.loadId)}</div>` : ''}</td>
       <td class="mono tiny">${esc(d.assignedTaskId || '—')}</td>
-      <td class="tiny">${boolOf(d.stale) ? badge('过期', 'warn') : badge('新鲜', 'ok')}
-        <div class="mono muted-2">${esc(ageText(d.snapshotAgeMs))}</div></td>
+      <td class="tiny">${hasSnapshot
+        ? (boolOf(d.stale) ? badge('过期', 'warn') : badge('新鲜', 'ok'))
+        : badge('无快照', '')}
+        <div class="mono muted-2">${esc(hasSnapshot ? ageText(d.snapshotAgeMs) : '—')}</div></td>
       <td>${gate.dispatchable === undefined ? '<span class="muted-2">—</span>' : badge(dispatchable ? '可派发' : '不可派发', dispatchable ? 'ok' : 'danger')}
         <div class="tiny" style="white-space:normal">${blockReasonChips(gate.blockReasons)}</div></td>
       <td class="tiny">${faults.length ? faults.map((f) => `<span class="badge danger" title="${esc(f.message || '')}">${esc(f.code || 'FAULT')}</span>`).join(' ') : '<span class="muted-2">—</span>'}</td>
@@ -199,7 +203,9 @@ function openDeviceDetail(deviceId) {
       ['电量', d.socPercent === undefined ? '<span class="muted-2">未上报</span>' : `${esc(d.socPercent)}%`],
       ['位姿', pose ? `<span class="mono tiny">${esc(pose.mapId || '')}@${esc(pose.mapRevision || '')} ${esc(pose.xM ?? 0)},${esc(pose.yM ?? 0)}</span>` : '—'],
       ['载荷', d.load && d.load.state ? `${esc(d.load.state)}${d.load.load && d.load.load.loadId ? ` · ${esc(d.load.load.loadId)}` : ''}` : '—'],
-      ['快照', `${esc(fmtAt(d.observedAt, true))} · ${esc(ageText(d.snapshotAgeMs))} · seq ${esc(strNum(d.snapshotSeq))}${boolOf(d.stale) ? ' · 已过期' : ''}`],
+      ['快照', d.observedAt
+        ? `${esc(fmtAt(d.observedAt, true))} · ${esc(ageText(d.snapshotAgeMs))} · seq ${esc(strNum(d.snapshotSeq))}${boolOf(d.stale) ? ' · 已过期' : ''}`
+        : '<span class="muted-2">无快照（从未收到 observedAt，不能视为新鲜）</span>'],
       ['快照错误', esc(d.snapshotError || '—')],
       ['派发门禁', `${gate.dispatchable === undefined ? '—' : (boolOf(gate.dispatchable) && !(gate.blockReasons || []).includes('SITE_MODE_UNAVAILABLE') ? '可派发' : '不可派发')} · ${esc((gate.blockReasons || []).join('、') || '无阻塞码')}`],
       ['门禁检查时间', `<span class="mono tiny">${esc(fmtAt(gate.checkedAt, true))}</span>`],

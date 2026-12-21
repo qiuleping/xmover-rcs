@@ -435,7 +435,17 @@ export async function mount(root, ctx) {
       try {
         slot.innerHTML = renderProduction(await consoleReadApi.productionState());
       } catch (err) {
-        slot.innerHTML = errorState(err, '生产控制面读取失败（ops.read）');
+        // 默认角色「调度员」没有 system.read：403 时明确说明所需动作码与可切换的角色，
+        // 不把权限问题伪装成接口故障（服务端仍是最终判定）。
+        const current = ROLES.find((r) => r.roleId === role());
+        const permHint = err.status === 403
+          ? notice('warn', '当前角色无 system.read',
+            '六视图需要动作码 <span class="mono">system.read</span>（运营只读角色：只读访客 / 运维）。'
+            + `当前角色 <span class="mono">${esc(current ? current.name : role())}</span> 未授权。`
+            + '可在左侧「角色」切换后重试；服务端返回 '
+            + `<span class="mono">${esc(err.code || 'PermissionDenied')}</span>${err.reason ? ` / <span class="mono">${esc(err.reason)}</span>` : ''}。`)
+          : '';
+        slot.innerHTML = `${permHint}${errorState(err, '生产控制面读取失败（system.read）')}`;
         bindRetry(slot, load);
       }
     };
