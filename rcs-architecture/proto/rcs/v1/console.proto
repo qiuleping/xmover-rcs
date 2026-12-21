@@ -780,4 +780,11 @@ message ProductionStateView {
   repeated BlockError blockErrors = 8;
   repeated string unavailableBlocks = 9;
   bool haEnabled = 10;
+  // D-06 字段级可见性：调度员（仅 system.read）访问时按策略打码的字段路径，
+  // 采用与契约一致的点路径（如 "mode.updatedBy"、"gates[].approvers"）。
+  // 打码字段以零值返回；读失败进 blockErrors，不重复计入本列表。
+  repeated string redactedFields = 11;
+  // 整块不可见的子块名（当前为 isolationEvidence）；与 unavailableBlocks 区分：
+  // 前者是权限策略，后者是读取失败。
+  repeated string redactedBlocks = 12;
 }
