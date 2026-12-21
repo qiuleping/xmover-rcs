@@ -652,6 +652,13 @@ func applyExecutionEvidence(ctx context.Context, tx store.Tx, siteID, deviceID s
 		if partial, perr := orderAuthorizationPartialTx(ctx, tx, siteID, orderKey); perr == nil && partial {
 			return nil
 		}
+		// 末段订单（非段订单）执行成功即本段完成：同一事务内确认段行，避免末段
+		// 永远停在 planned（证据链缺少段确认终点）。段确认先于结果落库。
+		if orderKey != "" {
+			if err := confirmOrderSegmentTx(ctx, tx, siteID, orderKey); err != nil {
+				return err
+			}
+		}
 	}
 	_, err = tx.Exec(ctx,
 		`UPDATE rcs_core.command_intents
