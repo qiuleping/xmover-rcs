@@ -1,4 +1,4 @@
-From bfc486c19ffba27cc1eb143bb80528f949ea9b8e Mon Sep 17 00:00:00 2001
+From b36ddb5ce27454a3a2b3b00223c430385b1e2a97 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?=E6=B5=8B=E8=AF=95=E5=B7=A5=E7=A8=8B=E5=B8=88?=
  <qa@rcs.local>
 Date: Mon, 21 Dec 2026 15:19:08 +0800
@@ -562,7 +562,7 @@ index 0000000..1951c5b
 +}
 diff --git a/rcs-runtime/tests/integration/q1_multihop_segment_test.go b/rcs-runtime/tests/integration/q1_multihop_segment_test.go
 new file mode 100644
-index 0000000..64b548c
+index 0000000..ffe6da6
 --- /dev/null
 +++ b/rcs-runtime/tests/integration/q1_multihop_segment_test.go
 @@ -0,0 +1,646 @@
@@ -651,7 +651,7 @@ index 0000000..64b548c
 +			`INSERT INTO rcs_core.map_node_poses
 +			 (site_id, activation_id, map_id, node_id, frame_id, x_m, y_m, heading_rad, map_revision)
 +			 VALUES ($1,$2,$3,$4,$4,$5,$6,0,$7)
-+			 ON CONFLICT (site_id, activation_id, node_id) DO UPDATE
++			 ON CONFLICT (site_id, activation_id, map_id, node_id) DO UPDATE
 +			 SET map_id=$3, x_m=$5, y_m=$6, map_revision=$7`,
 +			siteID, activationID, mapID, nodeID, x, y, revision); err != nil {
 +			t.Fatalf("投影节点位姿失败(%s): %v", nodeID, err)
@@ -662,7 +662,7 @@ index 0000000..64b548c
 +		`INSERT INTO rcs_core.map_node_poses
 +		 (site_id, activation_id, map_id, node_id, frame_id, x_m, y_m, heading_rad)
 +		 VALUES ($1,$2,$3,$4,$4,$5,$6,0)
-+		 ON CONFLICT (site_id, activation_id, node_id) DO UPDATE
++		 ON CONFLICT (site_id, activation_id, map_id, node_id) DO UPDATE
 +		 SET map_id=$3, x_m=$5, y_m=$6`,
 +		siteID, activationID, mapID, nodeID, x, y); err != nil {
 +		t.Fatalf("投影节点位姿失败(%s): %v", nodeID, err)
