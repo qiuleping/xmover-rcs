@@ -330,7 +330,7 @@ func (s *Store) AdvanceOrderSegment(ctx context.Context, siteID, deviceID, taskI
 		return false, err
 	}
 	// 最后置旧命令成功：顺序保证续段已落库后本段才收敛。
-	if err := setIntentResultTx(ctx, tx, siteID, taskID, base.intentID, cmdRecovered); err != nil {
+	if err := setIntentResultTx(ctx, tx, siteID, taskID, base.intentID, cmdSucceeded); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {

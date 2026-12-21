@@ -330,6 +330,19 @@ func TestQ1StalledSegmentRecoveredAndRedispatched(t *testing.T) {
 		   AND detail->>'reason'='SEGMENT_STALL_RECOVERED'`, siteID); n != 1 {
 		t.Errorf("停摆恢复应记 recovered/SEGMENT_STALL_RECOVERED 台账，实际 %d 条", n)
 	}
+	// 旧意图是“位置已到、终态未知”，必须落独立终态 recovered，不得记 succeeded。
+	if n := queryCount(t, testURL,
+		`SELECT count(*) FROM rcs_core.command_intents
+		 WHERE task_id=$1 AND step_key='load-1' AND iteration=1 AND result_state='recovered'`,
+		taskID); n != 1 {
+		t.Errorf("停摆恢复的旧意图应记 recovered，实际 %d 条", n)
+	}
+	if n := queryCount(t, testURL,
+		`SELECT count(*) FROM rcs_core.command_intents
+		 WHERE task_id=$1 AND step_key='load-1' AND iteration=1 AND result_state='succeeded'`,
+		taskID); n != 0 {
+		t.Errorf("无终态证据不得把旧意图记成 succeeded，实际 %d 条", n)
+	}
 	var seg1State string
 	var confirmedAt *time.Time
 	if err := conn.QueryRow(context.Background(),
