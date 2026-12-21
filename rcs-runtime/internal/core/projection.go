@@ -579,10 +579,18 @@ func (s *Store) applyReleaseProjection(ctx context.Context, tx store.Tx, siteID,
 				return nil, err
 			}
 		}
-		// R04/D+A 拓扑不变量：段末等待点必须是段末节点（wait_point_id == end_node）。
-		// 发布方若把等待点填成入口侧节点，订单编译会在每个段末判不可续，造成站点级
-		// 停摆；这里在激活投影阶段整体拦截，回滚激活（不产生半套执行图）。
-		// 审计 SQL：
+		// 段末可解析性校验（不是全边 wait_point_id == end_node）：走廊边的等待点
+		// 可以指向更远的等待位，订单编译按“段末到达第一个合法续段点”收段。
+		// 校验内容：等待点在发布的节点位姿中存在（有节点几何时），且从边终点沿
+		// 已发布有向边 ≤32 跳可达；不满足则整体回滚激活，不产生半套执行图。
+		//
+		// release 路径的边界（重要）：addEdge 恒把 WaitPointID 派生为 ToNodeId
+		// （见 addEdge 的 waitPoint := e.GetToNodeId()），发布制品格式本身无法表达
+		// “入口侧等待点”，因此本处校验守的是端节点位姿/可达性，而不是“等待点填错
+		// 方向”那类制品错误——后者只会在绕过发布、直接写调度图时出现，需靠下面
+		// 的审计 SQL 兜底，不要以为它守住了发布侧。
+		//
+		// 审计 SQL（段末候选边，用于直写库环境巡检）：
 		//   SELECT edge_id, start_node, end_node, wait_point_id
 		//     FROM rcs_core.scheduling_graph
 		//    WHERE site_id=$1 AND wait_point_id <> end_node;

@@ -1578,9 +1578,13 @@ func (w *Worker) recoverStalledSegment(ctx context.Context, taskID, deviceID str
 	return recovered, nil
 }
 
-// segmentEndReached 判断已下发的 partial 段订单是否已到段末：读取本任务本步骤
-// 最近一条 planned 段订单（且有发送尝试）的 to_node，与车辆可信位置比较。
-// 已到段末时订单内容不可再变化（同键重编译会撞不可变护栏），只能等证据或停摆恢复。
+// segmentEndReached 判断已下发的段订单是否已到段末：读取本任务本步骤最近一条
+// planned 段订单（且有发送尝试）的 to_node，与车辆可信位置比较。
+//
+// 不区分 partial 与末段：只要车辆已到该段 to_node，订单内容就不可再变化（同一
+// 订单键重编译必然改变起点/节点集，会撞 SEGMENT_AUTHORIZATION_IMMUTABLE），只能
+// 等终态证据；partial 段由停摆恢复确认并换键续段，末段则等终态证据收敛任务。
+// 末段（to_node == 站点）到站后同样不重编译，交给终态证据/末段停摆分支。
 func (w *Worker) segmentEndReached(ctx context.Context, taskID, deviceID string,
 	it *workerIntent) (bool, error) {
 	var toNode string
@@ -1589,7 +1593,6 @@ func (w *Worker) segmentEndReached(ctx context.Context, taskID, deviceID string,
 		 FROM rcs_core.order_authorization oa
 		 WHERE oa.site_id=$1 AND oa.task_id=$2 AND oa.step_key=$3
 		   AND oa.segment_state='planned'
-		   AND COALESCE((oa.target_pose->>'stepPartial')::boolean, false)
 		   AND EXISTS (SELECT 1 FROM rcs_core.send_attempts sa
 		                WHERE sa.site_id=oa.site_id AND sa.command_id=oa.command_id)
 		 ORDER BY oa.segment_seq DESC, oa.created_at DESC LIMIT 1`,
