@@ -29,17 +29,75 @@ import (
 // defaultProjectionDomain 是地图与设备配置都未声明调度域时的兜底域（单域站点）。
 const defaultProjectionDomain = "default"
 
-// validateProjectionWaitPoints 校验“段末等待点 == 段末节点”的拓扑不变量：
-// 空等待点按段末节点补齐；非空且不相等即拒绝激活（blocking，无例外）。
+// validateProjectionWaitPoints 校验“段末等待点”的可解析性，而不是要求
+// wait_point_id == end_node：走廊边 A→B 的等待点可以指向更远的 B2，订单编译
+// 正是靠它在 B 不停、继续走到 B2 收段。因此这里只拒绝两类制品：
+//  1. 等待点节点在本次发布中不存在（拼写错误/漏发布节点）；
+//  2. 等待点从边终点沿已发布有向边不可达（超过 32 跳上限）。
+//
+// 段末的最终判定在订单编译期（hop.EndNode == station 或
+// hop.WaitPointID == hop.EndNode 才收段），激活只做拓扑可解析性拦截。
 func validateProjectionWaitPoints(p *releaseProjection) error {
+	nodes := make(map[string]bool, len(p.nodes))
+	for nodeID := range p.nodes {
+		nodes[nodeID] = true
+	}
+	adj := make(map[string][]string, len(p.edges))
+	for _, e := range p.edges {
+		nodes[e.StartNode], nodes[e.EndNode] = true, true
+		adj[e.StartNode] = append(adj[e.StartNode], e.EndNode)
+	}
 	for edgeID, e := range p.edges {
-		if e.WaitPointID != "" && e.WaitPointID != e.EndNode {
+		if e.WaitPointID == "" {
+			continue
+		}
+		if !nodes[e.WaitPointID] {
 			return status.Errorf(codes.FailedPrecondition,
-				"EDGE_WAIT_POINT_INVALID: 边 %s（%s→%s）的等待点 %q 不是段末节点；"+
-					"地图发布要求 wait_point_id == end_node", edgeID, e.StartNode, e.EndNode, e.WaitPointID)
+				"EDGE_WAIT_POINT_INVALID: 边 %s（%s→%s）的等待点 %q 不在本次发布的节点集合中",
+				edgeID, e.StartNode, e.EndNode, e.WaitPointID)
+		}
+		if !reachableWithin(adj, e.EndNode, e.WaitPointID, maxWaitPointHops) {
+			return status.Errorf(codes.FailedPrecondition,
+				"EDGE_WAIT_POINT_INVALID: 边 %s（%s→%s）的等待点 %q 从段末节点沿已发布边"+
+					"超过 %d 跳不可达", edgeID, e.StartNode, e.EndNode, e.WaitPointID,
+				maxWaitPointHops)
 		}
 	}
 	return nil
+}
+
+// maxWaitPointHops 是“段末节点→等待点”的解析上限，与订单编译的段内跳数上限一致。
+const maxWaitPointHops = 32
+
+// reachableWithin 判断 from 能否在 maxHops 跳内沿有向边到达 to（含 0 跳）。
+func reachableWithin(adj map[string][]string, from, to string, maxHops int) bool {
+	if from == to {
+		return true
+	}
+	type item struct {
+		node string
+		hops int
+	}
+	queue := []item{{from, 0}}
+	visited := map[string]bool{from: true}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur.hops >= maxHops {
+			continue
+		}
+		for _, next := range adj[cur.node] {
+			if next == to {
+				return true
+			}
+			if visited[next] {
+				continue
+			}
+			visited[next] = true
+			queue = append(queue, item{next, cur.hops + 1})
+		}
+	}
+	return false
 }
 
 // manifestArtifactID 是清单制品的固定 artifactId（与 rcs-map 冻结约定一致）。

@@ -283,3 +283,76 @@ func TestQ1ContinuationBlockedKeepsWaiting(t *testing.T) {
 		t.Errorf("封路等待期间任务应保持 RUNNING，实际 %v", rcsv1.TaskState(state))
 	}
 }
+
+// TestQ1StalledSegmentRecoveredAndRedispatched（停摆恢复）——车辆已到段末、适配器
+// 在 SegmentStallTimeout 内始终没有终态证据时，必须告警并确认本段、创建续段
+// 意图（新订单键/新命令重派），不得无限等待。
+func TestQ1StalledSegmentRecoveredAndRedispatched(t *testing.T) {
+	const siteID = "site-a"
+	store, sched, testURL := startScheduler(t, siteID)
+	conn := pgxMustConn(t, testURL)
+	seedDomain(t, testURL, siteID, "dom-1")
+	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
+	seedGraphEdge(t, testURL, siteID, "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "B", 1)
+	seedGraphEdge(t, testURL, siteID, "E-B-C", "B", "C", 1.0, "R-BC", "cg-bc", "C", 1)
+	seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
+	seedResourceAuth(t, testURL, siteID, "R-BC", 1, "cg-bc")
+	seedActiveActivation(t, testURL, siteID, "act-stall")
+	seedMapNodePose(t, testURL, siteID, "act-stall", "map-lab", "B", 33, 44)
+	seedMapNodePose(t, testURL, siteID, "act-stall", "map-lab", "C", 55, 66)
+
+	ledger := newActionLedger()
+	// autoReport=false：适配器不会给终态证据，模拟“长期 UNKNOWN”。
+	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, ledger)
+	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
+	taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q1-STALL", "C", "V-1")
+	seedRobotIntent(t, testURL, siteID, taskID, "intent-q1-stall", "load-1",
+		"robot.load", "", `{"station":"C"}`)
+
+	luaClient := startLuaServer(t, []string{siteID})
+	runWorker(t, store, sched, core.WorkerConfig{
+		SiteID: siteID, Interval: 20 * time.Millisecond, ResendAfter: 50 * time.Millisecond,
+		SegmentStallTimeout: 300 * time.Millisecond,
+		Lua:                 luaClient, Robot: robot,
+	})
+	seg1Key := "RO-" + taskID + "-load-1-s1"
+	waitOrderKey(t, robot, seg1Key, 5*time.Second)
+	// 车辆到达段末 B，但不回执行证据（适配器保持 UNKNOWN）。
+	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "B", "map-lab", 33, 44)
+
+	// 超时后应确认本段并以新键重派续段。
+	seg2Key := "RO-" + taskID + "-load-1-s2"
+	waitOrderKey(t, robot, seg2Key, 5*time.Second)
+
+	if n := queryCount(t, testURL,
+		`SELECT count(*) FROM rcs_core.audit_log
+		 WHERE site_id=$1 AND action='order_contract' AND result='recovered'
+		   AND detail->>'reason'='SEGMENT_STALL_RECOVERED'`, siteID); n != 1 {
+		t.Errorf("停摆恢复应记 recovered/SEGMENT_STALL_RECOVERED 台账，实际 %d 条", n)
+	}
+	var seg1State string
+	var confirmedAt *time.Time
+	if err := conn.QueryRow(context.Background(),
+		`SELECT segment_state, confirmed_at FROM rcs_core.order_authorization
+		 WHERE site_id=$1 AND order_key=$2`, siteID, seg1Key).
+		Scan(&seg1State, &confirmedAt); err != nil {
+		t.Fatalf("读取首段状态失败: %v", err)
+	}
+	if seg1State != "confirmed" || confirmedAt == nil {
+		t.Errorf("停摆恢复应确认首段，实际 state=%s confirmed_at=%v", seg1State, confirmedAt)
+	}
+	var seg2Seq int
+	if err := conn.QueryRow(context.Background(),
+		`SELECT segment_seq FROM rcs_core.order_authorization
+		 WHERE site_id=$1 AND order_key=$2`, siteID, seg2Key).Scan(&seg2Seq); err != nil {
+		t.Fatalf("读取续段失败: %v", err)
+	}
+	if seg2Seq != 2 {
+		t.Errorf("重派应使用新段序号 2，实际 %d", seg2Seq)
+	}
+	if n := queryCount(t, testURL,
+		`SELECT count(*) FROM rcs_core.command_intents
+		 WHERE task_id=$1 AND step_key='load-1' AND iteration=2`, taskID); n != 1 {
+		t.Errorf("停摆恢复应创建 iteration=2 的续段意图，实际 %d 条", n)
+	}
+}

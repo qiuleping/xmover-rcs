@@ -341,3 +341,60 @@ func (s *Store) AdvanceOrderSegment(ctx context.Context, siteID, deviceID, taskI
 		"nextIntentId", nextIntentID, "stepKey", base.stepKey)
 	return true, nil
 }
+
+// RecoverStalledSegment 处理“段末停摆”：车辆已到段末但适配器长期无终态证据时，
+// 确认本段（以可信位置到达为证据）并在同一事务创建续段意图，使下一段以新订单键、
+// 新命令重派；旧意图置 succeeded（移动已完成），重复调用幂等。
+//
+// 与 AdvanceOrderSegment 的差异：不要求发送尝试 disposition=succeeded（正是缺失
+// 终态证据才需要恢复）；仍校验段行确为 partial 段，末段不得走该路径，避免重复
+// 执行目标站点的物理动作。
+func (s *Store) RecoverStalledSegment(ctx context.Context, siteID, deviceID, taskID string,
+	base *workerIntent) (bool, error) {
+	if base == nil || base.commandID == "" {
+		return false, nil
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := s.commitFenceTx(ctx, tx, siteID, commitOpIntentResult); err != nil {
+		return false, err
+	}
+	orderKey, err := latestAttemptOrderKeyTx(ctx, tx, siteID, deviceID, base.commandID)
+	if err != nil || orderKey == "" {
+		return false, err
+	}
+	partial, err := orderAuthorizationPartialTx(ctx, tx, siteID, orderKey)
+	if err != nil || !partial {
+		return false, err
+	}
+	// 幂等：本段已确认说明停摆恢复已完成，不再重复创建续段意图。
+	var state string
+	if err := tx.QueryRow(ctx,
+		`SELECT segment_state FROM rcs_core.order_authorization
+		 WHERE site_id=$1 AND order_key=$2 FOR UPDATE`, siteID, orderKey).
+		Scan(&state); err != nil {
+		return false, err
+	}
+	if state == "confirmed" {
+		return false, nil
+	}
+	if err := confirmOrderSegmentTx(ctx, tx, siteID, orderKey); err != nil {
+		return false, err
+	}
+	nextIntentID, err := createContinuationIntentTx(ctx, tx, siteID, taskID, base)
+	if err != nil {
+		return false, err
+	}
+	if err := setIntentResultTx(ctx, tx, siteID, taskID, base.intentID, cmdSucceeded); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	s.logger().Info("stalled segment recovered; continuation planned",
+		"siteId", siteID, "taskId", taskID, "orderKey", orderKey, "nextIntentId", nextIntentID)
+	return true, nil
+}

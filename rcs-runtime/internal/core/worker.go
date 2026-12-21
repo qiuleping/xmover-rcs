@@ -68,13 +68,17 @@ end
 // WorkerConfig 是站点工作者配置：核心存储与调度引擎、外部 Lua/机器人/外设
 // 客户端、轮询间隔与默认工作流脚本（可由部署配置覆盖脚本内容）。
 type WorkerConfig struct {
-	SiteID           string
-	Interval         time.Duration
-	CommandTTL       time.Duration
-	ResendAfter      time.Duration
-	WorkflowID       string
-	WorkflowRevision string
-	WorkflowSource   []byte
+	SiteID      string
+	Interval    time.Duration
+	CommandTTL  time.Duration
+	ResendAfter time.Duration
+	// SegmentStallTimeout 是段末停摆恢复阈值：车辆已到段末、适配器在该时长内仍无
+	// 终态证据时，告警并确认本段、创建续段意图（新订单键/新命令重派）。只对
+	// partial 段生效（末段不重派，避免重复物理动作）；0 表示 max(5*ResendAfter, 10s)。
+	SegmentStallTimeout time.Duration
+	WorkflowID          string
+	WorkflowRevision    string
+	WorkflowSource      []byte
 	// MaintainInterval 是交通兜底维护周期（撤销超窗未放行预约、解除等待闭环）。
 	// 与调度轮询解耦：按周期触发，后台执行，不阻塞调度主循环。
 	MaintainInterval time.Duration
@@ -173,6 +177,12 @@ func NewWorker(st *Store, sched *Scheduler, cfg WorkerConfig) (*Worker, error) {
 	}
 	if cfg.ResendAfter <= 0 {
 		cfg.ResendAfter = 2 * time.Second
+	}
+	if cfg.SegmentStallTimeout <= 0 {
+		cfg.SegmentStallTimeout = 5 * cfg.ResendAfter
+		if cfg.SegmentStallTimeout < 10*time.Second {
+			cfg.SegmentStallTimeout = 10 * time.Second
+		}
 	}
 	if cfg.MaintainInterval <= 0 {
 		cfg.MaintainInterval = 5 * time.Second
@@ -806,6 +816,18 @@ func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *
 			return nil
 		}
 	}
+	if isRobot && it.commandID != "" {
+		atEnd, eer := w.segmentEndReached(ctx, taskID, deviceID, it)
+		if eer != nil {
+			return eer
+		}
+		if atEnd {
+			// 车辆已到本段段末：重编译必然改变内容并撞不可变护栏；直接进入
+			// 证据核对与停摆恢复，reconcile 在无订单时也不会重发。
+			return w.reconcilePendingIntent(ctx, taskID, deviceID, deviceAction,
+				isRobot, it, nil, 0)
+		}
+	}
 	// 机器人步骤生成类型化订单（序号、释放边界与业务阶段），外设步骤沿用设备动作。
 	var orderPlan *robotOrderPlan
 	if isRobot && w.supportsTypedOrder(ctx, deviceID) {
@@ -968,6 +990,12 @@ func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID st
 	if session.GetSessionGeneration() == 0 {
 		return nil
 	}
+	// D+A 停摆恢复：车辆已到段末但适配器长期无终态证据时，按新键重派续段。
+	if isRobot {
+		if recovered, rerr := w.recoverStalledSegment(ctx, taskID, deviceID, it); rerr != nil || recovered {
+			return rerr
+		}
+	}
 	// D+A：控制事件已把段订单判为“已执行”时，段末推进不依赖查询证据
 	// （适配器查询只返回运行中也不会卡住续段）；推进失败/未命中则继续原有核对。
 	if isRobot {
@@ -1058,6 +1086,10 @@ func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID st
 		if poseSource == segmentPoseSourceLegacy {
 			return w.freezeLegacyGeometry(ctx, taskID, it, deviceID, deviceAction)
 		}
+	}
+	if isRobot && order == nil {
+		// 段末等待/停摆恢复路径没有可重发载荷：等待证据或恢复，不重发未知命令。
+		return nil
 	}
 	// R05：结果未知时按车型去重能力分流。只有“结果可查 + 可去重”同时成立才允许
 	// 按原命令 ID 重发；否则冻结对账（不重发、不推进序号），避免重复物理动作。
@@ -1480,4 +1512,93 @@ func (w *Worker) currentTaskVersion(ctx context.Context, taskID string) (uint64,
 		return 0, err
 	}
 	return uint64(ver), nil
+}
+
+// recoverStalledSegment 是段末停摆恢复（D+A）：车辆已到本段段末（可信位置 ==
+// 段行 to_node）且适配器在 SegmentStallTimeout 内仍无终态证据时，记一条
+// recovered 台账、告警，并确认本段 + 创建续段意图（新订单键/新命令重派），
+// 避免任务永久停在段末等一个不会到来的证据。只对 partial 段生效。
+func (w *Worker) recoverStalledSegment(ctx context.Context, taskID, deviceID string,
+	it *workerIntent) (bool, error) {
+	if it == nil || it.commandID == "" {
+		return false, nil
+	}
+	orderKey, err := w.st.LatestAttemptOrderKey(ctx, w.cfg.SiteID, deviceID, it.commandID)
+	if err != nil || orderKey == "" {
+		return false, err
+	}
+	var ageSeconds float64
+	var state, toNode string
+	var partial bool
+	err = w.st.db.QueryRow(ctx,
+		`SELECT EXTRACT(EPOCH FROM (now() - max(sa.sent_at))), oa.segment_state,
+		        COALESCE(oa.to_node_id,''),
+		        COALESCE((oa.target_pose->>'stepPartial')::boolean, false)
+		 FROM rcs_core.order_authorization oa
+		 JOIN rcs_core.send_attempts sa
+		   ON sa.site_id=oa.site_id AND sa.command_id=oa.command_id
+		 WHERE oa.site_id=$1 AND oa.order_key=$2
+		 GROUP BY oa.segment_state, oa.to_node_id, oa.target_pose`,
+		w.cfg.SiteID, orderKey).Scan(&ageSeconds, &state, &toNode, &partial)
+	if err != nil {
+		if err == store.ErrNoRows {
+			return false, nil
+		}
+		return false, err
+	}
+	if state != "planned" || !partial || toNode == "" ||
+		ageSeconds < w.cfg.SegmentStallTimeout.Seconds() {
+		return false, nil
+	}
+	// 车辆必须已经在本段段末，才有“移动已完成、证据缺失”的停摆语义。
+	node, pose, perr := w.vehiclePosition(ctx, deviceID)
+	if perr != nil {
+		return false, perr
+	}
+	if node != toNode || !poseUsable(pose) {
+		return false, nil
+	}
+	w.st.recordOrderContractEvent(ctx, w.cfg.SiteID, taskID, it.commandID,
+		w.cfg.OrderContractMode, "recovered", "SEGMENT_STALL_RECOVERED")
+	w.cfg.Logger.Warn("stalled segment recovered; re-dispatch continuation with new key",
+		"taskId", taskID, "deviceId", deviceID, "orderKey", orderKey,
+		"toNode", toNode, "stalledSeconds", ageSeconds,
+		"timeoutSeconds", w.cfg.SegmentStallTimeout.Seconds())
+	recovered, err := w.st.RecoverStalledSegment(ctx, w.cfg.SiteID, deviceID, taskID, it)
+	if err != nil {
+		return false, err
+	}
+	return recovered, nil
+}
+
+// segmentEndReached 判断已下发的 partial 段订单是否已到段末：读取本任务本步骤
+// 最近一条 planned 段订单（且有发送尝试）的 to_node，与车辆可信位置比较。
+// 已到段末时订单内容不可再变化（同键重编译会撞不可变护栏），只能等证据或停摆恢复。
+func (w *Worker) segmentEndReached(ctx context.Context, taskID, deviceID string,
+	it *workerIntent) (bool, error) {
+	var toNode string
+	err := w.st.db.QueryRow(ctx,
+		`SELECT COALESCE(oa.to_node_id,'')
+		 FROM rcs_core.order_authorization oa
+		 WHERE oa.site_id=$1 AND oa.task_id=$2 AND oa.step_key=$3
+		   AND oa.segment_state='planned'
+		   AND COALESCE((oa.target_pose->>'stepPartial')::boolean, false)
+		   AND EXISTS (SELECT 1 FROM rcs_core.send_attempts sa
+		                WHERE sa.site_id=oa.site_id AND sa.command_id=oa.command_id)
+		 ORDER BY oa.segment_seq DESC, oa.created_at DESC LIMIT 1`,
+		w.cfg.SiteID, taskID, it.stepKey).Scan(&toNode)
+	if err == store.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if toNode == "" {
+		return false, nil
+	}
+	node, pose, perr := w.vehiclePosition(ctx, deviceID)
+	if perr != nil {
+		return false, perr
+	}
+	return node == toNode && poseUsable(pose), nil
 }
