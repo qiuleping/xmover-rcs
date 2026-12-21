@@ -5,6 +5,7 @@ package core
 
 import (
 	"testing"
+	"time"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 )
@@ -64,6 +65,34 @@ func TestProtocolRefForRobotOrder(t *testing.T) {
 	periph := protocolRefFor(it, "cmd-i-1", false, nil, 0, "")
 	if periph.GetPeripheralRequestId() != "cmd-i-1" || periph.GetProtocolVersion() != "periph.sim" {
 		t.Errorf("外设协议引用错误: %+v", periph)
+	}
+}
+
+// TestPermitResendBackoff 校验许可失败指数退避：第 n 次连续失败后的间隔为
+// min(ResendAfter × 2^(n-1), 30s)，上限 30s 且不因溢出回绕。
+func TestPermitResendBackoff(t *testing.T) {
+	cases := []struct {
+		base     time.Duration
+		failures int
+		want     time.Duration
+	}{
+		{2 * time.Second, 0, 2 * time.Second}, // 无失败：退回基础间隔
+		{2 * time.Second, 1, 2 * time.Second},
+		{2 * time.Second, 2, 4 * time.Second},
+		{2 * time.Second, 3, 8 * time.Second},
+		{2 * time.Second, 4, 16 * time.Second},
+		{2 * time.Second, 5, 30 * time.Second}, // 32s 被上限截断
+		{2 * time.Second, 64, 30 * time.Second},
+		{50 * time.Millisecond, 1, 50 * time.Millisecond},
+		{50 * time.Millisecond, 3, 200 * time.Millisecond},
+		{50 * time.Millisecond, 10, 25600 * time.Millisecond}, // 50ms×2^9=25.6s，未到上限
+		{50 * time.Millisecond, 11, 30 * time.Second},         // 51.2s 被上限截断
+	}
+	for _, c := range cases {
+		if got := permitResendBackoff(c.base, c.failures); got != c.want {
+			t.Errorf("base=%s failures=%d: got %s want %s",
+				c.base, c.failures, got, c.want)
+		}
 	}
 }
 

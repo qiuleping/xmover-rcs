@@ -72,6 +72,10 @@ type WorkerConfig struct {
 	Interval    time.Duration
 	CommandTTL  time.Duration
 	ResendAfter time.Duration
+	// ResendBudget 是同一 (taskId, stepKey, commandId) 连续许可失败的硬上限：
+	// 用尽后冻结对账（写 frozen 台账 + 告警，任务保持 RUNNING，不写失败终态）。
+	// 0 表示默认 8 次/步骤。
+	ResendBudget int
 	// SegmentStallTimeout 是段末停摆恢复阈值：车辆已到段末、适配器在该时长内仍无
 	// 终态证据时，告警并确认本段、创建续段意图（新订单键/新命令重派）。只对
 	// partial 段生效（末段不重派，避免重复物理动作）；0 表示 max(5*ResendAfter, 10s)。
@@ -167,6 +171,9 @@ func NewWorker(st *Store, sched *Scheduler, cfg WorkerConfig) (*Worker, error) {
 	}
 	if cfg.ResendAfter <= 0 {
 		cfg.ResendAfter = 2 * time.Second
+	}
+	if cfg.ResendBudget <= 0 {
+		cfg.ResendBudget = defaultResendBudget
 	}
 	if cfg.SegmentStallTimeout <= 0 {
 		cfg.SegmentStallTimeout = 5 * cfg.ResendAfter
@@ -363,6 +370,81 @@ func (w *Worker) contractLedgerAllowed(mode OrderContractMode, taskID, commandID
 	}
 	w.contractLedgerSeen[key] = now
 	return true
+}
+
+const (
+	// defaultResendBudget 是同一 (taskId, stepKey, commandId) 连续许可失败的默认上限。
+	defaultResendBudget = 8
+	// resendBackoffCap 是许可失败指数退避的上限：无论失败多少次，两次重派之间
+	// 至少间隔该时长，避免长时间不可达时仍按固定短周期反复登记发送尝试。
+	resendBackoffCap = 30 * time.Second
+	// permitResendBudgetReason 是预算用尽冻结对账的台账原因码。
+	permitResendBudgetReason = "PERMIT_RESEND_BUDGET_EXHAUSTED"
+)
+
+// permitResendBackoff 返回连续第 failures 次许可失败后的下次重派间隔：
+// min(ResendAfter × 2^(failures-1), 30s)；failures<=0 时退回 ResendAfter。
+func permitResendBackoff(base time.Duration, failures int) time.Duration {
+	if failures < 1 {
+		return base
+	}
+	delay := base
+	for i := 1; i < failures; i++ {
+		if delay >= resendBackoffCap/2 {
+			return resendBackoffCap
+		}
+		delay *= 2
+	}
+	if delay > resendBackoffCap {
+		delay = resendBackoffCap
+	}
+	return delay
+}
+
+// permitRetryGate 是许可失败后的重派闸（许可不可达退避）：同一
+// (taskId, stepKey, commandId) 连续失败按指数退避重派，预算用尽即冻结对账。
+//
+// 许可复核由核心在每次发送尝试上重新发起，适配器侧不重试许可；因此这里必须
+// 按“同一命令的连续失败次数”退避，而不是按固定周期无限重派。命令 ID 在整个
+// 退避过程中保持不变（只有订单内容变化或换段才会换键），避免每次重派都换一个
+// 新命令/新尝试标识绕过重发闸。
+func (w *Worker) permitRetryGate(ctx context.Context, taskID, deviceID string,
+	it *workerIntent, commandID string) (bool, error) {
+	if commandID == "" {
+		return false, nil
+	}
+	streak, err := w.st.AttemptFailureStreak(ctx, w.cfg.SiteID, deviceID, commandID)
+	if err != nil {
+		return false, err
+	}
+	if streak.Count == 0 {
+		return false, nil
+	}
+	if streak.Count >= w.cfg.ResendBudget {
+		return true, w.freezePermitUnavailable(ctx, taskID, deviceID, it, streak.Count)
+	}
+	if delay := permitResendBackoff(w.cfg.ResendAfter, streak.Count); !streak.LastAt.IsZero() &&
+		time.Since(streak.LastAt) < delay {
+		return true, nil
+	}
+	return false, nil
+}
+
+// freezePermitUnavailable 在许可失败预算用尽时冻结命令对账：写 frozen 台账、告警，
+// 并把命令结果冻结为 unknown。任务保持 RUNNING（不写失败终态），等许可/会话恢复后
+// 由对账或人工处置，而不是继续消耗发送尝试。
+func (w *Worker) freezePermitUnavailable(ctx context.Context, taskID, deviceID string,
+	it *workerIntent, failures int) error {
+	if w.contractLedgerAllowed(w.cfg.OrderContractMode, taskID,
+		"permit-budget:"+it.commandID) {
+		w.st.recordOrderContractEvent(ctx, w.cfg.SiteID, taskID, it.commandID,
+			w.cfg.OrderContractMode, "frozen", permitResendBudgetReason)
+		w.cfg.Logger.Warn("permit unavailable resend budget exhausted; frozen for reconciliation",
+			"taskId", taskID, "deviceId", deviceID, "commandId", it.commandID,
+			"stepKey", it.stepKey, "failures", failures, "budget", w.cfg.ResendBudget,
+			"reason", permitResendBudgetReason)
+	}
+	return w.st.FreezeIntentResult(ctx, w.cfg.SiteID, taskID, it.intentID)
 }
 
 // Run 循环执行调度与任务推进，直到上下文取消（可停止、可恢复）。
@@ -895,6 +977,13 @@ func (w *Worker) dispatchNewIntent(ctx context.Context, taskID, vehicleID, devic
 		return err
 	}
 	commandID := "cmd-" + it.intentID
+	// 许可不可达退避：登录发送尝试之前先按同一命令的连续失败段退避，避免每 tick
+	// 用新的尝试号重派（命令 ID 稳定，不因失败换键）。
+	if skip, gerr := w.permitRetryGate(ctx, taskID, deviceID, it, commandID); gerr != nil {
+		return gerr
+	} else if skip {
+		return nil
+	}
 	attemptNo, err := w.nextAttemptNo(ctx, deviceID, commandID)
 	if err != nil {
 		return err
@@ -1059,6 +1148,12 @@ func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID st
 		return err
 	}
 	if !lastAt.IsZero() && time.Since(lastAt) < w.cfg.ResendAfter {
+		return nil
+	}
+	// 许可失败退避：适配器发送前拒绝/许可复核中断时按指数退避，预算用尽冻结对账。
+	if skip, gerr := w.permitRetryGate(ctx, taskID, deviceID, it, it.commandID); gerr != nil {
+		return gerr
+	} else if skip {
 		return nil
 	}
 	// R05+D+A：在途订单若登记为历史占位位姿（pose_source=placeholder），说明该单

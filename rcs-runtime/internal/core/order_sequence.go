@@ -12,6 +12,7 @@ package core
 import (
 	"context"
 	"strings"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -153,6 +154,54 @@ func latestAttemptDispositionTx(ctx context.Context, q store.Querier, siteID, de
 		return "", err
 	}
 	return disposition, nil
+}
+
+// AttemptFailureStreak 是同一命令连续“未送达”发送尝试的统计（许可失败退避依据）。
+//
+// 只统计“本次尝试没有送达设备”的处置：
+//   - rejected：适配器在发送前拒绝（含许可不可达、许可窗口缺失等 fail-closed 拒绝）；
+//   - committed：已登记但从未拿到回执，典型是核心侧许可复核失败后中断。
+//
+// 遇到 attempted/unknown/终态即视为该命令已送达或已有结果，连续计数中断。Count 为 0
+// 表示没有许可失败连续段；LastAt 是最近一次尝试的登记时间（供指数退避比较）。
+type AttemptFailureStreak struct {
+	Count  int
+	LastAt time.Time
+}
+
+// AttemptFailureStreak 读取命令的连续“未送达”尝试段（按尝试号倒序扫描）。
+func (s *Store) AttemptFailureStreak(ctx context.Context, siteID, deviceID,
+	commandID string) (AttemptFailureStreak, error) {
+	var out AttemptFailureStreak
+	if commandID == "" {
+		return out, nil
+	}
+	rows, err := s.db.Query(ctx,
+		`SELECT disposition, sent_at FROM rcs_core.send_attempts
+		 WHERE site_id=$1 AND device_id=$2 AND command_id=$3
+		 ORDER BY attempt_no DESC`, siteID, deviceID, commandID)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var disposition string
+		var sentAt time.Time
+		if err := rows.Scan(&disposition, &sentAt); err != nil {
+			return out, err
+		}
+		if out.Count == 0 {
+			out.LastAt = sentAt
+		}
+		switch trimDisposition(disposition) {
+		case attemptRejected, attemptCommitted:
+			out.Count++
+			continue
+		}
+		// 已送达（attempted/unknown）或已终态：连续失败段到此为止。
+		return out, rows.Err()
+	}
+	return out, rows.Err()
 }
 
 // ApplyQueryEvidence 把 QueryExecution 证据落库：终态结果更新命令意图，并按

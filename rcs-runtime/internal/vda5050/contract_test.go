@@ -4,7 +4,8 @@ package vda5050
 //   - 外发订单缺契约字段（授权段/目标位姿/释放边界）时必须被识别；
 //   - enforce 拒绝外发（REJECTED_BEFORE_SEND + ORDER_CONTRACT_VIOLATION），零发布；
 //   - observe 只记“本应拒绝”台账，不改变外发结果；
-//   - 许可有效期（PermittedUntil）已过时零发布（R08）。
+//   - 许可有效期（PermittedUntil）已过时零发布（R08）；
+//   - 许可缺 permittedUntil 时零发布（R08 fail-closed，PERMIT_WINDOW_MISSING）。
 //
 // 断言依据：23Q0 §3（站点开关语义）、23P0 ACC-R08-04（许可窗口）。
 
@@ -126,6 +127,39 @@ func TestOrderContractObserveRecordsWouldReject(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("“本应拒绝”台账必须随快照上报核心")
+	}
+}
+
+// TestPermitWindowMissingRejectsPublish 许可缺 permittedUntil 时零外发（R08 fail-closed）：
+// 缺字段不等于“无限窗口”，必走 REJECTED_BEFORE_SEND + PERMIT_WINDOW_MISSING 并留台账。
+func TestPermitWindowMissingRejectsPublish(t *testing.T) {
+	cfg := Config{SiteID: "site-a", Namespace: "ns",
+		Vehicles: []VehicleConfig{{ID: "AGV-1", Protocol: VersionVDA210,
+			SupportsTypedOrder: true}}}
+	s := NewServiceWithPermit(cfg, nil, &stubPermitClient{})
+	nodes, edges := orderTestNodes("A", "B")
+	rep, err := s.SendCommand(context.Background(),
+		contractTestRequest(&rcsv1.RobotOrder{RobotOrderKey: "RK", Nodes: nodes, Edges: edges}))
+	if err != nil {
+		t.Fatalf("许可缺窗口应返回拒绝回复而非错误: %v", err)
+	}
+	if rep.GetDisposition() != rcsv1.SendCommandReply_REJECTED_BEFORE_SEND {
+		t.Fatalf("缺 permittedUntil 必须零外发（REJECTED_BEFORE_SEND），实际 %v", rep.GetDisposition())
+	}
+	if code := rep.GetReason().GetCode(); code != "PERMIT_WINDOW_MISSING" {
+		t.Errorf("拒绝码应为 PERMIT_WINDOW_MISSING，实际 %q", code)
+	}
+	d := s.device("AGV-1")
+	if d == nil || len(d.contractNotes) == 0 {
+		t.Fatalf("缺许可窗口必须留下 rejected 台账")
+	}
+	last := d.contractNotes[len(d.contractNotes)-1]
+	if last.GetCode() != "ORDER_CONTRACT_REJECTED" || last.GetMessage() != "PERMIT_WINDOW_MISSING" {
+		t.Errorf("台账应为 order_contract/rejected + PERMIT_WINDOW_MISSING，实际 %q/%q",
+			last.GetCode(), last.GetMessage())
+	}
+	if d.sentOrder.has {
+		t.Errorf("拒绝外发不得登记已发送订单")
 	}
 }
 

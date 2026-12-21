@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 	"rcs.local/runtime/internal/vda5050/gateway"
@@ -1060,7 +1061,11 @@ type fakePermitClient struct{}
 
 func (fakePermitClient) CheckCommandPermit(_ context.Context, _ *rcsv1.CheckCommandPermitRequest,
 	_ ...grpc.CallOption) (*rcsv1.CheckCommandPermitReply, error) {
-	return &rcsv1.CheckCommandPermitReply{}, nil
+	// 许可必须携带有效期（核心在登记发送尝试时写 expires_at）；缺窗口按 fail-closed 拒绝，
+	// 本桩用于验证后续门禁，因此给出有效窗口。
+	return &rcsv1.CheckCommandPermitReply{
+		PermittedUntil: timestamppb.New(time.Now().Add(time.Minute)),
+	}, nil
 }
 
 // TestOrderContractEmptySegmentsRejectedInObserve 负例（R02-S4）：空授权段属安全前置，
