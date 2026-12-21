@@ -1293,7 +1293,8 @@ func (sc *Scheduler) PlanContinuationSegment(ctx context.Context, siteID, taskID
 			return out, nil
 		}
 	}
-	// 冲突组容量：资源当前已满则不可放行（本任务已持有的授权在授权复核时复用）。
+	// 冲突组容量：资源当前已满则不可放行。本任务已持有的占用不计入“他人占用”，
+	// 否则同段重试会被自己的预约判成容量已满；容量权威复核仍在授权事务内。
 	if edge.ResourceID != "" {
 		rv := snap.Resources[edge.ResourceID]
 		if rv == nil {
@@ -1304,7 +1305,13 @@ func (sc *Scheduler) PlanContinuationSegment(ctx context.Context, siteID, taskID
 			out.Reason = "资源处于现场保护（" + rv.State + "）"
 			return out, nil
 		}
-		if rv.Capacity > 0 && rv.Used >= rv.Capacity {
+		own := int32(0)
+		for _, h := range rv.Holders {
+			if h.TaskID == taskID {
+				own++
+			}
+		}
+		if rv.Capacity > 0 && rv.Used-own >= rv.Capacity {
 			out.Reason = "资源容量已满"
 			return out, nil
 		}

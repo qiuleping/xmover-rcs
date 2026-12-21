@@ -364,6 +364,8 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 	// 断言 0（D+A 续段）：首段 A→B 到达后必须确认本段并为同一 WMS 步骤创建续段意图，
 	// 且此刻任务仍是 RUNNING（段成功不等于任务成功）。
 	var taskID string
+	startedAt := time.Now()
+	diagDumped := false
 	waitCond(t, 90*time.Second, "B 点续段意图创建", func() bool {
 		if err := conn.QueryRow(ctx,
 			`SELECT task_id FROM rcs_core.tasks
@@ -375,7 +377,14 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 			`SELECT count(*) FROM rcs_core.command_intents
 			 WHERE site_id=$1 AND task_id=$2 AND step_key='load-1' AND iteration=2`,
 			siteID, taskID).Scan(&n)
-		return n == 1
+		if n == 1 {
+			return true
+		}
+		if time.Since(startedAt) > 15*time.Second && !diagDumped {
+			diagDumped = true
+			dumpE2EDiag(t, conn, siteID, taskID)
+		}
+		return false
 	})
 	var runningState int32
 	if err := conn.QueryRow(ctx,
@@ -453,6 +462,60 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 	})
 	if n := simBookingFinishedCount(t, simCtrlAddr, "E2E-T-1"); n != 1 {
 		t.Errorf("业务断言：finished 回传必须恰好一次，实际 %d 次", n)
+	}
+}
+
+// dumpE2EDiag 输出续段卡住时的关键证据（临时诊断用）。
+func dumpE2EDiag(t *testing.T, conn *pgx.Conn, siteID, taskID string) {
+	t.Helper()
+	ctx := context.Background()
+	var node, pose, faults []byte
+	_ = conn.QueryRow(ctx,
+		`SELECT snapshot->>'lastNodeId', snapshot->'pose', snapshot->'faults'
+		 FROM rcs_core.device_states WHERE site_id=$1 AND device_id='sim-agv-21'`,
+		siteID).Scan(&node, &pose, &faults)
+	t.Logf("DIAG device lastNodeId=%s pose=%s faults=%s", node, pose, faults)
+	rows, err := conn.Query(ctx,
+		`SELECT order_key, segment_seq, segment_state, from_node_id, to_node_id,
+		        target_pose->>'stepPartial'
+		 FROM rcs_core.order_authorization WHERE site_id=$1 AND task_id=$2
+		 ORDER BY segment_seq`, siteID, taskID)
+	if err == nil {
+		for rows.Next() {
+			var key, state, from, to string
+			var seq int
+			var partial *string
+			_ = rows.Scan(&key, &seq, &state, &from, &to, &partial)
+			t.Logf("DIAG segment key=%s seq=%d state=%s %s->%s partial=%v",
+				key, seq, state, from, to, partial)
+		}
+		rows.Close()
+	}
+	rows2, err := conn.Query(ctx,
+		`SELECT command_id, attempt_no, disposition, protocol_ref->>'orderId'
+		 FROM rcs_core.send_attempts WHERE site_id=$1 AND device_id='sim-agv-21'
+		 ORDER BY command_id, attempt_no`, siteID)
+	if err == nil {
+		for rows2.Next() {
+			var cmd, disp, orderID string
+			var attempt int
+			_ = rows2.Scan(&cmd, &attempt, &disp, &orderID)
+			t.Logf("DIAG attempt cmd=%s n=%d disp=%s order=%s", cmd, attempt, disp, orderID)
+		}
+		rows2.Close()
+	}
+	rows3, err := conn.Query(ctx,
+		`SELECT iteration, state, result_state, command_id FROM rcs_core.command_intents
+		 WHERE site_id=$1 AND task_id=$2 AND step_key='load-1' ORDER BY iteration`,
+		siteID, taskID)
+	if err == nil {
+		for rows3.Next() {
+			var iteration int
+			var state, result, cmd string
+			_ = rows3.Scan(&iteration, &state, &result, &cmd)
+			t.Logf("DIAG intent iter=%d state=%s result=%s cmd=%s", iteration, state, result, cmd)
+		}
+		rows3.Close()
 	}
 }
 
