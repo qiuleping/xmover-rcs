@@ -686,7 +686,7 @@ func TestConsoleReadAlarmsDerived(t *testing.T) {
 // TestConsoleReadProductionStateAndPermissions 覆盖 D18 六视图与只读鉴权。
 func TestConsoleReadProductionStateAndPermissions(t *testing.T) {
 	h := newConsoleE2E(t, true)
-	h.seedGrant(t, consoleE2EPrincipal, "system.read")
+	h.seedGrant(t, consoleE2EPrincipal, "system.read", "system.read.sensitive")
 	// 隔离证据文件存在时应返回内容。
 	evidence := []byte(`{"method":"BMC","target":"node-a","approvedBy":["ops-a","ops-b"]}`)
 	if err := os.WriteFile(filepath.Join(h.gateDir, "fence-evidence.json"), evidence, 0o600); err != nil {
@@ -747,5 +747,219 @@ func TestConsoleReadProductionStateAndPermissions(t *testing.T) {
 	if status, _, _ := h.request(http.MethodGet,
 		"/api/v1/sites/other-site/console/tasks", "console-ok", "", nil); status != http.StatusForbidden {
 		t.Fatalf("站点不符期望 403，实际 %d", status)
+	}
+}
+
+// jsonStrings 把数组字段转为字符串切片（缺省为空）。
+func jsonStrings(value map[string]any, key string) []string {
+	var out []string
+	for _, item := range jsonList(value, key) {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// seedProductionDegradedGrant 写入一条当前代次有效的降级授权，供 D-06 打码断言使用。
+func seedProductionDegradedGrant(t *testing.T, h *consoleE2E) {
+	t.Helper()
+	if _, err := h.conn.Exec(context.Background(),
+		`INSERT INTO rcs_core.degradation_grants
+		 (grant_id, site_id, epoch, timeline_id, scope, reason, requested_by,
+		  approved_by, ticket, granted_at, expires_at, state, protection_level)
+		 VALUES ('grant-d06',$1,
+		         (SELECT MAX(epoch) FROM rcs_core.site_epoch WHERE site_id=$1),1,
+		         '{"allowedActions":["dispatch"],"domains":["dom-1"]}'::jsonb,
+		         'D-06 打码用例','ops-requester',ARRAY['ops-a','ops-b'],'CHG-D06',
+		         now(),now()+interval '10 minutes','active','DEGRADED')`, consoleSite); err != nil {
+		t.Fatalf("写入降级授权失败: %v", err)
+	}
+}
+
+// d06RedactedFieldPaths 是调度员视角必须登记的打码字段稳定路径。
+var d06RedactedFieldPaths = []string{
+	"mode.updatedBy",
+	"epoch.timelineId", "epoch.promotedBy", "epoch.reason",
+	"gates[].approvers", "gates[].scope", "gates[].ticket", "gates[].actor", "gates[].bootId",
+	"lease.holderNode", "lease.holderInstance", "lease.grantId",
+	"degradedGrant.scopeJson", "degradedGrant.approvedBy", "degradedGrant.ticket",
+}
+
+// TestConsoleReadProductionStateFieldVisibilityByRole 覆盖 D-06 字段级可见性：
+// 运维（system.read + system.read.sensitive）拿全量；调度员（仅 system.read）
+// 返回 200 + 零值 + redactedFields/redactedBlocks，隔离证据整块不可见。
+func TestConsoleReadProductionStateFieldVisibilityByRole(t *testing.T) {
+	h := newConsoleE2E(t, true)
+	h.seedGrant(t, consoleE2EPrincipal, "system.read", "system.read.sensitive")
+	h.seedGrant(t, "bob", "system.read")
+	if err := os.WriteFile(filepath.Join(h.gateDir, "fence-evidence.json"),
+		[]byte(`{"method":"BMC","target":"node-a","approvedBy":["ops-a","ops-b"]}`), 0o600); err != nil {
+		t.Fatalf("写隔离证据失败: %v", err)
+	}
+	seedProductionDegradedGrant(t, h)
+	path := "/api/v1/sites/" + consoleSite + "/console/production-state"
+
+	// 运维：全量可见，无打码登记。
+	status, _, raw := h.request(http.MethodGet, path, "console-ok", "", nil)
+	opsBody := readJSON(t, status, raw)
+	if got := jsonStr(jsonMap(opsBody, "mode"), "updatedBy"); got != "test" {
+		t.Fatalf("运维应看到 mode.updatedBy=test，实际 %q: %s", got, string(raw))
+	}
+	epoch := jsonMap(opsBody, "epoch")
+	if jsonStr(epoch, "timelineId") != "1" || jsonStr(epoch, "promotedBy") != "rcs-core" ||
+		jsonStr(epoch, "reason") != "promote" {
+		t.Fatalf("运维应看到代次明细: %s", string(raw))
+	}
+	gates := jsonList(opsBody, "gates")
+	if len(gates) != 2 {
+		t.Fatalf("门禁应返回两条: %s", string(raw))
+	}
+	firstGate := gates[0].(map[string]any)
+	if len(jsonStrings(firstGate, "approvers")) != 2 || jsonStr(firstGate, "scope") != "site" ||
+		jsonStr(firstGate, "ticket") != "CHG-CONSOLE" || jsonStr(firstGate, "actor") != "ops" ||
+		jsonStr(firstGate, "bootId") == "" {
+		t.Fatalf("运维应看到门禁审批人/范围/工单/操作者/bootId: %s", string(raw))
+	}
+	lease := jsonMap(opsBody, "lease")
+	if jsonStr(lease, "holderNode") == "" || jsonStr(lease, "holderInstance") == "" {
+		t.Fatalf("运维应看到租约持有者: %s", string(raw))
+	}
+	grant := jsonMap(opsBody, "degradedGrant")
+	if !jsonBool(grant, "found") || jsonStr(grant, "scopeJson") == "" ||
+		len(jsonStrings(grant, "approvedBy")) != 2 || jsonStr(grant, "ticket") != "CHG-D06" {
+		t.Fatalf("运维应看到降级授权敏感字段: %s", string(raw))
+	}
+	if jsonMap(opsBody, "isolationEvidence") == nil {
+		t.Fatalf("运维应看到隔离证据: %s", string(raw))
+	}
+	if fields := jsonStrings(opsBody, "redactedFields"); len(fields) != 0 {
+		t.Fatalf("运维请求不应登记打码字段: %v", fields)
+	}
+	if blocks := jsonStrings(opsBody, "redactedBlocks"); len(blocks) != 0 {
+		t.Fatalf("运维请求不应登记打码块: %v", blocks)
+	}
+
+	// 调度员：200（不是 403），业务字段可见、敏感字段打码。
+	status, _, raw = h.request(http.MethodGet, path, "console-nogrant", "", nil)
+	dispatchBody := readJSON(t, status, raw)
+	if !jsonBool(dispatchBody, "haEnabled") {
+		t.Fatalf("调度员应看到 haEnabled: %s", string(raw))
+	}
+	dispatchMode := jsonMap(dispatchBody, "mode")
+	if jsonStr(dispatchMode, "mode") != "ACTIVE_SYNC" {
+		t.Fatalf("调度员应看到生产模式: %s", string(raw))
+	}
+	if _, ok := dispatchMode["updatedBy"]; ok {
+		t.Fatalf("调度员不得看到 mode.updatedBy: %s", string(raw))
+	}
+	dispatchEpoch := jsonMap(dispatchBody, "epoch")
+	if dispatchEpoch["hasEpoch"] != true || jsonStr(dispatchEpoch, "epoch") != "1" {
+		t.Fatalf("调度员应看到代次状态: %s", string(raw))
+	}
+	for _, key := range []string{"timelineId", "promotedBy", "reason"} {
+		if _, ok := dispatchEpoch[key]; ok {
+			t.Fatalf("调度员不得看到 epoch.%s: %s", key, string(raw))
+		}
+	}
+	dispatchGates := jsonList(dispatchBody, "gates")
+	if len(dispatchGates) != 2 {
+		t.Fatalf("调度员应看到两条门禁状态: %s", string(raw))
+	}
+	for _, item := range dispatchGates {
+		gate := item.(map[string]any)
+		if jsonStr(gate, "gate") == "" || !jsonBool(gate, "approved") || jsonStr(gate, "expiresAt") == "" {
+			t.Fatalf("调度员应看到门禁号/批准/到期: %s", string(raw))
+		}
+		for _, key := range []string{"approvers", "scope", "ticket", "actor", "bootId"} {
+			if _, ok := gate[key]; ok {
+				t.Fatalf("调度员不得看到 gates[].%s: %s", key, string(raw))
+			}
+		}
+	}
+	dispatchLease := jsonMap(dispatchBody, "lease")
+	if !jsonBool(dispatchLease, "found") || !jsonBool(dispatchLease, "active") ||
+		jsonStr(dispatchLease, "mode") == "" || jsonStr(dispatchLease, "protectionTier") == "" {
+		t.Fatalf("调度员应看到租约健康度: %s", string(raw))
+	}
+	for _, key := range []string{"holderNode", "holderInstance", "grantId"} {
+		if _, ok := dispatchLease[key]; ok {
+			t.Fatalf("调度员不得看到 lease.%s: %s", key, string(raw))
+		}
+	}
+	dispatchGrant := jsonMap(dispatchBody, "degradedGrant")
+	if !jsonBool(dispatchGrant, "found") || jsonStr(dispatchGrant, "state") != "active" ||
+		!jsonBool(dispatchGrant, "validNow") {
+		t.Fatalf("调度员应看到降级授权状态: %s", string(raw))
+	}
+	for _, key := range []string{"scopeJson", "approvedBy", "ticket"} {
+		if _, ok := dispatchGrant[key]; ok {
+			t.Fatalf("调度员不得看到 degradedGrant.%s: %s", key, string(raw))
+		}
+	}
+	if jsonMap(dispatchBody, "reconciliation") == nil {
+		t.Fatalf("调度员应看到在途对账计数: %s", string(raw))
+	}
+	if _, ok := dispatchBody["isolationEvidence"]; ok {
+		t.Fatalf("调度员不得看到隔离证据整块: %s", string(raw))
+	}
+	if blocks := jsonStrings(dispatchBody, "redactedBlocks"); len(blocks) != 1 || blocks[0] != "isolationEvidence" {
+		t.Fatalf("调度员应只登记 isolationEvidence 打码块，实际 %v: %s", blocks, string(raw))
+	}
+	fields := jsonStrings(dispatchBody, "redactedFields")
+	for _, path := range d06RedactedFieldPaths {
+		if !containsString(fields, path) {
+			t.Fatalf("调度员打码字段缺少 %s，实际 %v: %s", path, fields, string(raw))
+		}
+	}
+	if len(fields) != len(d06RedactedFieldPaths) {
+		t.Fatalf("打码字段应恰好 %d 项，实际 %v: %s",
+			len(d06RedactedFieldPaths), fields, string(raw))
+	}
+	if len(jsonList(dispatchBody, "blockErrors")) != 0 {
+		t.Fatalf("无读失败时不应出现 blockErrors: %s", string(raw))
+	}
+}
+
+// TestConsoleReadProductionStateBlockErrorNotRedacted 覆盖"读失败优先"：
+// mode 子块读取失败只进 blockErrors/unavailableBlocks，不计入 redactedFields。
+func TestConsoleReadProductionStateBlockErrorNotRedacted(t *testing.T) {
+	h := newConsoleE2E(t, true)
+	h.seedGrant(t, "bob", "system.read")
+	if _, err := h.conn.Exec(context.Background(),
+		`ALTER TABLE rcs_core.site_production_states RENAME TO site_production_states_d06_offline`); err != nil {
+		t.Fatalf("注入 store 错误失败: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := h.conn.Exec(context.Background(),
+			`ALTER TABLE rcs_core.site_production_states_d06_offline RENAME TO site_production_states`); err != nil {
+			t.Errorf("恢复生产状态表失败: %v", err)
+		}
+	})
+
+	status, _, raw := h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/production-state", "console-nogrant", "", nil)
+	body := readJSON(t, status, raw)
+	blocks := jsonList(body, "blockErrors")
+	if len(blocks) != 1 || jsonStr(blocks[0].(map[string]any), "block") != "mode" {
+		t.Fatalf("生产模式读取失败必须只进 blockErrors[mode]: %s", string(raw))
+	}
+	if !containsString(jsonStrings(body, "unavailableBlocks"), "mode") {
+		t.Fatalf("unavailableBlocks 应包含 mode: %s", string(raw))
+	}
+	if _, ok := body["mode"]; ok {
+		t.Fatalf("读失败的子块不应下发零值结构: %s", string(raw))
+	}
+	fields := jsonStrings(body, "redactedFields")
+	for _, path := range fields {
+		if strings.HasPrefix(path, "mode.") {
+			t.Fatalf("读失败的子块不得计入打码字段: %v: %s", fields, string(raw))
+		}
+	}
+	// 其余读取成功的子块仍按角色打码。
+	for _, path := range []string{"epoch.timelineId", "lease.holderNode"} {
+		if !containsString(fields, path) {
+			t.Fatalf("读取成功的子块仍应打码 %s，实际 %v: %s", path, fields, string(raw))
+		}
 	}
 }

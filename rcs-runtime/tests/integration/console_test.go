@@ -133,6 +133,8 @@ func writeConsoleGates(t *testing.T, gateDir string, epoch uint64, bootID string
 		doc := map[string]any{
 			"siteId": consoleSite, "bootId": bootID, "dispatchEpoch": epoch,
 			"operator": "ops", "ticket": "CHG-CONSOLE",
+			// D-06 打码用例需要真实的双签审批人与范围值。
+			"approvers": []string{"ops-a", "ops-b"}, "scope": "site",
 			"expiresAt": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
 			"reason":    "控制台测试",
 		}

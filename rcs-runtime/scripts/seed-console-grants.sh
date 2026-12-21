@@ -6,8 +6,9 @@
 #   RCS_SITE_ID=site-prod ./scripts/seed-console-grants.sh dispatch-console \
 #       dispatch.reevaluate dispatch.reevaluation.read
 #
-# 缺省授予 Q9–Q12 六类动作码 + D22 只读四类动作码；重复执行只更新
-# enabled/granted_by，不产生重复行。
+# 缺省授予 Q9–Q12 六类动作码 + D22 只读四类动作码；D-06 的
+# system.read.sensitive 只允许显式追加（敏感字段仅运维），不进入默认集合。
+# 重复执行只更新 enabled/granted_by，不产生重复行。
 # 令牌本身由 RCS_API_CONSOLE_TOKENS 注入，本脚本不读取、不打印任何令牌。
 set -euo pipefail
 
@@ -31,7 +32,12 @@ DEFAULT_ACTIONS=(
   alarm.read
   system.read
 )
-ALLOWED_ACTIONS="${DEFAULT_ACTIONS[*]}"
+# D-06 字段级可见性：生产态势敏感字段（操作者/审批人/票据/租约持有者/
+# 降级授权范围/隔离证据）单独授权，仅运维显式授予，不进入默认授权。
+SENSITIVE_ACTIONS=(
+  system.read.sensitive
+)
+ALLOWED_ACTIONS="${DEFAULT_ACTIONS[*]} ${SENSITIVE_ACTIONS[*]}"
 
 if [[ -z "$SITE_ID" ]]; then
   echo "缺少 RCS_SITE_ID（站点 ID）" >&2

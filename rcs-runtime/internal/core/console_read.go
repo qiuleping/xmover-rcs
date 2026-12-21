@@ -34,6 +34,29 @@ const (
 	consoleActionFleetRead  = "fleet.read"
 	consoleActionAlarmRead  = "alarm.read"
 	consoleActionSystemRead = "system.read"
+	// D-06 字段级可见性：生产态势敏感字段（操作者/审批人/票据/租约持有者/
+	// 降级授权范围与隔离证据）单独授权，仅运维持有。
+	consoleActionSystemReadSensitive = "system.read.sensitive"
+)
+
+// D-06 打码字段路径（与契约 22-1 第 11 节一致，前端按路径灰锁展示）。
+const (
+	redactedModeUpdatedBy   = "mode.updatedBy"
+	redactedEpochTimelineID = "epoch.timelineId"
+	redactedEpochPromotedBy = "epoch.promotedBy"
+	redactedEpochReason     = "epoch.reason"
+	redactedGateApprovers   = "gates[].approvers"
+	redactedGateScope       = "gates[].scope"
+	redactedGateTicket      = "gates[].ticket"
+	redactedGateActor       = "gates[].actor"
+	redactedGateBootID      = "gates[].bootId"
+	redactedLeaseHolderNode = "lease.holderNode"
+	redactedLeaseHolderInst = "lease.holderInstance"
+	redactedLeaseGrantID    = "lease.grantId"
+	redactedGrantScopeJSON  = "degradedGrant.scopeJson"
+	redactedGrantApprovedBy = "degradedGrant.approvedBy"
+	redactedGrantTicket     = "degradedGrant.ticket"
+	redactedBlockIsolation  = "isolationEvidence"
 )
 
 // 只读查询预算与默认阈值（站点暂无配置项，先固定并在契约中标注）。
@@ -287,10 +310,22 @@ func alarmThresholds(req *rcsv1.ListAlarmsRequest) *rcsv1.AlarmThresholds {
 // ---------- 生产控制面 ----------
 
 // GetProductionState 返回 D18 六视图只读快照；子块失败部分返回。
+// D-06：页面闸为 system.read（调度员可见），敏感字段需 system.read.sensitive；
+// 缺少敏感授权时按字段打码返回 200，不做整页 403。
 func (s *Service) GetProductionState(ctx context.Context, req *rcsv1.GetProductionStateRequest) (*rcsv1.ProductionStateView, error) {
-	if _, err := s.consoleAuthorize(ctx, req.GetContext(), req.GetActor(),
-		consoleActionSystemRead, false); err != nil {
+	principal, err := s.consoleAuthorize(ctx, req.GetContext(), req.GetActor(),
+		consoleActionSystemRead, false)
+	if err != nil {
 		return nil, err
+	}
+	// 敏感可见性是可选授权：查询失败按 fail-closed 打码处理，但授权表整体不可读
+	// 属基础设施故障，返回 503 以便前端区分重试与无权限。
+	sensitive, err := s.store.HasConsoleGrant(ctx, s.siteID, principal,
+		consoleActionSystemReadSensitive)
+	if err != nil {
+		s.logger.Warn("console sensitive grant lookup failed", "error", err)
+		return nil, consoleError(codes.Unavailable, "AUTH_STORE_UNAVAILABLE",
+			"授权存储不可读，请稍后重试", nil)
 	}
 	view := &rcsv1.ProductionStateView{HaEnabled: s.ha.Enabled()}
 	now := time.Now().UTC()
@@ -408,7 +443,71 @@ func (s *Service) GetProductionState(ctx context.Context, req *rcsv1.GetProducti
 	} else {
 		view.Reconciliation = recon
 	}
+	// D-06：非运维主体按策略打码（读失败优先，已失败的子块不重复计入 redacted）。
+	s.redactProductionState(view, sensitive)
 	return view, nil
+}
+
+// redactProductionState 按 D-06 口径打码敏感字段并登记 redactedFields/redactedBlocks。
+// 只处理读取成功的子块：读失败已进 blockErrors/unavailableBlocks，不重复登记。
+func (s *Service) redactProductionState(view *rcsv1.ProductionStateView, sensitive bool) {
+	if sensitive {
+		return
+	}
+	if view.Mode != nil {
+		view.Mode.UpdatedBy = ""
+		view.RedactedFields = append(view.RedactedFields, redactedModeUpdatedBy)
+	}
+	if view.Epoch != nil {
+		view.Epoch.TimelineId = 0
+		view.RedactedFields = append(view.RedactedFields, redactedEpochTimelineID)
+		// 代次明细读失败时 promotedBy/reason 归 blockErrors，不再计入 redacted。
+		if !productionBlocked(view, "epochDetail") {
+			view.Epoch.PromotedBy = ""
+			view.Epoch.Reason = ""
+			view.RedactedFields = append(view.RedactedFields,
+				redactedEpochPromotedBy, redactedEpochReason)
+		}
+	}
+	for _, gate := range view.Gates {
+		gate.Approvers = nil
+		gate.Scope = ""
+		gate.Ticket = ""
+		gate.Actor = ""
+		gate.BootId = ""
+	}
+	view.RedactedFields = append(view.RedactedFields,
+		redactedGateApprovers, redactedGateScope, redactedGateTicket,
+		redactedGateActor, redactedGateBootID)
+	if view.Lease != nil && view.Lease.Found {
+		view.Lease.HolderNode = ""
+		view.Lease.HolderInstance = ""
+		view.Lease.GrantId = ""
+		view.RedactedFields = append(view.RedactedFields,
+			redactedLeaseHolderNode, redactedLeaseHolderInst, redactedLeaseGrantID)
+	}
+	if view.DegradedGrant != nil && view.DegradedGrant.Found {
+		view.DegradedGrant.ScopeJson = ""
+		view.DegradedGrant.ApprovedBy = nil
+		view.DegradedGrant.Ticket = ""
+		view.RedactedFields = append(view.RedactedFields,
+			redactedGrantScopeJSON, redactedGrantApprovedBy, redactedGrantTicket)
+	}
+	// 隔离证据整块仅运维可见：直接不下发（不是读取失败）。
+	if view.IsolationEvidence != nil {
+		view.IsolationEvidence = nil
+		view.RedactedBlocks = append(view.RedactedBlocks, redactedBlockIsolation)
+	}
+}
+
+// productionBlocked 判断子块是否已因读失败进入 unavailableBlocks。
+func productionBlocked(view *rcsv1.ProductionStateView, block string) bool {
+	for _, name := range view.UnavailableBlocks {
+		if name == block {
+			return true
+		}
+	}
+	return false
 }
 
 // readIsolationEvidence 读取 HA 门禁目录下的隔离证据文件；缺失不算错误。

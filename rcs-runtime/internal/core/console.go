@@ -73,6 +73,8 @@ var consoleActions = map[string]bool{
 	consoleActionFleetRead:  true,
 	consoleActionAlarmRead:  true,
 	consoleActionSystemRead: true,
+	// D-06：生产态势敏感字段（仅运维授权）。
+	consoleActionSystemReadSensitive: true,
 }
 
 // optionalEpoch 返回请求上下文声明的站点代次（缺省 nil，由站点策略判定）。
