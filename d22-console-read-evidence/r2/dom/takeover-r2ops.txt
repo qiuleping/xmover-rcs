@@ -1,0 +1,128 @@
+系统与权限 · 站点接管（D18）
+服务健康、D18 控制面、权限服务端映射、审计与留存。
+服务健康
+站点接管（D18）
+权限与角色
+审计日志
+数据留存
+数据来源：rcs-api 现有只读路由
+生产控制面来自 GET /console/production-state（D22 只读）；子块失败按 blockErrors / unavailableBlocks 降级。
+生产模式
+ProductionModeView
+ACTIVE_SYNC
+mode / protectionLevel
+ACTIVE_SYNC / ASYNC_WAL
+reconcilePhase
+—（非 RECONCILING）
+siteEpoch
+1
+degradedGrantId
+—
+leaseTokenPresent
+是（不返回令牌原文）
+reason
+接入对账、双门禁与业务探针通过
+updatedBy / updatedAt
+rcs-core / 2026-12-21 18:10:32
+派发代次
+EpochView
+enforce
+epoch / timelineId
+1 / 1
+enforcement
+enforce
+promotedAt
+2026-12-21 18:08:28
+promotedBy
+rcs-core
+reason
+promote
+三重门禁
+ingress / write / dispatch
+gate	approved	epoch	actor / ticket	approvedAt / expiresAt	reason / error
+ingress	已放行	—	ops-lead
+CHG-2026-1218
+	2026-12-21 17:00:00
+2026-12-22 17:00:00
+	V1.1 验收演练：入口放行
+dispatch	已放行	—	ops-lead
+CHG-2026-1218
+	2026-12-21 17:00:00
+2026-12-22 17:00:00
+	V1.1 验收演练：发令放行
+生产租约
+LeaseView（不返回令牌原文）
+持有中
+holderNode / instance
+node-verify-1 / boot-verify-1
+mode / protectionTier
+ACTIVE / ASYNC_WAL
+epoch / grantId
+1 / —
+heartbeatAt / expiresAt
+2026-12-21 18:31:50 / 2026-12-21 18:31:56
+降级授权
+DegradedGrantView
+当前有效
+grantId / state
+dg-20261221-01 / active
+protectionLevel
+DEGRADED
+requestedBy / approvedBy
+ops-lead / ops-lead、site-owner
+ticket
+CHG-2026-1219
+grantedAt / expiresAt
+2026-12-21 17:59:55 / 2026-12-21 18:39:55
+revokedAt
+—
+invalidReason
+—
+授权范围（scopeJson，不含凭据）
+{
+  "domains": [
+    "dom-a"
+  ],
+  "inFlightOnly": true
+}
+隔离证据
+IsolationEvidenceView
+已读取
+path
+/tmp/rcs-ha/fence-evidence.json
+readAt
+2026-12-21 18:31:51
+error
+—
+证据内容（contentJson）
+{
+  "isolationId": "iso-20261221-01",
+  "siteId": "site-a",
+  "oldBootId": "boot-old-0001",
+  "newBootId": "boot-verify-1",
+  "isolatedAt": "2026-12-21T08: 55: 00Z",
+  "networkFenced": true,
+  "mqttSessionsClosed": 12,
+  "deviceSessionsRevoked": 3,
+  "verifiedBy": "sre-oncall",
+  "ticket": "CHG-2026-1218"
+}
+对账
+ReconciliationView
+activeTasks
+3
+unknownCommandResults
+4
+unknownOccupancy
+1
+inFlightHandoffs
+1
+outboxPending / outboxReview
+2 / 1
+frozenResources
+1
+checkedAt
+2026-12-21 18:31:51
+Q12 入口位置（契约 §6.10）
+「申请重新评估」只在任务详情 · 派发门禁页签展示；V1.1 只读版不开放该写入口。本页不提供站点级门禁开关，避免让人以为可以绕过证据校验。
+接口映射与数据来源 · 现状口径以当前交付版本（V1.1 运营只读版）为准

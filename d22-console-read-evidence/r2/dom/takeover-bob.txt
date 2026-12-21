@@ -1,0 +1,17 @@
+系统与权限 · 站点接管（D18）
+服务健康、D18 控制面、权限服务端映射、审计与留存。
+服务健康
+站点接管（D18）
+权限与角色
+审计日志
+数据留存
+数据来源：rcs-api 现有只读路由
+生产控制面来自 GET /console/production-state（D22 只读）；子块失败按 blockErrors / unavailableBlocks 降级。
+当前角色无 system.read
+六视图需要动作码 system.read（运营只读角色：只读访客 / 运维）。当前角色 [object Object] 未授权。可在左侧「角色」切换后重试；服务端返回 PermissionDenied / ACTION_ACCESS_DENIED。
+无权限 · 读取失败 · ACTION_ACCESS_DENIED: 缺少 system.read 授权
+HTTP 403 · PermissionDenied · ACTION_ACCESS_DENIED · 生产控制面读取失败（system.read）
+requestId: 24cd7be14dda379b
+/api/v1/sites/site-a/console/production-state
+重试
+接口映射与数据来源 · 现状口径以当前交付版本（V1.1 运营只读版）为准

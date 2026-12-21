@@ -1,0 +1,20 @@
+WMS 接入与回传
+对接自检与回传事件只读查看；V1.1 只读版不提供重投等处置。
+接入自检
+回传处置
+接入配置
+入站路由属 WMS 专用入口
+五条 V2.13 路由的审计主体是 ClientId，条件固定为 WAIT_ONLY / ARCHIVE；控制台不得复用。
+入站路由（rcs-api 现有）
+方法	路径	说明	控制台可用性
+POST	/ep/rcs/v2.0/task	发布任务（SubmitTask）	仅 WMS 入口 · 不得调用
+POST	/ep/rcs/v2.0/task/cancel	取消（固定 WAIT_ONLY）	仅 WMS 入口 · 不得调用
+POST	/ep/rcs/v2.0/task/status	状态查询	仅 WMS 入口 · 不得调用
+POST	/ep/rcs/v2.0/task/priority	改优先级（可选开关）	仅 WMS 入口 · 不得调用
+POST	/ep/rcs/v2.0/task/clear	清除/归档（可选开关，仅终态）	仅 WMS 入口 · 不得调用
+客户端登记与接入自检
+无读取接口
+接入自检项无法读取
+客户端登记、来源地址、时区、回调端点、去重保留期只存在于进程环境变量，没有 HTTP 读取出口（设计说明 §7.1 第 14 条）。
+查看依赖与健康
+接口映射与数据来源 · 现状口径以 a69b590 代码为准

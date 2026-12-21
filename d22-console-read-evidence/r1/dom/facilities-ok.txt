@@ -1,0 +1,56 @@
+设施监控
+设施清单由资源/充电桩/动作推导（非主数据），并展示近 24h 未决动作。
+车辆监控
+设施监控
+资源与交通
+数据来源：rcs-api 现有只读路由
+设施清单来自 GET /console/facilities（推导清单）；诊断样本来自 GET /ops/diagnostics。
+诊断查询
+真实接口
+查询诊断
+GET /ops/diagnostics · 只读代理 rcs-periph
+尚未查询
+输入 subjectId 后查询；不填视为全站最近诊断样本（服务端决定默认范围）。
+设施筛选
+kind
+全部
+CHARGER
+GATE
+LIFT
+CONVEYOR
+RESOURCE
+UNKNOWN
+授权态
+调度域
+设施号
+查询
+重置
+设施清单与未决动作
+GET /console/facilities
+清单口径：推导清单 ≠ 主数据
+inventoryBasis：resource_authorizations ∩ (chargers ∪ device_occupancy ∪ 近24h设施命令)；缺口：FACILITY_MASTER_MISSING（设施主数据缺失：清单由资源授权/充电桩/占用/近 24h 动作推导，不是主数据）；FACILITY_KIND_DERIVED（kind 由充电桩表或设施动作推导，可能与现场实际类型不一致）
+设施 / 资源	kind	调度域	授权态	容量	占用	冻结	充电桩	未决动作	观测时间
+RES-AISLE-07
+RES-AISLE-07
+	RESOURCE	dom-a	OCCUPIED	1	occupied
+AGV-01
+	—	—	0	2026-12-21 18:09:45
+RES-CHG-01
+RES-CHG-01
+	CHARGER	dom-a	RESERVED	1	无观测	—	XNA151-16、XQE201
+PQ-1
+	1	—
+RES-CV-01
+RES-CV-01
+	CONVEYOR	dom-a	RESERVED	2	无观测	—	—	1	—
+RES-GATE-01
+RES-GATE-01
+	GATE	dom-a	ENTER_GRANTED	1	clear	—	—	1	2026-12-21 18:09:40
+RES-UNK-03
+RES-UNK-03
+	RESOURCE	dom-a	UNKNOWN	1	unknown	冻结	—	0	2026-12-21 18:09:35
+上一页
+第 1 页 · 本页 5 个 · 满足筛选共 5 · 已到末页
+下一页
+pageSize=50
+接口映射与数据来源 · 现状口径以 a69b590 代码为准

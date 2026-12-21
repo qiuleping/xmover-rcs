@@ -1,0 +1,4 @@
+权限不足：需要动作码 system.read（系统查看）
+六视图需要动作码 system.read（运营只读角色：只读访客 / 运维）；默认「调度员」不含该动作码，可在左侧「角色」切换后重试。
+控制台按钮按 22 契约 §3.2 的动作码收敛，服务端会在 rcs-core 的 console_grants 中校验 SITE 级授权行，缺失时返回 403 ACTION_ACCESS_DENIED；区域级（DOMAIN/AREA）授权行本期不参与鉴权。
+返回总览

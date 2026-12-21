@@ -1,0 +1,10 @@
+# 复验（r2）数据库快照
+device_id=AGV-01 | has_snapshot=true | updated_at=2026-12-21 18:31:04.590449 +0800 CST
+device_id=AGV-02 | has_snapshot=true | updated_at=2026-12-21 18:31:04.590449 +0800 CST
+device_id=AGV-07 | has_snapshot=true | updated_at=2026-12-21 18:31:04.590449 +0800 CST
+[wms_state]
+task_id=TASK-20261221-0001 | wms_state=dispatch
+task_id=TASK-20261221-0002 | wms_state=finished
+task_id=TASK-20261221-0003 | wms_state=WMS_UNKNOWN_X
+task_id=TASK-20261221-0004 | wms_state=wait
+task_id=TASK-20261221-0005 | wms_state=load

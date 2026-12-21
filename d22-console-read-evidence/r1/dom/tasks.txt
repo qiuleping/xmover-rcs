@@ -1,0 +1,36 @@
+任务管理
+按内部 TaskView 与 V2.13 投影双视角找任务；数据来自 D22 只读接口，翻页使用服务端 pageToken。
+刷新
+数据来源：rcs-api 现有只读路由
+任务列表来自 GET /console/tasks（D22 只读）；分页使用服务端不透明 pageToken，不做前端缓存分页。
+筛选
+内部状态
+全部状态
+已受理
+等依赖
+待调度
+已分配
+执行中
+已暂停
+取消处理中
+待对账
+已完成
+失败
+已取消
+车辆
+来源
+关键字
+创建时间起
+创建时间止
+查询
+重置
+时间窗按 createdAt 闭区间；关键字 ≤64 字符；翻页时其余筛选参数原样带上。
+任务列表
+GET /console/tasks
+V1.1 只读版
+控制台未启用或依赖不可用 · 读取失败 · 控制台能力未启用
+HTTP 503 · Unavailable · CONSOLE_DISABLED · 任务列表读取失败（task.read）
+requestId: f8c359ea43ecc9e9
+/api/v1/sites/site-a/console/tasks?pageSize=50
+重试
+接口映射与数据来源 · 现状口径以 a69b590 代码为准
