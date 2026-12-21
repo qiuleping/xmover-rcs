@@ -16,8 +16,9 @@
 --     WMS 投影车辆 wms_vehicle_id → 0030-4；
 --     当前分配车辆按 vehicle_id 取 assigned_task_id（vehicles 主键）；
 --     列表展示用的分配车辆 LATERAL 走 0030-5（覆盖列，index-only）。
---   * GET /console/tasks 关键字 q：任务号前缀走主键范围扫描，外部任务号前缀在
---     站点/时间等前置条件下过滤（不再做任意位置 strpos）。
+--   * GET /console/tasks 关键字 q：任务号/外部任务号前缀各自走 text_pattern_ops
+--     B-tree（0030-13/0030-14）；默认 text_ops 下 `starts_with`（`^@`）不命中，
+--     不要依赖 tasks_pkey 做前缀范围扫描。
 --   * GET /console/tasks/{id}：按 task_id 主键 + handovers(task_id) 既有索引；
 --     最近步骤的 LATERAL 只在已分页的 ≤ pageSize+1 行上执行。
 --   * GET /console/devices：vehicles 主键排序 + 0030-6（域筛选）。
@@ -95,5 +96,17 @@ CREATE INDEX IF NOT EXISTS wait_edges_reverse_idx
     ON rcs_core.wait_edges (site_id, waiter_task_id, blocker_task_id);
 
 -- 0030-12 在途对账：按站点 + 结果态（含 NULL）统计未决命令。
+-- 代价：result_state 在命令下发/回写时频繁更新，作为索引列会让这些 UPDATE 失去
+-- HOT 机会（索引项必须同步维护）；收益集中在按结果态统计未决命令，若上线后写入
+-- 压力明显，可改为部分索引（只索引未决态）或随 V1.2 调整。
 CREATE INDEX IF NOT EXISTS command_intents_site_result_idx
     ON rcs_core.command_intents (site_id, result_state);
+
+-- 0030-13 任务号前缀检索：starts_with（`^@`）在默认 text_ops 下不走 B-tree，
+-- 必须显式 text_pattern_ops；否则 10 万任务会退化为 Seq Scan。
+CREATE INDEX IF NOT EXISTS tasks_site_task_prefix_idx
+    ON rcs_core.tasks (site_id, task_id text_pattern_ops);
+
+-- 0030-14 外部任务号前缀检索（同上，text_pattern_ops）。
+CREATE INDEX IF NOT EXISTS tasks_site_external_prefix_idx
+    ON rcs_core.tasks (site_id, external_task_id text_pattern_ops);

@@ -3142,7 +3142,7 @@ type BlockError struct {
 	unknownFields protoimpl.UnknownFields
 
 	Block   string `protobuf:"bytes,1,opt,name=block,proto3" json:"block,omitempty"` // summary / versions / steps / payload / handovers / ...
-	Code    string `protobuf:"bytes,2,opt,name=code,proto3" json:"code,omitempty"`   // 稳定原因码，如 BLOCK_UNAVAILABLE / PAYLOAD_CORRUPT
+	Code    string `protobuf:"bytes,2,opt,name=code,proto3" json:"code,omitempty"`   // 稳定原因码：BLOCK_UNAVAILABLE / BLOCK_INVALID / BLOCK_NOT_FOUND
 	Message string `protobuf:"bytes,3,opt,name=message,proto3" json:"message,omitempty"`
 }
 
@@ -4231,7 +4231,7 @@ type ListFacilitiesRequest struct {
 
 	Context   *RequestContext `protobuf:"bytes,1,opt,name=context,proto3" json:"context,omitempty"`
 	Actor     *BusinessActor  `protobuf:"bytes,2,opt,name=actor,proto3" json:"actor,omitempty"`
-	Kind      string          `protobuf:"bytes,3,opt,name=kind,proto3" json:"kind,omitempty"` // CHARGER/RESOURCE/UNKNOWN
+	Kind      string          `protobuf:"bytes,3,opt,name=kind,proto3" json:"kind,omitempty"` // CHARGER/GATE/LIFT/CONVEYOR/RESOURCE/UNKNOWN
 	DomainId  string          `protobuf:"bytes,4,opt,name=domainId,proto3" json:"domainId,omitempty"`
 	State     string          `protobuf:"bytes,5,opt,name=state,proto3" json:"state,omitempty"` // 授权状态（RESERVED/ENTER_GRANTED/OCCUPIED/UNKNOWN/RELEASED/FROZEN）
 	Query     string          `protobuf:"bytes,6,opt,name=query,proto3" json:"query,omitempty"` // 设施/资源号前缀

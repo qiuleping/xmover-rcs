@@ -391,7 +391,7 @@ message GetTaskDetailRequest {
 // BlockError 是任务详情/生产控制面中单个子块的失败说明：其余子块照常返回。
 message BlockError {
   string block = 1;   // summary / versions / steps / payload / handovers / ...
-  string code = 2;    // 稳定原因码，如 BLOCK_UNAVAILABLE / PAYLOAD_CORRUPT
+  string code = 2;    // 稳定原因码：BLOCK_UNAVAILABLE / BLOCK_INVALID / BLOCK_NOT_FOUND
   string message = 3;
 }
 
@@ -511,7 +511,7 @@ message ListDevicesReply {
 message ListFacilitiesRequest {
   RequestContext context = 1;
   BusinessActor actor = 2;
-  string kind = 3;                 // CHARGER/RESOURCE/UNKNOWN
+  string kind = 3;                 // CHARGER/GATE/LIFT/CONVEYOR/RESOURCE/UNKNOWN
   string domainId = 4;
   string state = 5;                // 授权状态（RESERVED/ENTER_GRANTED/OCCUPIED/UNKNOWN/RELEASED/FROZEN）
   string query = 6;                // 设施/资源号前缀
