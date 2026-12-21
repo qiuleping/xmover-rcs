@@ -91,19 +91,60 @@ func seedResourceAuth(t *testing.T, testURL, siteID, resourceID string, capacity
 	}
 }
 
+// seedActiveActivation 登记站点生效激活指针：订单几何只从“当前激活版本”的节点
+// 位姿投影读取（0026 map_node_poses）。
+func seedActiveActivation(t *testing.T, testURL, siteID, activationID string) {
+	t.Helper()
+	conn := pgxMustConn(t, testURL)
+	if _, err := conn.Exec(context.Background(),
+		`INSERT INTO rcs_core.active_activation (site_id, activation_id, release_id)
+		 VALUES ($1,$2,'rel-1')
+		 ON CONFLICT (site_id) DO UPDATE
+		 SET activation_id=$2, release_id='rel-1', updated_at=now()`,
+		siteID, activationID); err != nil {
+		t.Fatalf("插入生效激活指针失败: %v", err)
+	}
+}
+
+// seedMapNodePose 投影节点真实几何（D+A：订单 targetPose 不再用车辆位姿占位）。
+func seedMapNodePose(t *testing.T, testURL, siteID, activationID, mapID, nodeID string,
+	x, y float64) {
+	t.Helper()
+	conn := pgxMustConn(t, testURL)
+	if _, err := conn.Exec(context.Background(),
+		`INSERT INTO rcs_core.map_node_poses
+		 (site_id, activation_id, map_id, node_id, frame_id, x_m, y_m, heading_rad)
+		 VALUES ($1,$2,$3,$4,$4,$5,$6,0)
+		 ON CONFLICT (site_id, activation_id, map_id, node_id) DO UPDATE
+		 SET map_id=$3, x_m=$5, y_m=$6`,
+		siteID, activationID, mapID, nodeID, x, y); err != nil {
+		t.Fatalf("插入节点位姿投影失败: %v", err)
+	}
+}
+
 // seedReservation 插入预约并返回 reservation_id。
+//
+// R03：已进入态（ENTER_GRANTED/OCCUPIED/UNKNOWN）必须同时给 entered_at（进入时间），
+// 离开证据只与 entered_at 比较；RESERVED 从未进入，entered_at 保持 NULL。
 func seedReservation(t *testing.T, testURL, siteID, domainID, resourceID, taskID, vehicleID,
 	state string, windowEnd time.Time, waitPoint string) string {
 	t.Helper()
 	seedReservationCounter++
 	reservationID := fmt.Sprintf("res-%d-%d", time.Now().UnixNano(), seedReservationCounter)
 	conn := pgxMustConn(t, testURL)
+	var enteredAt *time.Time
+	if state != "RESERVED" {
+		at := time.Now().Add(-time.Minute)
+		enteredAt = &at
+	}
 	if _, err := conn.Exec(context.Background(),
 		`INSERT INTO rcs_core.resource_reservations
 		 (reservation_id, site_id, domain_id, physical_resource_id, conflict_group_id,
-		  task_id, vehicle_id, capacity_unit, window_start, window_end, wait_point_id, state)
-		 VALUES ($1,$2,$3,$4,'cg',$5,$6,1,now(),$7,$8,$9)`,
-		reservationID, siteID, domainID, resourceID, taskID, vehicleID, windowEnd, waitPoint, state); err != nil {
+		  task_id, vehicle_id, capacity_unit, window_start, window_end, wait_point_id, state,
+		  entered_at)
+		 VALUES ($1,$2,$3,$4,'cg',$5,$6,1,now(),$7,$8,$9,$10)`,
+		reservationID, siteID, domainID, resourceID, taskID, vehicleID, windowEnd, waitPoint,
+		state, enteredAt); err != nil {
 		t.Fatalf("插入预约失败: %v", err)
 	}
 	return reservationID
@@ -112,12 +153,14 @@ func seedReservation(t *testing.T, testURL, siteID, domainID, resourceID, taskID
 func seedOccupancy(t *testing.T, testURL, siteID, resourceID, occupancy string) {
 	t.Helper()
 	conn := pgxMustConn(t, testURL)
+	// R03：来源必须可识别，观测只认 sensor_or_source_id（不再回退 device_id）。
 	if _, err := conn.Exec(context.Background(),
 		`INSERT INTO rcs_core.device_occupancy
-		 (site_id, physical_resource_id, device_id, occupancy, authorization_version, observed_at)
-		 VALUES ($1,$2,'sensor',$3,1,now())
+		 (site_id, physical_resource_id, device_id, sensor_or_source_id, occupancy,
+		  authorization_version, observed_at)
+		 VALUES ($1,$2,'sensor','sensor',$3,1,now())
 		 ON CONFLICT (site_id, physical_resource_id) DO UPDATE
-		 SET occupancy=$3, observed_at=now()`,
+		 SET occupancy=$3, sensor_or_source_id='sensor', observed_at=now()`,
 		siteID, resourceID, occupancy); err != nil {
 		t.Fatalf("插入实占失败: %v", err)
 	}

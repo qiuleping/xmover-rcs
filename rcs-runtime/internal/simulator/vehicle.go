@@ -101,6 +101,12 @@ type edgeStateMsg struct {
 	Released   bool   `json:"released"`
 }
 
+// mapStateMsg 是状态报文 maps[] 的已装载地图声明（R02 订单地图版本校验输入）。
+type mapStateMsg struct {
+	MapId      string `json:"mapId"`
+	MapVersion string `json:"mapVersion"`
+}
+
 // stateMsg 是 VDA 5050 状态报文。
 type stateMsg struct {
 	HeaderId      int              `json:"headerId"`
@@ -112,6 +118,8 @@ type stateMsg struct {
 	ActionStates  []actionStateMsg `json:"actionStates"`
 	AgvPosition   posMessage       `json:"agvPosition"`
 	LastNodeId    string           `json:"lastNodeId,omitempty"` // 车辆最后已知图节点（调度位置基线）
+	// R02 地图版本证据：车端声明已装载地图与版本（VDA 5050 state.maps）。
+	Maps []mapStateMsg `json:"maps,omitempty"`
 	// R02：节点/边释放状态与最后到达节点序号——核心据此判定订单是否真的到达终点，
 	// 缺省的停车帧只能判 UNKNOWN（这是 23Q0 §2.1 的契约，模拟车必须如实上报）。
 	NodeStates         []nodeStateMsg     `json:"nodeStates,omitempty"`
@@ -172,7 +180,19 @@ type VehicleSim struct {
 	fault       string
 	lastPos     posMessage
 	lastNodeID  string          // 车辆最后已知图节点（初始为仿真图起点，行驶时更新）
+	mapVersion  string          // 车端声明已装载地图版本（空=不上报 maps）
 	seenActions map[string]bool // 已处理即时动作 ID（重复下发不重复执行）
+	// 周期状态心跳（真实车辆按固定频率上报状态）与最近一帧快照。
+	stateIntervalMs int
+	hasHeartbeat    bool
+	hbOrderID       string
+	hbUpdateID      int
+	hbLastSeq       *int
+	hbNodeStates    []nodeStateMsg
+	hbEdgeStates    []edgeStateMsg
+	hbActions       []actionStateMsg
+	hbPos           posMessage
+	hbNode          string
 }
 
 // NewVehicle 构造仿真车辆；初始位置与图节点与仿真器内置默认图一致（N1 起点）。
@@ -200,9 +220,11 @@ func NewVehicleWithSpec(spec VehicleSpec, ns, broker string, rec *Recorder, logg
 		id: spec.ID, version: spec.Version, ns: ns, broker: broker,
 		family: family, serial: serial, stateQoS: byte(stateQoS),
 		rec: rec, logger: logger,
-		lastPos:     posMessage{X: 1, Y: 1, Theta: 0, MapId: "map-sim"},
-		lastNodeID:  "N1",
-		seenActions: make(map[string]bool),
+		lastPos:         posMessage{X: 1, Y: 1, Theta: 0, MapId: "map-sim"},
+		lastNodeID:      "N1",
+		mapVersion:      spec.MapVersion,
+		stateIntervalMs: spec.StateIntervalMs,
+		seenActions:     make(map[string]bool),
 	}
 }
 
@@ -293,6 +315,9 @@ func (v *VehicleSim) Connect(ctx context.Context) error {
 	if err := tok.Error(); err != nil {
 		return fmt.Errorf("车辆 %s 连接 MQTT 失败: %w", v.id, err)
 	}
+	// 周期状态心跳：真实车辆按固定频率上报状态，核心的定位新鲜度与订单证据
+	// 都依赖持续状态；间隔 0 表示关闭（由 RCS_SIM_STATE_INTERVAL_MS 控制）。
+	go v.heartbeat(time.Duration(v.stateIntervalMs) * time.Millisecond)
 	return nil
 }
 
@@ -721,12 +746,54 @@ func (v *VehicleSim) publishState(s stateMsg) {
 	v.mu.Lock()
 	v.headerID++
 	s.HeaderId = v.headerID
+	// R02：声明已装载地图版本；帧内未带位姿时沿用最近位置的地图标识。
+	if v.mapVersion != "" {
+		mapID := s.AgvPosition.MapId
+		if mapID == "" {
+			mapID = v.lastPos.MapId
+		}
+		s.Maps = []mapStateMsg{{MapId: mapID, MapVersion: v.mapVersion}}
+	}
+	// 记住最近一帧，供周期心跳复用（真实车辆会按固定频率上报状态，核心定位
+	// 新鲜度依赖它；心跳保留最近订单标识，不覆盖订单完成证据）。
+	v.hbOrderID, v.hbUpdateID = s.OrderId, s.OrderUpdateId
+	v.hbLastSeq = s.LastNodeSequenceId
+	v.hbNodeStates = append([]nodeStateMsg(nil), s.NodeStates...)
+	v.hbEdgeStates = append([]edgeStateMsg(nil), s.EdgeStates...)
+	v.hbActions = append([]actionStateMsg(nil), s.ActionStates...)
+	v.hbPos, v.hbNode = s.AgvPosition, s.LastNodeId
+	v.hasHeartbeat = true
 	v.mu.Unlock()
 	s.Timestamp = nowString()
 	s.Version = v.version
 	raw, _ := json.Marshal(s)
 	v.publishRaw(v.topicState(), raw)
 	v.rec.Bump("state", v.id)
+}
+
+// heartbeat 周期发布最近一帧状态（位姿与订单标识保持上一帧），使核心的
+// “车辆可信位姿”在空闲期也保持新鲜；未连接或尚无状态帧时跳过。
+func (v *VehicleSim) heartbeat(interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for range ticker.C {
+		v.mu.Lock()
+		if !v.connected || !v.hasHeartbeat {
+			v.mu.Unlock()
+			continue
+		}
+		frame := stateMsg{
+			OrderId: v.hbOrderID, OrderUpdateId: v.hbUpdateID, Driving: false,
+			AgvPosition: v.hbPos, LastNodeId: v.hbNode, ActionStates: v.hbActions,
+			NodeStates: v.hbNodeStates, EdgeStates: v.hbEdgeStates,
+			LastNodeSequenceId: v.hbLastSeq,
+		}
+		v.mu.Unlock()
+		v.publishState(frame)
+	}
 }
 
 // publishConnection 发布连接状态报文。

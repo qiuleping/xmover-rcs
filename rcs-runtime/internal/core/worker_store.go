@@ -310,7 +310,8 @@ func (s *Store) CompleteTaskExecution(ctx context.Context, siteID, taskID string
 // 容量继续计入、保护原因与起始时间落库。读取异常按“不可证明”处理，绝不回滚成释放。
 func (s *Store) settleOccupancy(ctx context.Context, tx store.Tx, siteID, taskID string) (map[string]bool, error) {
 	rows, err := tx.Query(ctx,
-		`SELECT reservation_id, physical_resource_id, state, authorization_version, vehicle_id
+		`SELECT reservation_id, physical_resource_id, state, authorization_version, vehicle_id,
+		        entered_at
 		 FROM rcs_core.resource_reservations
 		 WHERE site_id=$1 AND task_id=$2
 		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')
@@ -321,11 +322,13 @@ func (s *Store) settleOccupancy(ctx context.Context, tx store.Tx, siteID, taskID
 	type row struct {
 		id, resourceID, state, vehicleID string
 		authVersion                      int64
+		enteredAt                        *time.Time
 	}
 	var pending []row
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.id, &r.resourceID, &r.state, &r.authVersion, &r.vehicleID); err != nil {
+		if err := rows.Scan(&r.id, &r.resourceID, &r.state, &r.authVersion, &r.vehicleID,
+			&r.enteredAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -353,7 +356,8 @@ func (s *Store) settleOccupancy(ctx context.Context, tx store.Tx, siteID, taskID
 			released[r.resourceID] = true
 			continue
 		}
-		evidence, reason := s.departureEvidence(ctx, tx, siteID, segments, r.vehicleID, r.resourceID, r.authVersion)
+		evidence, reason := s.departureEvidence(ctx, tx, siteID, segments, r.vehicleID,
+			r.resourceID, r.authVersion, r.enteredAt)
 		if evidence != "" {
 			if err := releaseReservation(ctx, tx, siteID, r.id, evidence); err != nil {
 				return nil, err
@@ -429,8 +433,14 @@ func taskAuthorizedSegments(ctx context.Context, q store.Querier, siteID, taskID
 }
 
 // departureEvidence 判定单个预约是否具备离开证据，返回证据摘要或保持保护的原因。
+//
+// R03：设施反馈必须在“本次预约进入（entered_at）之后”观测到；进入前的 clear 只说明
+// 资源曾经空，不能证明本次占用已离开，按 OBSERVATION_BEFORE_ENTRY 继续保护。
+// entered_at 为空表示进入时间不可证明，此时任何 clear 都不构成离开证据
+// （ENTRY_TIME_UNKNOWN），不得用 reservation.created_at 冒充进入时间。
 func (s *Store) departureEvidence(ctx context.Context, tx store.Tx, siteID string,
-	segments []authorizedSegmentView, vehicleID, resourceID string, authVersion int64) (string, string) {
+	segments []authorizedSegmentView, vehicleID, resourceID string, authVersion int64,
+	enteredAt *time.Time) (string, string) {
 	// 1) 可信位置：车辆位姿新鲜且已在该段授权出口节点（已离开冲突区）。
 	if vehicleID != "" {
 		node, fresh, err := trustedVehicleNode(ctx, tx, siteID, vehicleID, occupancyMaxAge)
@@ -463,6 +473,14 @@ func (s *Store) departureEvidence(ctx context.Context, tx store.Tx, siteID strin
 	if obs.observedAt.IsZero() || time.Since(obs.observedAt) > occupancyMaxAge {
 		return "", "OBSERVATION_STALE"
 	}
+	if enteredAt == nil || enteredAt.IsZero() {
+		// 进入时间不可证明：clear 可能发生在进入前，不能当离开证据。
+		return "", "ENTRY_TIME_UNKNOWN"
+	}
+	if obs.observedAt.Before(*enteredAt) {
+		// 进入前的 clear 不是本次占用的离开证据。
+		return "", "OBSERVATION_BEFORE_ENTRY"
+	}
 	if obs.occupancy != "clear" {
 		return "", protectionReason(obs.occupancy)
 	}
@@ -481,6 +499,9 @@ type occupancyObs struct {
 }
 
 // occupancyObservation 读取资源实占观测；无观测返回 nil（不得据此推断为空）。
+//
+// R03：来源可信只认上报来源字段 sensor_or_source_id；缺省即“来源不可识别”，
+// 不得回退 device_id（写入设备不等于观测来源，回退会让 UNKNOWN 来源冒充可信）。
 func occupancyObservation(ctx context.Context, q store.Querier, siteID, resourceID string) (*occupancyObs, error) {
 	var obs occupancyObs
 	err := q.QueryRow(ctx,
@@ -600,7 +621,13 @@ func promoteDependents(ctx context.Context, tx store.Tx, siteID, completedTaskID
 	return nil
 }
 
-// setIntentResultLocal 写入本地步骤（等待/不支持动作）的终态结果。
+// setIntentResultLocal 写入本地判定的命令结果（等待/不支持动作/许可永久拒绝）。
+//
+// 可写条件是“尚未终态”：`result_state` 为空、`committed` 或 `attempted`。
+// 只判空会漏掉已下发的情况——`RegisterSendAttempt` 在登记发送尝试时已把
+// `result_state` 写成 `attempted`，此后许可永久拒绝再写 `rejected` 会命中 0 行，
+// 意图永远停在 `attempted`：任务既不收敛也不释放，且每轮都会重复告警。
+// 终态（succeeded/failed/rejected/unknown）保持首次判定，不被后来的本地判定覆盖。
 func (s *Store) setIntentResultLocal(ctx context.Context, siteID, taskID, intentID, result string) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -611,14 +638,23 @@ func (s *Store) setIntentResultLocal(ctx context.Context, siteID, taskID, intent
 	if err := s.commitFenceTx(ctx, tx, siteID, commitOpIntentResult); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx,
-		`UPDATE rcs_core.command_intents
-		 SET result_state=$4, state=$4
-		 WHERE intent_id=$1 AND site_id=$2 AND task_id=$3 AND result_state IS NULL`,
-		intentID, siteID, taskID, result); err != nil {
+	if err := setIntentResultTx(ctx, tx, siteID, taskID, intentID, result); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// setIntentResultTx 在给定事务内写命令意图结果：只改写未终态的结果，终态保持
+// 首次判定（同一事务的段末推进在这里落“段成功”）。
+func setIntentResultTx(ctx context.Context, q store.Querier, siteID, taskID,
+	intentID, result string) error {
+	_, err := q.Exec(ctx,
+		`UPDATE rcs_core.command_intents
+		 SET result_state=$4, state=$4
+		 WHERE intent_id=$1 AND site_id=$2 AND task_id=$3
+		   AND (result_state IS NULL OR result_state IN ('committed','attempted'))`,
+		intentID, siteID, taskID, result)
+	return err
 }
 
 // recordOrderContractEvent 写订单契约判定台账（I09）：observe 记“本应拒绝/本应冻结”，
@@ -639,6 +675,28 @@ func (s *Store) recordOrderContractEvent(ctx context.Context, siteID, taskID, ob
 		s.logger().Warn("order contract ledger write failed", "siteId", siteID,
 			"taskId", taskID, "result", result, "error", err.Error())
 	}
+}
+
+// FreezeIntentResult 把命令意图结果冻结为 unknown（R05 对账冻结）：只改写未终态
+// 的结果，幂等；同事务复核租约与代次（R08），旧代次零业务写。
+func (s *Store) FreezeIntentResult(ctx context.Context, siteID, taskID, intentID string) error {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := s.commitFenceTx(ctx, tx, siteID, commitOpIntentResult); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE rcs_core.command_intents
+		 SET result_state=$4, state=$4
+		 WHERE intent_id=$1 AND site_id=$2 AND task_id=$3
+		   AND (result_state IS NULL OR result_state NOT IN ('succeeded','failed','rejected','unknown'))`,
+		intentID, siteID, taskID, cmdUnknown); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // lockWorkerTask 事务内锁定任务行并读取工作者所需投影字段。

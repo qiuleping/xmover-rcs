@@ -87,6 +87,10 @@ func (s *Store) RecordSendOutcome(ctx context.Context, in *SendOutcomeInput) err
 			in.RobotOrderKey, in.PlannedSeq, in.UpdateIndex); err != nil {
 			return err
 		}
+		// R03：订单已送达车端即授权进入生效，记录本段覆盖资源的进入时间。
+		if err := markSegmentReservationsEntered(ctx, tx, in.SiteID, in.RobotOrderKey); err != nil {
+			return err
+		}
 	case attemptUnknown:
 		if err := planOrderSequence(ctx, tx, in.SiteID, in.DeviceID,
 			in.RobotOrderKey, in.PlannedSeq); err != nil {
@@ -130,8 +134,14 @@ func (s *Store) LoadOrderSequence(ctx context.Context, siteID, deviceID,
 // LatestAttemptDisposition 返回命令最近一次发送尝试的处置（无记录返回空）。
 func (s *Store) LatestAttemptDisposition(ctx context.Context, siteID, deviceID,
 	commandID string) (string, error) {
+	return latestAttemptDispositionTx(ctx, s.db, siteID, deviceID, commandID)
+}
+
+// latestAttemptDispositionTx 是任意查询器版本的最近发送处置读取。
+func latestAttemptDispositionTx(ctx context.Context, q store.Querier, siteID, deviceID,
+	commandID string) (string, error) {
 	var disposition string
-	err := s.db.QueryRow(ctx,
+	err := q.QueryRow(ctx,
 		`SELECT disposition FROM rcs_core.send_attempts
 		 WHERE site_id=$1 AND device_id=$2 AND command_id=$3
 		 ORDER BY attempt_no DESC LIMIT 1`,

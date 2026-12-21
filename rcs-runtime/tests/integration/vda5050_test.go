@@ -103,6 +103,15 @@ func startVdaServer(t *testing.T, broker, siteID string, vehicles []string) rcsv
 	return startVdaServerWithPermit(t, broker, siteID, vehicles, &fakePermit{}, true)
 }
 
+// vehicleTypeForTest 给 2.1.0 夹具指定已签收地图版本能力的车型（SIM-01）；
+// 其他线协议保持未登记车型，沿用 fallback 主题/编码。
+func vehicleTypeForTest(protocol string) string {
+	if protocol == "2.1.0" {
+		return "SIM-01"
+	}
+	return ""
+}
+
 // startVdaServerWithPermit 按指定许可客户端与类型化订单能力启动适配器。
 func startVdaServerWithPermit(t *testing.T, broker, siteID string, vehicles []string,
 	permit vda5050.PermitClient, typedOrder bool) rcsv1.RobotAdapterClient {
@@ -112,6 +121,10 @@ func startVdaServerWithPermit(t *testing.T, broker, siteID string, vehicles []st
 		parts := strings.Split(v, ":")
 		cfg.Vehicles = append(cfg.Vehicles, vda5050.VehicleConfig{
 			ID: parts[0], Protocol: parts[1], Model: "sim-agv",
+			// 2.1.0 夹具车型显式声明为 SIM-01：地图版本能力（LOAD_CONFIRM）来自
+			// 车型 profile，未显式声明会落到 fallback（能力 NONE），带 revision 的
+			// 类型化订单会被能力门禁拒绝。
+			VehicleType:        vehicleTypeForTest(parts[1]),
 			MapRevisions:       []string{"map-sim"},
 			SupportsTypedOrder: typedOrder,
 			TypedOrderFeatures: []string{"edge_actions", "reverse_travel", "order_actions"},

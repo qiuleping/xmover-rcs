@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 )
 
 // WireVersion 是线协议版本。接入配置的 YAML 版本与线协议版本分开管理
@@ -293,10 +294,14 @@ const (
 
 // VehicleAction 是车型能力表中的一条动作。
 type VehicleAction struct {
-	ActionType     string
-	Scope          ActionScope
-	BlockingType   string
-	ParameterKeys  []string
+	ActionType    string
+	Scope         ActionScope
+	BlockingType  string
+	ParameterKeys []string
+	// CanQueryResult 表示 Factsheet 明确声明该动作结果可查询（I07/R05-04）；
+	// 未签收车型或未声明的动作必须为 false，核心不得据此按原 ID 重发。
+	CanQueryResult bool
+	// CanDeduplicate 表示 Factsheet 明确声明该动作可按命令 ID 幂等去重。
 	CanDeduplicate bool
 }
 
@@ -309,6 +314,21 @@ type ChargeEvidenceRule struct {
 	// SemanticsConfirmed 表示现场签收语义；未签收不得单独推进业务完成。
 	SemanticsConfirmed bool
 }
+
+// MapRevisionSource 是车端地图版本证据来源（ACC-R02-03）。
+//
+// 取值只做 Go 内部结构，不进入 proto：本期统一 LOAD_CONFIRM（事件型），
+// FACTSHEET 仅预留，NONE 表示车端不提供版本证据。
+type MapRevisionSource string
+
+const (
+	// MapRevisionSourceLoadConfirm 是装载确认事件（会话/重启/地图切换即失效，TTL=0）。
+	MapRevisionSourceLoadConfirm MapRevisionSource = "LOAD_CONFIRM"
+	// MapRevisionSourceFactsheet 是新鲜 Factsheet 的 maps[].mapVersion（本期预留）。
+	MapRevisionSourceFactsheet MapRevisionSource = "FACTSHEET"
+	// MapRevisionSourceNone 表示车型不提供地图版本证据。
+	MapRevisionSourceNone MapRevisionSource = "NONE"
+)
 
 // VehicleProfile 是车型能力配置。Factsheet 缺失或子车型未定时 Gaps 记录
 // 风险与待补项，禁止从同族车型自动继承能力。
@@ -330,7 +350,14 @@ type VehicleProfile struct {
 	Charge                         ChargeEvidenceRule
 	// FirstOrderUpdateID 非空时覆盖协议默认首单更新号（EP 样本为 1，待抓包确认）。
 	FirstOrderUpdateID *int
-	Gaps               []string
+	// SupportsMapRevision 表示车端能提供地图版本证据（ACC-R02-03）。
+	SupportsMapRevision bool
+	// MapRevisionSource 是版本证据来源：LOAD_CONFIRM / FACTSHEET / NONE。
+	MapRevisionSource MapRevisionSource
+	// MapRevisionTTL 是版本证据有效期；LOAD_CONFIRM 事件型必须为 0，
+	// 只有 FACTSHEET 允许大于 0。
+	MapRevisionTTL time.Duration
+	Gaps           []string
 }
 
 // SupportsAction 判断车型能力表是否登记了该动作及作用域。
@@ -402,6 +429,40 @@ func (v *VehicleProfile) Validate() error {
 	}
 	if v.SupportsFinishHandshake && !v.SupportsAction("finishResponse", ScopeInstant) {
 		return fmt.Errorf("车型 %s 声明结束握手但未登记 finishResponse 能力", v.VehicleTypeID)
+	}
+	// 地图版本能力（ACC-R02-03）：零值来源按 NONE 处理，兼容未显式声明的旧构造点；
+	// 一旦显式声明就必须自洽，避免“支持但无来源”或事件型带 TTL 的假证据。
+	if v.MapRevisionTTL < 0 {
+		return fmt.Errorf("车型 %s 地图版本 TTL 不能为负", v.VehicleTypeID)
+	}
+	source := v.MapRevisionSource
+	if source == "" {
+		source = MapRevisionSourceNone
+	}
+	if !v.SupportsMapRevision {
+		if source != MapRevisionSourceNone {
+			return fmt.Errorf("车型 %s 不支持地图版本时来源必须为 NONE，实际 %q",
+				v.VehicleTypeID, source)
+		}
+		if v.MapRevisionTTL != 0 {
+			return fmt.Errorf("车型 %s 不支持地图版本时 TTL 必须为 0，实际 %s",
+				v.VehicleTypeID, v.MapRevisionTTL)
+		}
+		return nil
+	}
+	switch source {
+	case MapRevisionSourceLoadConfirm:
+		// 事件型证据：有效期到会话/重启/地图切换，不允许时间 TTL。
+		if v.MapRevisionTTL != 0 {
+			return fmt.Errorf("车型 %s LOAD_CONFIRM 事件型证据 TTL 必须为 0，实际 %s",
+				v.VehicleTypeID, v.MapRevisionTTL)
+		}
+	case MapRevisionSourceFactsheet:
+		// 新鲜 Factsheet 是唯一允许时间 TTL 的来源。
+	case MapRevisionSourceNone:
+		return fmt.Errorf("车型 %s 声明支持地图版本但来源为 NONE", v.VehicleTypeID)
+	default:
+		return fmt.Errorf("车型 %s 地图版本来源 %q 非法", v.VehicleTypeID, v.MapRevisionSource)
 	}
 	return nil
 }

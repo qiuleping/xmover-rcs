@@ -631,6 +631,35 @@ func applyExecutionEvidence(ctx context.Context, tx store.Tx, siteID, deviceID s
 	if resultState != nil && commandTerminal(*resultState) {
 		return nil
 	}
+	// D+A：段订单（stepPartial）的段末成功只代表“本段已执行”，不得把业务步骤
+	// 直接判成功——续段意图由工作者在段末证据落库后申请（否则任务会跳过目标工位的
+	// 取货/放货）。序号推进仍由 applyOrderSequenceFromEvidence 按段完成。
+	if result == cmdSucceeded {
+		orderKey := ev.GetProtocolRef().GetOrderId()
+		if orderKey == "" {
+			var refRaw []byte
+			if err := tx.QueryRow(ctx,
+				`SELECT protocol_ref FROM rcs_core.send_attempts
+				 WHERE site_id=$1 AND device_id=$2 AND command_id=$3
+				 ORDER BY attempt_no DESC LIMIT 1`,
+				siteID, deviceID, commandID).Scan(&refRaw); err == nil {
+				var ref rcsv1.ProtocolCommandRef
+				if uerr := protojson.Unmarshal(refRaw, &ref); uerr == nil {
+					orderKey = ref.GetOrderId()
+				}
+			}
+		}
+		if partial, perr := orderAuthorizationPartialTx(ctx, tx, siteID, orderKey); perr == nil && partial {
+			return nil
+		}
+		// 末段订单（非段订单）执行成功即本段完成：同一事务内确认段行，避免末段
+		// 永远停在 planned（证据链缺少段确认终点）。段确认先于结果落库。
+		if orderKey != "" {
+			if err := confirmOrderSegmentTx(ctx, tx, siteID, orderKey); err != nil {
+				return err
+			}
+		}
+	}
 	_, err = tx.Exec(ctx,
 		`UPDATE rcs_core.command_intents
 		 SET result_state=$4
@@ -723,14 +752,16 @@ func applyOccupancyEvidence(ctx context.Context, tx store.Tx, siteID, deviceID s
 		siteID, obs.GetResourceId()).Scan(&existingOcc, &existingVer, &existingObserved)
 	switch {
 	case err == store.ErrNoRows:
-		_, err = tx.Exec(ctx,
+		if _, err = tx.Exec(ctx,
 			`INSERT INTO rcs_core.device_occupancy
 			 (site_id, physical_resource_id, device_id, occupancy, authorization_version,
 			  sensor_or_source_id, observed_at)
 			 VALUES ($1,$2,$3,$4,$5,$6,$7)`,
 			siteID, obs.GetResourceId(), deviceID, occupancy, ver,
-			nullableString(obs.GetSensorOrSourceId()), observedAt)
-		return err
+			nullableString(obs.GetSensorOrSourceId()), observedAt); err != nil {
+			return err
+		}
+		return markReservationEnteredTx(ctx, tx, siteID, obs.GetResourceId(), occupancy, observedAt)
 	case err != nil:
 		return err
 	}
@@ -744,13 +775,53 @@ func applyOccupancyEvidence(ctx context.Context, tx store.Tx, siteID, deviceID s
 		nextOcc = "unknown"
 		nextVer = existingVer
 	}
-	_, err = tx.Exec(ctx,
+	if _, err = tx.Exec(ctx,
 		`UPDATE rcs_core.device_occupancy
 		 SET device_id=$3, occupancy=$4, authorization_version=$5,
 		     sensor_or_source_id=$6, observed_at=$7
 		 WHERE site_id=$1 AND physical_resource_id=$2`,
 		siteID, obs.GetResourceId(), deviceID, nextOcc, nextVer,
-		nullableString(obs.GetSensorOrSourceId()), observedAt)
+		nullableString(obs.GetSensorOrSourceId()), observedAt); err != nil {
+		return err
+	}
+	return markReservationEnteredTx(ctx, tx, siteID, obs.GetResourceId(), nextOcc, observedAt)
+}
+
+// markReservationEnteredTx 在实占证据明确“已占用”时记录进入时间（R03）：
+// entered_at 只写一次（首次证明进入的观测），后续 clear 不清除；离开证据比较
+// 只认这个时间，不用预约创建时间。
+func markReservationEnteredTx(ctx context.Context, tx store.Tx, siteID, resourceID,
+	occupancy string, observedAt time.Time) error {
+	if occupancy != "occupied" {
+		return nil
+	}
+	// 与续段提交共用同一把资源父行锁（order_segment.go 对 resource_authorizations
+	// 取 FOR UPDATE）：否则 READ COMMITTED 下 count(*) 的快照之后，续段申请可以插入
+	// 第二条预约并提交，本次 UPDATE 仍按 count=1 写入，把进入时间记到错误任务上。
+	var locked string
+	if err := tx.QueryRow(ctx,
+		`SELECT physical_resource_id FROM rcs_core.resource_authorizations
+		 WHERE site_id=$1 AND physical_resource_id=$2 FOR UPDATE`,
+		siteID, resourceID).Scan(&locked); err == store.ErrNoRows {
+		// 资源未登记授权父行：无法确认容量与归属，保持 NULL（不可证明）。
+		return nil
+	} else if err != nil {
+		return err
+	}
+	// 设施观测粒度是“资源”，不携带任务/车辆：只有该资源当前仅有一个活跃预约时
+	// 才能唯一对应到任务，才允许写 entered_at；多活跃预约时保持 NULL（不可证明，
+	// 结算按保护处理），避免把进入时间挂到别的任务上。
+	_, err := tx.Exec(ctx,
+		`UPDATE rcs_core.resource_reservations r
+		 SET entered_at=$3, updated_at=now()
+		 WHERE r.site_id=$1 AND r.physical_resource_id=$2
+		   AND r.state IN ('ENTER_GRANTED','OCCUPIED','UNKNOWN')
+		   AND r.entered_at IS NULL
+		   AND (SELECT count(*) FROM rcs_core.resource_reservations x
+		        WHERE x.site_id=$1 AND x.physical_resource_id=$2
+		          AND x.state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')
+		          AND x.window_end > now()) = 1`,
+		siteID, resourceID, observedAt)
 	return err
 }
 

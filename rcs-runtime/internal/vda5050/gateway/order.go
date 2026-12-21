@@ -61,6 +61,28 @@ type OrderEdge struct {
 	Actions     []Action
 }
 
+// OrderSegment 是订单授权段的编译输入（R04/ACC-R02-00）：段键、段内序号区间与
+// 授权版本必须随每段订单下发，车端据此证明“只执行已授权边”。
+type OrderSegment struct {
+	SegmentID    string
+	FromSequence int
+	ToSequence   int
+	EntryNodeID  string
+	ExitNodeID   string
+	GrantVersion uint64
+	ResourceIDs  []string
+}
+
+// OrderTargetPose 是订单目标位姿的编译输入：mapId/frameId/xM/yM 与 16 位内容哈希
+// mapRevision 同源，禁止全零占位。
+type OrderTargetPose struct {
+	MapID       string
+	FrameID     string
+	XM          float64
+	YM          float64
+	MapRevision string
+}
+
 // OrderInput 是订单编译输入。StartSequence 非空时作为起始序号；
 // ReleasedThroughSequence 只接受节点序号（偶数偏移），边界外元素不释放。
 type OrderInput struct {
@@ -74,6 +96,8 @@ type OrderInput struct {
 	ReleasedThroughSequence *int
 	Nodes                   []OrderNode
 	Edges                   []OrderEdge
+	AuthorizedSegments      []OrderSegment
+	TargetPose              *OrderTargetPose
 }
 
 // wireParameter 是线协议参数项 [{key,value}]。
@@ -118,6 +142,26 @@ type WireEdge struct {
 	Actions     []wireAction `json:"actions,omitempty"`
 }
 
+// WireAuthorizedSegment 是订单报文的授权段扩展（R04）：车端据此只执行已授权边。
+type WireAuthorizedSegment struct {
+	SegmentID    string   `json:"segmentId"`
+	FromSequence int      `json:"fromSequence"`
+	ToSequence   int      `json:"toSequence"`
+	EntryNodeID  string   `json:"entryNodeId"`
+	ExitNodeID   string   `json:"exitNodeId"`
+	GrantVersion uint64   `json:"grantVersion"`
+	ResourceIDs  []string `json:"resourceIds,omitempty"`
+}
+
+// WireTargetPose 是订单报文的目标位姿扩展（R02）：几何与地图版本同源，禁止全零。
+type WireTargetPose struct {
+	MapID       string  `json:"mapId"`
+	FrameID     string  `json:"frameId"`
+	XM          float64 `json:"xM"`
+	YM          float64 `json:"yM"`
+	MapRevision string  `json:"mapRevision,omitempty"`
+}
+
 // WireOrder 是订单线报文。Endnode 仅 EP 版本使用，键名由配置决定。
 type WireOrder struct {
 	HeaderID      int          `json:"headerId"`
@@ -136,6 +180,12 @@ type WireOrder struct {
 	Edges         []WireEdge   `json:"edges"`
 	Endnode       *WireNode    `json:"endnode,omitempty"`
 	Actions       []wireAction `json:"actions,omitempty"`
+	// R04/R02：每段订单必须携带授权段与目标位姿（含地图版本），空/全零禁止下发。
+	AuthorizedSegments []WireAuthorizedSegment `json:"authorizedSegments,omitempty"`
+	TargetPose         *WireTargetPose         `json:"targetPose,omitempty"`
+	// ReleasedThroughSequence 是段释放上限（= max(authorizedSegments.toSequence)），
+	// 作为 Go 侧扩展与授权段同发，便于报文级核对段边界；缺省不写。
+	ReleasedThroughSequence *int `json:"releasedThroughSequence,omitempty"`
 }
 
 // WireInstantAction 是即时动作线报文。
@@ -396,6 +446,26 @@ func (c *Compiler) CompileOrder(in OrderInput, prev *CompiledOrder) (*CompiledOr
 		wire.RobotTypeID = in.RobotTypeID
 	}
 	wire.HeaderID = c.nextHeader()
+	if in.ReleasedThroughSequence != nil {
+		release := *in.ReleasedThroughSequence
+		wire.ReleasedThroughSequence = &release
+	}
+	// R04/R02：授权段与目标位姿随每段订单下发；缺失由调用方在编译前拒绝，
+	// 这里只做原样映射，绝不补 0 坐标或空授权。
+	for _, seg := range in.AuthorizedSegments {
+		wire.AuthorizedSegments = append(wire.AuthorizedSegments, WireAuthorizedSegment{
+			SegmentID: seg.SegmentID, FromSequence: seg.FromSequence, ToSequence: seg.ToSequence,
+			EntryNodeID: seg.EntryNodeID, ExitNodeID: seg.ExitNodeID,
+			GrantVersion: seg.GrantVersion, ResourceIDs: seg.ResourceIDs,
+		})
+	}
+	if in.TargetPose != nil {
+		wire.TargetPose = &WireTargetPose{
+			MapID: in.TargetPose.MapID, FrameID: in.TargetPose.FrameID,
+			XM: in.TargetPose.XM, YM: in.TargetPose.YM,
+			MapRevision: in.TargetPose.MapRevision,
+		}
+	}
 
 	keepNodes := len(nodes)
 	keepEdges := len(edges)

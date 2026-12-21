@@ -101,7 +101,7 @@ body_rule R03-TERMINAL-RELEASES-UNKNOWN internal/core/worker_store.go CompleteTa
 body_rule R05-RESEND-WITHOUT-DEDUP internal/core/worker.go reconcilePendingIntent abs \
   'CanDeduplicate|Dedup|dedup' '未知结果重发未按去重能力分流'
 body_rule R08-TERMINAL-NO-FENCE internal/core/worker_store.go CompleteTaskExecution abs \
-  'recheckEpochTx|requireLeaseTx|requestEpochFrom' '终态提交缺事务内租约/代次栅栏'
+  'recheckEpochTx|requireLeaseTx|requestEpochFrom|commitFenceTx' '终态提交缺事务内租约/代次栅栏'
 
 # 当前命中（按规则+文件去重）与基线比较。
 sort -u "$LEDGER" | cut -f1,2 | sort -u > "$ARTIFACT_DIR/semantic-current.txt"

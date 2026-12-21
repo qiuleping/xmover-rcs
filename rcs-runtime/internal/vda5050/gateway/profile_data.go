@@ -128,10 +128,13 @@ func DefaultVehicleProfiles() map[string]*VehicleProfile {
 			},
 			SupportsFinishHandshake: true,
 			FirstOrderUpdateID:      &firstOrderEP,
+			SupportsMapRevision:     false,
+			MapRevisionSource:       MapRevisionSourceNone,
 			Gaps: []string{
 				"取货识别点、取货点与动作触发顺序未签收",
 				"station.detectParameter 与 container 参数需按发布配置核验",
 				"首单 orderUpdateId 0/1 与续段策略需按固件和现场抓包确认",
+				"车端不提供地图版本装载确认，mapRevision 只能记 N/A，订单声明版本时需在下发前拒绝",
 			},
 		},
 		"XQE201CE": {
@@ -145,6 +148,8 @@ func DefaultVehicleProfiles() map[string]*VehicleProfile {
 			SupportsFinishHandshake: true,
 			AllowsSerialNumAlias:    true,
 			FirstOrderUpdateID:      &firstOrderEP,
+			SupportsMapRevision:     false,
+			MapRevisionSource:       MapRevisionSourceNone,
 			Charge: ChargeEvidenceRule{
 				RequiresBatteryCharging: true,
 				ActionTypes:             []string{"startCharging"},
@@ -155,6 +160,7 @@ func DefaultVehicleProfiles() map[string]*VehicleProfile {
 				"充电完成需 batteryState.charging 或经确认的等价证据，语义待签收",
 				"finishResponse.target 仅为字符串数组形状，元素含义待抓包确认",
 				"serialNum 别名仅限该固件版本，需按设备版本登记",
+				"车端不提供地图版本装载确认，mapRevision 只能记 N/A，订单声明版本时需在下发前拒绝",
 			},
 		},
 		"XNA151-16": {
@@ -166,9 +172,14 @@ func DefaultVehicleProfiles() map[string]*VehicleProfile {
 				{ActionType: "pick", Scope: ScopeNode, BlockingType: "HARD", ParameterKeys: []string{"station", "container"}, CanDeduplicate: true},
 				{ActionType: "cancelOrder", Scope: ScopeInstant, BlockingType: "HARD", ParameterKeys: []string{"cancelMode"}, CanDeduplicate: true},
 			},
-			SupportsCancel:     true,
-			CancelMode:         "STOP_AT_NEXT_NODE",
-			FirstOrderUpdateID: &firstOrderEP,
+			SupportsCancel:      true,
+			CancelMode:          "STOP_AT_NEXT_NODE",
+			FirstOrderUpdateID:  &firstOrderEP,
+			SupportsMapRevision: true,
+			// SIM-01 夹具即本车型（VDA 2.1.0，deviceId=sim-agv-21）：装载确认是
+			// 事件型证据，会话/重启/地图切换即失效，TTL 必须为 0。
+			MapRevisionSource: MapRevisionSourceLoadConfirm,
+			MapRevisionTTL:    0,
 			Gaps: []string{
 				"侧移、货叉换向高度、目标朝向、货架及二维码能力未签收",
 				"取消需核实下一节点停靠、原订单终态与实占证据",
@@ -183,9 +194,11 @@ func DefaultVehicleProfiles() map[string]*VehicleProfile {
 				{ActionType: "startCharging", Scope: ScopeNode, BlockingType: "HARD", CanDeduplicate: true},
 				{ActionType: "cancelOrder", Scope: ScopeInstant, BlockingType: "HARD", ParameterKeys: []string{"cancelMode"}, CanDeduplicate: true},
 			},
-			SupportsCancel:     true,
-			CancelMode:         "STOP_AT_NEXT_NODE",
-			FirstOrderUpdateID: &firstOrderEP,
+			SupportsCancel:      true,
+			CancelMode:          "STOP_AT_NEXT_NODE",
+			FirstOrderUpdateID:  &firstOrderEP,
+			SupportsMapRevision: false,
+			MapRevisionSource:   MapRevisionSourceNone,
 			Charge: ChargeEvidenceRule{
 				RequiresBatteryCharging: true,
 				ActionTypes:             []string{"startCharging"},
@@ -194,6 +207,31 @@ func DefaultVehicleProfiles() map[string]*VehicleProfile {
 			Gaps: []string{
 				"归档标签不足以确定 XS1-153 或 XS1-61 子车型，需读取设备 Factsheet 与固件",
 				"充电完成与取消停车的现场证据未签收",
+				"车端不提供地图版本装载确认，mapRevision 只能记 N/A，订单声明版本时需在下发前拒绝",
+			},
+		},
+		// "SIM-01" 是 Q1 主闭环夹具/能力矩阵名（23P0 §0.6），不是生产车型键：
+		// 实际 deviceId=sim-agv-21、线协议 VDA 5050 2.1.0。现场车型能力仍以
+		// XNA151-16 的 EP 2.0.0 签收为准，本条目只用于仿真闭环与能力矩阵。
+		"SIM-01": {
+			VehicleTypeID: "SIM-01", TopicFamily: "SIM", Manufacturer: "LAB",
+			WireVersion: WireVDA210,
+			Factsheet:   "SIM-01.yaml", FactsheetStatus: FactsheetConfirmed,
+			Actions: []VehicleAction{
+				{ActionType: "pick", Scope: ScopeNode, BlockingType: "HARD", ParameterKeys: []string{"station", "container"}, CanQueryResult: true, CanDeduplicate: true},
+				{ActionType: "drop", Scope: ScopeNode, BlockingType: "HARD", ParameterKeys: []string{"station", "container"}, CanQueryResult: true, CanDeduplicate: true},
+				{ActionType: "startCharging", Scope: ScopeNode, BlockingType: "HARD", CanQueryResult: true, CanDeduplicate: true},
+				{ActionType: "cancelOrder", Scope: ScopeInstant, BlockingType: "HARD", ParameterKeys: []string{"cancelMode"}, CanQueryResult: true, CanDeduplicate: true},
+				{ActionType: "finishResponse", Scope: ScopeInstant, BlockingType: "HARD", ParameterKeys: []string{"target"}, CanQueryResult: true, CanDeduplicate: true},
+			},
+			SupportsCancel:          true,
+			CancelMode:              "STOP_AT_NEXT_NODE",
+			SupportsFinishHandshake: true,
+			SupportsMapRevision:     true,
+			MapRevisionSource:       MapRevisionSourceLoadConfirm,
+			MapRevisionTTL:          0,
+			Gaps: []string{
+				"仿真夹具车型：仅用于 Q1 主闭环能力矩阵，不替代现场车型签收",
 			},
 		},
 	}
