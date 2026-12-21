@@ -860,6 +860,12 @@ func (s *Store) RegisterSendAttempt(ctx context.Context, in *SendAttemptInput) (
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "INTERNAL_ERROR: 协议关联编码失败: %v", err)
 	}
+	// R08：发令必须落在许可有效窗口内（PermittedUntil/expires_at）。窗口已过时
+	// 不再登记尝试，也不得借旧窗口外发，由上层重新许可。
+	if in.ExpiresAt != nil && !time.Now().Before(*in.ExpiresAt) {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"PERMIT_EXPIRED: 命令 %s 的许可有效期已过，拒绝登记与外发", in.CommandID)
+	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err

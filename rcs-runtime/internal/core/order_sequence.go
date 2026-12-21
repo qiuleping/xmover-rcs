@@ -157,6 +157,10 @@ func (s *Store) ApplyQueryEvidence(ctx context.Context, siteID, deviceID string,
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// R08：旧代次/旧租约不得推进语义（零业务写），旧证据只作诊断。
+	if err := s.commitFenceTx(ctx, tx, siteID, commitOpIntentResult); err != nil {
+		return err
+	}
 	if err := applyExecutionEvidence(ctx, tx, siteID, deviceID, ev); err != nil {
 		return err
 	}

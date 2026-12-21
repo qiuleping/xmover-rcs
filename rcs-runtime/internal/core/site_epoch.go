@@ -753,6 +753,10 @@ const (
 	commitOpCharging = "charging.commit"
 	// commitOpTerminal 是任务终态提交（R08：终态写入同事务复核租约与代次）。
 	commitOpTerminal = "task.terminal"
+	// commitOpTaskRunning 是任务执行态推进（R08：旧代次零业务写）。
+	commitOpTaskRunning = "task.running"
+	// commitOpIntentResult 是命令意图结果落库（R08：旧代次零业务写）。
+	commitOpIntentResult = "intent.result"
 )
 
 // epochFenceDenial 是一次栅栏拒绝待补写的台账信息（R6：不在事务内申请连接）。

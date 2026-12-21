@@ -282,11 +282,28 @@ func (w *Worker) deviceDedupCapability(ctx context.Context, isRobot bool,
 
 // freezeUnknownResult 冻结未知结果的对账（R05）：不重发、不推进序号，只把命令
 // 结果标记为未知并保留证据，等待人工/后续对账，避免重复物理动作。
+//
+// 站点开关处置（23Q0 §3）：enforce 记录并落“冻结”结果；observe 只记录
+// “本应冻结”台账、不改业务结果（但仍不重发，安全底线不下调）。
 func (w *Worker) freezeUnknownResult(ctx context.Context, taskID string, it *workerIntent,
 	deviceID, actionType string, isRobot bool) error {
+	mode := w.cfg.OrderContractMode
+	if mode == "" {
+		mode = OrderContractObserve
+	}
+	result := "would_freeze"
+	if w.enforceOrderContract() {
+		result = "frozen"
+	}
+	w.st.recordOrderContractEvent(ctx, w.cfg.SiteID, taskID, it.commandID, mode, result,
+		"DEDUP_UNPROVEN")
 	w.cfg.Logger.Warn("unknown result frozen for reconciliation", "taskId", taskID,
 		"deviceId", deviceID, "commandId", it.commandID, "actionType", actionType,
-		"reason", "DEDUP_UNPROVEN", "orderContractMode", string(w.cfg.OrderContractMode))
+		"reason", "DEDUP_UNPROVEN", "ledger", result, "orderContractMode", string(mode))
+	if !w.enforceOrderContract() {
+		// observe：不改写命令结果，但同样不得重发（由调用方直接返回）。
+		return nil
+	}
 	return w.st.setIntentResultLocal(ctx, w.cfg.SiteID, taskID, it.intentID, cmdUnknown)
 }
 
@@ -305,7 +322,7 @@ func (w *Worker) Run(ctx context.Context) {
 			w.cfg.Logger.Info("core worker stopped", "siteId", w.cfg.SiteID)
 			return
 		case <-ticker.C:
-			w.tick(ctx)
+			w.tick(w.withWorkerEpoch(ctx))
 		}
 	}
 }
@@ -417,12 +434,23 @@ func (w *Worker) auditMaintenance(ctx context.Context, action, result string, de
 
 // permitContext 构造发令许可请求上下文并携带当前站点代次（D18：许可入口
 // 按代次与站点策略校验；无代次记录的兼容部署保持为空按 observe 处理）。
+// permitContext 构造携带站点当前派发代次的请求上下文（缺代次时由核心按策略判定）。
 func (w *Worker) permitContext(ctx context.Context, requestID string) *rcsv1.RequestContext {
 	reqCtx := &rcsv1.RequestContext{SiteId: w.cfg.SiteID, RequestId: requestID}
 	if epoch, has, err := w.st.CurrentSiteEpoch(ctx, w.cfg.SiteID); err == nil && has {
 		reqCtx.DispatchEpoch = &epoch
 	}
 	return reqCtx
+}
+
+// withWorkerEpoch 把站点当前代次注入上下文：工作者内部写路径（非 gRPC 入口）
+// 同样要能做 R08 栅栏复核；读不到代次时不注入，由站点策略判定。
+func (w *Worker) withWorkerEpoch(ctx context.Context) context.Context {
+	epoch, has, err := w.st.CurrentSiteEpoch(ctx, w.cfg.SiteID)
+	if err != nil || !has {
+		return ctx
+	}
+	return context.WithValue(ctx, requestEpochKey{}, &epoch)
 }
 
 // ensureWorkflow 加载默认工作流脚本到 rcs-lua；失败不退出进程，后续求值自动重试。
@@ -734,7 +762,7 @@ func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *
 			}
 			if err := w.st.RecordOrderAuthorization(ctx, w.cfg.SiteID,
 				order.GetRobotOrderKey(), taskID, "cmd-"+it.intentID,
-				int64(taskVersion), order); err != nil {
+				int64(taskVersion), order, orderPoseSource(order)); err != nil {
 				return err
 			}
 		}
@@ -894,14 +922,8 @@ func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID st
 		query, dedup := w.deviceDedupCapability(ctx, isRobot, deviceID,
 			nodeActionTypeFor(deviceAction))
 		if !query || !dedup {
-			if w.enforceOrderContract() {
-				return w.freezeUnknownResult(ctx, taskID, it, deviceID, deviceAction, isRobot)
-			}
-			w.cfg.Logger.Warn("dedup unproven, resend suppressed",
-				"taskId", taskID, "deviceId", deviceID, "commandId", it.commandID,
-				"canQueryResult", query, "canDeduplicate", dedup,
-				"orderContractMode", string(w.cfg.OrderContractMode))
-			return nil
+			// 两种模式都冻结对账（不重发）；台账记录本应冻结或实际冻结。
+			return w.freezeUnknownResult(ctx, taskID, it, deviceID, deviceAction, isRobot)
 		}
 	}
 	controlVer, err := w.deviceControlVersion(ctx, deviceID)

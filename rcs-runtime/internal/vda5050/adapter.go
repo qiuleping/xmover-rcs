@@ -47,14 +47,16 @@ type orderTrack struct {
 // orderEvidenceRecord 是最近一次下发订单的完成判定基准（R02）：
 // 期望终点序号、已释放边集合、订单动作与终点节点。缺任一项都不得判定成功。
 type orderEvidenceRecord struct {
-	orderID        string
-	update         int
-	terminalSeq    int
-	terminalNodeID string
-	mapID          string
-	releasedEdges  []string
-	actionIDs      []string
-	has            bool
+	orderID     string
+	update      int
+	terminalSeq int
+	// terminalSeqDeclared 区分“声明为 0”（单节点订单的合法期望终点）与“未声明”。
+	terminalSeqDeclared bool
+	terminalNodeID      string
+	mapID               string
+	releasedEdges       []string
+	actionIDs           []string
+	has                 bool
 }
 
 // deviceState 是适配器维护的车辆现场状态（按报文顺序合并，旧报文不推进）。
@@ -85,9 +87,12 @@ type deviceState struct {
 	// R02 完成证据（车端上报，缺省即不可证明）。
 	lastNodeID         string
 	lastNodeSequenceID *int
-	nodeStates         []*rcsv1.ProtocolNodeState
-	edgeStates         []*rcsv1.ProtocolEdgeState
-	orderEvidence      orderEvidenceRecord
+	// contractNotes 是订单契约判定台账（observe 的“本应拒绝”/enforce 的实际拒绝），
+	// 随快照上报到核心并落 device_states，可按设备与环境定位（I09）。
+	contractNotes []*rcsv1.Issue
+	nodeStates    []*rcsv1.ProtocolNodeState
+	edgeStates    []*rcsv1.ProtocolEdgeState
+	orderEvidence orderEvidenceRecord
 }
 
 // inboundRoute 是入站主题到设备与通道的绑定（R01）。设备身份由配置渲染出的
@@ -630,9 +635,29 @@ func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest
 			"commandId", req.GetCommandId(), "error", err)
 		return rejectedReply(req, ref, permitRejectCode(err), err.Error()), nil
 	}
+	// R08：发布必须落在许可有效窗口内（PermittedUntil）；窗口已过即零发布，
+	// 交由核心重新许可（旧代次/旧尝试号不得借旧窗口外发）。
+	if until := permit.GetPermittedUntil(); until != nil {
+		if now := time.Now(); !now.Before(until.AsTime()) {
+			s.logger.Warn("command permit window expired", "device", d.cfg.ID,
+				"commandId", req.GetCommandId(), "permittedUntil", until.AsTime())
+			return rejectedReply(req, ref, "PERMIT_EXPIRED",
+				"许可有效期已过（PERMIT_EXPIRED），拒绝发布"), nil
+		}
+	}
 
 	switch ref.kind {
 	case "order":
+		// 订单契约校验（23Q0 §3）：缺授权段/目标位姿/释放边界的订单只能来自旧核心。
+		// observe 记“本应拒绝”台账并继续；enforce 拒绝发布（零外发）。
+		if violations := orderContractViolations(req.GetRobotOrder()); len(violations) > 0 {
+			if s.orderContractMode == OrderContractEnforce {
+				s.noteContractViolation(d, req.GetCommandId(), violations, "rejected")
+				return rejectedReply(req, ref, "ORDER_CONTRACT_VIOLATION",
+					strings.Join(violations, ",")), nil
+			}
+			s.noteContractViolation(d, req.GetCommandId(), violations, "would_reject")
+		}
 		// 车辆状态已确认同一订单版本（重启后按原命令恢复）：跳过三值核对，
 		// 由发布路径按现场幂等跳过重复发布，不重复执行物理动作。
 		prev := orderTrack{}
@@ -845,6 +870,45 @@ func (s *Service) buildProtocolRef(d *deviceState, kind string, req *rcsv1.SendC
 	return ref
 }
 
+// orderContractViolations 检查外发订单是否满足 Q0 契约字段（R04）：授权段、
+// 目标位姿与释放边界缺一不可。空订单（基础动作）不参与校验。
+func orderContractViolations(order *rcsv1.RobotOrder) []string {
+	if order == nil || len(order.GetNodes()) == 0 {
+		return nil
+	}
+	var out []string
+	if len(order.GetAuthorizedSegments()) == 0 {
+		out = append(out, "AUTHORIZED_SEGMENTS_MISSING")
+	}
+	pose := order.GetTargetPose()
+	if pose == nil || pose.GetMapId() == "" || (pose.GetXM() == 0 && pose.GetYM() == 0) {
+		out = append(out, "TARGET_POSE_UNUSABLE")
+	}
+	if order.ReleasedThroughSequence == nil {
+		out = append(out, "RELEASE_BOUNDARY_MISSING")
+	}
+	return out
+}
+
+// noteContractViolation 记录订单契约判定台账（保留最近 10 条，随快照上报核心）。
+func (s *Service) noteContractViolation(d *deviceState, commandID string,
+	violations []string, result string) {
+	issue := &rcsv1.Issue{
+		Code:    "ORDER_CONTRACT_" + strings.ToUpper(result),
+		Subject: commandID,
+		Message: strings.Join(violations, ","),
+	}
+	d.mu.Lock()
+	d.contractNotes = append(d.contractNotes, issue)
+	if len(d.contractNotes) > 10 {
+		d.contractNotes = d.contractNotes[len(d.contractNotes)-10:]
+	}
+	d.mu.Unlock()
+	s.logger.Warn("order contract violation", "device", d.cfg.ID, "commandId", commandID,
+		"violations", strings.Join(violations, ","), "result", result,
+		"orderContractMode", string(s.orderContractMode))
+}
+
 // orderEvidenceOf 从即将下发的订单提取完成判定基准（R02）：期望终点序号、
 // 已释放边集合、订单动作与终点节点/地图。空订单返回 has=false（不可判定）。
 func orderEvidenceOf(order *rcsv1.RobotOrder) orderEvidenceRecord {
@@ -860,12 +924,13 @@ func orderEvidenceOf(order *rcsv1.RobotOrder) orderEvidenceRecord {
 		releasedTo = int(*order.ReleasedThroughSequence)
 	}
 	ev := orderEvidenceRecord{
-		has:            true,
-		orderID:        order.GetRobotOrderKey(),
-		update:         int(order.GetUpdateIndex()),
-		terminalSeq:    releasedTo,
-		terminalNodeID: order.GetNodes()[len(order.GetNodes())-1].GetNodeId(),
-		mapID:          order.GetNodes()[len(order.GetNodes())-1].GetPose().GetMapId(),
+		has:                 true,
+		orderID:             order.GetRobotOrderKey(),
+		update:              int(order.GetUpdateIndex()),
+		terminalSeq:         releasedTo,
+		terminalSeqDeclared: true,
+		terminalNodeID:      order.GetNodes()[len(order.GetNodes())-1].GetNodeId(),
+		mapID:               order.GetNodes()[len(order.GetNodes())-1].GetPose().GetMapId(),
 	}
 	for i, e := range order.GetEdges() {
 		// 边序号 = start+2i+1：释放边界之内才算已释放（未释放的 horizon 不要求回证）。
