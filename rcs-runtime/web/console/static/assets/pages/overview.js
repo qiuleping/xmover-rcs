@@ -110,10 +110,11 @@ function renderLive(status, backlog, backlogErr) {
       ${backlogErr ? card({ title: '回传积压', body: errorState(backlogErr) }) : backlogSection(backlog)}
     </div>
     <div class="mt14">
-      ${notice('', '本页未覆盖的态势项（无后端支撑）',
-        '车辆位姿/在线数、设施实占、资源授权五态、跨域交接、告警 Top4 均无查询出口；'
-        + '派发门禁的「申请重新评估」属写操作，V1.1 只读版不提供（任务详情页签同样置灰），'
-        + '且当前门禁状态没有按站点/任务读取的接口，页面不展示模拟“门禁已开/已关”。')}
+      ${notice('', '本页未覆盖的态势项',
+        '跨域交接、告警 Top4 仍无查询出口；车辆位姿/门禁见 <a href="#/fleet/vehicles">资产监控 · 车辆</a>，'
+        + '设施/资源/等待图见 <a href="#/fleet/resources">资源与交通</a>，生产控制面见 '
+        + '<a href="#/system/takeover">系统 · 站点接管</a>。'
+        + '派发门禁的「申请重新评估」属写操作，V1.1 只读版不提供（任务详情页签同样置灰）。')}
     </div>`;
 }
 
