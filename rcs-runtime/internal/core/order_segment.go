@@ -99,7 +99,7 @@ func (s *Store) CommitContinuationSegment(ctx context.Context,
 	// 期间车辆双方的新动作都被冻结，续段授权不得放行，否则可绕过交接冻结占资源。
 	var hoState string
 	herr := tx.QueryRow(ctx,
-		`SELECT state FROM rcs_core.handoffs
+		`SELECT state FROM rcs_core.cross_domain_handoffs
 		 WHERE vehicle_id=$1 AND site_id=$2 AND state IN ('TRANSFERRING','RECONCILING','ABORTED')
 		 LIMIT 1`, in.VehicleID, in.SiteID).Scan(&hoState)
 	if herr == nil {
