@@ -909,12 +909,20 @@ func (s *Store) RegisterSendAttempt(ctx context.Context, in *SendAttemptInput) (
 		return nil, err
 	}
 	// 命令意图关联命令与设备（许可检查与回执按 command_id 定位）。
+	// R02：同时落期望终点序号，供终态判定与对账复核“车端是否真的走到终点”。
+	var expectedSeq any
+	if in.ProtocolRef != nil {
+		if seq := in.ProtocolRef.GetExpectedLastNodeSequenceId(); seq > 0 {
+			expectedSeq = int64(seq)
+		}
+	}
 	if _, err := tx.Exec(ctx,
 		`UPDATE rcs_core.command_intents
-		 SET command_id=$4, device_id=$5, session_generation=$6, result_state='attempted'
+		 SET command_id=$4, device_id=$5, session_generation=$6, result_state='attempted',
+		     expected_last_node_sequence_id=COALESCE($7, expected_last_node_sequence_id)
 		 WHERE task_id=$1 AND step_key=$2 AND iteration=$3`,
 		in.TaskID, nullableString(in.StepKey), in.StepIteration, in.CommandID,
-		in.DeviceID, in.SessionGeneration); err != nil {
+		in.DeviceID, in.SessionGeneration, expectedSeq); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {

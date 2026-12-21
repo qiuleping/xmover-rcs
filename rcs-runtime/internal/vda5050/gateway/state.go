@@ -94,9 +94,13 @@ type ChargingEvidence struct {
 
 // NormalizedState 是协议层状态快照，不依赖生成的 proto。
 type NormalizedState struct {
-	WireVersion   string
-	DeviceID      string
-	SerialNumber  string
+	WireVersion  string
+	DeviceID     string
+	SerialNumber string
+	// HeaderID/Timestamp 保留原始报文头，供状态机做单调与乱序拒绝。
+	HeaderID      int
+	Timestamp     string
+	OperatingMode string
 	Category      StateCategory
 	RawState      string
 	Online        bool
@@ -106,13 +110,32 @@ type NormalizedState struct {
 	OrderID       string
 	OrderUpdateID int
 	LastNodeID    string
-	Position      *NormalizedPosition
-	Battery       *NormalizedBattery
-	Load          *NormalizedLoad
-	ActionStates  map[string]string
-	Errors        []StateIssue
-	Charging      ChargingEvidence
-	Warnings      []string
+	// R02 完成证据：节点/边释放状态与最后到达节点序号。
+	// 空集合或缺省表示车端未上报，判定层必须回退 UNKNOWN。
+	NodeStates         []NodeStateEvidence
+	EdgeStates         []EdgeStateEvidence
+	LastNodeSequenceID *int
+	Position           *NormalizedPosition
+	Battery            *NormalizedBattery
+	Load               *NormalizedLoad
+	ActionStates       map[string]string
+	Errors             []StateIssue
+	Charging           ChargingEvidence
+	Warnings           []string
+}
+
+// NodeStateEvidence 是车端上报的节点到达/释放证据。
+type NodeStateEvidence struct {
+	NodeID     string
+	SequenceID int
+	Released   bool
+}
+
+// EdgeStateEvidence 是车端上报的边完成/释放证据。
+type EdgeStateEvidence struct {
+	EdgeID     string
+	SequenceID int
+	Released   bool
 }
 
 // rawStatePosition 是状态位姿原始结构。
@@ -127,6 +150,19 @@ type rawStatePosition struct {
 type rawStateAction struct {
 	ActionID     string `json:"actionId"`
 	ActionStatus string `json:"actionStatus"`
+}
+
+// rawNodeState / rawEdgeState 是 R02 完成证据的原始结构。
+type rawNodeState struct {
+	NodeID     string `json:"nodeId"`
+	SequenceID int    `json:"sequenceId"`
+	Released   bool   `json:"released"`
+}
+
+type rawEdgeState struct {
+	EdgeID     string `json:"edgeId"`
+	SequenceID int    `json:"sequenceId"`
+	Released   bool   `json:"released"`
 }
 
 type rawStateLoad struct {
@@ -168,6 +204,9 @@ type rawState struct {
 	Errors              []rawStateError   `json:"errors"`
 	NewBaseRequest      bool              `json:"newBaseRequest"`
 	LastNodeID          string            `json:"lastNodeId"`
+	NodeStates          []rawNodeState    `json:"nodeStates"`
+	EdgeStates          []rawEdgeState    `json:"edgeStates"`
+	LastNodeSequenceID  *int              `json:"lastNodeSequenceId"`
 }
 
 type rawStateBody struct {
@@ -187,6 +226,9 @@ type rawStateBody struct {
 	Loads               []rawStateLoad    `json:"loads"`
 	Errors              []rawStateError   `json:"errors"`
 	LastNodeID          string            `json:"lastNodeId"`
+	NodeStates          []rawNodeState    `json:"nodeStates"`
+	EdgeStates          []rawEdgeState    `json:"edgeStates"`
+	LastNodeSequenceID  *int              `json:"lastNodeSequenceId"`
 }
 
 // NormalizeState 解码状态并归一化。prev 用于识别充电停止的转变；无需历史时传 nil。
@@ -214,6 +256,7 @@ func NormalizeState(payload []byte, device *DeviceBinding, prev *NormalizedState
 
 	out := &NormalizedState{
 		WireVersion: raw.Version, DeviceID: device.DeviceID, SerialNumber: serial,
+		HeaderID: raw.HeaderID, Timestamp: raw.Timestamp, OperatingMode: raw.OperatingMode,
 		OrderID: raw.OrderID, OrderUpdateID: raw.OrderUpdateID,
 		LastNodeID: raw.LastNodeID, ActionStates: make(map[string]string),
 	}
@@ -278,6 +321,28 @@ func NormalizeState(payload []byte, device *DeviceBinding, prev *NormalizedState
 		if a.ActionID != "" {
 			out.ActionStates[a.ActionID] = a.ActionStatus
 		}
+	}
+
+	// R02 完成证据：只原样保留车端上报内容；空集合保持为空（不可证明）。
+	for _, n := range raw.NodeStates {
+		out.NodeStates = append(out.NodeStates, NodeStateEvidence{
+			NodeID: n.NodeID, SequenceID: n.SequenceID, Released: n.Released,
+		})
+	}
+	for _, e := range raw.EdgeStates {
+		out.EdgeStates = append(out.EdgeStates, EdgeStateEvidence{
+			EdgeID: e.EdgeID, SequenceID: e.SequenceID, Released: e.Released,
+		})
+	}
+	out.LastNodeSequenceID = raw.LastNodeSequenceID
+	if len(out.NodeStates) == 0 {
+		out.Warnings = append(out.Warnings, "NODE_STATES_MISSING")
+	}
+	if len(out.EdgeStates) == 0 {
+		out.Warnings = append(out.Warnings, "EDGE_STATES_MISSING")
+	}
+	if out.LastNodeSequenceID == nil {
+		out.Warnings = append(out.Warnings, "LAST_NODE_SEQUENCE_MISSING")
 	}
 
 	// 错误与模式。
@@ -378,6 +443,15 @@ func mergeStateBody(raw *rawState, body rawStateBody, out *NormalizedState) {
 	}
 	if len(raw.Errors) == 0 {
 		raw.Errors = body.Errors
+	}
+	if len(raw.NodeStates) == 0 {
+		raw.NodeStates = body.NodeStates
+	}
+	if len(raw.EdgeStates) == 0 {
+		raw.EdgeStates = body.EdgeStates
+	}
+	if raw.LastNodeSequenceID == nil {
+		raw.LastNodeSequenceID = body.LastNodeSequenceID
 	}
 }
 

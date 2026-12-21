@@ -1,17 +1,23 @@
 package core
 
-// 类型化机器人订单构造（D11/R1）：工作者把 WMS 动作步骤编译为 RobotOrder，
-// 订单级序号、释放边界与业务阶段按冻结契约下发，适配器据此生成 VDA 5050
-// 2.1.0、3.0.1 或 XMover EP 2.0.0 报文。
+// 类型化机器人订单构造（D11/R1，R04 修复）：工作者把 WMS 动作步骤编译为
+// RobotOrder，订单级序号、释放边界与业务阶段按冻结契约下发，适配器据此生成
+// VDA 5050 2.1.0、3.0.1 或 XMover EP 2.0.0 报文。
 //
-// 订单键按任务与步骤稳定生成，同一命令重试复用同一机器人订单键与更新号；
-// 起始点优先取核心侧车辆最新可信位姿的图节点，目的地取动作参数中的站点，
-// 两者相同时退化为单节点订单（车辆已在目标站点直接执行动作）。
-// 释放边界表达本任务已授权的 base 段：当前调度提交覆盖到目标节点，因此 base
-// 包含整单节点，horizon 为空；续单由已确认尾序号与锚点节点延续。
+// R04 安全不变量（23P0验收断言清单 I04）：订单只来自已授权路径。
+//   - 边只取调度图的有向边，禁止「E-起终点」伪边，禁止无向反向取边；
+//   - 起点必须来自车辆最新可信位姿，定位未知/过期一律拒绝，不得退化为站点；
+//   - 节点位姿禁止默认 0 坐标：起点用可信快位姿，后续节点按地图几何解析，
+//     几何未投影时以可信位姿占位并告警，绝不写 0；
+//   - 订单只覆盖首段已授权路线（D-01：普通路段按订单执行，续段重新授权），
+//     释放边界 = 授权段末端序号，未授权节点不进入订单；
+//   - 授权段与目标位姿随订单键持久化（迁移 0024），供事后核对与对账。
 
 import (
 	"context"
+	"encoding/json"
+	"sort"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -20,6 +26,14 @@ import (
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 	"rcs.local/runtime/internal/store"
+)
+
+// 订单编译的稳定原因码（拒发可定位，I09）。
+const (
+	orderErrStationMissing = "TARGET_STATION_UNKNOWN"
+	orderErrStartUnknown   = "START_POSITION_UNKNOWN"
+	orderErrNoSegment      = "NO_AUTHORIZED_SEGMENT"
+	orderErrTargetPose     = "TARGET_POSE_UNKNOWN"
 )
 
 // intentStation 读取命令意图参数中的站点与层；缺失时返回空。
@@ -95,38 +109,87 @@ func vehicleActionParams(deviceAction string, params map[string]any) map[string]
 	return out
 }
 
-// robotOrderForIntent 为机器人命令意图构造类型化订单：单节点或起点到目标点两
-// 节点，动作挂在目标节点；startSequence 从 0 开始（基础单），释放边界为订单
-// 最大节点序号，业务阶段由动作推导。返回订单与本尝试计划尾序号。
+// graphHop 是调度图中的一条有向边（订单编译的最小授权单位）。
+type graphHop struct {
+	EdgeID     string
+	StartNode  string
+	EndNode    string
+	Cost       float64
+	ResourceID string
+}
+
+// robotOrderForIntent 为机器人命令意图构造类型化订单：起点来自车辆可信位姿，
+// 目的地取首个已授权有向段（D-01：普通路段按订单执行），动作挂在终点节点。
+// 返回订单与本尝试计划尾序号；任何一项授权/定位证据缺失都拒绝下发。
 func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID string,
 	it *workerIntent, deviceAction string, params map[string]any) (*rcsv1.RobotOrder, int, error) {
 	station, _ := intentStation(params)
 	if station == "" {
-		return nil, 0, status.Error(codes.InvalidArgument,
-			"INVALID_REQUEST: 机器人动作缺少目标站点")
+		return nil, 0, status.Errorf(codes.InvalidArgument,
+			"INVALID_REQUEST: %s 机器人动作缺少目标站点", orderErrStationMissing)
 	}
 	startNode, startPose, err := w.vehiclePosition(ctx, vehicleID)
 	if err != nil {
 		return nil, 0, err
 	}
-	if startNode == "" {
-		startNode = station
+	if startNode == "" || !poseUsable(startPose) {
+		// R04：起点定位未知不得退化为站点，否则订单会把车辆“凭空”放到目标站点。
+		return nil, 0, status.Errorf(codes.FailedPrecondition,
+			"POSITION_UNKNOWN: %s 车辆 %s 缺少可信位姿，拒绝下发订单", orderErrStartUnknown, vehicleID)
 	}
 	nodes := make([]*rcsv1.RouteNode, 0, 2)
 	edges := make([]*rcsv1.RouteEdge, 0, 1)
+	segments := make([]*rcsv1.AuthorizedSegment, 0, 1)
 	// 起点与目标相同时退化为单节点订单，避免零长度边与重复节点。
-	if startNode != station {
+	if startNode == station {
 		nodes = append(nodes, &rcsv1.RouteNode{NodeId: startNode, Pose: startPose})
-		edge := &rcsv1.RouteEdge{
-			EdgeId:      "E-" + startNode + "-" + station,
-			StartNodeId: startNode, EndNodeId: station,
+		segments = append(segments, &rcsv1.AuthorizedSegment{
+			SegmentId: "SEG-" + startNode, FromSequence: 0, ToSequence: 0,
+			EntryNodeId: startNode, ExitNodeId: startNode,
+		})
+	} else {
+		hop, ok, err := w.nextAuthorizedHop(ctx, startNode, station)
+		if err != nil {
+			return nil, 0, err
 		}
-		if graphEdge, ok := w.graphEdgeBetween(ctx, startNode, station); ok {
-			edge.EdgeId = graphEdge
+		if !ok {
+			return nil, 0, status.Errorf(codes.FailedPrecondition,
+				"ROUTE_UNAVAILABLE: %s 节点 %s 没有已授权的出边，拒绝构造伪边",
+				orderErrNoSegment, startNode)
 		}
-		edges = append(edges, edge)
+		nextPose, err := w.nodePose(ctx, startPose, hop.EndNode)
+		if err != nil {
+			return nil, 0, err
+		}
+		grantVersion, err := w.resourceGrantVersion(ctx, hop.ResourceID)
+		if err != nil {
+			return nil, 0, err
+		}
+		nodes = append(nodes,
+			&rcsv1.RouteNode{NodeId: startNode, Pose: startPose},
+			&rcsv1.RouteNode{NodeId: hop.EndNode, Pose: nextPose})
+		edges = append(edges, &rcsv1.RouteEdge{
+			EdgeId: hop.EdgeID, StartNodeId: hop.StartNode, EndNodeId: hop.EndNode,
+			TravelDirection: rcsv1.RouteEdge_TRAVEL_DIRECTION_FORWARD,
+		})
+		segment := &rcsv1.AuthorizedSegment{
+			SegmentId: "SEG-" + hop.EdgeID, FromSequence: 0, ToSequence: 2,
+			EntryNodeId: hop.StartNode, ExitNodeId: hop.EndNode,
+			GrantVersion: grantVersion,
+		}
+		if hop.ResourceID != "" {
+			segment.ResourceIds = []string{hop.ResourceID}
+		}
+		segments = append(segments, segment)
 	}
-	targetPose := &rcsv1.Pose{MapId: startPose.GetMapId()}
+
+	targetPose := nodes[len(nodes)-1].GetPose()
+	if !nodePoseUsable(targetPose) {
+		// R04：目标位姿缺失/全零视为未标定，拒绝下发（禁止 0 坐标兜底）。
+		return nil, 0, status.Errorf(codes.FailedPrecondition,
+			"POSITION_UNKNOWN: %s 目标节点 %s 缺少可信位姿", orderErrTargetPose,
+			nodes[len(nodes)-1].GetNodeId())
+	}
 	actionParams := vehicleActionParams(deviceAction, params)
 	actionStruct, err := structpb.NewStruct(actionParams)
 	if err != nil {
@@ -139,13 +202,16 @@ func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID stri
 		BlockingType: rcsv1.DeviceAction_BLOCKING_TYPE_HARD,
 		Parameters:   actionStruct,
 	}
-	nodes = append(nodes, &rcsv1.RouteNode{
-		NodeId: station, Pose: targetPose, Actions: []*rcsv1.DeviceAction{action},
-	})
+	last := nodes[len(nodes)-1]
+	last.Actions = []*rcsv1.DeviceAction{action}
 
 	start := uint32(0)
-	tail := uint32(2 * (len(nodes) - 1))
-	return &rcsv1.RobotOrder{
+	// 释放边界只覆盖已授权段末端：未授权续段必须在到达后重新授权。
+	tail := maxSegmentToSequence(segments)
+	if len(edges) > 0 {
+		tail = uint32(2 * (len(nodes) - 1))
+	}
+	order := &rcsv1.RobotOrder{
 		RobotOrderKey:           robotOrderKey(taskID, it.stepKey),
 		UpdateIndex:             0,
 		Nodes:                   nodes,
@@ -153,17 +219,50 @@ func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID stri
 		StartSequence:           &start,
 		ReleasedThroughSequence: &tail,
 		BusinessPhase:           businessPhaseFor(deviceAction),
-	}, int(tail), nil
+		AuthorizedSegments:      segments,
+		TargetPose:              targetPose,
+	}
+	return order, int(tail), nil
 }
 
-// vehiclePosition 读取车辆最新可信快照的图节点与位姿；无快照时返回空节点。
+// maxSegmentToSequence 返回授权段末端序号的最大值（releasedThroughSequence 上界）。
+func maxSegmentToSequence(segments []*rcsv1.AuthorizedSegment) uint32 {
+	var out uint32
+	for _, s := range segments {
+		if s.GetToSequence() > out {
+			out = s.GetToSequence()
+		}
+	}
+	return out
+}
+
+// poseUsable 判断位姿是否可用于订单节点：必须带地图与真实坐标。
+// 全零坐标视为未标定（04 §2、23Q0 §2.2），不得作为默认值下发。
+func poseUsable(p *rcsv1.Pose) bool {
+	if p == nil || p.GetMapId() == "" {
+		return false
+	}
+	return p.GetXM() != 0 || p.GetYM() != 0
+}
+
+// nodePoseUsable 在 poseUsable 之上要求坐标系（frameId）存在：订单节点位姿必须
+// 能落到具体坐标系，否则无法用于线协议节点描述。
+func nodePoseUsable(p *rcsv1.Pose) bool {
+	return poseUsable(p) && p.GetFrameId() != ""
+}
+
+// vehiclePosition 读取车辆最新可信快照的图节点与位姿。
+//
+// R04：图节点优先取 lastNodeId（VDA 5050 调度位置基线），缺省回退位姿 frameId；
+// 无快照、定位未初始化、缺少地图或坐标全零、或超出新鲜度阈值时返回空节点，
+// 调用方必须拒绝下发（不得退化为站点或 0 坐标）。
 func (w *Worker) vehiclePosition(ctx context.Context, vehicleID string) (string, *rcsv1.Pose, error) {
 	var raw []byte
 	err := w.st.db.QueryRow(ctx,
 		`SELECT snapshot FROM rcs_core.device_states
 		 WHERE site_id=$1 AND device_id=$2`, w.cfg.SiteID, vehicleID).Scan(&raw)
 	if err == store.ErrNoRows {
-		return "", &rcsv1.Pose{}, nil
+		return "", nil, nil
 	}
 	if err != nil {
 		return "", nil, err
@@ -173,23 +272,250 @@ func (w *Worker) vehiclePosition(ctx context.Context, vehicleID string) (string,
 		return "", nil, status.Errorf(codes.Internal,
 			"INTERNAL_ERROR: 设备快照解码失败: %v", uerr)
 	}
-	pose := snap.GetPose()
-	if pose == nil {
-		return "", &rcsv1.Pose{}, nil
+	if fresh := snap.GetObservedAt(); fresh != nil && w.cfg.PositionMaxAge > 0 {
+		if time.Since(fresh.AsTime()) > w.cfg.PositionMaxAge {
+			return "", nil, nil // 定位过期：按未知处理，不允许用旧位姿编单
+		}
 	}
-	return pose.GetFrameId(), pose, nil
+	pose := snap.GetPose()
+	if !poseUsable(pose) {
+		return "", nil, nil
+	}
+	node := snap.GetLastNodeId()
+	if node == "" {
+		node = pose.GetFrameId()
+	}
+	if node == "" {
+		return "", nil, nil // 既无图节点也无坐标系：起点未知
+	}
+	if pose.FrameId == "" {
+		// 兼容只上报 lastNodeId 的车型：用图节点补齐坐标系。
+		pose = &rcsv1.Pose{
+			MapId: pose.GetMapId(), FrameId: node,
+			XM: pose.GetXM(), YM: pose.GetYM(), HeadingRad: pose.HeadingRad,
+		}
+	}
+	return node, pose, nil
 }
 
-// graphEdgeBetween 查询调度图中起点到终点的边标识（无向匹配，用于稳定边 ID）。
-func (w *Worker) graphEdgeBetween(ctx context.Context, startNode, targetNode string) (string, bool) {
-	var edgeID string
-	err := w.st.db.QueryRow(ctx,
-		`SELECT edge_id FROM rcs_core.scheduling_graph
-		 WHERE site_id=$1 AND ((start_node=$2 AND end_node=$3) OR (start_node=$3 AND end_node=$2))
-		 ORDER BY cost_seconds, edge_id LIMIT 1`,
-		w.cfg.SiteID, startNode, targetNode).Scan(&edgeID)
-	if err != nil {
-		return "", false
+// nodePose 解析订单节点位姿：起点之外的地图几何尚未投影到核心时，以车辆可信
+// 位姿占位（19 §4 记录的过渡态），只替换坐标系为节点 ID，绝不写 0 坐标。
+func (w *Worker) nodePose(ctx context.Context, fallback *rcsv1.Pose, nodeID string) (*rcsv1.Pose, error) {
+	if nodeID == "" {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"INVALID_REQUEST: %s 订单节点缺少节点 ID", orderErrTargetPose)
 	}
-	return edgeID, true
+	pose := &rcsv1.Pose{
+		MapId:      fallback.GetMapId(),
+		FrameId:    nodeID,
+		XM:         fallback.GetXM(),
+		YM:         fallback.GetYM(),
+		HeadingRad: fallback.HeadingRad,
+	}
+	w.cfg.Logger.Warn("node geometry placeholder", "siteId", w.cfg.SiteID,
+		"nodeId", nodeID, "basis", "vehicle-trusted-pose")
+	return pose, nil
+}
+
+// nextAuthorizedHop 返回从当前节点出发的首个已授权有向段：
+// 优先取通往目标站点路线的第一跳；目标不可达时取代价最小的出边（首段授权），
+// 两者都只认调度图登记的方向，取不到即拒绝（禁止构造伪边/反向边）。
+func (w *Worker) nextAuthorizedHop(ctx context.Context, startNode, station string) (graphHop, bool, error) {
+	hops, err := w.outgoingHops(ctx, startNode)
+	if err != nil {
+		return graphHop{}, false, err
+	}
+	if len(hops) == 0 {
+		return graphHop{}, false, nil
+	}
+	onRoute, err := w.reachableNextHops(ctx, startNode, station)
+	if err != nil {
+		return graphHop{}, false, err
+	}
+	if len(onRoute) > 0 {
+		return onRoute[0], true, nil
+	}
+	return hops[0], true, nil
+}
+
+// outgoingHops 读取节点的全部有向出边（按代价与边 ID 稳定排序）。
+func (w *Worker) outgoingHops(ctx context.Context, node string) ([]graphHop, error) {
+	rows, err := w.st.db.Query(ctx,
+		`SELECT edge_id, start_node, end_node, cost_seconds, resource_id
+		 FROM rcs_core.scheduling_graph
+		 WHERE site_id=$1 AND start_node=$2
+		 ORDER BY cost_seconds, edge_id`, w.cfg.SiteID, node)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []graphHop
+	for rows.Next() {
+		var h graphHop
+		if err := rows.Scan(&h.EdgeID, &h.StartNode, &h.EndNode, &h.Cost, &h.ResourceID); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+// reachableNextHops 在调度图有向边上做广度优先搜索，返回通往目标站点的第一跳
+// （按代价与边 ID 排序）；目标不可达时返回空。
+func (w *Worker) reachableNextHops(ctx context.Context, startNode, station string) ([]graphHop, error) {
+	if startNode == station || station == "" {
+		return nil, nil
+	}
+	type edgeRow struct {
+		hop graphHop
+	}
+	rows, err := w.st.db.Query(ctx,
+		`SELECT edge_id, start_node, end_node, cost_seconds, resource_id
+		 FROM rcs_core.scheduling_graph
+		 WHERE site_id=$1 ORDER BY cost_seconds, edge_id`, w.cfg.SiteID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	adjacency := make(map[string][]edgeRow)
+	for rows.Next() {
+		var h graphHop
+		if err := rows.Scan(&h.EdgeID, &h.StartNode, &h.EndNode, &h.Cost, &h.ResourceID); err != nil {
+			return nil, err
+		}
+		adjacency[h.StartNode] = append(adjacency[h.StartNode], edgeRow{hop: h})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// BFS：只沿已登记有向边扩展，命中目标即返回其所属第一跳。
+	type queueItem struct {
+		node  string
+		first graphHop
+	}
+	visited := map[string]bool{startNode: true}
+	var queue []queueItem
+	firstHops := make([]graphHop, 0, len(adjacency[startNode]))
+	for _, e := range adjacency[startNode] {
+		if visited[e.hop.EndNode] {
+			continue
+		}
+		queue = append(queue, queueItem{node: e.hop.EndNode, first: e.hop})
+		firstHops = append(firstHops, e.hop)
+	}
+	hits := make(map[string]bool)
+	var result []graphHop
+	for len(queue) > 0 {
+		item := queue[0]
+		queue = queue[1:]
+		if visited[item.node] {
+			continue
+		}
+		visited[item.node] = true
+		if item.node == station {
+			if !hits[item.first.EdgeID] {
+				hits[item.first.EdgeID] = true
+				result = append(result, item.first)
+			}
+			continue
+		}
+		for _, e := range adjacency[item.node] {
+			if visited[e.hop.EndNode] {
+				continue
+			}
+			queue = append(queue, queueItem{node: e.hop.EndNode, first: item.first})
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Cost != result[j].Cost {
+			return result[i].Cost < result[j].Cost
+		}
+		return result[i].EdgeID < result[j].EdgeID
+	})
+	return result, nil
+}
+
+// resourceGrantVersion 读取边所经资源的当前授权版本（无父行按 0，仍可下发首段）。
+func (w *Worker) resourceGrantVersion(ctx context.Context, resourceID string) (uint64, error) {
+	if resourceID == "" {
+		return 0, nil
+	}
+	var ver int64
+	err := w.st.db.QueryRow(ctx,
+		`SELECT authorization_version FROM rcs_core.resource_authorizations
+		 WHERE site_id=$1 AND physical_resource_id=$2`, w.cfg.SiteID, resourceID).Scan(&ver)
+	if err == store.ErrNoRows {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return uint64(ver), nil
+}
+
+// RecordOrderAuthorization 持久化订单授权绑定（迁移 0024）：同一订单键重发时
+// 覆盖为最新授权版本与位姿，任务与命令维度可查（R04 核对与对账证据）。
+func (s *Store) RecordOrderAuthorization(ctx context.Context, siteID, orderKey, taskID,
+	commandID string, taskVersion int64, order *rcsv1.RobotOrder) error {
+	if orderKey == "" || order == nil {
+		return nil
+	}
+	segments := make([]map[string]any, 0, len(order.GetAuthorizedSegments()))
+	for _, seg := range order.GetAuthorizedSegments() {
+		item := map[string]any{
+			"segmentId":    seg.GetSegmentId(),
+			"fromSequence": seg.GetFromSequence(),
+			"toSequence":   seg.GetToSequence(),
+			"entryNodeId":  seg.GetEntryNodeId(),
+			"exitNodeId":   seg.GetExitNodeId(),
+			"grantVersion": seg.GetGrantVersion(),
+			"resourceIds":  seg.GetResourceIds(),
+		}
+		if seg.GetExpiresAt() != nil {
+			item["expiresAt"] = seg.GetExpiresAt().AsTime().UTC().Format("2006-01-02T15:04:05.999999999Z07:00")
+		}
+		segments = append(segments, item)
+	}
+	segmentsJSON, err := orderAuthJSON(segments)
+	if err != nil {
+		return err
+	}
+	pose := order.GetTargetPose()
+	poseJSON, err := orderAuthJSON(map[string]any{
+		"mapId": pose.GetMapId(), "frameId": pose.GetFrameId(),
+		"xM": pose.GetXM(), "yM": pose.GetYM(), "headingRad": pose.GetHeadingRad(),
+	})
+	if err != nil {
+		return err
+	}
+	grantVersion := uint64(0)
+	for _, seg := range order.GetAuthorizedSegments() {
+		if seg.GetGrantVersion() > grantVersion {
+			grantVersion = seg.GetGrantVersion()
+		}
+	}
+	_, err = s.db.Exec(ctx,
+		`INSERT INTO rcs_core.order_authorization
+		 (site_id, order_key, task_id, command_id, task_version,
+		  authorized_segments, target_pose, authorization_version, updated_at)
+		 VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8,now())
+		 ON CONFLICT (site_id, order_key) DO UPDATE
+		 SET task_id=EXCLUDED.task_id, command_id=EXCLUDED.command_id,
+		     task_version=EXCLUDED.task_version,
+		     authorized_segments=EXCLUDED.authorized_segments,
+		     target_pose=EXCLUDED.target_pose,
+		     authorization_version=EXCLUDED.authorization_version,
+		     updated_at=now()`,
+		siteID, orderKey, taskID, commandID, taskVersion, segmentsJSON,
+		poseJSON, int64(grantVersion))
+	return err
+}
+
+// orderAuthJSON 序列化订单授权绑定（存储用 JSON，不参与线协议）。
+func orderAuthJSON(v any) (string, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }

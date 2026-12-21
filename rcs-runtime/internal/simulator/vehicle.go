@@ -88,23 +88,41 @@ type actionStateMsg struct {
 	ActionStatus string `json:"actionStatus"`
 }
 
+// nodeStateMsg / edgeStateMsg 是状态报文中的节点与边证据（R02 完成判定输入）。
+type nodeStateMsg struct {
+	NodeId     string `json:"nodeId"`
+	SequenceId int    `json:"sequenceId"`
+	Released   bool   `json:"released"`
+}
+
+type edgeStateMsg struct {
+	EdgeId     string `json:"edgeId"`
+	SequenceId int    `json:"sequenceId"`
+	Released   bool   `json:"released"`
+}
+
 // stateMsg 是 VDA 5050 状态报文。
 type stateMsg struct {
-	HeaderId       int                `json:"headerId"`
-	Timestamp      string             `json:"timestamp"`
-	Version        string             `json:"version"`
-	OrderId        string             `json:"orderId"`
-	OrderUpdateId  int                `json:"orderUpdateId"`
-	Driving        bool               `json:"driving"`
-	ActionStates   []actionStateMsg   `json:"actionStates"`
-	AgvPosition    posMessage         `json:"agvPosition"`
-	LastNodeId     string             `json:"lastNodeId,omitempty"` // 车辆最后已知图节点（调度位置基线）
-	Velocity       map[string]float64 `json:"velocity"`
-	Load           map[string]any     `json:"load"`
-	OperatingMode  string             `json:"operatingMode"`
-	Errors         []any              `json:"errors"`
-	Paused         bool               `json:"paused"`
-	NewBaseRequest bool               `json:"newBaseRequest"`
+	HeaderId      int              `json:"headerId"`
+	Timestamp     string           `json:"timestamp"`
+	Version       string           `json:"version"`
+	OrderId       string           `json:"orderId"`
+	OrderUpdateId int              `json:"orderUpdateId"`
+	Driving       bool             `json:"driving"`
+	ActionStates  []actionStateMsg `json:"actionStates"`
+	AgvPosition   posMessage       `json:"agvPosition"`
+	LastNodeId    string           `json:"lastNodeId,omitempty"` // 车辆最后已知图节点（调度位置基线）
+	// R02：节点/边释放状态与最后到达节点序号——核心据此判定订单是否真的到达终点，
+	// 缺省的停车帧只能判 UNKNOWN（这是 23Q0 §2.1 的契约，模拟车必须如实上报）。
+	NodeStates         []nodeStateMsg     `json:"nodeStates,omitempty"`
+	EdgeStates         []edgeStateMsg     `json:"edgeStates,omitempty"`
+	LastNodeSequenceId *int               `json:"lastNodeSequenceId,omitempty"`
+	Velocity           map[string]float64 `json:"velocity"`
+	Load               map[string]any     `json:"load"`
+	OperatingMode      string             `json:"operatingMode"`
+	Errors             []any              `json:"errors"`
+	Paused             bool               `json:"paused"`
+	NewBaseRequest     bool               `json:"newBaseRequest"`
 }
 
 // connectionMsg 是连接状态报文。
@@ -573,37 +591,43 @@ func (v *VehicleSim) execute(om orderMessage, fault string) {
 		v.lastPos = pos
 		v.lastNodeID = n.NodeId
 		v.mu.Unlock()
+		nodeStates, edgeStates, lastSeq := progressStates(om, i)
 		v.publishState(stateMsg{
 			OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId, Driving: true,
 			AgvPosition: pos, LastNodeId: n.NodeId, ActionStates: runningStates(n.Actions),
+			NodeStates: nodeStates, EdgeStates: edgeStates, LastNodeSequenceId: lastSeq,
 			Velocity: map[string]float64{"vx": 1, "vy": 0, "omega": 0},
 			Load:     map[string]any{"loads": []any{}, "loadState": "EMPTY"},
 		})
 		for _, a := range n.Actions {
-			v.executeOrderAction(om, a, pos, fault)
+			v.executeOrderAction(om, a, pos, fault, i)
 		}
 		if i < len(om.Edges) {
 			for _, a := range om.Edges[i].Actions {
-				v.executeOrderAction(om, a, pos, fault)
+				v.executeOrderAction(om, a, pos, fault, i)
 			}
 		}
 	}
 	for _, a := range om.Actions {
-		v.executeOrderAction(om, a, pos, fault)
+		v.executeOrderAction(om, a, pos, fault, len(om.Nodes)-1)
 	}
 	// 终态：全部动作完成、停止行驶；drop_receipt 故障不回执终态。
 	if fault != faultDropReceipt {
+		nodeStates, edgeStates, lastSeq := progressStates(om, len(om.Nodes)-1)
 		v.publishState(stateMsg{
 			OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId, Driving: false,
 			AgvPosition: pos, LastNodeId: v.currentNode(), ActionStates: finishedStates(om.Actions),
+			NodeStates: nodeStates, EdgeStates: edgeStates, LastNodeSequenceId: lastSeq,
 		})
 	}
 	switch fault {
 	case faultOutOfOrder:
 		// 乱序：终态后补发一条旧更新号的迟到状态。
+		nodeStates, edgeStates, lastSeq := progressStates(om, len(om.Nodes)-1)
 		v.publishState(stateMsg{
 			OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId - 1, Driving: false,
 			AgvPosition: pos, LastNodeId: v.currentNode(), ActionStates: finishedStates(om.Actions),
+			NodeStates: nodeStates, EdgeStates: edgeStates, LastNodeSequenceId: lastSeq,
 		})
 		v.rec.Bump("out_of_order", v.id)
 	case faultDisconnect:
@@ -622,12 +646,15 @@ func (v *VehicleSim) execute(om orderMessage, fault string) {
 }
 
 // executeOrderAction 执行一个订单动作：RUNNING → 物理动作计数 → FINISHED。
-func (v *VehicleSim) executeOrderAction(om orderMessage, a actionMessage, pos posMessage, fault string) {
+func (v *VehicleSim) executeOrderAction(om orderMessage, a actionMessage, pos posMessage,
+	fault string, upTo int) {
 	v.delayStep()
+	nodeStates, edgeStates, lastSeq := progressStates(om, upTo)
 	v.publishState(stateMsg{
 		OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId, Driving: false,
 		AgvPosition: pos, LastNodeId: v.currentNode(),
 		ActionStates: []actionStateMsg{{ActionId: a.ActionId, ActionType: a.ActionType, ActionStatus: "RUNNING"}},
+		NodeStates:   nodeStates, EdgeStates: edgeStates, LastNodeSequenceId: lastSeq,
 	})
 	v.delayStep()
 	v.rec.Bump("action", v.id)
@@ -640,7 +667,30 @@ func (v *VehicleSim) executeOrderAction(om orderMessage, a actionMessage, pos po
 		OrderId: om.OrderId, OrderUpdateId: om.OrderUpdateId, Driving: false,
 		AgvPosition: pos, LastNodeId: v.currentNode(),
 		ActionStates: []actionStateMsg{{ActionId: a.ActionId, ActionType: a.ActionType, ActionStatus: finalStatus}},
+		NodeStates:   nodeStates, EdgeStates: edgeStates, LastNodeSequenceId: lastSeq,
 	})
+}
+
+// progressStates 按已到达节点构造节点/边释放证据与最后到达节点序号（R02）：
+// 节点 0..upTo 视为已到达并释放，边 0..upTo-1 视为已走完并释放。
+func progressStates(om orderMessage, upTo int) ([]nodeStateMsg, []edgeStateMsg, *int) {
+	nodes := make([]nodeStateMsg, 0, upTo+1)
+	for i := 0; i <= upTo && i < len(om.Nodes); i++ {
+		nodes = append(nodes, nodeStateMsg{
+			NodeId: om.Nodes[i].NodeId, SequenceId: om.Nodes[i].SequenceId, Released: true,
+		})
+	}
+	edges := make([]edgeStateMsg, 0, upTo)
+	for i := 0; i < upTo && i < len(om.Edges); i++ {
+		edges = append(edges, edgeStateMsg{
+			EdgeId: om.Edges[i].EdgeId, SequenceId: om.Edges[i].SequenceId, Released: true,
+		})
+	}
+	if len(nodes) == 0 {
+		return nil, nil, nil
+	}
+	seq := nodes[len(nodes)-1].SequenceId
+	return nodes, edges, &seq
 }
 
 // delayStep 用固定种子产生短时延，保证同种子下步骤节奏可重放。

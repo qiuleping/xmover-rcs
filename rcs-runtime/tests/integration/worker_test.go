@@ -104,7 +104,8 @@ func newFakeRobotAdapter(t *testing.T, store *core.Store, siteID, deviceID,
 			SnapshotSeq: uint64(time.Now().UnixNano()),
 			ObservedAt:  timestamppb.Now(),
 			Mode:        rcsv1.DeviceSnapshot_AUTOMATIC,
-			Pose:        &rcsv1.Pose{FrameId: "N1"},
+			// R04 起订单编译要求起点带地图与真实坐标（禁止 0 坐标兜底）。
+			Pose: &rcsv1.Pose{FrameId: "N1", MapId: "map-lab", XM: 11, YM: 22},
 		},
 		FullSnapshot: true,
 	}); err != nil {
@@ -186,10 +187,17 @@ func (f *fakeRobotAdapter) QueryExecution(ctx context.Context, in *rcsv1.QueryEx
 	}}, nil
 }
 
-// GetCapabilities 返回类型化订单能力（R1 订单链路断言）。
+// GetCapabilities 返回类型化订单能力（R1 订单链路断言）：现场按命令 ID 幂等去重
+// 且能回答 QueryExecution，因此如实声明 CanDeduplicate/CanQueryResult（R05 依据）。
 func (f *fakeRobotAdapter) GetCapabilities(context.Context, *rcsv1.DeviceRequest,
 	...grpc.CallOption) (*rcsv1.DeviceCapabilities, error) {
-	return &rcsv1.DeviceCapabilities{SupportsTypedOrder: true}, nil
+	return &rcsv1.DeviceCapabilities{
+		SupportsTypedOrder: true,
+		Actions: []*rcsv1.SupportedAction{
+			{ActionType: "pick", CanQueryResult: true, CanDeduplicate: true},
+			{ActionType: "drop", CanQueryResult: true, CanDeduplicate: true},
+		},
+	}, nil
 }
 
 // GetDeviceState 返回当前自动模式快照。
@@ -200,7 +208,7 @@ func (f *fakeRobotAdapter) GetDeviceState(context.Context, *rcsv1.DeviceRequest,
 		SnapshotSeq: uint64(time.Now().UnixNano()),
 		ObservedAt:  timestamppb.Now(),
 		Mode:        rcsv1.DeviceSnapshot_AUTOMATIC,
-		Pose:        &rcsv1.Pose{FrameId: "N1"},
+		Pose:        &rcsv1.Pose{FrameId: "N1", MapId: "map-lab", XM: 11, YM: 22},
 	}, nil
 }
 

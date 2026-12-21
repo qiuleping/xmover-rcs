@@ -166,7 +166,14 @@ func (s *Store) MarkTaskRunning(ctx context.Context, siteID, taskID, wmsState st
 }
 
 // CompleteTaskExecution 将任务收敛到终态（成功/失败），同事务写 WMS 回调事件、
-// 释放本任务预约与资源授权保护、解除车辆分配并推进已满足依赖的后置任务。
+// 结算本任务物理占用并推进已满足依赖的后置任务。
+//
+// R08：终态写入在事务内复核生产租约与站点代次（栅栏），旧代次的终态提交零业务写。
+// R03：任务终态与物理占用解耦——
+//   - 未放行预约（RESERVED）从未产生物理占用，直接释放；
+//   - 成功收敛（任务在授权终点完成，具备设备终态证据）视为离开证据，释放预约；
+//   - 失败/取消且没有离开证据时保持 OCCUPIED/UNKNOWN 占用并记录保护原因，
+//     容量水位不下降，预约行不删除（仍可按 taskId 查到）。
 func (s *Store) CompleteTaskExecution(ctx context.Context, siteID, taskID string,
 	succeeded bool, reason string) error {
 	tx, err := s.db.Begin(ctx)
@@ -174,6 +181,24 @@ func (s *Store) CompleteTaskExecution(ctx context.Context, siteID, taskID string
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// R08：先复核生产租约与站点代次栅栏（锁序保持不变：栅栏在任何业务行锁之前）。
+	if err := s.requireLeaseTx(ctx, tx, siteID); err != nil {
+		return err
+	}
+	if _, denial, err := s.resolveEpochFenceTx(ctx, tx, siteID, nil, commitOpTerminal); err != nil {
+		return s.failCommitFence(ctx, tx, denial, err)
+	}
+	// 显式携带请求代次时，必须与库内当前代次一致（旧主/旧会话的终态提交被拒）。
+	if reqEpoch, has := requestEpochFrom(ctx); has && reqEpoch != nil {
+		if err := s.recheckEpochTx(ctx, tx, siteID); err != nil {
+			denial := &epochFenceDenial{
+				SiteID: siteID, Op: commitOpTerminal, Code: "STALE_EPOCH",
+				Reason: err.Error(), Epoch: reqEpoch,
+			}
+			return s.failCommitFence(ctx, tx, denial, err)
+		}
+	}
 
 	r, err := lockWorkerTask(ctx, tx, siteID, taskID)
 	if err != nil {
@@ -203,42 +228,17 @@ func (s *Store) CompleteTaskExecution(ctx context.Context, siteID, taskID string
 		return err
 	}
 
-	// 释放本任务预约并复核资源授权状态（无其他有效预约且无实占保护时置 RELEASED）。
-	rows, err := tx.Query(ctx,
-		`SELECT DISTINCT physical_resource_id FROM rcs_core.resource_reservations
-		 WHERE site_id=$1 AND task_id=$2
-		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')`, siteID, taskID)
+	// R03：占用结算与任务终态解耦，逐个预约按离开证据决定释放还是保持保护。
+	released, err := s.settleOccupancy(ctx, tx, siteID, taskID, succeeded)
 	if err != nil {
 		return err
 	}
-	resources := make(map[string]bool)
-	for rows.Next() {
-		var rid string
-		if err := rows.Scan(&rid); err != nil {
-			rows.Close()
-			return err
-		}
-		resources[rid] = true
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-	if len(resources) > 0 {
-		if _, err := tx.Exec(ctx,
-			`UPDATE rcs_core.resource_reservations
-			 SET state='RELEASED', released_at=now(), updated_at=now()
-			 WHERE site_id=$1 AND task_id=$2
-			   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')`,
-			siteID, taskID); err != nil {
-			return err
-		}
-		if err := s.cleanupAuthAfterRelease(ctx, tx, siteID, resources); err != nil {
+	if len(released) > 0 {
+		if err := s.cleanupAuthAfterRelease(ctx, tx, siteID, released); err != nil {
 			return err
 		}
 	}
-	// 解除车辆唯一分配并清理等待边。
+	// 解除车辆唯一分配并清理等待边（解绑不丢失任务与资源关联：预约行仍在）。
 	if _, err := tx.Exec(ctx,
 		`UPDATE rcs_core.vehicles SET assigned_task_id=NULL, updated_at=now()
 		 WHERE site_id=$1 AND assigned_task_id=$2`, siteID, taskID); err != nil {
@@ -262,6 +262,105 @@ func (s *Store) CompleteTaskExecution(ctx context.Context, siteID, taskID string
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// settleOccupancy 结算任务占用的预约（R03）：返回已释放的资源集合（供授权父行清理）。
+//
+// 只有离开证据成立才释放：
+//   - RESERVED 从未放行，不构成物理占用，直接释放；
+//   - 任务成功收敛（设备终态证据推进到 SUCCEEDED）视为离开证据；
+//   - 失败/取消时仅当实占观测明确为 clear 才释放，否则保持 OCCUPIED/UNKNOWN 保护。
+func (s *Store) settleOccupancy(ctx context.Context, tx store.Tx, siteID, taskID string,
+	succeeded bool) (map[string]bool, error) {
+	rows, err := tx.Query(ctx,
+		`SELECT reservation_id, physical_resource_id, state
+		 FROM rcs_core.resource_reservations
+		 WHERE site_id=$1 AND task_id=$2
+		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')
+		 FOR UPDATE`, siteID, taskID)
+	if err != nil {
+		return nil, err
+	}
+	type row struct {
+		id, resourceID, state string
+	}
+	var pending []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.resourceID, &r.state); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		pending = append(pending, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	released := make(map[string]bool)
+	for _, r := range pending {
+		evidence, proven := "", false
+		switch {
+		case r.state == "RESERVED":
+			evidence, proven = "never-entered", true
+		case succeeded:
+			evidence, proven = "task-terminal-evidence", true
+		default:
+			occ, ok, oerr := occupancyOf(ctx, tx, siteID, r.resourceID)
+			if oerr != nil {
+				return nil, oerr
+			}
+			// 无观测不得推断为空（R03-04）：读取失败或没有观测都保持保护。
+			if ok && occ == "clear" {
+				evidence, proven = "occupancy=clear", true
+			}
+		}
+		if proven {
+			if _, err := tx.Exec(ctx,
+				`UPDATE rcs_core.resource_reservations
+				 SET state='RELEASED', released_at=now(), updated_at=now(),
+				     released_by_evidence=$3, protection_reason=NULL
+				 WHERE reservation_id=$1 AND site_id=$2`,
+				r.id, siteID, evidence); err != nil {
+				return nil, err
+			}
+			released[r.resourceID] = true
+			continue
+		}
+		// 保持保护：占用继续计入容量，并记录可对账的保护原因。
+		if _, err := tx.Exec(ctx,
+			`UPDATE rcs_core.resource_reservations
+			 SET protection_reason=$3, protected_since=COALESCE(protected_since, now()),
+			     updated_at=now()
+			 WHERE reservation_id=$1 AND site_id=$2`,
+			r.id, siteID, protectionReason(r.state)); err != nil {
+			return nil, err
+		}
+	}
+	return released, nil
+}
+
+// protectionReason 把保持保护的预约状态映射为稳定原因码（告警与对账可定位）。
+func protectionReason(state string) string {
+	if state == "UNKNOWN" {
+		return "OCCUPANCY_UNKNOWN"
+	}
+	return "DEPARTURE_UNPROVEN"
+}
+
+// occupancyOf 读取资源当前实占观测；无观测返回 ok=false（不得据此推断为空）。
+func occupancyOf(ctx context.Context, q store.Querier, siteID, resourceID string) (string, bool, error) {
+	var occ string
+	err := q.QueryRow(ctx,
+		`SELECT occupancy FROM rcs_core.device_occupancy
+		 WHERE site_id=$1 AND physical_resource_id=$2`, siteID, resourceID).Scan(&occ)
+	if err == store.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return occ, true, nil
 }
 
 // promoteDependents 把前驱全部成功完成的后置任务从 WAITING_DEPENDENCY 置为 READY。

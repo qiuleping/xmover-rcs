@@ -210,6 +210,10 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 	seedVehicleE2E(t, conn, siteID, "sim-agv-21", "domain-1")
 	seedGraphEdgeE2E(t, conn, siteID, "e1", "N1", "P-01", 2, "R-N1P01", "cg1", "WP-P01", 1)
 	seedResourceAuthE2E(t, conn, siteID, "R-N1P01", 1, "cg1")
+	// R04 起订单只来自已授权有向路径：unload 目标 D-01 需要 P-01→D-01 的授权边，
+	// 缺边时核心拒绝下发（不再构造伪边），因此夹具必须登记完整路线。
+	seedGraphEdgeE2E(t, conn, siteID, "e2", "P-01", "D-01", 2, "R-P01D01", "cg2", "WP-D01", 1)
+	seedResourceAuthE2E(t, conn, siteID, "R-P01D01", 1, "cg2")
 
 	// 嵌入式 MQTT broker（车辆/适配器共用）。
 	broker := startE2EBroker(t)

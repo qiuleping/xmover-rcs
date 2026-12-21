@@ -44,6 +44,19 @@ type orderTrack struct {
 	lastNodeID string
 }
 
+// orderEvidenceRecord 是最近一次下发订单的完成判定基准（R02）：
+// 期望终点序号、已释放边集合、订单动作与终点节点。缺任一项都不得判定成功。
+type orderEvidenceRecord struct {
+	orderID        string
+	update         int
+	terminalSeq    int
+	terminalNodeID string
+	mapID          string
+	releasedEdges  []string
+	actionIDs      []string
+	has            bool
+}
+
 // deviceState 是适配器维护的车辆现场状态（按报文顺序合并，旧报文不推进）。
 type deviceState struct {
 	mu                sync.Mutex
@@ -68,6 +81,13 @@ type deviceState struct {
 	snapshotSeq       uint64
 	lastStateAt       time.Time
 	sentOrder         orderTrack // 最近成功发布的订单图尾段（续单依据）
+
+	// R02 完成证据（车端上报，缺省即不可证明）。
+	lastNodeID         string
+	lastNodeSequenceID *int
+	nodeStates         []*rcsv1.ProtocolNodeState
+	edgeStates         []*rcsv1.ProtocolEdgeState
+	orderEvidence      orderEvidenceRecord
 }
 
 // inboundRoute 是入站主题到设备与通道的绑定（R01）。设备身份由配置渲染出的
@@ -101,6 +121,9 @@ type Service struct {
 	logger     *slog.Logger
 	mu         sync.Mutex // 出站报文序号
 	header     int
+	// orderContractMode 是订单契约兼容窗口站点开关（observe/enforce）：
+	// 只影响证据不足时的业务处置记录，不放宽协议层成功判定（23Q0 §3）。
+	orderContractMode OrderContractMode
 
 	// 协议层（D11-2）：每车绑定 profile 与编译器；订单续单跟踪按
 	// 设备+订单键保存最近一次成功编译结果，供续段锚点与更新号校验。
@@ -134,6 +157,10 @@ func NewServiceWithPermit(cfg Config, logger *slog.Logger, permit PermitClient) 
 		gateways:   make(map[string]*gatewayRuntime, len(cfg.Vehicles)),
 		orderState: make(map[string]*gateway.CompiledOrder),
 	}
+	if cfg.OrderContractMode == "" {
+		cfg.OrderContractMode = OrderContractObserve
+	}
+	s.orderContractMode = cfg.OrderContractMode
 	for i := range cfg.Vehicles {
 		v := cfg.Vehicles[i]
 		if len(v.Actions) == 0 {
@@ -278,17 +305,17 @@ func (s *Service) handleMessage(_ mqtt.Client, msg mqtt.Message) {
 }
 
 // handleState 解析状态报文并应用（非预期版本与旧报文被拒绝）。
+//
+// R02：入站归一化入口切到 gateway.NormalizeState——版本、身份与完成证据
+// （nodeStates/edgeStates/lastNodeSequenceId）都在协议层收口，随后再由
+// stateMessage 转换进入状态机做单调与乱序校验，避免出现两套证据解析。
 func (s *Service) handleState(d *deviceState, payload []byte) {
-	st, err := parseState(payload)
+	normalized, err := gateway.NormalizeState(payload, s.stateBinding(d), nil)
 	if err != nil {
 		s.logger.Warn("state parse", "device", d.cfg.ID, "error", err)
 		return
 	}
-	// 报文头身份核对（R01）：显式携带序列号时必须与主题绑定的设备一致。
-	if err := s.checkInboundIdentity(d, st.SerialNumber, st.SerialNum); err != nil {
-		s.logger.Warn("state identity rejected", "device", d.cfg.ID, "error", err)
-		return
-	}
+	st := stateMessageFromNormalized(normalized)
 	now := time.Now()
 	accepted := applyState(d, st, now)
 	if !accepted {
@@ -301,6 +328,95 @@ func (s *Service) handleState(d *deviceState, payload []byte) {
 		d.pendingMap = nil // 装载确认，后续 QueryExecution 按命令表返回 SUCCEEDED
 	}
 	d.mu.Unlock()
+}
+
+// stateBinding 返回入站状态归一化使用的设备绑定：已配置协议 profile 的设备用
+// 真实绑定；未配置的降级设备按既有车辆配置合成最小绑定（版本与序列号口径
+// 与 R01 身份核对一致），保证入口只有一条归一化路径。
+func (s *Service) stateBinding(d *deviceState) *gateway.DeviceBinding {
+	if runtime := s.gateways[d.cfg.ID]; runtime != nil {
+		return runtime.binding
+	}
+	serial := d.cfg.SerialNumber
+	if serial == "" {
+		serial = d.cfg.ID
+	}
+	wire := gateway.WireVersion(d.cfg.Protocol)
+	return &gateway.DeviceBinding{
+		SiteID: s.siteID, DeviceID: d.cfg.ID, VehicleTypeID: d.cfg.Model,
+		SerialNumber: serial, VehicleFamily: d.cfg.VehicleFamily,
+		Protocol: &gateway.ProtocolProfile{
+			ID: "legacy-" + d.cfg.Protocol, WireVersion: wire, Manufacturer: "legacy",
+		},
+		Vehicle: &gateway.VehicleProfile{
+			VehicleTypeID: d.cfg.Model, WireVersion: wire,
+			AllowsSerialNumAlias: wire == gateway.WireXMoverEP200,
+		},
+	}
+}
+
+// stateMessageFromNormalized 把协议层归一化结果转换为状态机输入：只做字段搬运，
+// 不再重新解释语义（未知/缺省保持缺省，避免二次推断）。
+func stateMessageFromNormalized(n *gateway.NormalizedState) *stateMessage {
+	if n == nil {
+		return &stateMessage{}
+	}
+	st := &stateMessage{
+		HeaderId:           n.HeaderID,
+		Timestamp:          n.Timestamp,
+		Version:            n.WireVersion,
+		SerialNumber:       n.SerialNumber,
+		OrderId:            n.OrderID,
+		OrderUpdateId:      n.OrderUpdateID,
+		Driving:            n.Driving,
+		Paused:             n.Paused,
+		OperatingMode:      n.OperatingMode,
+		LastNodeId:         n.LastNodeID,
+		ActionStates:       make([]actionState, 0, len(n.ActionStates)),
+		LastNodeSequenceId: n.LastNodeSequenceID,
+	}
+	for id, status := range n.ActionStates {
+		st.ActionStates = append(st.ActionStates, actionState{
+			ActionId: id, ActionStatus: status,
+		})
+	}
+	if p := n.Position; p != nil {
+		initialized := p.Initialized
+		st.AgvPosition = pos{
+			X: p.X, Y: p.Y, Theta: p.Theta, MapId: p.MapID,
+			PositionInitialized: &initialized,
+		}
+	}
+	for _, e := range n.Errors {
+		st.Errors = append(st.Errors, errorMsg{
+			ErrorType: e.Type, ErrorLevel: e.Level, ErrorText: e.Text,
+		})
+	}
+	if b := n.Battery; b != nil && b.SocPercent != nil {
+		soc := *b.SocPercent
+		st.BatteryState = &soc
+	}
+	if l := n.Load; l != nil {
+		st.Load = loadInfo{LoadState: l.State}
+		if l.LoadID != "" || l.LoadType != "" {
+			item := loadItem{LoadId: l.LoadID, LoadType: l.LoadType}
+			if l.WeightKg != nil {
+				item.Weight = *l.WeightKg
+			}
+			st.Load.Loads = []loadItem{item}
+		}
+	}
+	for _, ns := range n.NodeStates {
+		st.NodeStates = append(st.NodeStates, nodeState{
+			NodeId: ns.NodeID, SequenceId: ns.SequenceID, Released: ns.Released,
+		})
+	}
+	for _, es := range n.EdgeStates {
+		st.EdgeStates = append(st.EdgeStates, edgeState{
+			EdgeId: es.EdgeID, SequenceId: es.SequenceID, Released: es.Released,
+		})
+	}
+	return st
 }
 
 // handleConnection 应用连接报文（ONLINE 递增代次，OFFLINE 置离线模式）。
@@ -536,6 +652,7 @@ func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest
 		}
 		d.mu.Lock()
 		d.sentOrder = track
+		d.orderEvidence = orderEvidenceOf(req.GetRobotOrder())
 		d.mu.Unlock()
 	case "action":
 		if err := s.publishGatewayAction(d, req); err != nil {
@@ -705,12 +822,20 @@ func (s *Service) buildProtocolRef(d *deviceState, kind string, req *rcsv1.SendC
 		ref.OrderUpdateId = protoUint32(order.GetUpdateIndex())
 		// 计划尾序号（ProtocolCommandRef.lastSequenceId=6）：start+2(n-1)，
 		// 仅记录本尝试计划值，不参与核心 permit 比对（R1/S3）。
+		// R02：同一尾序号同时作为 expectedLastNodeSequenceId——车端
+		// lastNodeSequenceId 未达该值时判定层不得判成功。
 		if order.StartSequence != nil && len(order.GetNodes()) > 0 {
 			planned := int(*order.StartSequence) + 2*(len(order.GetNodes())-1)
 			if planned >= 0 {
 				seq := uint32(planned)
 				ref.LastSequenceId = &seq
+				expected := uint32(planned)
+				ref.ExpectedLastNodeSequenceId = &expected
 			}
+		} else if len(order.GetNodes()) > 0 {
+			// 基础单未声明起始序号时按 0 起始推导终点序号。
+			expected := uint32(2 * (len(order.GetNodes()) - 1))
+			ref.ExpectedLastNodeSequenceId = &expected
 		}
 	case "action":
 		ref.ActionId = req.GetCommandId() // 即时动作以命令 ID 为稳定 actionId
@@ -718,6 +843,44 @@ func (s *Service) buildProtocolRef(d *deviceState, kind string, req *rcsv1.SendC
 		ref.ActionId = req.GetPrepareRobotMap().GetMapId()
 	}
 	return ref
+}
+
+// orderEvidenceOf 从即将下发的订单提取完成判定基准（R02）：期望终点序号、
+// 已释放边集合、订单动作与终点节点/地图。空订单返回 has=false（不可判定）。
+func orderEvidenceOf(order *rcsv1.RobotOrder) orderEvidenceRecord {
+	if order == nil || order.GetRobotOrderKey() == "" || len(order.GetNodes()) == 0 {
+		return orderEvidenceRecord{}
+	}
+	start := 0
+	if order.StartSequence != nil {
+		start = int(*order.StartSequence)
+	}
+	releasedTo := start + 2*(len(order.GetNodes())-1)
+	if order.ReleasedThroughSequence != nil {
+		releasedTo = int(*order.ReleasedThroughSequence)
+	}
+	ev := orderEvidenceRecord{
+		has:            true,
+		orderID:        order.GetRobotOrderKey(),
+		update:         int(order.GetUpdateIndex()),
+		terminalSeq:    releasedTo,
+		terminalNodeID: order.GetNodes()[len(order.GetNodes())-1].GetNodeId(),
+		mapID:          order.GetNodes()[len(order.GetNodes())-1].GetPose().GetMapId(),
+	}
+	for i, e := range order.GetEdges() {
+		// 边序号 = start+2i+1：释放边界之内才算已释放（未释放的 horizon 不要求回证）。
+		if start+2*i+1 <= releasedTo {
+			ev.releasedEdges = append(ev.releasedEdges, e.GetEdgeId())
+		}
+	}
+	for _, n := range order.GetNodes() {
+		for _, a := range n.GetActions() {
+			if a.GetActionId() != "" {
+				ev.actionIDs = append(ev.actionIDs, a.GetActionId())
+			}
+		}
+	}
+	return ev
 }
 
 // publishOrder 构造并发布 VDA 订单报文（2.1.0/3.0.1 共用结构）。
@@ -737,6 +900,7 @@ func (s *Service) publishOrder(d *deviceState, req *rcsv1.SendCommandRequest, pr
 	}
 	d.mu.Lock()
 	d.sentOrder = track
+	d.orderEvidence = orderEvidenceOf(req.GetRobotOrder())
 	d.mu.Unlock()
 	return nil
 }

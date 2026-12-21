@@ -93,6 +93,14 @@ func buildSnapshot(d *deviceState) *rcsv1.DeviceSnapshot {
 				ProtocolVersion: d.cfg.Protocol, ActionId: actionID,
 			})
 	}
+	// R02 完成证据随快照上报：核心据此判定订单是否真正到达终点，缺省保持为空。
+	snap.NodeStates = d.nodeStates
+	snap.EdgeStates = d.edgeStates
+	if d.lastNodeSequenceID != nil {
+		seq := uint32(*d.lastNodeSequenceID)
+		snap.LastNodeSequenceId = &seq
+	}
+	snap.LastNodeId = d.lastNodeID
 	return snap
 }
 
@@ -205,6 +213,30 @@ func applyState(d *deviceState, s *stateMessage, at time.Time) bool {
 	if s.Load.LoadState != "" || len(s.Load.Loads) > 0 {
 		d.load = normalizeLoad(s.Load)
 	}
+	// R02 完成证据：只保留车端本次上报的真实内容；缺省保持未上报（不可证明）。
+	d.lastNodeID = s.LastNodeId
+	if s.LastNodeSequenceId != nil {
+		seq := *s.LastNodeSequenceId
+		d.lastNodeSequenceID = &seq
+	}
+	if len(s.NodeStates) > 0 {
+		d.nodeStates = make([]*rcsv1.ProtocolNodeState, 0, len(s.NodeStates))
+		for _, n := range s.NodeStates {
+			d.nodeStates = append(d.nodeStates, &rcsv1.ProtocolNodeState{
+				NodeId: n.NodeId, SequenceId: uint32(n.SequenceId), Released: n.Released,
+				ObservedAt: timestamppb.New(at.UTC()),
+			})
+		}
+	}
+	if len(s.EdgeStates) > 0 {
+		d.edgeStates = make([]*rcsv1.ProtocolEdgeState, 0, len(s.EdgeStates))
+		for _, e := range s.EdgeStates {
+			d.edgeStates = append(d.edgeStates, &rcsv1.ProtocolEdgeState{
+				EdgeId: e.EdgeId, SequenceId: uint32(e.SequenceId), Released: e.Released,
+				ObservedAt: timestamppb.New(at.UTC()),
+			})
+		}
+	}
 	d.lastStateAt = at
 	d.snapshotSeq++
 	return true
@@ -230,7 +262,16 @@ func applyConnection(d *deviceState, c *connectionMessage, at time.Time) {
 	}
 }
 
-// inferOrderState 按设备最新状态推断订单执行状态（订单证据）。
+// inferOrderState 按设备最新状态推断订单执行状态（订单证据，R02）。
+//
+// 成功判定必须同时满足（23Q0 §2.1，任一不满足即 EXECUTION_UNKNOWN）：
+//  1. 订单号与更新号与当前命令一致；
+//  2. 期望终点序号已声明，且车端 lastNodeSequenceId ≥ 该序号；
+//  3. 本订单已释放的边全部出现在车端 edgeStates 中（且标记已释放）；
+//  4. 本订单的动作全部到达 FINISHED（缺失视为不可证明）；
+//  5. 车辆未在行驶，且位姿可信、新鲜、与订单地图一致、停在终点节点。
+//
+// 禁止用“车辆已停 + 无活动动作”推断成功（I01）：这类停车帧只能得到 UNKNOWN。
 func inferOrderState(d *deviceState, ref *rcsv1.ProtocolCommandRef) rcsv1.ExecutionState {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -240,6 +281,7 @@ func inferOrderState(d *deviceState, ref *rcsv1.ProtocolCommandRef) rcsv1.Execut
 	if ref.OrderUpdateId != nil && d.lastOrderUpdateID < int(*ref.OrderUpdateId) {
 		return rcsv1.ExecutionState_EXECUTION_UNKNOWN // 车辆更新号未达本命令
 	}
+	// 失败与运行中优先于完成判定。
 	for _, status := range d.actionStates {
 		switch status {
 		case "FAILED", "ABORTED":
@@ -250,6 +292,55 @@ func inferOrderState(d *deviceState, ref *rcsv1.ProtocolCommandRef) rcsv1.Execut
 	}
 	if d.driving {
 		return rcsv1.ExecutionState_EXECUTION_RUNNING
+	}
+	// ---- 到达终点的完成证据（R02）：任一缺失即不可证明，回退 UNKNOWN ----
+	ev := d.orderEvidence
+	if !ev.has || ev.orderID != ref.GetOrderId() {
+		// 适配器不认识本订单（重启/换实例）时，边与动作证据无从回证。
+		return rcsv1.ExecutionState_EXECUTION_UNKNOWN
+	}
+	// 期望终点序号：订单声明优先；命令声明缺省即不可判定。
+	expected := ev.terminalSeq
+	if ref.GetExpectedLastNodeSequenceId() > 0 {
+		expected = int(ref.GetExpectedLastNodeSequenceId())
+	}
+	if expected <= 0 {
+		return rcsv1.ExecutionState_EXECUTION_UNKNOWN
+	}
+	// 车端必须上报 LastNodeSequenceId，且不早于期望终点。
+	if d.lastNodeSequenceID == nil || *d.lastNodeSequenceID < expected {
+		return rcsv1.ExecutionState_EXECUTION_UNKNOWN
+	}
+	// 本订单已释放的边必须全部出现在车端 EdgeStates（并标记已释放）。
+	reached := make(map[string]bool, len(d.edgeStates))
+	for _, e := range d.edgeStates {
+		if e.GetReleased() {
+			reached[e.GetEdgeId()] = true
+		}
+	}
+	for _, edgeID := range ev.releasedEdges {
+		if !reached[edgeID] {
+			return rcsv1.ExecutionState_EXECUTION_UNKNOWN
+		}
+	}
+	// 本订单动作必须全部 FINISHED（缺失即不可证明）。
+	for _, actionID := range ev.actionIDs {
+		if d.actionStates[actionID] != "FINISHED" {
+			return rcsv1.ExecutionState_EXECUTION_UNKNOWN
+		}
+	}
+	// 位置证据：位姿可信且新鲜，并停在终点节点与同一地图。
+	if d.pose == nil || d.poseAt.IsZero() {
+		return rcsv1.ExecutionState_EXECUTION_UNKNOWN
+	}
+	if d.staleAfter > 0 && time.Since(d.poseAt) > d.staleAfter {
+		return rcsv1.ExecutionState_EXECUTION_UNKNOWN
+	}
+	if ev.terminalNodeID != "" && d.lastNodeID != "" && d.lastNodeID != ev.terminalNodeID {
+		return rcsv1.ExecutionState_EXECUTION_UNKNOWN
+	}
+	if ev.mapID != "" && d.pose.GetMapId() != "" && d.pose.GetMapId() != ev.mapID {
+		return rcsv1.ExecutionState_EXECUTION_UNKNOWN
 	}
 	return rcsv1.ExecutionState_EXECUTION_SUCCEEDED
 }

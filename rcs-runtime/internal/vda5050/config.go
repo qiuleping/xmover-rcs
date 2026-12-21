@@ -52,6 +52,34 @@ type VehicleConfig struct {
 	VehicleFamily string
 }
 
+// OrderContractMode 是订单契约兼容窗口的站点开关（23Q0 §3）。
+//
+//	observe（默认）：记录“本应拒绝/本应转对账”的证据不足判定，业务处置保持旧行为；
+//	enforce：证据不足即冻结对账（由核心按站点开关执行，见 core.WorkerConfig）。
+//
+// 注意：协议层的订单成功判定不随该开关放宽——证据不足一律 EXECUTION_UNKNOWN
+// 是契约层的无条件收紧（23Q0 §2.1），开关只影响业务处置语义。
+type OrderContractMode string
+
+const (
+	// OrderContractObserve 是默认模式。
+	OrderContractObserve OrderContractMode = "observe"
+	// OrderContractEnforce 是按新语义拒绝/冻结的模式。
+	OrderContractEnforce OrderContractMode = "enforce"
+)
+
+// ParseOrderContractMode 解析站点开关；空值取默认 observe，非法取值报错。
+func ParseOrderContractMode(raw string) (OrderContractMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", string(OrderContractObserve):
+		return OrderContractObserve, nil
+	case string(OrderContractEnforce):
+		return OrderContractEnforce, nil
+	default:
+		return "", fmt.Errorf("RCS_ORDER_CONTRACT_MODE=%q 非法，取值 observe 或 enforce", raw)
+	}
+}
+
 // Config 是 rcs-vda5050 进程配置。
 type Config struct {
 	SiteID     string
@@ -62,6 +90,8 @@ type Config struct {
 	Vehicles   []VehicleConfig
 	// TopicLayout 是主题布局：sim（开发/仿真命名空间）或 profile（现场模板）。
 	TopicLayout string
+	// OrderContractMode 是订单契约站点开关（observe / enforce，缺省 observe）。
+	OrderContractMode OrderContractMode
 }
 
 // LoadConfig 从环境变量加载：RCS_VDA_SITE_ID 与 RCS_VDA_GRPC_ADDR 必填。
@@ -83,6 +113,11 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	if cfg.TopicLayout != topicLayoutSim && cfg.TopicLayout != topicLayoutProfile {
 		return Config{}, fmt.Errorf("RCS_VDA_TOPIC_LAYOUT=%q 非法，取值 sim 或 profile", cfg.TopicLayout)
 	}
+	mode, err := ParseOrderContractMode(getenv("RCS_ORDER_CONTRACT_MODE"))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.OrderContractMode = mode
 	typedOrder := envBool(getenv, "RCS_VDA_TYPED_ORDER", defaultTypedOrder)
 	typedFeatures := splitFeatures(envOr(getenv, "RCS_VDA_TYPED_FEATURES", defaultTypedOrderFeatures))
 	vehicleTypes := envMap(getenv, "RCS_VDA_VEHICLE_TYPES")

@@ -751,6 +751,8 @@ func (s *Store) authoritativeEpoch(current *uint64) *uint64 {
 const (
 	commitOpDispatch = "dispatch.commit"
 	commitOpCharging = "charging.commit"
+	// commitOpTerminal 是任务终态提交（R08：终态写入同事务复核租约与代次）。
+	commitOpTerminal = "task.terminal"
 )
 
 // epochFenceDenial 是一次栅栏拒绝待补写的台账信息（R6：不在事务内申请连接）。

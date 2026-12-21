@@ -79,10 +79,46 @@ type WorkerConfig struct {
 	MaintainInterval time.Duration
 	// MaintainTimeout 是单次兜底维护（一次撤销或一次死锁检测）的事务预算。
 	MaintainTimeout time.Duration
-	Lua             rcsv1.LuaRuntimeClient
-	Robot           rcsv1.RobotAdapterClient
-	Periph          rcsv1.PeripheralAdapterClient
-	Logger          *slog.Logger
+	// PositionMaxAge 是订单编译可接受的可信位姿最大年龄（R04：过期定位按未知
+	// 处理并拒绝下发）；0 表示不按年龄过滤（仅用于纯单元测试夹具）。
+	PositionMaxAge time.Duration
+	// OrderContractMode 是订单契约模式（Q1 站点开关）：
+	//   observe = 只记录“本应拒绝/本应转对账”的证据不足判定，业务推进保持旧行为；
+	//   enforce = 按新语义处理（证据不足冻结命令并转对账，不重发）。
+	// 协议层成功判定本身不随该开关放宽（23Q0 §2.1 是无条件收紧）。
+	OrderContractMode OrderContractMode
+	Lua               rcsv1.LuaRuntimeClient
+	Robot             rcsv1.RobotAdapterClient
+	Periph            rcsv1.PeripheralAdapterClient
+	Logger            *slog.Logger
+}
+
+// OrderContractMode 是订单契约兼容窗口的站点开关（observe / enforce）。
+type OrderContractMode string
+
+const (
+	// OrderContractObserve 是默认模式：记录证据不足判定，不改业务结果。
+	OrderContractObserve OrderContractMode = "observe"
+	// OrderContractEnforce 按新语义处理：证据不足即冻结对账，禁止“停车即成功”。
+	OrderContractEnforce OrderContractMode = "enforce"
+)
+
+// ParseOrderContractMode 解析站点开关取值；空值取默认 observe，非法值报错。
+func ParseOrderContractMode(raw string) (OrderContractMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", string(OrderContractObserve):
+		return OrderContractObserve, nil
+	case string(OrderContractEnforce):
+		return OrderContractEnforce, nil
+	default:
+		return "", status.Errorf(codes.InvalidArgument,
+			"INVALID_CONFIG: orderContractMode=%q 非法，取值 observe 或 enforce", raw)
+	}
+}
+
+// enforceOrderContract 判断站点是否按新订单契约语义处理证据不足。
+func (w *Worker) enforceOrderContract() bool {
+	return w.cfg.OrderContractMode == OrderContractEnforce
 }
 
 // Worker 是站点调度与命令工作者：串行推进单站点调度、任务流程与命令下发。
@@ -105,12 +141,22 @@ type Worker struct {
 	// typedOrderCache 缓存每台车是否接受类型化订单（30 秒），避免每个调度
 	// 周期都调用探测；无法确认能力时退回基础动作，保持旧车型可用。
 	typedOrderCache map[string]typedOrderCapability
+	// dedupCache 缓存设备“结果可查 + 可去重”能力（30 秒），供未知结果分流
+	// （R05）：证明不了去重就不重发，冻结对账。
+	dedupCache map[string]dedupCapability
 }
 
 // typedOrderCapability 是类型化订单能力探测结果与时间。
 type typedOrderCapability struct {
 	supported bool
 	at        time.Time
+}
+
+// dedupCapability 是未知结果重发所需能力的探测结果与时间（R05）。
+type dedupCapability struct {
+	query bool
+	dedup bool
+	at    time.Time
 }
 
 // NewWorker 构造站点工作者并校验必填依赖（站点、存储、调度器与 Lua 客户端）。
@@ -134,6 +180,13 @@ func NewWorker(st *Store, sched *Scheduler, cfg WorkerConfig) (*Worker, error) {
 	if cfg.MaintainTimeout <= 0 {
 		cfg.MaintainTimeout = 3 * time.Second
 	}
+	if cfg.PositionMaxAge <= 0 {
+		// 订单编译默认拒绝 60 秒以上的旧定位（R04 起点新鲜度）。
+		cfg.PositionMaxAge = 60 * time.Second
+	}
+	if cfg.OrderContractMode == "" {
+		cfg.OrderContractMode = OrderContractObserve
+	}
 	if cfg.WorkflowID == "" {
 		cfg.WorkflowID = defaultWorkerWorkflowID
 	}
@@ -151,6 +204,7 @@ func NewWorker(st *Store, sched *Scheduler, cfg WorkerConfig) (*Worker, error) {
 		cfg: cfg, st: st, sched: sched,
 		workflowDigest:  sum[:],
 		typedOrderCache: make(map[string]typedOrderCapability),
+		dedupCache:      make(map[string]dedupCapability),
 	}, nil
 }
 
@@ -175,6 +229,65 @@ func (w *Worker) supportsTypedOrder(ctx context.Context, deviceID string) bool {
 	}
 	w.typedOrderCache[deviceID] = typedOrderCapability{supported: supported, at: time.Now()}
 	return supported
+}
+
+// deviceDedupCapability 返回设备的“结果可查 + 可去重”能力（R05）：
+//   - query：设备能对已下发命令给出可信执行结果（CanQueryResult）；
+//   - dedup：设备/动作支持按同一命令 ID 幂等去重（CanDeduplicate）。
+//
+// 未知结果的重发只在两者同时成立时允许；任一不能证明即冻结对账，不得重发。
+func (w *Worker) deviceDedupCapability(ctx context.Context, isRobot bool,
+	deviceID, actionType string) (query, dedup bool) {
+	key := deviceID + "/" + actionType
+	if isRobot {
+		if cap, ok := w.dedupCache[key]; ok && time.Since(cap.at) < 30*time.Second {
+			return cap.query, cap.dedup
+		}
+	}
+	callCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	var caps *rcsv1.DeviceCapabilities
+	var err error
+	if isRobot {
+		if w.cfg.Robot == nil {
+			return false, false
+		}
+		caps, err = w.cfg.Robot.GetCapabilities(callCtx, &rcsv1.DeviceRequest{
+			Context: &rcsv1.RequestContext{SiteId: w.cfg.SiteID}, DeviceId: deviceID,
+		})
+	} else {
+		if w.cfg.Periph == nil {
+			return false, false
+		}
+		caps, err = w.cfg.Periph.GetCapabilities(callCtx, &rcsv1.DeviceRequest{
+			Context: &rcsv1.RequestContext{SiteId: w.cfg.SiteID}, DeviceId: deviceID,
+		})
+	}
+	if err != nil {
+		w.cfg.Logger.Warn("dedup capability probe failed", "deviceId", deviceID,
+			"actionType", actionType, "error", err.Error())
+		return false, false
+	}
+	for _, action := range caps.GetActions() {
+		if action.GetActionType() != actionType {
+			continue
+		}
+		query = action.GetCanQueryResult()
+		dedup = action.GetCanDeduplicate()
+		w.dedupCache[key] = dedupCapability{query: query, dedup: dedup, at: time.Now()}
+		return query, dedup
+	}
+	return false, false
+}
+
+// freezeUnknownResult 冻结未知结果的对账（R05）：不重发、不推进序号，只把命令
+// 结果标记为未知并保留证据，等待人工/后续对账，避免重复物理动作。
+func (w *Worker) freezeUnknownResult(ctx context.Context, taskID string, it *workerIntent,
+	deviceID, actionType string, isRobot bool) error {
+	w.cfg.Logger.Warn("unknown result frozen for reconciliation", "taskId", taskID,
+		"deviceId", deviceID, "commandId", it.commandID, "actionType", actionType,
+		"reason", "DEDUP_UNPROVEN", "orderContractMode", string(w.cfg.OrderContractMode))
+	return w.st.setIntentResultLocal(ctx, w.cfg.SiteID, taskID, it.intentID, cmdUnknown)
 }
 
 // Run 循环执行调度与任务推进，直到上下文取消（可停止、可恢复）。
@@ -613,6 +726,18 @@ func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *
 		if err != nil {
 			return err
 		}
+		// R04：授权段与目标位姿随订单键持久化，订单外发前先落绑定（可核对、可对账）。
+		if order != nil {
+			taskVersion, verr := w.currentTaskVersion(ctx, taskID)
+			if verr != nil {
+				taskVersion = 0
+			}
+			if err := w.st.RecordOrderAuthorization(ctx, w.cfg.SiteID,
+				order.GetRobotOrderKey(), taskID, "cmd-"+it.intentID,
+				int64(taskVersion), order); err != nil {
+				return err
+			}
+		}
 	}
 	if it.commandID == "" {
 		return w.dispatchNewIntent(ctx, taskID, vehicleID, deviceID, deviceAction,
@@ -676,8 +801,8 @@ func (w *Worker) dispatchNewIntent(ctx context.Context, taskID, vehicleID, devic
 		order, planned)
 }
 
-// protocolRefFor 构造本尝试的协议引用：机器人订单记录订单键、更新号与计划尾
-// 序号（R1，仅审计与接管，不参与核心许可比对），外设记录请求 ID。
+// protocolRefFor 构造本尝试的协议引用：机器人订单记录订单键、更新号、计划尾
+// 序号与期望终点序号（R02 成功判定基准），外设记录请求 ID。
 func protocolRefFor(it *workerIntent, commandID string, isRobot bool,
 	order *rcsv1.RobotOrder, planned int) *rcsv1.ProtocolCommandRef {
 	ref := &rcsv1.ProtocolCommandRef{}
@@ -689,6 +814,9 @@ func protocolRefFor(it *workerIntent, commandID string, isRobot bool,
 			seq := uint32(planned)
 			ref.LastSequenceId = &seq
 		}
+		// 期望终点序号：车端 lastNodeSequenceId 未达此值不得判定订单成功。
+		expected := uint32(planned)
+		ref.ExpectedLastNodeSequenceId = &expected
 		return ref
 	}
 	if isRobot {
@@ -756,6 +884,25 @@ func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID st
 	}
 	if !lastAt.IsZero() && time.Since(lastAt) < w.cfg.ResendAfter {
 		return nil
+	}
+	// R05：结果未知时按车型去重能力分流。只有“结果可查 + 可去重”同时成立才允许
+	// 按原命令 ID 重发；否则冻结对账（不重发、不推进序号），避免重复物理动作。
+	// 不重发是安全底线，两种契约模式下都不下调；站点开关只决定是否登记冻结结果
+	// 并转入对账（enforce）还是仅记录判定（observe）。
+	if adapterUnknown {
+		// 能力表按车辆动作类型登记（核心业务动作 load/unload 需先映射到车型动作）。
+		query, dedup := w.deviceDedupCapability(ctx, isRobot, deviceID,
+			nodeActionTypeFor(deviceAction))
+		if !query || !dedup {
+			if w.enforceOrderContract() {
+				return w.freezeUnknownResult(ctx, taskID, it, deviceID, deviceAction, isRobot)
+			}
+			w.cfg.Logger.Warn("dedup unproven, resend suppressed",
+				"taskId", taskID, "deviceId", deviceID, "commandId", it.commandID,
+				"canQueryResult", query, "canDeduplicate", dedup,
+				"orderContractMode", string(w.cfg.OrderContractMode))
+			return nil
+		}
 	}
 	controlVer, err := w.deviceControlVersion(ctx, deviceID)
 	if err != nil {
@@ -825,7 +972,9 @@ func (w *Worker) sendDeviceCommand(ctx context.Context, deviceID, commandID stri
 		payload.ParameterSchemaId = "rcs." + it.actionType + ".v1"
 	}
 	req := &rcsv1.SendCommandRequest{
-		Context:              &rcsv1.RequestContext{SiteId: w.cfg.SiteID, RequestId: commandID},
+		// R06/R08：许可上下文一次构造并透传，dispatchEpoch 不得在适配器侧丢失
+		// （适配器会用同一上下文回核 CheckCommandPermit，enforce 下缺失即被拒）。
+		Context:              w.permitContext(ctx, commandID),
 		Target:               &rcsv1.DeviceSession{DeviceId: deviceID, SessionGeneration: sessionGen},
 		CommandId:            commandID,
 		AttemptNo:            attemptNo,
