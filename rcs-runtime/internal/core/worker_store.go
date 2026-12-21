@@ -481,10 +481,14 @@ type occupancyObs struct {
 }
 
 // occupancyObservation 读取资源实占观测；无观测返回 nil（不得据此推断为空）。
+//
+// 来源可信判定取“上报设备”：sensor_or_source_id 有值时优先，缺省回退 device_id
+// （该行由哪个设备写入，来源就是哪个设备），两者都为空才视为来源不可信。
 func occupancyObservation(ctx context.Context, q store.Querier, siteID, resourceID string) (*occupancyObs, error) {
 	var obs occupancyObs
 	err := q.QueryRow(ctx,
-		`SELECT occupancy, COALESCE(sensor_or_source_id,''), authorization_version, observed_at
+		`SELECT occupancy, COALESCE(NULLIF(sensor_or_source_id,''), device_id),
+		        authorization_version, observed_at
 		 FROM rcs_core.device_occupancy
 		 WHERE site_id=$1 AND physical_resource_id=$2`, siteID, resourceID).
 		Scan(&obs.occupancy, &obs.sourceID, &obs.authVersion, &obs.observedAt)

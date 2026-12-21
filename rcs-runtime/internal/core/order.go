@@ -145,6 +145,9 @@ func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID stri
 	// 否则必须存在 startNode→station 的已授权有向边，取不到即拒绝——
 	// 不允许“取任意首段出边”把动作挂到非目标节点（R04、ACC-R04-01）。
 	posePlaceholder := false
+	// partial 表示“首段订单”：目标不在单跳可达范围内，但整条路径都已授权，
+	// 只下发首段、不挂业务动作，到段末等待续段重新授权（ACC-R04-00）。
+	partial := false
 	if startNode == station {
 		nodes = append(nodes, &rcsv1.RouteNode{NodeId: startNode, Pose: startPose})
 		segments = append(segments, &rcsv1.AuthorizedSegment{
@@ -157,9 +160,18 @@ func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID stri
 			return nil, 0, err
 		}
 		if !ok {
-			return nil, 0, status.Errorf(codes.FailedPrecondition,
-				"ROUTE_UNAVAILABLE: %s 节点 %s 到目标 %s 没有已授权有向段，拒绝构造伪边或跨段订单",
-				orderErrNoSegment, startNode, station)
+			// 目标不可单跳直达：只有“整条路径都在已授权边集合内”才允许下发首段；
+			// 取不到就拒绝，绝不回退任意出边（R04、ACC-R04-00/01）。
+			hop, ok, err = w.authorizedFirstHop(ctx, startNode, station)
+			if err != nil {
+				return nil, 0, err
+			}
+			if !ok {
+				return nil, 0, status.Errorf(codes.FailedPrecondition,
+					"ROUTE_UNAVAILABLE: %s 节点 %s 到目标 %s 没有已授权路径，拒绝构造伪边或越权订单",
+					orderErrNoSegment, startNode, station)
+			}
+			partial = true
 		}
 		nextPose, err := w.nodePose(ctx, startPose, hop.EndNode)
 		if err != nil {
@@ -214,20 +226,24 @@ func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID stri
 			"POSITION_UNKNOWN: %s 目标节点 %s 缺少可信位姿", orderErrTargetPose,
 			nodes[len(nodes)-1].GetNodeId())
 	}
-	actionParams := vehicleActionParams(deviceAction, params)
-	actionStruct, err := structpb.NewStruct(actionParams)
-	if err != nil {
-		return nil, 0, status.Errorf(codes.InvalidArgument,
-			"INVALID_REQUEST: 机器人动作参数非法: %v", err)
+	// 首段订单不挂业务动作：目标工位尚未到达，取货/放货必须等续段授权后
+	// 挂到真正的目标节点（ACC-R04-00“任务在 B 等待续段”）。
+	if !partial {
+		actionParams := vehicleActionParams(deviceAction, params)
+		actionStruct, err := structpb.NewStruct(actionParams)
+		if err != nil {
+			return nil, 0, status.Errorf(codes.InvalidArgument,
+				"INVALID_REQUEST: 机器人动作参数非法: %v", err)
+		}
+		action := &rcsv1.DeviceAction{
+			ActionId:     "cmd-" + it.intentID,
+			ActionType:   nodeActionTypeFor(deviceAction),
+			BlockingType: rcsv1.DeviceAction_BLOCKING_TYPE_HARD,
+			Parameters:   actionStruct,
+		}
+		last := nodes[len(nodes)-1]
+		last.Actions = []*rcsv1.DeviceAction{action}
 	}
-	action := &rcsv1.DeviceAction{
-		ActionId:     "cmd-" + it.intentID,
-		ActionType:   nodeActionTypeFor(deviceAction),
-		BlockingType: rcsv1.DeviceAction_BLOCKING_TYPE_HARD,
-		Parameters:   actionStruct,
-	}
-	last := nodes[len(nodes)-1]
-	last.Actions = []*rcsv1.DeviceAction{action}
 
 	start := uint32(0)
 	// 释放边界只覆盖已授权段末端：未授权续段必须在到达后重新授权。
@@ -361,6 +377,63 @@ func (w *Worker) directAuthorizedHop(ctx context.Context, startNode, station str
 	return hop, true, nil
 }
 
+// authorizedFirstHop 返回 startNode→station 已授权路径上的首段（多跳时只取首段）。
+//
+// R04：路径只在“调度图登记边 + 该边资源已登记授权”的集合内搜索，找不到即视为
+// 不可达；取首段而不是任意出边，保证续段授权归属仍由到达后重新授权决定
+// （ACC-R04-00 多跳、Q-01）。
+func (w *Worker) authorizedFirstHop(ctx context.Context, startNode, station string) (graphHop, bool, error) {
+	rows, err := w.st.db.Query(ctx,
+		`SELECT g.edge_id, g.start_node, g.end_node, g.cost_seconds, g.resource_id
+		 FROM rcs_core.scheduling_graph g
+		 JOIN rcs_core.resource_authorizations a
+		   ON a.site_id=g.site_id AND a.physical_resource_id=g.resource_id
+		 WHERE g.site_id=$1`, w.cfg.SiteID)
+	if err != nil {
+		return graphHop{}, false, err
+	}
+	defer rows.Close()
+	out := make(map[string][]graphHop, 8)
+	for rows.Next() {
+		var hop graphHop
+		if err := rows.Scan(&hop.EdgeID, &hop.StartNode, &hop.EndNode,
+			&hop.Cost, &hop.ResourceID); err != nil {
+			return graphHop{}, false, err
+		}
+		out[hop.StartNode] = append(out[hop.StartNode], hop)
+	}
+	if err := rows.Err(); err != nil {
+		return graphHop{}, false, err
+	}
+	// 逐层广度优先：只用于判定“是否存在全授权路径”，并记住离开起点的首段。
+	type step struct {
+		node  string
+		first graphHop
+		has   bool
+	}
+	queue := []step{{node: startNode}}
+	visited := map[string]bool{startNode: true}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, hop := range out[cur.node] {
+			if visited[hop.EndNode] {
+				continue
+			}
+			next := step{node: hop.EndNode, first: cur.first, has: cur.has}
+			if !next.has {
+				next.first, next.has = hop, true
+			}
+			if hop.EndNode == station {
+				return next.first, true, nil
+			}
+			visited[hop.EndNode] = true
+			queue = append(queue, next)
+		}
+	}
+	return graphHop{}, false, nil
+}
+
 // resourceGrantVersion 读取边所经资源的当前授权版本（无父行按 0，仍可下发首段）。
 func (w *Worker) resourceGrantVersion(ctx context.Context, resourceID string) (uint64, error) {
 	if resourceID == "" {
@@ -412,7 +485,7 @@ func (s *Store) RecordOrderAuthorization(ctx context.Context, siteID, orderKey, 
 	poseJSON, err := orderAuthJSON(map[string]any{
 		"mapId": pose.GetMapId(), "frameId": pose.GetFrameId(),
 		"xM": pose.GetXM(), "yM": pose.GetYM(), "headingRad": pose.GetHeadingRad(),
-		"poseSource": poseSource,
+		"poseSource": poseSource, "stepPartial": orderStepPartial(order),
 	})
 	if err != nil {
 		return err
@@ -450,6 +523,37 @@ func orderPoseSource(order *rcsv1.RobotOrder) string {
 		return "vehicle-trusted-pose"
 	}
 	return "placeholder"
+}
+
+// orderStepPartial 判断订单是否为“首段订单”（不含业务动作，到达段末等续段授权）。
+func orderStepPartial(order *rcsv1.RobotOrder) bool {
+	nodes := order.GetNodes()
+	return len(nodes) > 0 && len(nodes[len(nodes)-1].GetActions()) == 0
+}
+
+// OrderAuthorizationPartial 返回订单键最近一次授权绑定是否为“首段订单”。
+// 无授权绑定记录时按“非首段”处理（保守：不改变既有完成判定）。
+func (s *Store) OrderAuthorizationPartial(ctx context.Context, siteID, orderKey string) (bool, error) {
+	if orderKey == "" {
+		return false, nil
+	}
+	var raw []byte
+	err := s.db.QueryRow(ctx,
+		`SELECT target_pose FROM rcs_core.order_authorization
+		 WHERE site_id=$1 AND order_key=$2`, siteID, orderKey).Scan(&raw)
+	if err == store.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var pose struct {
+		StepPartial bool `json:"stepPartial"`
+	}
+	if uerr := json.Unmarshal(raw, &pose); uerr != nil {
+		return false, nil
+	}
+	return pose.StepPartial, nil
 }
 
 // orderAuthJSON 序列化订单授权绑定（存储用 JSON，不参与线协议）。

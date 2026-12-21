@@ -905,6 +905,24 @@ func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID st
 		evidence = nil
 	} else if evidence != nil && (isExecutedState(evidence.GetState()) ||
 		isNotExecutedState(evidence.GetState())) {
+		// R04/ACC-R04-00：首段订单到达段末但任务目标尚未到达时，只代表“本段已执行”，
+		// 不得把业务步骤判成功（否则取货/放货会被记成已在首段终点完成）。
+		// 这里保持步骤在途并等待续段重新授权（D-01/Q-01），不重发、不推进序号。
+		if isExecutedState(evidence.GetState()) {
+			partial, perr := w.st.OrderAuthorizationPartial(ctx, w.cfg.SiteID,
+				robotOrderKey(taskID, it.stepKey))
+			if perr != nil {
+				return perr
+			}
+			if partial {
+				if w.contractLedgerAllowed(OrderContractObserve, taskID, "segment-hold:"+it.commandID) {
+					w.cfg.Logger.Warn("segment order completed, waiting for next authorization",
+						"taskId", taskID, "deviceId", deviceID, "commandId", it.commandID,
+						"stepKey", it.stepKey)
+				}
+				return nil
+			}
+		}
 		// 补推一次：执行证据确认已执行推进序号，确认未执行回退 planned。
 		return w.st.ApplyQueryEvidence(ctx, w.cfg.SiteID, deviceID, evidence)
 	} else if evidence != nil && evidence.GetState() != rcsv1.ExecutionState_EXECUTION_UNKNOWN &&
