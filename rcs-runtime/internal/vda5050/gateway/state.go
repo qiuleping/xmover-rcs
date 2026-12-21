@@ -92,6 +92,13 @@ type ChargingEvidence struct {
 	RequiresTaskEvidence bool
 }
 
+// NormalizedMapState 是车端声明已装载的地图与版本（VDA 5050 state.maps[]）。
+// 空集合表示车型/车端未提供地图版本能力（能力 N/A），不得当作版本匹配证据。
+type NormalizedMapState struct {
+	MapID   string
+	Version string
+}
+
 // NormalizedState 是协议层状态快照，不依赖生成的 proto。
 type NormalizedState struct {
 	WireVersion  string
@@ -115,13 +122,15 @@ type NormalizedState struct {
 	NodeStates         []NodeStateEvidence
 	EdgeStates         []EdgeStateEvidence
 	LastNodeSequenceID *int
-	Position           *NormalizedPosition
-	Battery            *NormalizedBattery
-	Load               *NormalizedLoad
-	ActionStates       map[string]string
-	Errors             []StateIssue
-	Charging           ChargingEvidence
-	Warnings           []string
+	// R02 地图版本证据：车端声明的已装载地图与版本；空集合=未提供（能力 N/A）。
+	Maps         []NormalizedMapState
+	Position     *NormalizedPosition
+	Battery      *NormalizedBattery
+	Load         *NormalizedLoad
+	ActionStates map[string]string
+	Errors       []StateIssue
+	Charging     ChargingEvidence
+	Warnings     []string
 }
 
 // NodeStateEvidence 是车端上报的节点到达/释放证据。
@@ -207,6 +216,13 @@ type rawState struct {
 	NodeStates          []rawNodeState    `json:"nodeStates"`
 	EdgeStates          []rawEdgeState    `json:"edgeStates"`
 	LastNodeSequenceID  *int              `json:"lastNodeSequenceId"`
+	Maps                []rawMapState     `json:"maps"`
+}
+
+// rawMapState 是状态报文 maps[] 中的一项（R02 地图版本证据）。
+type rawMapState struct {
+	MapID      string `json:"mapId"`
+	MapVersion string `json:"mapVersion"`
 }
 
 type rawStateBody struct {
@@ -229,6 +245,7 @@ type rawStateBody struct {
 	NodeStates          []rawNodeState    `json:"nodeStates"`
 	EdgeStates          []rawEdgeState    `json:"edgeStates"`
 	LastNodeSequenceID  *int              `json:"lastNodeSequenceId"`
+	Maps                []rawMapState     `json:"maps"`
 }
 
 // NormalizeState 解码状态并归一化。prev 用于识别充电停止的转变；无需历史时传 nil。
@@ -335,6 +352,14 @@ func NormalizeState(payload []byte, device *DeviceBinding, prev *NormalizedState
 		})
 	}
 	out.LastNodeSequenceID = raw.LastNodeSequenceID
+	// R02 地图版本证据：原样保留车端声明的已装载地图；空集合表示未提供（能力 N/A），
+	// 不加告警避免无此能力的车型刷屏，由判定层区分 N/A 与不一致。
+	for _, m := range raw.Maps {
+		if m.MapID == "" {
+			continue
+		}
+		out.Maps = append(out.Maps, NormalizedMapState{MapID: m.MapID, Version: m.MapVersion})
+	}
 	if len(out.NodeStates) == 0 {
 		out.Warnings = append(out.Warnings, "NODE_STATES_MISSING")
 	}
@@ -452,6 +477,9 @@ func mergeStateBody(raw *rawState, body rawStateBody, out *NormalizedState) {
 	}
 	if raw.LastNodeSequenceID == nil {
 		raw.LastNodeSequenceID = body.LastNodeSequenceID
+	}
+	if len(raw.Maps) == 0 {
+		raw.Maps = body.Maps
 	}
 }
 

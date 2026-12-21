@@ -95,6 +95,21 @@ func (s *Store) CommitContinuationSegment(ctx context.Context,
 			"VEHICLE_NOT_ASSIGNED: 车辆 %s 未绑定任务 %s", in.VehicleID, in.TaskID)
 	}
 
+	// 交接冻结（03 §4，与首段 commit.go 同口径）：TRANSFERRING/RECONCILING/ABORTED
+	// 期间车辆双方的新动作都被冻结，续段授权不得放行，否则可绕过交接冻结占资源。
+	var hoState string
+	herr := tx.QueryRow(ctx,
+		`SELECT state FROM rcs_core.handoffs
+		 WHERE vehicle_id=$1 AND site_id=$2 AND state IN ('TRANSFERRING','RECONCILING','ABORTED')
+		 LIMIT 1`, in.VehicleID, in.SiteID).Scan(&hoState)
+	if herr == nil {
+		return 0, status.Errorf(codes.FailedPrecondition,
+			"VEHICLE_IN_TRANSFER: 车辆交接 %s 冻结双方新动作", hoState)
+	}
+	if herr != store.ErrNoRows {
+		return 0, herr
+	}
+
 	// 幂等：本任务已有活跃预约时直接复用其授权版本（重试不重复占容量）。
 	var reusedVer int64
 	err = tx.QueryRow(ctx,

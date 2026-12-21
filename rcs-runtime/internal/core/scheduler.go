@@ -1286,13 +1286,8 @@ func (sc *Scheduler) PlanContinuationSegment(ctx context.Context, siteID, taskID
 		Cost: edge.Cost.Seconds(), ResourceID: edge.ResourceID,
 	}
 	out.WaitPointID, out.WaitCapacity = edge.WaitPointID, edge.WaitCapacity
-	// 等待点容量：段末必须有可用等待位（与首段放行同口径）。
-	if edge.WaitPointID != "" && edge.WaitCapacity > 0 {
-		if wp := snap.WaitPoints[edge.WaitPointID]; wp != nil && wp.Used >= edge.WaitCapacity {
-			out.Reason = "段末等待点已满"
-			return out, nil
-		}
-	}
+	// 等待点容量在授权事务内复核（CommitContinuationSegment）：规划阶段不预判，
+	// 因为本任务已持有的等待位会占用快照容量，预判会把同段重试误判成“等待点已满”。
 	// 冲突组容量：资源当前已满则不可放行。本任务已持有的占用不计入“他人占用”，
 	// 否则同段重试会被自己的预约判成容量已满；容量权威复核仍在授权事务内。
 	if edge.ResourceID != "" {

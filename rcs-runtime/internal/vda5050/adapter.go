@@ -388,6 +388,10 @@ func stateMessageFromNormalized(n *gateway.NormalizedState) *stateMessage {
 		ActionStates:       make([]actionState, 0, len(n.ActionStates)),
 		LastNodeSequenceId: n.LastNodeSequenceID,
 	}
+	// R02：车端声明的地图版本随状态进入状态机（订单声明 mapRevision 时用于比较）。
+	for _, m := range n.Maps {
+		st.Maps = append(st.Maps, mapRef{MapId: m.MapID, MapVersion: m.Version})
+	}
 	for id, status := range n.ActionStates {
 		st.ActionStates = append(st.ActionStates, actionState{
 			ActionId: id, ActionStatus: status,

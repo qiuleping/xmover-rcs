@@ -795,6 +795,17 @@ func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *
 	if err := w.st.MarkTaskRunning(ctx, w.cfg.SiteID, taskID, wmsState); err != nil {
 		return err
 	}
+	// D+A/Q-08：段末推进必须先于下一段订单绑定，否则下一段授权行的 created_at
+	// 会早于本段的 confirmed_at（证据链倒序）。已有命令且段末证据已到时先推进本段。
+	if isRobot && it.commandID != "" {
+		advanced, aerr := w.advancePartialSegment(ctx, taskID, deviceID, it)
+		if aerr != nil {
+			return aerr
+		}
+		if advanced {
+			return nil
+		}
+	}
 	// 机器人步骤生成类型化订单（序号、释放边界与业务阶段），外设步骤沿用设备动作。
 	var orderPlan *robotOrderPlan
 	if isRobot && w.supportsTypedOrder(ctx, deviceID) {
@@ -986,6 +997,17 @@ func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID st
 		if isExecutedState(evidence.GetState()) {
 			if advanced, aerr := w.advancePartialSegment(ctx, taskID, deviceID, it); aerr != nil || advanced {
 				return aerr
+			}
+			// 末段（非段订单）执行完成后同样要确认本段：否则订单授权行永远停在
+			// planned，证据链缺少“段已确认”的终点。
+			key, kerr := w.st.LatestAttemptOrderKey(ctx, w.cfg.SiteID, deviceID, it.commandID)
+			if kerr != nil {
+				return kerr
+			}
+			if key != "" {
+				if cerr := w.st.ConfirmOrderSegment(ctx, w.cfg.SiteID, key); cerr != nil {
+					return cerr
+				}
 			}
 		}
 		return nil
