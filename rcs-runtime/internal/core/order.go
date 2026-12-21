@@ -226,7 +226,9 @@ func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID stri
 			return nil, w.rejectPoseGeometry(ctx, taskID, it, hop.EndNode, perr)
 		}
 		// 起点位姿按 23Q0 §11.3 取车辆最新可信快照（起点不是执行几何，只用于
-		// 订单首节点描述）；终点位姿必须来自当前激活版本的地图几何。
+		// 订单首节点描述），但必须携带本单同一地图版本：车端据此核对“这一单
+		// 是用哪一版地图编的”，同一订单的所有节点版本必须一致（R02）。
+		startPose.MapRevision = nextPose.GetMapRevision()
 		plan.FromNode, plan.ToNode = hop.StartNode, hop.EndNode
 		plan.ResourceID = hop.ResourceID
 		plan.GrantVersion = grantVersion
@@ -388,12 +390,21 @@ func (w *Worker) mapNodePose(ctx context.Context, nodeID string) (*rcsv1.Pose, e
 	if nodeID == "" {
 		return nil, errPoseGeometryMissing
 	}
-	var mapID, frameID, mapRevision string
+	var mapID, frameID string
+	var mapRevision *string
 	var x, y, heading float64
+	// 地图版本回退链（R02）：投影列 → 激活清单 versions.mapRevision → 不可变 releaseId。
+	// 生产发布清单强制声明 mapRevision，前两项即命中；仅存量投影会退到 releaseId
+	// （不可变发布身份，仍能自描述“哪次发布”），车端不匹配时判定回退 UNKNOWN。
 	err := w.st.db.QueryRow(ctx,
-		`SELECT p.map_id, p.frame_id, p.x_m, p.y_m, p.heading_rad, p.map_revision
+		`SELECT p.map_id, p.frame_id, p.x_m, p.y_m, p.heading_rad,
+		        COALESCE(NULLIF(p.map_revision,''),
+		                 NULLIF(a.manifest->'versions'->>'mapRevision',''),
+		                 a.release_id)
 		 FROM rcs_core.map_node_poses p
-		 JOIN rcs_core.active_activation a
+		 JOIN rcs_core.active_activation aa
+		   ON aa.site_id=p.site_id AND aa.activation_id=p.activation_id
+		 LEFT JOIN rcs_core.activations a
 		   ON a.site_id=p.site_id AND a.activation_id=p.activation_id
 		 WHERE p.site_id=$1 AND p.node_id=$2`, w.cfg.SiteID, nodeID).
 		Scan(&mapID, &frameID, &x, &y, &heading, &mapRevision)
@@ -406,7 +417,11 @@ func (w *Worker) mapNodePose(ctx context.Context, nodeID string) (*rcsv1.Pose, e
 	if frameID == "" {
 		frameID = nodeID
 	}
-	pose := &rcsv1.Pose{MapId: mapID, MapRevision: mapRevision, FrameId: frameID,
+	revision := ""
+	if mapRevision != nil {
+		revision = *mapRevision
+	}
+	pose := &rcsv1.Pose{MapId: mapID, MapRevision: revision, FrameId: frameID,
 		XM: x, YM: y, HeadingRad: &heading}
 	if !nodePoseUsable(pose) {
 		return nil, errPoseGeometryMissing
