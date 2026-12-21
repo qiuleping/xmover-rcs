@@ -78,7 +78,7 @@ function renderHealth(status) {
 
 // ---------- D18 站点接管：D22 生产控制面只读视图 ----------
 const PROD_BLOCKS = {
-  mode: '生产模式', epoch: '派发代次', gates: '三重门禁', lease: '租约',
+  mode: '生产模式', epoch: '派发代次', epochDetail: '代次明细', gates: '三重门禁', lease: '租约',
   degradedGrant: '降级授权', isolationEvidence: '隔离证据', reconciliation: '对账',
 };
 
@@ -160,17 +160,19 @@ function epochCard(d) {
       body: emptyState('无代次记录', '核心未产生派发代次（hasEpoch=false）；写动作需携带代次，由核心校验。'),
     });
   }
+  // epochDetail（晋升人/时间/原因）失败时基础代次仍返回，只在卡片内降级。
+  const detailNote = prodBlockNotice('epochDetail', d);
   return card({
     title: '派发代次',
     hint: 'EpochView',
     right: badge(e.enforcement || '—', e.enforcement === 'enforce' ? 'ok' : 'warn'),
-    body: kv([
+    body: `${detailNote}${kv([
       ['epoch / timelineId', `<span class="mono">${esc(strNum(e.epoch))} / ${esc(strNum(e.timelineId))}</span>`],
       ['enforcement', esc(e.enforcement || '—')],
       ['promotedAt', `<span class="mono tiny">${esc(fmtAt(e.promotedAt, true))}</span>`],
       ['promotedBy', esc(e.promotedBy || '—')],
       ['reason', esc(e.reason || '—')],
-    ]),
+    ])}`,
   });
 }
 

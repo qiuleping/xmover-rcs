@@ -304,18 +304,29 @@ export { render };
 
 window.addEventListener('hashchange', render);
 
-// 角色/主题/健康摘要变化时只刷新顶栏状态区，避免整页重绘打断输入。
-subscribe(() => {
-  const led = document.querySelector('.topbar');
-  if (led) {
-    const holder = document.createElement('div');
-    holder.innerHTML = depsLed();
-    const old = led.querySelector('.tiny.muted, .tiny.muted-2');
-    if (old) old.replaceWith(holder.firstElementChild);
-  }
-});
+// renderShell 只重建侧栏与顶栏（导航徽标/依赖灯/角色），不重新 mount 页面：
+// 避免 refreshRuntime 之后整页重绘导致首屏同一 GET 发两遍。
+function renderShell() {
+  const parsed = parseHash();
+  const { mod, ctx } = resolve(parsed);
+  const meta = mod.meta || { group: 'RCS', title: '工作台', subtitle: '', perm: '' };
+  const key = activeKey(parsed.head, ctx);
+  const crumb = `<span class="muted">${esc(meta.group)}</span> / <b>${esc(meta.title)}</b>${ctx.taskId ? ` <span class="mono muted">${esc(ctx.taskId)}</span>` : ''}`;
+  const app = document.getElementById('app');
+  const shell = app && app.querySelector('.app-shell');
+  if (!shell) return;
+  const side = shell.querySelector('.sidebar');
+  const top = shell.querySelector('.topbar');
+  if (side) side.outerHTML = sidebar(key);
+  if (top) top.outerHTML = topbar(crumb);
+  bindShell(app);
+}
+
+// 角色/主题/健康摘要变化时只刷新侧栏与顶栏，避免整页重绘打断输入或重复拉取数据。
+subscribe(renderShell);
 
 applyTheme(state.theme);
-if (!location.hash) location.hash = '#/overview';
+// 首屏：无 hash 时用 replaceState 补齐默认路由，避免赋值 location.hash 触发 hashchange 造成二次渲染。
+if (!location.hash) history.replaceState(null, '', '#/overview');
 render();
-if (hasCredentials()) refreshRuntime().then(render);
+if (hasCredentials()) refreshRuntime();

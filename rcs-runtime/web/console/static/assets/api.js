@@ -25,19 +25,18 @@ export class ApiError extends Error {
 function explain(status, code, reason) {
   const byReason = {
     UNAUTHORIZED: 'UNAUTHORIZED：控制台令牌缺失或未登记（RCS_API_CONSOLE_TOKENS）',
-    CONSOLE_TOKEN_INVALID: 'CONSOLE_TOKEN_INVALID：控制台令牌未登记（RCS_API_CONSOLE_TOKENS）',
     SITE_ACCESS_DENIED: 'SITE_ACCESS_DENIED：令牌站点、路径站点或服务端站点不一致',
-    SITE_MISMATCH: 'SITE_MISMATCH：令牌站点与路径站点不一致',
     ROLE_ACCESS_DENIED: 'ROLE_ACCESS_DENIED：该令牌角色不得调用控制台处置方法',
-    ACTION_ACCESS_DENIED: 'ACTION_ACCESS_DENIED：缺少对应动作授权行（console_grants）',
+    ACTION_ACCESS_DENIED: 'ACTION_ACCESS_DENIED：授权表可读但缺少对应动作授权行（console_grants）',
     CONSOLE_DISABLED: 'CONSOLE_DISABLED：未配置 RCS_API_CONSOLE_TOKENS，控制台路由关闭',
+    AUTH_STORE_UNAVAILABLE: 'AUTH_STORE_UNAVAILABLE：授权表读取失败（瞬时故障，可重试；服务端不放行）',
     TASK_NOT_FOUND: 'TASK_NOT_FOUND：任务不存在（可能已过保留期或 taskId 有误）',
     INVALID_REQUEST: 'INVALID_REQUEST：枚举/布尔/数值/时间参数非法，或 pageToken 损坏',
     SITE_NOT_READY: 'SITE_NOT_READY：站点非生产/对账中/停写，控制台处置暂不可用',
     NOT_PRODUCER: 'NOT_PRODUCER：本实例不持有生产租约，不提供控制台处置',
     BACKPRESSURE: 'BACKPRESSURE：队列已满，请按 retryAfterMs 退避',
     IDEMPOTENCY_CONFLICT: 'IDEMPOTENCY_CONFLICT：同 operationId 不同业务参数',
-    DEPENDENCY_UNAVAILABLE: 'DEPENDENCY_UNAVAILABLE：依赖服务不可用',
+    DEPENDENCY_UNAVAILABLE: 'DEPENDENCY_UNAVAILABLE：核心 ConsoleOps 不可达（gRPC 未就绪/连接失败）',
     PAYLOAD_OVERRIDE_FORBIDDEN: 'PAYLOAD_OVERRIDE_FORBIDDEN：请求包含禁止字段（禁止改报文/批量）',
     INTERNAL: 'INTERNAL：后端内部错误，请按 requestId 追查',
   };
@@ -45,12 +44,12 @@ function explain(status, code, reason) {
   switch (status) {
     case 400: return 'INVALID_REQUEST：参数或报文校验未通过';
     case 401: return '未登录：控制台令牌缺失或未登记（RCS_API_CONSOLE_TOKENS）';
-    case 403: return '无权限：令牌站点不匹配或缺少动作授权（console_grants）';
+    case 403: return '无权限：站点不一致或缺少动作授权（SITE_ACCESS_DENIED / ACTION_ACCESS_DENIED）';
     case 404: return 'TASK_NOT_FOUND：任务不存在（仅任务详情）';
     case 409: return 'CONFLICT：状态/版本/幂等冲突';
     case 429: return 'RESOURCE_EXHAUSTED：限频或队列满，请退避后重试';
     case 501: return 'UNIMPLEMENTED：核心版本过旧，未实现 ConsoleOps';
-    case 503: return '控制台未启用或依赖不可用（CONSOLE_DISABLED / DEPENDENCY_UNAVAILABLE）';
+    case 503: return '控制台未启用或依赖不可用（CONSOLE_DISABLED / DEPENDENCY_UNAVAILABLE / AUTH_STORE_UNAVAILABLE）';
     default: return code ? `服务端返回 ${code}` : `请求失败（HTTP ${status}）`;
   }
 }

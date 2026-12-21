@@ -65,7 +65,7 @@ export function render() {
     <div class="field" style="margin:0"><label for="tfSource">来源</label>
       <input class="input" id="tfSource" placeholder="sourceId" style="width:130px"></div>
     <div class="field" style="margin:0"><label for="tfQ">关键字</label>
-      <input class="input" id="tfQ" placeholder="任务号前缀 / 外部单号" style="width:210px"></div>
+      <input class="input" id="tfQ" placeholder="任务号 / 外部单号前缀" style="width:210px"></div>
     <div class="field" style="margin:0"><label for="tfFrom">创建时间起</label>
       <input class="input" id="tfFrom" type="datetime-local" style="width:190px"></div>
     <div class="field" style="margin:0"><label for="tfTo">创建时间止</label>

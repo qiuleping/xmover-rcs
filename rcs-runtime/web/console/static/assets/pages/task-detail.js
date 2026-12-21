@@ -120,11 +120,14 @@ function stepsPanel(d) {
   if (degraded) return degraded;
   const steps = d.steps || [];
   if (!steps.length) return emptyState('该任务暂无命令意图步骤', '契约：steps 省略表示没有步骤；若为子块失败，unavailableBlocks 会列出 steps。');
-  return table({
+  return `${notice('warn', '步骤最多 500 条（不是全量）',
+    '契约 §4：steps 单次最多返回 500 条，超出部分不返回且无截断标记；steps.length 不能当作任务真实步骤总数，需要全量请用 Q11 证据查询或 V1.2 明细接口。'
+    + '<span class="mono"> actionType </span>为原始动作文本（如 lift.request_floor），与载荷 plannedActions 的枚举名不是同一口径。')}
+  ${table({
     compact: true,
     columns: [
       { label: '步骤', render: (s) => `<span class="mono">${esc(s.stepId)}</span><div class="tiny muted-2">iteration ${esc(s.iteration ?? 1)}</div>` },
-      { label: '动作', render: (s) => `<span class="mono tiny">${esc(s.actionType || '—')}</span>` },
+      { label: '动作（原始文本）', render: (s) => `<span class="mono tiny">${esc(s.actionType || '—')}</span>` },
       { label: '目标资源', cls: 'mono tiny', render: (s) => esc(s.targetResourceId || '—') },
       { label: '状态', render: (s) => badge(s.state || '—', s.state === 'SUCCEEDED' ? 'ok' : s.state === 'FAILED' || s.state === 'REJECTED' ? 'danger' : s.state === 'UNKNOWN' ? 'warn' : 'info') },
       { label: '命令', cls: 'mono tiny', render: (s) => esc(s.commandId || '—') },
@@ -133,7 +136,7 @@ function stepsPanel(d) {
       { label: '交接', cls: 'mono tiny', render: (s) => esc(s.handoverId || '—') },
     ],
     rows: steps,
-  });
+  })}`;
 }
 
 // payloadPanel 载荷：includePayload=false 时不显示；子块失败时降级提示。
@@ -161,19 +164,20 @@ function payloadPanel(d, includePayload) {
     })}
     ${card({
       title: '有序动作（plannedActions）',
-      hint: '受理固化的动作序列',
-      body: table({
+      hint: '受理固化的动作序列 · actionType 为枚举名',
+      body: `${table({
         compact: true,
         columns: [
           { label: 'seq', cls: 'num', render: (a) => esc(a.seq ?? '—') },
-          { label: 'actionType', cls: 'mono tiny', render: (a) => esc(a.actionType || '—') },
+          { label: 'actionType（枚举）', cls: 'mono tiny', render: (a) => esc(a.actionType || '—') },
           { label: '外部工位', cls: 'mono tiny', render: (a) => esc(a.externalStationCode || '—') },
           { label: '层', cls: 'num', render: (a) => esc(a.layer ?? '—') },
         ],
         rows: actions,
         empty: '没有计划动作',
         emptyDesc: 'payload 中未返回 plannedActions（零值字段省略）。',
-      }),
+      })}
+      <div class="tiny muted-2 mt10">口径差异：此处 actionType 是 <span class="mono">TaskAction.Type</span> 枚举名（如 TASK_ACTION_LOAD），步骤列表的 actionType 是原始动作文本，两者不可直接字符串比较。</div>`,
     })}
   </div>`;
 }
@@ -183,7 +187,9 @@ function handoverPanel(d) {
   const degraded = blockNotice('handovers', d);
   if (degraded) return degraded;
   const items = d.handovers || [];
-  return table({
+  return `${notice('warn', '交接最多 100 条（不是全量）',
+    '契约 §4：handovers 单次最多返回 100 条，超出部分不返回且无截断标记；不能把表内条数当作任务交接总数。')}
+  ${table({
     compact: true,
     columns: [
       { label: 'handoverId', cls: 'mono tiny', render: (h) => esc(h.handoverId) },
@@ -199,7 +205,7 @@ function handoverPanel(d) {
     rows: items,
     empty: '该任务暂无交接记录',
     emptyDesc: '契约：handovers 省略表示没有交接；子块失败会列入 unavailableBlocks。',
-  });
+  })}`;
 }
 
 // exportButton 只读版禁用导出（写操作）。
