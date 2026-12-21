@@ -98,7 +98,7 @@ function sidebar(key) {
       <div class="brand-mark">RCS</div>
       <div>
         <div class="brand-title">调度运营工作台</div>
-        <div class="brand-sub">xmover-rcs 2.0 · 骨架版</div>
+        <div class="brand-sub">xmover-rcs 2.0 · V1.1 运营只读版</div>
       </div>
     </div>
     ${NAV.map((g) => `<div class="nav-group">
@@ -131,12 +131,12 @@ function depsLed() {
   return `<span class="tiny ${bad.length ? 'muted' : 'muted-2'}">依赖 ${bad.length ? `${bad.length} 不可达` : '全部可达'} · ${esc(state.depsAt)}</span>`;
 }
 
-function topbar(crumb, meta) {
+function topbar(crumb) {
   const r = role();
   return `<header class="topbar">
     <div class="crumb">${crumb}</div>
     <div class="spacer"></div>
-    <span class="sim-flag"><span class="pulse"></span>${meta.mock ? '骨架 · 含原型兜底数据' : '控制台骨架'}</span>
+    <span class="sim-flag"><span class="pulse"></span>V1.1 运营只读版（不发送写请求）</span>
     ${depsLed()}
     <span class="clock" id="clock">--:--:--</span>
     <button class="btn sm ghost" data-theme-toggle title="切换深色/浅色主题">${state.theme === 'dark' ? '浅色' : '深色'}</button>
@@ -272,16 +272,21 @@ function render() {
   app.innerHTML = `<div class="app-shell">
     ${sidebar(key)}
     <div class="main">
-      ${topbar(crumb, meta)}
+      ${topbar(crumb)}
       <main id="page-root" class="page"></main>
     </div>
   </div>`;
 
   const root = app.querySelector('#page-root');
   if (!can(r, meta.perm)) {
+    // D18 六视图（system/takeover）页面本身不改权限，但要让用户看懂缺什么：
+    // 默认「调度员」没有 system.read，需要切到运营只读角色。
+    const permHint = (parsed.head === 'system' && ctx.sub === 'takeover')
+      ? '六视图需要动作码 system.read（运营只读角色：只读访客 / 运维）；默认「调度员」不含该动作码，可在左侧「角色」切换后重试。'
+      : '';
     root.innerHTML = `<div class="card"><div class="card-body">
       ${notice('warn', `权限不足：需要动作码 ${esc(meta.perm)}（${esc(permLabel(meta.perm))}）`,
-        '控制台按钮按 22 契约 §3.2 的动作码收敛，服务端会在 rcs-core 的 console_grants 中校验 SITE 级授权行，'
+        `${permHint ? `${permHint}<br>` : ''}控制台按钮按 22 契约 §3.2 的动作码收敛，服务端会在 rcs-core 的 console_grants 中校验 SITE 级授权行，`
         + '缺失时返回 403 ACTION_ACCESS_DENIED；区域级（DOMAIN/AREA）授权行本期不参与鉴权。')}
       <div class="mt10"><button class="btn sm" data-go="#/overview">返回总览</button></div>
     </div></div>`;
@@ -304,18 +309,29 @@ export { render };
 
 window.addEventListener('hashchange', render);
 
-// 角色/主题/健康摘要变化时只刷新顶栏状态区，避免整页重绘打断输入。
-subscribe(() => {
-  const led = document.querySelector('.topbar');
-  if (led) {
-    const holder = document.createElement('div');
-    holder.innerHTML = depsLed();
-    const old = led.querySelector('.tiny.muted, .tiny.muted-2');
-    if (old) old.replaceWith(holder.firstElementChild);
-  }
-});
+// renderShell 只重建侧栏与顶栏（导航徽标/依赖灯/角色），不重新 mount 页面：
+// 避免 refreshRuntime 之后整页重绘导致首屏同一 GET 发两遍。
+function renderShell() {
+  const parsed = parseHash();
+  const { mod, ctx } = resolve(parsed);
+  const meta = mod.meta || { group: 'RCS', title: '工作台', subtitle: '', perm: '' };
+  const key = activeKey(parsed.head, ctx);
+  const crumb = `<span class="muted">${esc(meta.group)}</span> / <b>${esc(meta.title)}</b>${ctx.taskId ? ` <span class="mono muted">${esc(ctx.taskId)}</span>` : ''}`;
+  const app = document.getElementById('app');
+  const shell = app && app.querySelector('.app-shell');
+  if (!shell) return;
+  const side = shell.querySelector('.sidebar');
+  const top = shell.querySelector('.topbar');
+  if (side) side.outerHTML = sidebar(key);
+  if (top) top.outerHTML = topbar(crumb);
+  bindShell(app);
+}
+
+// 角色/主题/健康摘要变化时只刷新侧栏与顶栏，避免整页重绘打断输入或重复拉取数据。
+subscribe(renderShell);
 
 applyTheme(state.theme);
-if (!location.hash) location.hash = '#/overview';
+// 首屏：无 hash 时用 replaceState 补齐默认路由，避免赋值 location.hash 触发 hashchange 造成二次渲染。
+if (!location.hash) history.replaceState(null, '', '#/overview');
 render();
-if (hasCredentials()) refreshRuntime().then(render);
+if (hasCredentials()) refreshRuntime();

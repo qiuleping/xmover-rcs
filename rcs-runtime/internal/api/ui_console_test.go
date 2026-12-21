@@ -22,9 +22,9 @@ func newConsoleTestHandler() http.Handler {
 func TestConsoleUI(t *testing.T) {
 	h := newConsoleTestHandler()
 
-	// 入口页带骨架标记，且不需要 Authorization。
+	// 入口页带控制台外壳标记（版本值由前端维护，这里只断言标记名），且不需要 Authorization。
 	code, body := getMapUI(t, h, "/console/")
-	if code != http.StatusOK || !strings.Contains(body, `content="skeleton"`) {
+	if code != http.StatusOK || !strings.Contains(body, `name="rcs-console"`) {
 		t.Fatalf("/console/ 应返回控制台外壳，实际 %d", code)
 	}
 
@@ -36,7 +36,7 @@ func TestConsoleUI(t *testing.T) {
 
 	// 未知前端路由回退 index.html（由前端路由表决定页面或 404 页）。
 	code, body = getMapUI(t, h, "/console/tasks/T-20261218-0007")
-	if code != http.StatusOK || !strings.Contains(body, `content="skeleton"`) {
+	if code != http.StatusOK || !strings.Contains(body, `name="rcs-console"`) {
 		t.Fatalf("未知路由应回退 index.html，实际 %d", code)
 	}
 

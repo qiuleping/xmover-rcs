@@ -47,6 +47,8 @@ func (h *AdminHandler) registerConsoleRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/evidence-exports/{exportId}/download", h.consoleDownloadExport)
 	mux.HandleFunc("POST /api/v1/sites/{siteId}/dispatch-reevaluations", h.consoleRequestReevaluation)
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/dispatch-reevaluations/{reevaluationId}", h.consoleGetReevaluation)
+	// D22 运营态势只读（V1.1「运营只读版」）：任务/设备/设施/资源/等待图/告警/生产控制面。
+	h.registerConsoleReadRoutes(mux)
 }
 
 // consoleAuth 校验控制台令牌与站点，返回主体身份与请求 ID。
