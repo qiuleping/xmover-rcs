@@ -7,10 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -773,5 +775,119 @@ func TestOrderHasTypedFields(t *testing.T) {
 	if !orderHasTypedFields(&rcsv1.RobotOrder{Nodes: nodes, Edges: edges,
 		ReleasedThroughSequence: protoUint32(0)}) {
 		t.Errorf("含释放边界应判定为类型化")
+	}
+}
+
+// fakePublishToken 是 mqtt.Token 的同步成功替身（发布在测试内即时完成）。
+type fakePublishToken struct{}
+
+func (fakePublishToken) Wait() bool                     { return true }
+func (fakePublishToken) WaitTimeout(time.Duration) bool { return true }
+func (fakePublishToken) Error() error                   { return nil }
+func (fakePublishToken) Done() <-chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}
+
+// fakeMQTTClient 是 mqtt.Client 的零外发替身：只统计 Publish 次数，
+// 用于断言拒绝前置路径上没有任何出站报文（SendCommand 外发为 0）。
+type fakeMQTTClient struct {
+	mu        sync.Mutex
+	published int
+}
+
+func (f *fakeMQTTClient) IsConnected() bool      { return true }
+func (f *fakeMQTTClient) IsConnectionOpen() bool { return true }
+func (f *fakeMQTTClient) Connect() mqtt.Token    { return fakePublishToken{} }
+func (f *fakeMQTTClient) Disconnect(uint)        {}
+func (f *fakeMQTTClient) Publish(string, byte, bool, interface{}) mqtt.Token {
+	f.mu.Lock()
+	f.published++
+	f.mu.Unlock()
+	return fakePublishToken{}
+}
+func (f *fakeMQTTClient) Subscribe(string, byte, mqtt.MessageHandler) mqtt.Token {
+	return fakePublishToken{}
+}
+func (f *fakeMQTTClient) SubscribeMultiple(map[string]byte, mqtt.MessageHandler) mqtt.Token {
+	return fakePublishToken{}
+}
+func (f *fakeMQTTClient) Unsubscribe(...string) mqtt.Token        { return fakePublishToken{} }
+func (f *fakeMQTTClient) AddRoute(string, mqtt.MessageHandler)    {}
+func (f *fakeMQTTClient) DeleteRoute(string)                      {}
+func (f *fakeMQTTClient) OptionsReader() mqtt.ClientOptionsReader { return mqtt.ClientOptionsReader{} }
+
+// count 返回已发生的 Publish 次数。
+func (f *fakeMQTTClient) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.published
+}
+
+// fakePermitClient 是核心发令许可的最小成功替身（默认无限期有效）。
+type fakePermitClient struct{}
+
+func (fakePermitClient) CheckCommandPermit(_ context.Context, _ *rcsv1.CheckCommandPermitRequest,
+	_ ...grpc.CallOption) (*rcsv1.CheckCommandPermitReply, error) {
+	return &rcsv1.CheckCommandPermitReply{}, nil
+}
+
+// TestOrderContractEmptySegmentsRejectedInObserve 负例（R02-S4）：空授权段属安全前置，
+// observe 模式同样不得外发——拒绝回复、零 MQTT 发布，并按 rejected（而非 would_reject）
+// 记入契约台账。
+func TestOrderContractEmptySegmentsRejectedInObserve(t *testing.T) {
+	cfg := Config{
+		SiteID: "site-a", Namespace: "ns", OrderContractMode: OrderContractObserve,
+		Vehicles: []VehicleConfig{
+			{ID: "AGV-1", Protocol: VersionVDA210, SupportsTypedOrder: true},
+		},
+	}
+	client := &fakeMQTTClient{}
+	s := NewServiceWithPermit(cfg, nil, fakePermitClient{})
+	s.client = client
+	nodes, edges := orderTestNodes("A", "B")
+	rep, err := s.SendCommand(context.Background(), &rcsv1.SendCommandRequest{
+		Context:   &rcsv1.RequestContext{SiteId: "site-a", RequestId: "R1"},
+		Target:    &rcsv1.DeviceSession{DeviceId: "AGV-1"},
+		CommandId: "CMD-EMPTY-SEG",
+		Payload: &rcsv1.SendCommandRequest_RobotOrder{
+			RobotOrder: &rcsv1.RobotOrder{
+				RobotOrderKey: "RK-EMPTY", Nodes: nodes, Edges: edges,
+				StartSequence:           protoUint32(0),
+				TargetPose:              &rcsv1.Pose{MapId: "map-sim", FrameId: "B", XM: 1, YM: 2},
+				ReleasedThroughSequence: protoUint32(2),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("空授权段应返回拒绝回复而非错误: %v", err)
+	}
+	if rep.GetDisposition() != rcsv1.SendCommandReply_REJECTED_BEFORE_SEND ||
+		rep.GetReason().GetCode() != "ORDER_CONTRACT_VIOLATION" {
+		t.Fatalf("observe 模式空授权段必须拒绝外发: %+v", rep)
+	}
+	if !strings.Contains(rep.GetReason().GetMessage(), "AUTHORIZED_SEGMENTS_MISSING") {
+		t.Errorf("拒绝原因应含 AUTHORIZED_SEGMENTS_MISSING: %q", rep.GetReason().GetMessage())
+	}
+	if got := client.count(); got != 0 {
+		t.Errorf("空授权段订单不得外发，实际发布 %d 条", got)
+	}
+	// 台账记为 rejected：安全前置不是兼容性收紧，不得记 would_reject。
+	d := s.device("AGV-1")
+	d.mu.Lock()
+	notes := append([]*rcsv1.Issue(nil), d.contractNotes...)
+	d.mu.Unlock()
+	rejected := false
+	for _, note := range notes {
+		if note.GetCode() == "ORDER_CONTRACT_REJECTED" && note.GetSubject() == "CMD-EMPTY-SEG" {
+			rejected = true
+		}
+		if note.GetCode() == "ORDER_CONTRACT_WOULD_REJECT" {
+			t.Errorf("空授权段不应只记 would_reject: %+v", note)
+		}
+	}
+	if !rejected {
+		t.Errorf("空授权段应记 ORDER_CONTRACT_REJECTED 台账: %+v", notes)
 	}
 }
