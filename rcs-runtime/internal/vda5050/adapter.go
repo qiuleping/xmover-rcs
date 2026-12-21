@@ -683,13 +683,23 @@ func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest
 	}
 	// R08：发布必须落在许可有效窗口内（PermittedUntil）；窗口已过即零发布，
 	// 交由核心重新许可（旧代次/旧尝试号不得借旧窗口外发）。
-	if until := permit.GetPermittedUntil(); until != nil {
-		if now := time.Now(); !now.Before(until.AsTime()) {
-			s.logger.Warn("command permit window expired", "device", d.cfg.ID,
-				"commandId", req.GetCommandId(), "permittedUntil", until.AsTime())
-			return rejectedReply(req, ref, "PERMIT_EXPIRED",
-				"许可有效期已过（PERMIT_EXPIRED），拒绝发布"), nil
-		}
+	//
+	// 缺字段按 fail-closed 处理：核心在 RegisterSendAttempt 登记期写 expires_at，
+	// 但历史行可空、CommandTTL 非正时核心会返回空 until——nil 不代表“无限窗口”，
+	// 而代表“许可无效”。适配器不得补默认窗口，也不在此重复解释窗口语义（23Q0 §11）。
+	until := permit.GetPermittedUntil()
+	if until == nil {
+		s.noteContractViolation(d, req.GetCommandId(), []string{"PERMIT_WINDOW_MISSING"}, "rejected")
+		s.logger.Warn("command permit window missing", "device", d.cfg.ID,
+			"commandId", req.GetCommandId())
+		return rejectedReply(req, ref, "PERMIT_WINDOW_MISSING",
+			"许可缺少 permittedUntil（PERMIT_WINDOW_MISSING），拒绝发布"), nil
+	}
+	if now := time.Now(); !now.Before(until.AsTime()) {
+		s.logger.Warn("command permit window expired", "device", d.cfg.ID,
+			"commandId", req.GetCommandId(), "permittedUntil", until.AsTime())
+		return rejectedReply(req, ref, "PERMIT_EXPIRED",
+			"许可有效期已过（PERMIT_EXPIRED），拒绝发布"), nil
 	}
 
 	switch ref.kind {

@@ -48,7 +48,11 @@ func (f *fakePermit) CheckCommandPermit(_ context.Context, in *rcsv1.CheckComman
 		return nil, f.err
 	}
 	if f.reply == nil {
-		return &rcsv1.CheckCommandPermitReply{}, nil
+		// 默认放行窗口：核心在登记发送尝试时写 expires_at，许可必带有效期；
+		// 缺窗口属 fail-closed 拒绝（PERMIT_WINDOW_MISSING），不能当默认值使用。
+		return &rcsv1.CheckCommandPermitReply{
+			PermittedUntil: timestamppb.New(time.Now().Add(time.Minute)),
+		}, nil
 	}
 	return f.reply, nil
 }
@@ -520,6 +524,7 @@ func TestVDA5050PermitTakeoverAndBoundary(t *testing.T) {
 	broker := startBroker(t)
 	permit := &fakePermit{reply: &rcsv1.CheckCommandPermitReply{
 		LastConfirmedSequence: uint32Ptr(4),
+		PermittedUntil:        timestamppb.New(time.Now().Add(time.Minute)),
 	}}
 	client := startVdaServerWithPermit(t, broker, "site-a", []string{"AGV-30:3.0.1"}, permit, true)
 	collector := vdaCollect(t, broker, "collect-order-takeover", "rcs/sim/v3/order/AGV-30")
@@ -578,7 +583,10 @@ func TestVDA5050PermitTakeoverAndBoundary(t *testing.T) {
 	}
 
 	// 本地尾序号 6 与核心确认 8 不一致：三值核对拒绝，零发布。
-	permit.set(&rcsv1.CheckCommandPermitReply{LastConfirmedSequence: uint32Ptr(8)}, nil)
+	permit.set(&rcsv1.CheckCommandPermitReply{
+		LastConfirmedSequence: uint32Ptr(8),
+		PermittedUntil:        timestamppb.New(time.Now().Add(time.Minute)),
+	}, nil)
 	bad := &rcsv1.RobotOrder{
 		RobotOrderKey: "RK-ADOPT", UpdateIndex: 2, StartSequence: uint32Ptr(6),
 		Nodes: []*rcsv1.RouteNode{
@@ -614,6 +622,62 @@ func TestVDA5050PermitTakeoverAndBoundary(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if got := len(collector.messages()); got != 1 {
 		t.Errorf("许可被拒后不得发布 MQTT，已收报文 %d（期望 1）", got)
+	}
+}
+
+// TestVDA5050PermitWindowMissingZeroPublish 许可缺 permittedUntil：适配器必须
+// fail-closed——零 MQTT 发布、REJECTED_BEFORE_SEND、业务码 PERMIT_WINDOW_MISSING，
+// 并留下 order_contract/rejected 台账（随快照 faults 上报核心）。
+func TestVDA5050PermitWindowMissingZeroPublish(t *testing.T) {
+	ctx := context.Background()
+	broker := startBroker(t)
+	permit := &fakePermit{}
+	client := startVdaServerWithPermit(t, broker, "site-a",
+		[]string{"AGV-21:2.1.0"}, permit, true)
+	collector := vdaCollect(t, broker, "collect-order-window", "rcs/sim/#")
+
+	// 正例对照：带窗口的许可正常外发，证明收集器可用。
+	okOrder := vgTypedOrder(t, "RK-WINDOW-OK")
+	okRep, err := client.SendCommand(ctx, robotOrderReq("site-a", "AGV-21", "CMD-WINDOW-OK", 1, okOrder))
+	if err != nil || okRep.GetDisposition() != rcsv1.SendCommandReply_ATTEMPTED {
+		t.Fatalf("带窗口的许可应放行: rep=%+v err=%v", okRep, err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return len(collector.messages()) >= 1 })
+	baseline := len(collector.messages())
+
+	// 缺窗口：核心许可回复不带 permittedUntil（历史行 expires_at 为空的情形）。
+	permit.set(&rcsv1.CheckCommandPermitReply{}, nil)
+	rep, err := client.SendCommand(ctx, robotOrderReq("site-a", "AGV-21",
+		"CMD-WINDOW-MISSING", 1, vgTypedOrder(t, "RK-WINDOW-MISSING")))
+	if err != nil {
+		t.Fatalf("缺窗口应返回拒绝回复而非 RPC 错误: %v", err)
+	}
+	if rep.GetDisposition() != rcsv1.SendCommandReply_REJECTED_BEFORE_SEND {
+		t.Errorf("缺 permittedUntil 必须零发布（REJECTED_BEFORE_SEND），实际 %v", rep.GetDisposition())
+	}
+	if code := rep.GetReason().GetCode(); code != "PERMIT_WINDOW_MISSING" {
+		t.Errorf("拒绝码应为 PERMIT_WINDOW_MISSING，实际 %q", code)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if got := len(collector.messages()); got != baseline {
+		t.Errorf("缺许可窗口不得发布 MQTT：报文数 %d，期望 %d", got, baseline)
+	}
+	// 台账：order_contract/rejected + PERMIT_WINDOW_MISSING。
+	snap, err := client.GetDeviceState(ctx, &rcsv1.DeviceRequest{
+		Context: vdaDeviceCtx("site-a"), DeviceId: "AGV-21",
+	})
+	if err != nil {
+		t.Fatalf("读取设备快照失败: %v", err)
+	}
+	found := false
+	for _, issue := range snap.GetFaults() {
+		if issue.GetCode() == "ORDER_CONTRACT_REJECTED" &&
+			issue.GetMessage() == "PERMIT_WINDOW_MISSING" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("缺许可窗口必须留 order_contract/rejected 台账，实际 faults=%+v", snap.GetFaults())
 	}
 }
 

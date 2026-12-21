@@ -644,8 +644,14 @@ func (s *Store) setIntentResultLocal(ctx context.Context, siteID, taskID, intent
 	return tx.Commit(ctx)
 }
 
-// setIntentResultTx 在给定事务内写命令意图结果：只改写未终态的结果，终态保持
-// 首次判定（同一事务的段末推进在这里落“段成功”）。
+// setIntentResultTx 在给定事务内写命令意图结果：只允许从“未决/已下发待证据”
+// （NULL / committed / attempted）改写，终态与冻结态保持首次判定（同一事务的段末
+// 推进在这里落“段成功”）。
+//
+// 冻结期（frozen）不在白名单内：冻结期间到达的真实成功证据不会直接落库，而是等
+// 下一次探测解冻（≤ min(ResendAfter×2^(ResendBudget-1), 30s)）后按正常路径复核并重
+// 新落库。对账时看到 frozen 行上“已有设备证据但结果仍冻结”属于预期时序，不是证据
+// 丢失；判定以解冻后的复核结果为准。
 func setIntentResultTx(ctx context.Context, q store.Querier, siteID, taskID,
 	intentID, result string) error {
 	_, err := q.Exec(ctx,
@@ -679,6 +685,9 @@ func (s *Store) recordOrderContractEvent(ctx context.Context, siteID, taskID, ob
 
 // FreezeIntentResult 把命令意图结果冻结为 unknown（R05 对账冻结）：只改写未终态
 // 的结果，幂等；同事务复核租约与代次（R08），旧代次零业务写。
+//
+// 终态白名单同时排除 frozen：许可失败冻结（frozen）是受控对账态，不能被 R05 改写
+// 成 unknown 而退回“结果不明单向门”（冻结只由解冻出口改写）。
 func (s *Store) FreezeIntentResult(ctx context.Context, siteID, taskID, intentID string) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -692,11 +701,85 @@ func (s *Store) FreezeIntentResult(ctx context.Context, siteID, taskID, intentID
 		`UPDATE rcs_core.command_intents
 		 SET result_state=$4, state=$4
 		 WHERE intent_id=$1 AND site_id=$2 AND task_id=$3
-		   AND (result_state IS NULL OR result_state NOT IN ('succeeded','failed','rejected','unknown','recovered'))`,
+		   AND (result_state IS NULL OR result_state NOT IN ('succeeded','failed','rejected','unknown','recovered','frozen'))`,
 		intentID, siteID, taskID, cmdUnknown); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// FreezePermitIntent 把命令意图置为“许可失败冻结”（result_state=frozen）。
+//
+// 与 FreezeIntentResult（R05 去重不可证明，冻结后不再改写）不同，frozen 是受控
+// 对账态而非终态：任务保持 RUNNING，工作者按退避上限做受控复核，复核成功即解冻。
+// 返回 changed=true 表示本次由未冻结迁移为冻结（调用方据此只落一条台账/告警）。
+func (s *Store) FreezePermitIntent(ctx context.Context, siteID, taskID, intentID string) (bool, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := s.commitFenceTx(ctx, tx, siteID, commitOpIntentResult); err != nil {
+		return false, err
+	}
+	var current *string
+	if err := tx.QueryRow(ctx,
+		`SELECT result_state FROM rcs_core.command_intents
+		 WHERE intent_id=$1 AND site_id=$2 AND task_id=$3 FOR UPDATE`,
+		intentID, siteID, taskID).Scan(&current); err != nil {
+		if err == store.ErrNoRows {
+			return false, nil
+		}
+		return false, err
+	}
+	if current != nil && !permitFreezable(*current) {
+		// 已终态（含此前冻结）：保持首次判定，不覆盖。
+		return false, tx.Commit(ctx)
+	}
+	if current != nil && *current == cmdFrozen {
+		return false, tx.Commit(ctx)
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE rcs_core.command_intents SET result_state=$4, state=$4
+		 WHERE intent_id=$1 AND site_id=$2 AND task_id=$3`,
+		intentID, siteID, taskID, cmdFrozen); err != nil {
+		return false, err
+	}
+	return true, tx.Commit(ctx)
+}
+
+// UnfreezeIntentResult 把冻结意图解冻回未决（result_state=NULL、state=committed），
+// 使下一轮按正常路径（含退避重算）重新复核许可；只对 frozen 生效，返回是否改写。
+func (s *Store) UnfreezeIntentResult(ctx context.Context, siteID, taskID, intentID string) (bool, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := s.commitFenceTx(ctx, tx, siteID, commitOpIntentResult); err != nil {
+		return false, err
+	}
+	tag, err := tx.Exec(ctx,
+		`UPDATE rcs_core.command_intents
+		 SET result_state=NULL, state='committed'
+		 WHERE intent_id=$1 AND site_id=$2 AND task_id=$3 AND result_state=$4`,
+		intentID, siteID, taskID, cmdFrozen)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// permitFreezable 判断结果状态是否可被许可失败冻结改写（未终态）。
+func permitFreezable(state string) bool {
+	switch state {
+	case cmdSucceeded, cmdFailed, cmdRejected, cmdUnknown, cmdRecovered:
+		return false
+	}
+	return true
 }
 
 // lockWorkerTask 事务内锁定任务行并读取工作者所需投影字段。
