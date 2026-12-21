@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -288,6 +289,13 @@ func TestConsoleReadEmptyData(t *testing.T) {
 	}
 	if jsonBool(body, "haEnabled") {
 		t.Fatalf("未启用 HA 时 haEnabled 应为 false")
+	}
+	// 租约不存在：leaseTokenPresent 必须为 false（省略即 false），且不出现 leaseToken 原文。
+	if jsonBool(jsonMap(body, "mode"), "leaseTokenPresent") {
+		t.Fatalf("无租约时 leaseTokenPresent 应为 false: %s", string(raw))
+	}
+	if strings.Contains(string(raw), `"leaseToken"`) {
+		t.Fatalf("响应不得出现 leaseToken 字段: %s", string(raw))
 	}
 }
 
@@ -589,8 +597,12 @@ func TestConsoleReadProductionStateAndPermissions(t *testing.T) {
 	if !jsonBool(mode, "exists") || jsonStr(mode, "mode") != "ACTIVE_SYNC" {
 		t.Fatalf("生产模式期望 ACTIVE_SYNC: %s", string(raw))
 	}
-	if jsonStr(mode, "leaseToken") != "" {
-		t.Fatalf("不得返回租约令牌原文")
+	// 租约令牌只暴露"是否存在"：不得出现 leaseToken 字段/原文，存在租约时 present 为 true。
+	if _, ok := mode["leaseToken"]; ok || strings.Contains(string(raw), `"leaseToken"`) {
+		t.Fatalf("响应不得出现 leaseToken 字段: %s", string(raw))
+	}
+	if !jsonBool(mode, "leaseTokenPresent") {
+		t.Fatalf("存在生产租约时 leaseTokenPresent 必须为 true: %s", string(raw))
 	}
 	epoch := jsonMap(body, "epoch")
 	if !jsonBool(epoch, "hasEpoch") || jsonStr(epoch, "epoch") == "" {
