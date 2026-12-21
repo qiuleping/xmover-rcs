@@ -16,6 +16,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -409,7 +410,9 @@ func (s *Store) RecordOrderAuthorization(ctx context.Context, siteID, orderKey, 
 	poseJSON, err := orderAuthJSON(map[string]any{
 		"mapId": pose.GetMapId(), "frameId": pose.GetFrameId(),
 		"xM": pose.GetXM(), "yM": pose.GetYM(), "headingRad": pose.GetHeadingRad(),
-		"poseSource": poseSource,
+		// R02：与订单一致记录期望地图版本，供事后核对与不可变校验。
+		"mapRevision": pose.GetMapRevision(),
+		"poseSource":  poseSource,
 	})
 	if err != nil {
 		return err
@@ -420,7 +423,41 @@ func (s *Store) RecordOrderAuthorization(ctx context.Context, siteID, orderKey, 
 			grantVersion = seg.GetGrantVersion()
 		}
 	}
-	_, err = s.db.Exec(ctx,
+	// R04-03：已产生发送尝试或终态结果的段行属于“已下发的执行证据”，重编译绝不
+	// 能覆盖其 target_pose / 授权段集合，否则证据与车端实际执行的订单不一致。
+	// 同内容重放按幂等放行；内容不同直接拒绝（SEGMENT_AUTHORIZATION_IMMUTABLE）。
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var (
+		curPose, curSegments string
+		attempts             int
+		resultState          *string
+	)
+	err = tx.QueryRow(ctx,
+		`SELECT oa.target_pose::text, oa.authorized_segments::text,
+		        (SELECT count(*) FROM rcs_core.send_attempts sa
+		          WHERE sa.site_id=oa.site_id AND sa.command_id=oa.command_id),
+		        (SELECT ci.result_state FROM rcs_core.command_intents ci
+		          WHERE ci.site_id=oa.site_id AND ci.command_id=oa.command_id LIMIT 1)
+		 FROM rcs_core.order_authorization oa
+		 WHERE oa.site_id=$1 AND oa.order_key=$2 FOR UPDATE`,
+		siteID, orderKey).Scan(&curPose, &curSegments, &attempts, &resultState)
+	if err != nil && err != store.ErrNoRows {
+		return err
+	}
+	if err == nil && (attempts > 0 || resultState != nil) {
+		if !orderAuthJSONEqual(curPose, poseJSON) || !orderAuthJSONEqual(curSegments, segmentsJSON) {
+			return status.Errorf(codes.FailedPrecondition,
+				"SEGMENT_AUTHORIZATION_IMMUTABLE: 订单 %s 已下发（尝试 %d 次），"+
+					"授权段与目标位姿不可被重编译覆盖；请为新版本另起订单键",
+				orderKey, attempts)
+		}
+		return nil
+	}
+	if _, err := tx.Exec(ctx,
 		`INSERT INTO rcs_core.order_authorization
 		 (site_id, order_key, task_id, command_id, task_version,
 		  authorized_segments, target_pose, authorization_version, updated_at)
@@ -433,8 +470,22 @@ func (s *Store) RecordOrderAuthorization(ctx context.Context, siteID, orderKey, 
 		     authorization_version=EXCLUDED.authorization_version,
 		     updated_at=now()`,
 		siteID, orderKey, taskID, commandID, taskVersion, segmentsJSON,
-		poseJSON, int64(grantVersion))
-	return err
+		poseJSON, int64(grantVersion)); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// orderAuthJSONEqual 比较两段授权 JSON 的语义等价（jsonb 文本格式与键序不保证一致）。
+func orderAuthJSONEqual(a, b string) bool {
+	var x, y any
+	if err := json.Unmarshal([]byte(a), &x); err != nil {
+		return false
+	}
+	if err := json.Unmarshal([]byte(b), &y); err != nil {
+		return false
+	}
+	return reflect.DeepEqual(x, y)
 }
 
 // orderPoseSource 标注订单节点位姿来源：单节点订单直接使用车辆可信位姿；

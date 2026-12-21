@@ -649,9 +649,16 @@ func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest
 	switch ref.kind {
 	case "order":
 		// 订单契约校验（23Q0 §3）：缺授权段/目标位姿/释放边界的订单只能来自旧核心。
-		// observe 记“本应拒绝”台账并继续；enforce 拒绝发布（零外发）。
+		// 空授权段属安全前置（订单本身不具备可执行授权），observe 与 enforce 都不得外发；
+		// 其余项属兼容性收紧，observe 只记“本应拒绝”台账并继续。
 		if violations := orderContractViolations(req.GetRobotOrder()); len(violations) > 0 {
-			if s.orderContractMode == OrderContractEnforce {
+			fatal := false
+			for _, v := range violations {
+				if v == "AUTHORIZED_SEGMENTS_MISSING" {
+					fatal = true
+				}
+			}
+			if s.orderContractMode == OrderContractEnforce || fatal {
 				s.noteContractViolation(d, req.GetCommandId(), violations, "rejected")
 				return rejectedReply(req, ref, "ORDER_CONTRACT_VIOLATION",
 					strings.Join(violations, ",")), nil
