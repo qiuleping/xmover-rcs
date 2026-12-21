@@ -310,7 +310,8 @@ func (s *Store) CompleteTaskExecution(ctx context.Context, siteID, taskID string
 // 容量继续计入、保护原因与起始时间落库。读取异常按“不可证明”处理，绝不回滚成释放。
 func (s *Store) settleOccupancy(ctx context.Context, tx store.Tx, siteID, taskID string) (map[string]bool, error) {
 	rows, err := tx.Query(ctx,
-		`SELECT reservation_id, physical_resource_id, state, authorization_version, vehicle_id
+		`SELECT reservation_id, physical_resource_id, state, authorization_version, vehicle_id,
+		        created_at
 		 FROM rcs_core.resource_reservations
 		 WHERE site_id=$1 AND task_id=$2
 		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')
@@ -321,11 +322,13 @@ func (s *Store) settleOccupancy(ctx context.Context, tx store.Tx, siteID, taskID
 	type row struct {
 		id, resourceID, state, vehicleID string
 		authVersion                      int64
+		enteredAt                        time.Time
 	}
 	var pending []row
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.id, &r.resourceID, &r.state, &r.authVersion, &r.vehicleID); err != nil {
+		if err := rows.Scan(&r.id, &r.resourceID, &r.state, &r.authVersion, &r.vehicleID,
+			&r.enteredAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -353,7 +356,8 @@ func (s *Store) settleOccupancy(ctx context.Context, tx store.Tx, siteID, taskID
 			released[r.resourceID] = true
 			continue
 		}
-		evidence, reason := s.departureEvidence(ctx, tx, siteID, segments, r.vehicleID, r.resourceID, r.authVersion)
+		evidence, reason := s.departureEvidence(ctx, tx, siteID, segments, r.vehicleID,
+			r.resourceID, r.authVersion, r.enteredAt)
 		if evidence != "" {
 			if err := releaseReservation(ctx, tx, siteID, r.id, evidence); err != nil {
 				return nil, err
@@ -429,8 +433,12 @@ func taskAuthorizedSegments(ctx context.Context, q store.Querier, siteID, taskID
 }
 
 // departureEvidence 判定单个预约是否具备离开证据，返回证据摘要或保持保护的原因。
+//
+// R03：设施反馈必须在“本次预约进入（创建）之后”观测到，进入前的 clear 只说明
+// 资源曾经空，不能证明本次占用已离开，按 OBSERVATION_BEFORE_ENTRY 继续保护。
 func (s *Store) departureEvidence(ctx context.Context, tx store.Tx, siteID string,
-	segments []authorizedSegmentView, vehicleID, resourceID string, authVersion int64) (string, string) {
+	segments []authorizedSegmentView, vehicleID, resourceID string, authVersion int64,
+	enteredAt time.Time) (string, string) {
 	// 1) 可信位置：车辆位姿新鲜且已在该段授权出口节点（已离开冲突区）。
 	if vehicleID != "" {
 		node, fresh, err := trustedVehicleNode(ctx, tx, siteID, vehicleID, occupancyMaxAge)
@@ -463,6 +471,10 @@ func (s *Store) departureEvidence(ctx context.Context, tx store.Tx, siteID strin
 	if obs.observedAt.IsZero() || time.Since(obs.observedAt) > occupancyMaxAge {
 		return "", "OBSERVATION_STALE"
 	}
+	if !enteredAt.IsZero() && obs.observedAt.Before(enteredAt) {
+		// 进入前的 clear 不是本次占用的离开证据。
+		return "", "OBSERVATION_BEFORE_ENTRY"
+	}
 	if obs.occupancy != "clear" {
 		return "", protectionReason(obs.occupancy)
 	}
@@ -482,13 +494,12 @@ type occupancyObs struct {
 
 // occupancyObservation 读取资源实占观测；无观测返回 nil（不得据此推断为空）。
 //
-// 来源可信判定取“上报设备”：sensor_or_source_id 有值时优先，缺省回退 device_id
-// （该行由哪个设备写入，来源就是哪个设备），两者都为空才视为来源不可信。
+// R03：来源可信只认上报来源字段 sensor_or_source_id；缺省即“来源不可识别”，
+// 不得回退 device_id（写入设备不等于观测来源，回退会让 UNKNOWN 来源冒充可信）。
 func occupancyObservation(ctx context.Context, q store.Querier, siteID, resourceID string) (*occupancyObs, error) {
 	var obs occupancyObs
 	err := q.QueryRow(ctx,
-		`SELECT occupancy, COALESCE(NULLIF(sensor_or_source_id,''), device_id),
-		        authorization_version, observed_at
+		`SELECT occupancy, COALESCE(sensor_or_source_id,''), authorization_version, observed_at
 		 FROM rcs_core.device_occupancy
 		 WHERE site_id=$1 AND physical_resource_id=$2`, siteID, resourceID).
 		Scan(&obs.occupancy, &obs.sourceID, &obs.authVersion, &obs.observedAt)
