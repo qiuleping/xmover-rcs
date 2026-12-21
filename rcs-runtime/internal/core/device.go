@@ -28,6 +28,9 @@ const (
 	cmdFailed    = "failed"
 	cmdRejected  = "rejected"
 	cmdUnknown   = "unknown"
+	// cmdRecovered 是“位置已到、终态未知”的停摆恢复结果：移动已由可信位置证明，
+	// 但不能记成 succeeded，保留可审计的独立终态。
+	cmdRecovered = "recovered"
 )
 
 // GetDeviceSession 返回设备当前会话代次；未登记返回 0（08契约 §4）。
@@ -408,7 +411,7 @@ func (s *Store) CheckCommandPermit(ctx context.Context, siteID string,
 // commandTerminal 判断命令结果状态是否为终态（终态不再允许外发或被新证据覆盖）。
 func commandTerminal(state string) bool {
 	switch state {
-	case cmdSucceeded, cmdFailed, cmdRejected, cmdUnknown:
+	case cmdSucceeded, cmdFailed, cmdRejected, cmdUnknown, cmdRecovered:
 		return true
 	}
 	return false

@@ -1555,7 +1555,14 @@ func (w *Worker) recoverStalledSegment(ctx context.Context, taskID, deviceID str
 	if perr != nil {
 		return false, perr
 	}
-	if node != toNode || !poseUsable(pose) {
+	if !poseUsable(pose) {
+		// 段末停摆且定位不可用：既无法恢复也无法重派，单独告警给运维。
+		w.cfg.Logger.Warn("stalled segment evidence missing and position unavailable",
+			"taskId", taskID, "deviceId", deviceID, "orderKey", orderKey,
+			"toNode", toNode, "stalledSeconds", ageSeconds)
+		return false, nil
+	}
+	if node != toNode {
 		return false, nil
 	}
 	w.st.recordOrderContractEvent(ctx, w.cfg.SiteID, taskID, it.commandID,

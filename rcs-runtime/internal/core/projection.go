@@ -31,32 +31,39 @@ const defaultProjectionDomain = "default"
 
 // validateProjectionWaitPoints 校验“段末等待点”的可解析性，而不是要求
 // wait_point_id == end_node：走廊边 A→B 的等待点可以指向更远的 B2，订单编译
-// 正是靠它在 B 不停、继续走到 B2 收段。因此这里只拒绝两类制品：
-//  1. 等待点节点在本次发布中不存在（拼写错误/漏发布节点）；
+// 正是靠它在 B 不停、继续走到 B2 收段。激活只拒绝三类不可执行制品：
+//  1. 边端点或等待点在本次发布中没有节点位姿（p.nodes 缺失，边端点不能代替）；
 //  2. 等待点从边终点沿已发布有向边不可达（超过 32 跳上限）。
 //
 // 段末的最终判定在订单编译期（hop.EndNode == station 或
-// hop.WaitPointID == hop.EndNode 才收段），激活只做拓扑可解析性拦截。
+// hop.WaitPointID == hop.EndNode 才收段）。
+//
+// 复杂度：反向图构建 O(E)，每个不同等待点做一次限深 32 的反向 BFS 并缓存，
+// 常见发布（等待点远少于边）接近 O(V+E)，避免逐边 BFS 的 O(E·(V+E))。
 func validateProjectionWaitPoints(p *releaseProjection) error {
-	nodes := make(map[string]bool, len(p.nodes))
+	poses := make(map[string]bool, len(p.nodes))
 	for nodeID := range p.nodes {
-		nodes[nodeID] = true
+		poses[nodeID] = true
 	}
-	adj := make(map[string][]string, len(p.edges))
-	for _, e := range p.edges {
-		nodes[e.StartNode], nodes[e.EndNode] = true, true
-		adj[e.StartNode] = append(adj[e.StartNode], e.EndNode)
-	}
+	reach := newWaitPointReachability(p.edges)
 	for edgeID, e := range p.edges {
+		for _, node := range []string{e.StartNode, e.EndNode} {
+			if !poses[node] {
+				return status.Errorf(codes.FailedPrecondition,
+					"EDGE_WAIT_POINT_INVALID: 边 %s（%s→%s）的端点 %q 没有节点位姿；"+
+						"发布要求边端点必须出现在地图节点中", edgeID, e.StartNode, e.EndNode, node)
+			}
+		}
 		if e.WaitPointID == "" {
 			continue
 		}
-		if !nodes[e.WaitPointID] {
+		// 节点存在性只认发布位姿（p.nodes），不能把边端点当作“节点存在”。
+		if !poses[e.WaitPointID] {
 			return status.Errorf(codes.FailedPrecondition,
-				"EDGE_WAIT_POINT_INVALID: 边 %s（%s→%s）的等待点 %q 不在本次发布的节点集合中",
+				"EDGE_WAIT_POINT_INVALID: 边 %s（%s→%s）的等待点 %q 在本次发布中没有节点位姿",
 				edgeID, e.StartNode, e.EndNode, e.WaitPointID)
 		}
-		if !reachableWithin(adj, e.EndNode, e.WaitPointID, maxWaitPointHops) {
+		if !reach.canReach(e.EndNode, e.WaitPointID) {
 			return status.Errorf(codes.FailedPrecondition,
 				"EDGE_WAIT_POINT_INVALID: 边 %s（%s→%s）的等待点 %q 从段末节点沿已发布边"+
 					"超过 %d 跳不可达", edgeID, e.StartNode, e.EndNode, e.WaitPointID,
@@ -69,35 +76,49 @@ func validateProjectionWaitPoints(p *releaseProjection) error {
 // maxWaitPointHops 是“段末节点→等待点”的解析上限，与订单编译的段内跳数上限一致。
 const maxWaitPointHops = 32
 
-// reachableWithin 判断 from 能否在 maxHops 跳内沿有向边到达 to（含 0 跳）。
-func reachableWithin(adj map[string][]string, from, to string, maxHops int) bool {
-	if from == to {
-		return true
+// waitPointReachability 缓存“哪些节点能在 32 跳内到达某等待点”：
+// 反向图只构建一次，每个等待点做一次限深反向 BFS，结果按等待点复用。
+type waitPointReachability struct {
+	rev   map[string][]string
+	cache map[string]map[string]bool
+}
+
+func newWaitPointReachability(edges map[string]projectionEdge) *waitPointReachability {
+	rev := make(map[string][]string, len(edges))
+	for _, e := range edges {
+		rev[e.EndNode] = append(rev[e.EndNode], e.StartNode)
 	}
-	type item struct {
-		node string
-		hops int
-	}
-	queue := []item{{from, 0}}
-	visited := map[string]bool{from: true}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		if cur.hops >= maxHops {
-			continue
+	return &waitPointReachability{rev: rev, cache: make(map[string]map[string]bool)}
+}
+
+// canReach 判断 from 能否在 maxWaitPointHops 跳内沿有向边到达 waitPoint（含 0 跳）。
+func (r *waitPointReachability) canReach(from, waitPoint string) bool {
+	set, ok := r.cache[waitPoint]
+	if !ok {
+		set = make(map[string]bool)
+		type item struct {
+			node string
+			hops int
 		}
-		for _, next := range adj[cur.node] {
-			if next == to {
-				return true
-			}
-			if visited[next] {
+		queue := []item{{waitPoint, 0}}
+		set[waitPoint] = true
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if cur.hops >= maxWaitPointHops {
 				continue
 			}
-			visited[next] = true
-			queue = append(queue, item{next, cur.hops + 1})
+			for _, prev := range r.rev[cur.node] {
+				if set[prev] {
+					continue
+				}
+				set[prev] = true
+				queue = append(queue, item{prev, cur.hops + 1})
+			}
 		}
+		r.cache[waitPoint] = set
 	}
-	return false
+	return set[from]
 }
 
 // manifestArtifactID 是清单制品的固定 artifactId（与 rcs-map 冻结约定一致）。

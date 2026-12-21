@@ -627,7 +627,7 @@ func promoteDependents(ctx context.Context, tx store.Tx, siteID, completedTaskID
 // 只判空会漏掉已下发的情况——`RegisterSendAttempt` 在登记发送尝试时已把
 // `result_state` 写成 `attempted`，此后许可永久拒绝再写 `rejected` 会命中 0 行，
 // 意图永远停在 `attempted`：任务既不收敛也不释放，且每轮都会重复告警。
-// 终态（succeeded/failed/rejected/unknown）保持首次判定，不被后来的本地判定覆盖。
+// 终态（succeeded/failed/rejected/unknown/recovered）保持首次判定，不被后来的本地判定覆盖。
 func (s *Store) setIntentResultLocal(ctx context.Context, siteID, taskID, intentID, result string) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -692,7 +692,7 @@ func (s *Store) FreezeIntentResult(ctx context.Context, siteID, taskID, intentID
 		`UPDATE rcs_core.command_intents
 		 SET result_state=$4, state=$4
 		 WHERE intent_id=$1 AND site_id=$2 AND task_id=$3
-		   AND (result_state IS NULL OR result_state NOT IN ('succeeded','failed','rejected','unknown'))`,
+		   AND (result_state IS NULL OR result_state NOT IN ('succeeded','failed','rejected','unknown','recovered'))`,
 		intentID, siteID, taskID, cmdUnknown); err != nil {
 		return err
 	}

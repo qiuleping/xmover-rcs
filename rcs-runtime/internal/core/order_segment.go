@@ -330,7 +330,7 @@ func (s *Store) AdvanceOrderSegment(ctx context.Context, siteID, deviceID, taskI
 		return false, err
 	}
 	// 最后置旧命令成功：顺序保证续段已落库后本段才收敛。
-	if err := setIntentResultTx(ctx, tx, siteID, taskID, base.intentID, cmdSucceeded); err != nil {
+	if err := setIntentResultTx(ctx, tx, siteID, taskID, base.intentID, cmdRecovered); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -344,7 +344,7 @@ func (s *Store) AdvanceOrderSegment(ctx context.Context, siteID, deviceID, taskI
 
 // RecoverStalledSegment 处理“段末停摆”：车辆已到段末但适配器长期无终态证据时，
 // 确认本段（以可信位置到达为证据）并在同一事务创建续段意图，使下一段以新订单键、
-// 新命令重派；旧意图置 succeeded（移动已完成），重复调用幂等。
+// 新命令重派；旧意图置 recovered（位置已到、终态未知，不记成成功），重复调用幂等。
 //
 // 与 AdvanceOrderSegment 的差异：不要求发送尝试 disposition=succeeded（正是缺失
 // 终态证据才需要恢复）；仍校验段行确为 partial 段，末段不得走该路径，避免重复
@@ -388,7 +388,7 @@ func (s *Store) RecoverStalledSegment(ctx context.Context, siteID, deviceID, tas
 	if err != nil {
 		return false, err
 	}
-	if err := setIntentResultTx(ctx, tx, siteID, taskID, base.intentID, cmdSucceeded); err != nil {
+	if err := setIntentResultTx(ctx, tx, siteID, taskID, base.intentID, cmdRecovered); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
