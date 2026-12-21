@@ -477,10 +477,10 @@ func (s *Store) applyReleaseProjection(ctx context.Context, tx store.Tx, siteID,
 			if _, err := tx.Exec(ctx,
 				`INSERT INTO rcs_core.map_node_poses
 				 (site_id, activation_id, map_id, node_id, frame_id, x_m, y_m, heading_rad,
-				  map_revision)
-				 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+				  map_revision, release_id)
+				 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
 				siteID, activationID, n.MapID, n.NodeID, n.FrameID,
-				n.XM, n.YM, n.HeadingRad, n.MapRevision); err != nil {
+				n.XM, n.YM, n.HeadingRad, n.MapRevision, releaseID); err != nil {
 				return nil, err
 			}
 		}
