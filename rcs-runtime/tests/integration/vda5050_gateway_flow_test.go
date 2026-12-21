@@ -69,7 +69,9 @@ func vgTypedOrder(t *testing.T, key string) *rcsv1.RobotOrder {
 		RobotOrderKey: key, UpdateIndex: 0,
 		StartSequence:           uint32Ptr(0),
 		ReleasedThroughSequence: uint32Ptr(2),
-		BusinessPhase:           rcsv1.BusinessPhase_BUSINESS_PHASE_PICK,
+		// R02：v2 段订单必须声明地图版本，车端 maps[] 需一致（23Q0 §11.5）。
+		MapRevision:   "a1b2c3d4e5f60718",
+		BusinessPhase: rcsv1.BusinessPhase_BUSINESS_PHASE_PICK,
 		Nodes: []*rcsv1.RouteNode{
 			{NodeId: "N1", Pose: &rcsv1.Pose{MapId: "map-sim", XM: 1, YM: 1}},
 			{NodeId: "N2", Pose: &rcsv1.Pose{MapId: "map-sim", XM: 5, YM: 1},
@@ -79,6 +81,13 @@ func vgTypedOrder(t *testing.T, key string) *rcsv1.RobotOrder {
 				}}},
 		},
 		Edges: []*rcsv1.RouteEdge{{EdgeId: "E1", StartNodeId: "N1", EndNodeId: "N2"}},
+		// 授权证据随订单下发（R02-S4）：缺授权段的订单属安全前置不满足，
+		// 两种契约模式下都会被适配器拒绝，夹具必须给出完整授权段与目标位姿。
+		AuthorizedSegments: []*rcsv1.AuthorizedSegment{{
+			SegmentId: "SEG-E1", FromSequence: 0, ToSequence: 2,
+			EntryNodeId: "N1", ExitNodeId: "N2",
+		}},
+		TargetPose: &rcsv1.Pose{MapId: "map-sim", FrameId: "N2", XM: 5, YM: 1},
 	}
 }
 
@@ -92,7 +101,7 @@ func TestVDA5050GatewaySessionDuplicateDropAndOutOfOrder(t *testing.T) {
 	collector := vdaCollect(t, broker, "collect-gw-order", "rcs/sim/order/AGV-21")
 
 	rec := simulator.NewRecorder(20261218)
-	veh := simulator.NewVehicle("AGV-21", "2.1.0", "rcs/sim", broker, rec,
+	veh := simulator.NewVehicleWithSpec(simulator.VehicleSpec{ID: "AGV-21", Version: "2.1.0", StateQoS: -1, MapVersion: "a1b2c3d4e5f60718"}, "rcs/sim", broker, rec,
 		slog.New(slog.NewTextHandler(nopWriter{}, nil)))
 	if err := veh.Connect(ctx); err != nil {
 		t.Fatalf("仿真车辆连接失败: %v", err)
@@ -250,9 +259,13 @@ func TestVDA5050GatewayPermitRevocationZeroPublish(t *testing.T) {
 	waitFor(t, 5*time.Second, func() bool { return len(collect21.messages()) >= 1 })
 
 	// 许可撤销：AGV-30 零发布，处置 REJECTED_BEFORE_SEND。
+	// AGV-30 是 3.0.1 未登记车型（地图版本能力 NONE）：本用例只验许可，
+	// 不声明 revision，避免被能力门禁先行拒绝而掩盖许可码。
 	permit.set(nil, status.Error(codes.FailedPrecondition, "DEVICE_FROZEN: 设备冻结等待对账"))
+	order30 := vgTypedOrder(t, "RK-P2")
+	order30.MapRevision = ""
 	denied, err := client.SendCommand(ctx, gatewayOrderReq("site-a", "AGV-30", "CMD-P2",
-		vgTypedOrder(t, "RK-P2")))
+		order30))
 	if err != nil {
 		t.Fatalf("许可被拒应返回拒绝回复: %v", err)
 	}
@@ -268,7 +281,7 @@ func TestVDA5050GatewayPermitRevocationZeroPublish(t *testing.T) {
 	// 恢复许可：AGV-30 可下发；AGV-21 不受影响（独立设备并行）。
 	permit.set(nil, nil)
 	again, err := client.SendCommand(ctx, gatewayOrderReq("site-a", "AGV-30", "CMD-P2",
-		vgTypedOrder(t, "RK-P2")))
+		order30))
 	if err != nil || again.GetDisposition() != rcsv1.SendCommandReply_ATTEMPTED {
 		t.Fatalf("许可恢复后订单应下发: rep=%+v err=%v", again, err)
 	}
@@ -287,7 +300,8 @@ func TestVDA5050GatewayRestartNewSession(t *testing.T) {
 	cfg := vda5050.Config{
 		SiteID: "site-a", MQTTAddr: broker, Namespace: "rcs/sim", StaleAfter: 30,
 		Vehicles: []vda5050.VehicleConfig{{
-			ID: "AGV-21", Protocol: "2.1.0", Model: "sim-agv", SupportsTypedOrder: true,
+			ID: "AGV-21", Protocol: "2.1.0", Model: "sim-agv",
+			VehicleType: "SIM-01", SupportsTypedOrder: true,
 		}},
 	}
 	logger := slog.New(slog.NewTextHandler(nopWriter{}, nil))
@@ -299,7 +313,7 @@ func TestVDA5050GatewayRestartNewSession(t *testing.T) {
 	orders := vdaCollect(t, broker, "collect-restart-order", "rcs/sim/order/AGV-21")
 
 	rec := simulator.NewRecorder(20261219)
-	veh := simulator.NewVehicle("AGV-21", "2.1.0", "rcs/sim", broker, rec, logger)
+	veh := simulator.NewVehicleWithSpec(simulator.VehicleSpec{ID: "AGV-21", Version: "2.1.0", StateQoS: -1, MapVersion: "a1b2c3d4e5f60718"}, "rcs/sim", broker, rec, logger)
 	if err := veh.Connect(ctx); err != nil {
 		t.Fatalf("仿真车辆连接失败: %v", err)
 	}
@@ -547,6 +561,71 @@ func TestVDA5050ProfileInboundStateRouting(t *testing.T) {
 	}
 }
 
+// TestR0504UnregisteredProfileNoQueryNoDedup（I07/R05-04）——未登记 Factsheet 的
+// 车型不得默认“可查询 + 可去重”：核心的 !query||!dedup 门禁据此冻结对账、禁止
+// 按原命令 ID 重发；只有已签收车型（SIM-01）才显式声明两项能力。
+func TestR0504UnregisteredProfileNoQueryNoDedup(t *testing.T) {
+	ctx := context.Background()
+	broker := startBroker(t)
+	cfg := vda5050.Config{
+		SiteID: "site-a", MQTTAddr: broker, Namespace: "rcs/sim", StaleAfter: 30,
+		Vehicles: []vda5050.VehicleConfig{{
+			ID: "UNREG-1", Protocol: "2.1.0", Model: "unregistered-sim",
+			SupportsTypedOrder: true,
+		}},
+	}
+	svc := vda5050.NewServiceWithPermit(cfg,
+		slog.New(slog.NewTextHandler(nopWriter{}, nil)), &fakePermit{})
+	if err := svc.Start(ctx, broker); err != nil {
+		t.Fatalf("适配器连接 broker 失败: %v", err)
+	}
+	t.Cleanup(svc.Stop)
+	client := bufconnRobotClient(t, svc)
+	caps, err := client.GetCapabilities(ctx, &rcsv1.DeviceRequest{
+		Context: vdaDeviceCtx("site-a"), DeviceId: "UNREG-1",
+	})
+	if err != nil {
+		t.Fatalf("读取能力失败: %v", err)
+	}
+	if !strings.Contains(caps.GetProfileRevision(), "factsheet=MISSING") {
+		t.Errorf("未登记车型应标注 factsheet=MISSING，实际 %q", caps.GetProfileRevision())
+	}
+	action := func(t *testing.T, caps *rcsv1.DeviceCapabilities, name string) *rcsv1.SupportedAction {
+		t.Helper()
+		for _, a := range caps.GetActions() {
+			if a.GetActionType() == name {
+				return a
+			}
+		}
+		t.Fatalf("能力表缺少动作 %s", name)
+		return nil
+	}
+	for _, name := range []string{"pick", "drop", "startCharging", "finishResponse"} {
+		a := action(t, caps, name)
+		if a.GetCanQueryResult() || a.GetCanDeduplicate() {
+			t.Errorf("未登记车型动作 %s 不得默认可查询/可去重（query=%v dedup=%v）",
+				name, a.GetCanQueryResult(), a.GetCanDeduplicate())
+		}
+	}
+	if a := action(t, caps, "robotOrder"); !a.GetCanQueryResult() || !a.GetCanDeduplicate() {
+		t.Errorf("网关通道 robotOrder 的协议级查询/去重能力不应被车型降级")
+	}
+
+	// 对照：已签收 SIM-01 才显式声明两项能力。
+	confirmed := startVdaServer(t, broker, "site-a", []string{"UNREG-1:2.1.0"})
+	caps2, err := confirmed.GetCapabilities(ctx, &rcsv1.DeviceRequest{
+		Context: vdaDeviceCtx("site-a"), DeviceId: "UNREG-1",
+	})
+	if err != nil {
+		t.Fatalf("读取已签收车型能力失败: %v", err)
+	}
+	pick := action(t, caps2, "pick")
+	if !pick.GetCanQueryResult() || !pick.GetCanDeduplicate() {
+		t.Errorf("已签收 SIM-01 的 pick 应声明可查询/可去重（query=%v dedup=%v）",
+			pick.GetCanQueryResult(), pick.GetCanDeduplicate())
+	}
+}
+
 // TestVDA5050GatewayEPProfile 校验 XMover EP 2.0.0：
 // profile 主题、首单更新号映射、未释放尾段裁剪、endnode 与数组型参数、
 // 单数 instantAction 主题。
@@ -585,6 +664,9 @@ func TestVDA5050GatewayEPProfile(t *testing.T) {
 		"XQE/v2/EP/SN-EP-1/instantAction")
 
 	order := vgTypedOrder(t, "RK-EP-1")
+	// EP 2.0.0 车型未签收地图版本能力（NONE）：本用例只校验机型协议编码，
+	// 不声明 revision，避免触发能力门禁；R02 由 2.1.0 主车型用例覆盖。
+	order.MapRevision = ""
 	// 三节点两段：base 释放到序号 2，未释放尾节点被 EP 裁剪。
 	order.Nodes = append(order.Nodes, &rcsv1.RouteNode{
 		NodeId: "N3", Pose: &rcsv1.Pose{MapId: "map-sim", XM: 9, YM: 1}})

@@ -103,6 +103,15 @@ func startVdaServer(t *testing.T, broker, siteID string, vehicles []string) rcsv
 	return startVdaServerWithPermit(t, broker, siteID, vehicles, &fakePermit{}, true)
 }
 
+// vehicleTypeForTest 给 2.1.0 夹具指定已签收地图版本能力的车型（SIM-01）；
+// 其他线协议保持未登记车型，沿用 fallback 主题/编码。
+func vehicleTypeForTest(protocol string) string {
+	if protocol == "2.1.0" {
+		return "SIM-01"
+	}
+	return ""
+}
+
 // startVdaServerWithPermit 按指定许可客户端与类型化订单能力启动适配器。
 func startVdaServerWithPermit(t *testing.T, broker, siteID string, vehicles []string,
 	permit vda5050.PermitClient, typedOrder bool) rcsv1.RobotAdapterClient {
@@ -112,6 +121,10 @@ func startVdaServerWithPermit(t *testing.T, broker, siteID string, vehicles []st
 		parts := strings.Split(v, ":")
 		cfg.Vehicles = append(cfg.Vehicles, vda5050.VehicleConfig{
 			ID: parts[0], Protocol: parts[1], Model: "sim-agv",
+			// 2.1.0 夹具车型显式声明为 SIM-01：地图版本能力（LOAD_CONFIRM）来自
+			// 车型 profile，未显式声明会落到 fallback（能力 NONE），带 revision 的
+			// 类型化订单会被能力门禁拒绝。
+			VehicleType:        vehicleTypeForTest(parts[1]),
 			MapRevisions:       []string{"map-sim"},
 			SupportsTypedOrder: typedOrder,
 			TypedOrderFeatures: []string{"edge_actions", "reverse_travel", "order_actions"},
@@ -260,6 +273,12 @@ func TestVDA5050OrderAndRecovery(t *testing.T) {
 			{NodeId: "N2", Pose: &rcsv1.Pose{MapId: "map-sim", FrameId: "map-sim", XM: 5, YM: 1}},
 		},
 		Edges: []*rcsv1.RouteEdge{{EdgeId: "E1", StartNodeId: "N1", EndNodeId: "N2"}},
+		// 授权证据（R02-S4）：空授权段属安全前置，适配器两种模式都拒绝外发。
+		AuthorizedSegments: []*rcsv1.AuthorizedSegment{{
+			SegmentId: "SEG-E1", FromSequence: 0, ToSequence: 2,
+			EntryNodeId: "N1", ExitNodeId: "N2",
+		}},
+		TargetPose: &rcsv1.Pose{MapId: "map-sim", FrameId: "N2", XM: 5, YM: 1},
 	}
 	rep, err := client.SendCommand(ctx, robotOrderReq("site-a", "AGV-21", "CMD-O1", 1, order))
 	if err != nil {
@@ -514,6 +533,11 @@ func TestVDA5050PermitTakeoverAndBoundary(t *testing.T) {
 			{NodeId: "N4", Pose: &rcsv1.Pose{MapId: "map-sim", XM: 4, YM: 4}},
 		},
 		Edges: []*rcsv1.RouteEdge{{EdgeId: "E3", StartNodeId: "N3", EndNodeId: "N4"}},
+		AuthorizedSegments: []*rcsv1.AuthorizedSegment{{
+			SegmentId: "SEG-E3", FromSequence: 4, ToSequence: 6,
+			EntryNodeId: "N3", ExitNodeId: "N4",
+		}},
+		TargetPose: &rcsv1.Pose{MapId: "map-sim", FrameId: "N4", XM: 4, YM: 4},
 	}
 	rep, err := client.SendCommand(ctx, robotOrderReq("site-a", "AGV-30", "CMD-ADOPT", 1, cont))
 	if err != nil {
@@ -562,6 +586,11 @@ func TestVDA5050PermitTakeoverAndBoundary(t *testing.T) {
 			{NodeId: "N5", Pose: &rcsv1.Pose{MapId: "map-sim", XM: 5, YM: 5}},
 		},
 		Edges: []*rcsv1.RouteEdge{{EdgeId: "E4", StartNodeId: "N4", EndNodeId: "N5"}},
+		AuthorizedSegments: []*rcsv1.AuthorizedSegment{{
+			SegmentId: "SEG-E4", FromSequence: 6, ToSequence: 8,
+			EntryNodeId: "N4", ExitNodeId: "N5",
+		}},
+		TargetPose: &rcsv1.Pose{MapId: "map-sim", FrameId: "N5", XM: 5, YM: 5},
 	}
 	if _, err := client.SendCommand(ctx, robotOrderReq("site-a", "AGV-30", "CMD-CONFLICT", 1, bad)); err == nil ||
 		!strings.Contains(err.Error(), "SEQUENCE_STATE_CONFLICT") {
@@ -638,6 +667,13 @@ func TestVDA5050TypedOrderCapabilityGate(t *testing.T) {
 			{NodeId: "N2", Pose: &rcsv1.Pose{MapId: "map-sim", XM: 2, YM: 2}},
 		},
 		Edges: []*rcsv1.RouteEdge{{EdgeId: "E1", StartNodeId: "N1", EndNodeId: "N2"}},
+		// 基础订单（能力位 false）不得携带类型化字段，但授权段与目标位姿属
+		// 安全前置（R02-S4），缺失即被拒；释放边界缺失由 observe 窗口记台账。
+		AuthorizedSegments: []*rcsv1.AuthorizedSegment{{
+			SegmentId: "SEG-E1", FromSequence: 0, ToSequence: 2,
+			EntryNodeId: "N1", ExitNodeId: "N2",
+		}},
+		TargetPose: &rcsv1.Pose{MapId: "map-sim", FrameId: "N2", XM: 2, YM: 2},
 	}
 	basicRep, err := client.SendCommand(ctx, robotOrderReq("site-a", "AGV-21", "CMD-BASIC", 1, basic))
 	if err != nil || basicRep.GetDisposition() != rcsv1.SendCommandReply_ATTEMPTED {

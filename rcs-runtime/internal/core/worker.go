@@ -25,6 +25,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"rcs.local/runtime/internal/devicecore"
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 	"rcs.local/runtime/internal/ha"
 	"rcs.local/runtime/internal/store"
@@ -67,22 +68,59 @@ end
 // WorkerConfig 是站点工作者配置：核心存储与调度引擎、外部 Lua/机器人/外设
 // 客户端、轮询间隔与默认工作流脚本（可由部署配置覆盖脚本内容）。
 type WorkerConfig struct {
-	SiteID           string
-	Interval         time.Duration
-	CommandTTL       time.Duration
-	ResendAfter      time.Duration
-	WorkflowID       string
-	WorkflowRevision string
-	WorkflowSource   []byte
+	SiteID      string
+	Interval    time.Duration
+	CommandTTL  time.Duration
+	ResendAfter time.Duration
+	// SegmentStallTimeout 是段末停摆恢复阈值：车辆已到段末、适配器在该时长内仍无
+	// 终态证据时，告警并确认本段、创建续段意图（新订单键/新命令重派）。只对
+	// partial 段生效（末段不重派，避免重复物理动作）；0 表示 max(5*ResendAfter, 10s)。
+	SegmentStallTimeout time.Duration
+	WorkflowID          string
+	WorkflowRevision    string
+	WorkflowSource      []byte
 	// MaintainInterval 是交通兜底维护周期（撤销超窗未放行预约、解除等待闭环）。
 	// 与调度轮询解耦：按周期触发，后台执行，不阻塞调度主循环。
 	MaintainInterval time.Duration
 	// MaintainTimeout 是单次兜底维护（一次撤销或一次死锁检测）的事务预算。
 	MaintainTimeout time.Duration
-	Lua             rcsv1.LuaRuntimeClient
-	Robot           rcsv1.RobotAdapterClient
-	Periph          rcsv1.PeripheralAdapterClient
-	Logger          *slog.Logger
+	// PositionMaxAge 是订单编译可接受的可信位姿最大年龄（R04：过期定位按未知
+	// 处理并拒绝下发）；0 表示不按年龄过滤（仅用于纯单元测试夹具）。
+	PositionMaxAge time.Duration
+	// OrderContractMode 是订单契约模式（Q1 站点开关）：
+	//   observe = 只记录“本应拒绝/本应转对账”的证据不足判定，业务推进保持旧行为；
+	//   enforce = 按新语义处理（证据不足冻结命令并转对账，不重发）。
+	// 协议层成功判定本身不随该开关放宽（23Q0 §2.1 是无条件收紧）。
+	OrderContractMode OrderContractMode
+	Lua               rcsv1.LuaRuntimeClient
+	Robot             rcsv1.RobotAdapterClient
+	Periph            rcsv1.PeripheralAdapterClient
+	Logger            *slog.Logger
+}
+
+// OrderContractMode 是订单契约兼容窗口的站点开关（observe / enforce）。
+// 与适配器共用 devicecore 的同一份定义与解析，避免默认值漂移。
+type OrderContractMode = devicecore.OrderContractMode
+
+const (
+	// OrderContractObserve 是默认模式：记录证据不足判定，不改业务结果。
+	OrderContractObserve = devicecore.OrderContractObserve
+	// OrderContractEnforce 按新语义处理：证据不足即冻结对账，禁止“停车即成功”。
+	OrderContractEnforce = devicecore.OrderContractEnforce
+)
+
+// ParseOrderContractMode 解析站点开关取值；空值取默认 observe，非法值报错。
+func ParseOrderContractMode(raw string) (OrderContractMode, error) {
+	mode, err := devicecore.ParseOrderContractMode(raw)
+	if err != nil {
+		return "", status.Errorf(codes.InvalidArgument, "INVALID_CONFIG: %v", err)
+	}
+	return mode, nil
+}
+
+// enforceOrderContract 判断站点是否按新订单契约语义处理证据不足。
+func (w *Worker) enforceOrderContract() bool {
+	return w.cfg.OrderContractMode == OrderContractEnforce
 }
 
 // Worker 是站点调度与命令工作者：串行推进单站点调度、任务流程与命令下发。
@@ -105,6 +143,8 @@ type Worker struct {
 	// typedOrderCache 缓存每台车是否接受类型化订单（30 秒），避免每个调度
 	// 周期都调用探测；无法确认能力时退回基础动作，保持旧车型可用。
 	typedOrderCache map[string]typedOrderCapability
+	// contractLedgerSeen 是契约台账限频表（模式|任务|命令 → 最近落库时间）。
+	contractLedgerSeen map[string]time.Time
 }
 
 // typedOrderCapability 是类型化订单能力探测结果与时间。
@@ -128,11 +168,24 @@ func NewWorker(st *Store, sched *Scheduler, cfg WorkerConfig) (*Worker, error) {
 	if cfg.ResendAfter <= 0 {
 		cfg.ResendAfter = 2 * time.Second
 	}
+	if cfg.SegmentStallTimeout <= 0 {
+		cfg.SegmentStallTimeout = 5 * cfg.ResendAfter
+		if cfg.SegmentStallTimeout < 10*time.Second {
+			cfg.SegmentStallTimeout = 10 * time.Second
+		}
+	}
 	if cfg.MaintainInterval <= 0 {
 		cfg.MaintainInterval = 5 * time.Second
 	}
 	if cfg.MaintainTimeout <= 0 {
 		cfg.MaintainTimeout = 3 * time.Second
+	}
+	if cfg.PositionMaxAge <= 0 {
+		// 订单编译默认拒绝 60 秒以上的旧定位（R04 起点新鲜度）。
+		cfg.PositionMaxAge = 60 * time.Second
+	}
+	if cfg.OrderContractMode == "" {
+		cfg.OrderContractMode = OrderContractObserve
 	}
 	if cfg.WorkflowID == "" {
 		cfg.WorkflowID = defaultWorkerWorkflowID
@@ -177,6 +230,141 @@ func (w *Worker) supportsTypedOrder(ctx context.Context, deviceID string) bool {
 	return supported
 }
 
+// deviceDedupCapability 返回设备的“结果可查 + 可去重”能力（R05）：
+//   - query：设备能对已下发命令给出可信执行结果（CanQueryResult）；
+//   - dedup：设备/动作支持按同一命令 ID 幂等去重（CanDeduplicate）。
+//
+// 未知结果的重发只在两者同时成立时允许；任一不能证明即冻结对账，不得重发。
+//
+// 每次重发前都重新探测、不跨协议复用旧结论：协议切换（如 2.1.0 → 3.0.1）后
+// 缓存的“可去重”不能证明新协议仍可去重，复用会导致重复物理动作。探测结果的
+// 协议版本与上次尝试记录的协议版本不一致时，直接判为不可证明（冻结对账）。
+func (w *Worker) deviceDedupCapability(ctx context.Context, isRobot bool,
+	deviceID, actionType, protocolVersion string) (query, dedup bool, protocol string) {
+	callCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	var caps *rcsv1.DeviceCapabilities
+	var err error
+	if isRobot {
+		if w.cfg.Robot == nil {
+			return false, false, ""
+		}
+		caps, err = w.cfg.Robot.GetCapabilities(callCtx, &rcsv1.DeviceRequest{
+			Context: &rcsv1.RequestContext{SiteId: w.cfg.SiteID}, DeviceId: deviceID,
+		})
+	} else {
+		if w.cfg.Periph == nil {
+			return false, false, ""
+		}
+		caps, err = w.cfg.Periph.GetCapabilities(callCtx, &rcsv1.DeviceRequest{
+			Context: &rcsv1.RequestContext{SiteId: w.cfg.SiteID}, DeviceId: deviceID,
+		})
+	}
+	if err != nil {
+		w.cfg.Logger.Warn("dedup capability probe failed", "deviceId", deviceID,
+			"actionType", actionType, "error", err.Error())
+		return false, false, ""
+	}
+	// 跨协议重发：上次尝试记录在别的协议版本下，旧结论不能证明新协议可去重。
+	if protocolVersion != "" && caps.GetProtocolVersion() != "" &&
+		caps.GetProtocolVersion() != protocolVersion {
+		w.cfg.Logger.Warn("dedup capability protocol changed",
+			"deviceId", deviceID, "actionType", actionType,
+			"attemptProtocol", protocolVersion, "currentProtocol", caps.GetProtocolVersion())
+		return false, false, caps.GetProtocolVersion()
+	}
+	for _, action := range caps.GetActions() {
+		if action.GetActionType() != actionType {
+			continue
+		}
+		query = action.GetCanQueryResult()
+		dedup = action.GetCanDeduplicate()
+		return query, dedup, caps.GetProtocolVersion()
+	}
+	return false, false, caps.GetProtocolVersion()
+}
+
+// isSegmentHoldError 判断订单编译错误是否为“下一段授权暂不可得”（D+A 保持态）：
+// 这类错误不推进任务状态、不重发，只做限频告警。
+func isSegmentHoldError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, orderErrSegmentHold)
+}
+
+// freezeLegacyGeometry 冻结“在途但无地图几何”的历史占位订单（D+A）：两种契约
+// 模式都不重发；enforce 落冻结结果转对账，observe 只记“本应冻结”台账。
+func (w *Worker) freezeLegacyGeometry(ctx context.Context, taskID string,
+	it *workerIntent, deviceID, actionType string) error {
+	mode := w.cfg.OrderContractMode
+	if mode == "" {
+		mode = OrderContractObserve
+	}
+	result := "would_freeze"
+	if w.enforceOrderContract() {
+		result = "frozen"
+	}
+	w.st.recordOrderContractEvent(ctx, w.cfg.SiteID, taskID, it.commandID, mode, result,
+		orderErrPoseGeometry)
+	w.cfg.Logger.Warn("in-flight order without map geometry frozen for reconciliation",
+		"taskId", taskID, "deviceId", deviceID, "commandId", it.commandID,
+		"actionType", actionType, "reason", orderErrPoseGeometry,
+		"ledger", result, "orderContractMode", string(mode))
+	if !w.enforceOrderContract() {
+		return nil
+	}
+	return w.st.setIntentResultLocal(ctx, w.cfg.SiteID, taskID, it.intentID, cmdUnknown)
+}
+
+// freezeUnknownResult 冻结未知结果的对账（R05）：不重发、不推进序号，只把命令
+// 结果标记为未知并保留证据，等待人工/后续对账，避免重复物理动作。
+//
+// 站点开关处置（23Q0 §3）：enforce 记录并落“冻结”结果；observe 只记录
+// “本应冻结”台账、不改业务结果（但仍不重发，安全底线不下调）。
+func (w *Worker) freezeUnknownResult(ctx context.Context, taskID string, it *workerIntent,
+	deviceID, actionType string, isRobot bool) error {
+	mode := w.cfg.OrderContractMode
+	if mode == "" {
+		mode = OrderContractObserve
+	}
+	result := "would_freeze"
+	if w.enforceOrderContract() {
+		result = "frozen"
+	}
+	// 台账按（模式, 任务, 命令）限频，避免每个调度周期重复落库。
+	if w.contractLedgerAllowed(mode, taskID, it.commandID) {
+		w.st.recordOrderContractEvent(ctx, w.cfg.SiteID, taskID, it.commandID, mode, result,
+			"DEDUP_UNPROVEN")
+		w.cfg.Logger.Warn("unknown result frozen for reconciliation", "taskId", taskID,
+			"deviceId", deviceID, "commandId", it.commandID, "actionType", actionType,
+			"reason", "DEDUP_UNPROVEN", "ledger", result, "orderContractMode", string(mode))
+	}
+	if !w.enforceOrderContract() {
+		// observe：不改写命令结果（只记“本应冻结”），但同样不得重发。
+		return nil
+	}
+	return w.st.FreezeIntentResult(ctx, w.cfg.SiteID, taskID, it.intentID)
+}
+
+// contractLedgerDedupWindow 是同一（模式, 任务, 命令）契约台账的限频窗口。
+const contractLedgerDedupWindow = 30 * time.Second
+
+// contractLedgerAllowed 判断本次契约台账是否需要落库（窗口内同键只落一条）。
+func (w *Worker) contractLedgerAllowed(mode OrderContractMode, taskID, commandID string) bool {
+	key := string(mode) + "|" + taskID + "|" + commandID
+	now := time.Now()
+	if w.contractLedgerSeen == nil {
+		w.contractLedgerSeen = make(map[string]time.Time)
+	}
+	if last, ok := w.contractLedgerSeen[key]; ok && now.Sub(last) < contractLedgerDedupWindow {
+		return false
+	}
+	w.contractLedgerSeen[key] = now
+	return true
+}
+
 // Run 循环执行调度与任务推进，直到上下文取消（可停止、可恢复）。
 func (w *Worker) Run(ctx context.Context) {
 	w.ensureWorkflow(ctx)
@@ -192,7 +380,7 @@ func (w *Worker) Run(ctx context.Context) {
 			w.cfg.Logger.Info("core worker stopped", "siteId", w.cfg.SiteID)
 			return
 		case <-ticker.C:
-			w.tick(ctx)
+			w.tick(w.withWorkerEpoch(ctx))
 		}
 	}
 }
@@ -304,12 +492,23 @@ func (w *Worker) auditMaintenance(ctx context.Context, action, result string, de
 
 // permitContext 构造发令许可请求上下文并携带当前站点代次（D18：许可入口
 // 按代次与站点策略校验；无代次记录的兼容部署保持为空按 observe 处理）。
+// permitContext 构造携带站点当前派发代次的请求上下文（缺代次时由核心按策略判定）。
 func (w *Worker) permitContext(ctx context.Context, requestID string) *rcsv1.RequestContext {
 	reqCtx := &rcsv1.RequestContext{SiteId: w.cfg.SiteID, RequestId: requestID}
 	if epoch, has, err := w.st.CurrentSiteEpoch(ctx, w.cfg.SiteID); err == nil && has {
 		reqCtx.DispatchEpoch = &epoch
 	}
 	return reqCtx
+}
+
+// withWorkerEpoch 把站点当前代次注入上下文：工作者内部写路径（非 gRPC 入口）
+// 同样要能做 R08 栅栏复核；读不到代次时不注入，由站点策略判定。
+func (w *Worker) withWorkerEpoch(ctx context.Context) context.Context {
+	epoch, has, err := w.st.CurrentSiteEpoch(ctx, w.cfg.SiteID)
+	if err != nil || !has {
+		return ctx
+	}
+	return context.WithValue(ctx, requestEpochKey{}, &epoch)
 }
 
 // ensureWorkflow 加载默认工作流脚本到 rcs-lua；失败不退出进程，后续求值自动重试。
@@ -600,19 +799,70 @@ func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *
 	if err := w.st.MarkTaskRunning(ctx, w.cfg.SiteID, taskID, wmsState); err != nil {
 		return err
 	}
+	// D+A/Q-08：段末推进必须先于下一段订单绑定，否则下一段授权行的 created_at
+	// 会早于本段的 confirmed_at（证据链倒序）。已有命令且段末证据已到时先推进本段。
+	if isRobot && it.commandID != "" {
+		advanced, aerr := w.advancePartialSegment(ctx, taskID, deviceID, it)
+		if aerr != nil {
+			return aerr
+		}
+		if advanced {
+			return nil
+		}
+	}
+	if isRobot && it.commandID != "" {
+		atEnd, eer := w.segmentEndReached(ctx, taskID, deviceID, it)
+		if eer != nil {
+			return eer
+		}
+		if atEnd {
+			// 车辆已到本段段末：重编译必然改变内容并撞不可变护栏；直接进入
+			// 证据核对与停摆恢复，reconcile 在无订单时也不会重发。
+			return w.reconcilePendingIntent(ctx, taskID, deviceID, deviceAction,
+				isRobot, it, nil, 0)
+		}
+	}
 	// 机器人步骤生成类型化订单（序号、释放边界与业务阶段），外设步骤沿用设备动作。
-	var order *rcsv1.RobotOrder
-	var planned int
+	var orderPlan *robotOrderPlan
 	if isRobot && w.supportsTypedOrder(ctx, deviceID) {
 		params, err := decodeParams(it.parameters)
 		if err != nil {
 			return err
 		}
-		order, planned, err = w.robotOrderForIntent(ctx, taskID, vehicleID, it,
+		orderPlan, err = w.robotOrderForIntent(ctx, taskID, vehicleID, it,
 			deviceAction, params.AsMap())
 		if err != nil {
+			// D+A：下一段授权暂不可得（容量/保护/状态）不是失败：保持 RUNNING、
+			// 限频告警、不重发，等条件恢复后由下一轮重新申请。
+			if isSegmentHoldError(err) {
+				if w.contractLedgerAllowed(OrderContractObserve, taskID, "segment-wait:"+it.commandID) {
+					w.cfg.Logger.Warn("next segment authorization unavailable; keep RUNNING",
+						"taskId", taskID, "vehicleId", vehicleID, "stepKey", it.stepKey,
+						"reason", orderErrSegmentHold, "error", err.Error())
+				}
+				return nil
+			}
 			return err
 		}
+		// R04：授权段与目标位姿随订单键持久化，订单外发前先落绑定（可核对、可对账）。
+		if orderPlan != nil {
+			taskVersion, verr := w.currentTaskVersion(ctx, taskID)
+			if verr != nil {
+				taskVersion = 0
+			}
+			if err := w.st.RecordOrderAuthorization(ctx, w.cfg.SiteID,
+				orderPlan.Order.GetRobotOrderKey(), taskID, "cmd-"+it.intentID,
+				int64(taskVersion), orderPlan.Order, orderPlan.PoseSource,
+				orderPlan.Segment); err != nil {
+				return err
+			}
+		}
+	}
+	var order *rcsv1.RobotOrder
+	var planned int
+	if orderPlan != nil {
+		order = orderPlan.Order
+		planned = orderPlan.Planned
 	}
 	if it.commandID == "" {
 		return w.dispatchNewIntent(ctx, taskID, vehicleID, deviceID, deviceAction,
@@ -649,7 +899,7 @@ func (w *Worker) dispatchNewIntent(ctx context.Context, taskID, vehicleID, devic
 	if err != nil {
 		return err
 	}
-	protocolRef := protocolRefFor(it, commandID, isRobot, order, planned)
+	protocolRef := protocolRefFor(it, commandID, isRobot, order, planned, "")
 	expiresAt := time.Now().UTC().Add(w.cfg.CommandTTL)
 	if _, err := w.st.RegisterSendAttempt(ctx, &SendAttemptInput{
 		SiteID: w.cfg.SiteID, DeviceID: deviceID,
@@ -676,12 +926,14 @@ func (w *Worker) dispatchNewIntent(ctx context.Context, taskID, vehicleID, devic
 		order, planned)
 }
 
-// protocolRefFor 构造本尝试的协议引用：机器人订单记录订单键、更新号与计划尾
-// 序号（R1，仅审计与接管，不参与核心许可比对），外设记录请求 ID。
+// protocolRefFor 构造本尝试的协议引用：机器人订单记录订单键、更新号、计划尾
+// 序号与期望终点序号（R02 成功判定基准），外设记录请求 ID。
 func protocolRefFor(it *workerIntent, commandID string, isRobot bool,
-	order *rcsv1.RobotOrder, planned int) *rcsv1.ProtocolCommandRef {
+	order *rcsv1.RobotOrder, planned int, protocolVersion string) *rcsv1.ProtocolCommandRef {
 	ref := &rcsv1.ProtocolCommandRef{}
 	if isRobot && order != nil {
+		// 记录本次下发所用协议版本：跨协议重发时据此判定旧去重结论不可复用。
+		ref.ProtocolVersion = protocolVersion
 		ref.OrderId = order.GetRobotOrderKey()
 		updateIndex := order.GetUpdateIndex()
 		ref.OrderUpdateId = &updateIndex
@@ -689,6 +941,9 @@ func protocolRefFor(it *workerIntent, commandID string, isRobot bool,
 			seq := uint32(planned)
 			ref.LastSequenceId = &seq
 		}
+		// 期望终点序号：车端 lastNodeSequenceId 未达此值不得判定订单成功。
+		expected := uint32(planned)
+		ref.ExpectedLastNodeSequenceId = &expected
 		return ref
 	}
 	if isRobot {
@@ -698,6 +953,21 @@ func protocolRefFor(it *workerIntent, commandID string, isRobot bool,
 	ref.ProtocolVersion = "periph.sim"
 	ref.PeripheralRequestId = commandID
 	return ref
+}
+
+// advancePartialSegment 在段订单执行完成后推进续段（D+A）：本段标记 confirmed、
+// 创建同一 WMS 步骤的续段意图、本段意图按“段成功”收敛，任务保持 RUNNING。
+//
+// 返回 advanced=true 表示本次调用完成了段推进；false 表示不是段订单或段末证据
+// 尚未落库（调用方继续原有核对/重发判断）。三个写入在同一个事务内完成，且顺序
+// 固定为“确认本段 → 建续段 → 置本段成功”，失败不会留下旧命令已成功而续段未建
+// 的中间态；重复调用幂等（段确认与续段意图都按原型判重）。
+func (w *Worker) advancePartialSegment(ctx context.Context, taskID, deviceID string,
+	it *workerIntent) (bool, error) {
+	if it == nil {
+		return false, nil
+	}
+	return w.st.AdvanceOrderSegment(ctx, w.cfg.SiteID, deviceID, taskID, it)
 }
 
 // reconcilePendingIntent 恢复已有命令的意图：查询适配器证据，终态证据按
@@ -716,6 +986,19 @@ func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID st
 	if session.GetSessionGeneration() == 0 {
 		return nil
 	}
+	// D+A 停摆恢复：车辆已到段末但适配器长期无终态证据时，按新键重派续段。
+	if isRobot {
+		if recovered, rerr := w.recoverStalledSegment(ctx, taskID, deviceID, it); rerr != nil || recovered {
+			return rerr
+		}
+	}
+	// D+A：控制事件已把段订单判为“已执行”时，段末推进不依赖查询证据
+	// （适配器查询只返回运行中也不会卡住续段）；推进失败/未命中则继续原有核对。
+	if isRobot {
+		if advanced, aerr := w.advancePartialSegment(ctx, taskID, deviceID, it); aerr != nil || advanced {
+			return aerr
+		}
+	}
 	// 查询适配器执行证据：终态在本函数落库（序号补推/回退），运行中等待可靠事件。
 	adapterUnknown := false
 	evidence, err := w.queryExecution(ctx, isRobot, deviceID, session.GetSessionGeneration(), it.commandID)
@@ -729,8 +1012,29 @@ func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID st
 		evidence = nil
 	} else if evidence != nil && (isExecutedState(evidence.GetState()) ||
 		isNotExecutedState(evidence.GetState())) {
-		// 补推一次：执行证据确认已执行推进序号，确认未执行回退 planned。
-		return w.st.ApplyQueryEvidence(ctx, w.cfg.SiteID, deviceID, evidence)
+		// R04/ACC-R04-00：段末执行证据只代表“本段已执行”。多跳时到段末后申请
+		// 下一段授权（D+A）：本段确认、续段意图新建，任务保持 RUNNING，业务动作
+		// 仍挂在真正到达任务站点的最后一段（不把段成功判成任务成功）。
+		if err := w.st.ApplyQueryEvidence(ctx, w.cfg.SiteID, deviceID, evidence); err != nil {
+			return err
+		}
+		if isExecutedState(evidence.GetState()) {
+			if advanced, aerr := w.advancePartialSegment(ctx, taskID, deviceID, it); aerr != nil || advanced {
+				return aerr
+			}
+			// 末段（非段订单）执行完成后同样要确认本段：否则订单授权行永远停在
+			// planned，证据链缺少“段已确认”的终点。
+			key, kerr := w.st.LatestAttemptOrderKey(ctx, w.cfg.SiteID, deviceID, it.commandID)
+			if kerr != nil {
+				return kerr
+			}
+			if key != "" {
+				if cerr := w.st.ConfirmOrderSegment(ctx, w.cfg.SiteID, key); cerr != nil {
+					return cerr
+				}
+			}
+		}
+		return nil
 	} else if evidence != nil && evidence.GetState() != rcsv1.ExecutionState_EXECUTION_UNKNOWN &&
 		evidence.GetState() != rcsv1.ExecutionState_EXECUTION_STATE_UNSPECIFIED {
 		// 适配器已受理或执行中：保持原关联，等待可靠控制事件推进结果。
@@ -757,12 +1061,61 @@ func (w *Worker) reconcilePendingIntent(ctx context.Context, taskID, deviceID st
 	if !lastAt.IsZero() && time.Since(lastAt) < w.cfg.ResendAfter {
 		return nil
 	}
+	// R05+D+A：在途订单若登记为历史占位位姿（pose_source=placeholder），说明该单
+	// 没有地图几何：冻结对账、不重发，等人工/对账处理后按新几何重新编单。
+	inflightKey := ""
+	if order != nil {
+		inflightKey = order.GetRobotOrderKey()
+	}
+	if inflightKey == "" {
+		var kerr error
+		inflightKey, kerr = w.st.LatestAttemptOrderKey(ctx, w.cfg.SiteID, deviceID, it.commandID)
+		if kerr != nil {
+			return kerr
+		}
+	}
+	if isRobot && inflightKey != "" {
+		poseSource, perr := w.st.OrderAuthorizationPoseSource(ctx, w.cfg.SiteID, inflightKey)
+		if perr != nil {
+			return perr
+		}
+		if poseSource == segmentPoseSourceLegacy {
+			return w.freezeLegacyGeometry(ctx, taskID, it, deviceID, deviceAction)
+		}
+	}
+	if isRobot && order == nil {
+		// 段末等待/停摆恢复路径没有可重发载荷：等待证据或恢复，不重发未知命令。
+		return nil
+	}
+	// R05：结果未知时按车型去重能力分流。只有“结果可查 + 可去重”同时成立才允许
+	// 按原命令 ID 重发；否则冻结对账（不重发、不推进序号），避免重复物理动作。
+	// 不重发是安全底线，两种契约模式下都不下调；站点开关只决定是否登记冻结结果
+	// 并转入对账（enforce）还是仅记录判定（observe）。
+	currentProtocol := ""
+	if adapterUnknown {
+		// 能力表按车辆动作类型登记（核心业务动作 load/unload 需先映射到车型动作）。
+		protocolHint := ""
+		if isRobot {
+			hint, herr := w.st.LatestAttemptProtocolVersion(ctx, w.cfg.SiteID, deviceID, it.commandID)
+			if herr != nil {
+				return herr
+			}
+			protocolHint = hint
+		}
+		query, dedup, proto := w.deviceDedupCapability(ctx, isRobot, deviceID,
+			nodeActionTypeFor(deviceAction), protocolHint)
+		currentProtocol = proto
+		if !query || !dedup {
+			// 两种模式都冻结对账（不重发）；台账记录本应冻结或实际冻结。
+			return w.freezeUnknownResult(ctx, taskID, it, deviceID, deviceAction, isRobot)
+		}
+	}
 	controlVer, err := w.deviceControlVersion(ctx, deviceID)
 	if err != nil {
 		return err
 	}
 	expiresAt := time.Now().UTC().Add(w.cfg.CommandTTL)
-	protocolRef := protocolRefFor(it, it.commandID, isRobot, order, planned)
+	protocolRef := protocolRefFor(it, it.commandID, isRobot, order, planned, currentProtocol)
 	if attemptNo == 0 {
 		attemptNo = 1
 	}
@@ -825,7 +1178,9 @@ func (w *Worker) sendDeviceCommand(ctx context.Context, deviceID, commandID stri
 		payload.ParameterSchemaId = "rcs." + it.actionType + ".v1"
 	}
 	req := &rcsv1.SendCommandRequest{
-		Context:              &rcsv1.RequestContext{SiteId: w.cfg.SiteID, RequestId: commandID},
+		// R06/R08：许可上下文一次构造并透传，dispatchEpoch 不得在适配器侧丢失
+		// （适配器会用同一上下文回核 CheckCommandPermit，enforce 下缺失即被拒）。
+		Context:              w.permitContext(ctx, commandID),
 		Target:               &rcsv1.DeviceSession{DeviceId: deviceID, SessionGeneration: sessionGen},
 		CommandId:            commandID,
 		AttemptNo:            attemptNo,
@@ -1163,4 +1518,103 @@ func (w *Worker) currentTaskVersion(ctx context.Context, taskID string) (uint64,
 		return 0, err
 	}
 	return uint64(ver), nil
+}
+
+// recoverStalledSegment 是段末停摆恢复（D+A）：车辆已到本段段末（可信位置 ==
+// 段行 to_node）且适配器在 SegmentStallTimeout 内仍无终态证据时，记一条
+// recovered 台账、告警，并确认本段 + 创建续段意图（新订单键/新命令重派），
+// 避免任务永久停在段末等一个不会到来的证据。只对 partial 段生效。
+func (w *Worker) recoverStalledSegment(ctx context.Context, taskID, deviceID string,
+	it *workerIntent) (bool, error) {
+	if it == nil || it.commandID == "" {
+		return false, nil
+	}
+	orderKey, err := w.st.LatestAttemptOrderKey(ctx, w.cfg.SiteID, deviceID, it.commandID)
+	if err != nil || orderKey == "" {
+		return false, err
+	}
+	var ageSeconds float64
+	var state, toNode string
+	var partial bool
+	err = w.st.db.QueryRow(ctx,
+		`SELECT EXTRACT(EPOCH FROM (now() - max(sa.sent_at))), oa.segment_state,
+		        COALESCE(oa.to_node_id,''),
+		        COALESCE((oa.target_pose->>'stepPartial')::boolean, false)
+		 FROM rcs_core.order_authorization oa
+		 JOIN rcs_core.send_attempts sa
+		   ON sa.site_id=oa.site_id AND sa.command_id=oa.command_id
+		 WHERE oa.site_id=$1 AND oa.order_key=$2
+		 GROUP BY oa.segment_state, oa.to_node_id, oa.target_pose`,
+		w.cfg.SiteID, orderKey).Scan(&ageSeconds, &state, &toNode, &partial)
+	if err != nil {
+		if err == store.ErrNoRows {
+			return false, nil
+		}
+		return false, err
+	}
+	if state != "planned" || !partial || toNode == "" ||
+		ageSeconds < w.cfg.SegmentStallTimeout.Seconds() {
+		return false, nil
+	}
+	// 车辆必须已经在本段段末，才有“移动已完成、证据缺失”的停摆语义。
+	node, pose, perr := w.vehiclePosition(ctx, deviceID)
+	if perr != nil {
+		return false, perr
+	}
+	if !poseUsable(pose) {
+		// 段末停摆且定位不可用：既无法恢复也无法重派，单独告警给运维。
+		w.cfg.Logger.Warn("stalled segment evidence missing and position unavailable",
+			"taskId", taskID, "deviceId", deviceID, "orderKey", orderKey,
+			"toNode", toNode, "stalledSeconds", ageSeconds)
+		return false, nil
+	}
+	if node != toNode {
+		return false, nil
+	}
+	w.st.recordOrderContractEvent(ctx, w.cfg.SiteID, taskID, it.commandID,
+		w.cfg.OrderContractMode, "recovered", "SEGMENT_STALL_RECOVERED")
+	w.cfg.Logger.Warn("stalled segment recovered; re-dispatch continuation with new key",
+		"taskId", taskID, "deviceId", deviceID, "orderKey", orderKey,
+		"toNode", toNode, "stalledSeconds", ageSeconds,
+		"timeoutSeconds", w.cfg.SegmentStallTimeout.Seconds())
+	recovered, err := w.st.RecoverStalledSegment(ctx, w.cfg.SiteID, deviceID, taskID, it)
+	if err != nil {
+		return false, err
+	}
+	return recovered, nil
+}
+
+// segmentEndReached 判断已下发的段订单是否已到段末：读取本任务本步骤最近一条
+// planned 段订单（且有发送尝试）的 to_node，与车辆可信位置比较。
+//
+// 不区分 partial 与末段：只要车辆已到该段 to_node，订单内容就不可再变化（同一
+// 订单键重编译必然改变起点/节点集，会撞 SEGMENT_AUTHORIZATION_IMMUTABLE），只能
+// 等终态证据；partial 段由停摆恢复确认并换键续段，末段则等终态证据收敛任务。
+// 末段（to_node == 站点）到站后同样不重编译，交给终态证据/末段停摆分支。
+func (w *Worker) segmentEndReached(ctx context.Context, taskID, deviceID string,
+	it *workerIntent) (bool, error) {
+	var toNode string
+	err := w.st.db.QueryRow(ctx,
+		`SELECT COALESCE(oa.to_node_id,'')
+		 FROM rcs_core.order_authorization oa
+		 WHERE oa.site_id=$1 AND oa.task_id=$2 AND oa.step_key=$3
+		   AND oa.segment_state='planned'
+		   AND EXISTS (SELECT 1 FROM rcs_core.send_attempts sa
+		                WHERE sa.site_id=oa.site_id AND sa.command_id=oa.command_id)
+		 ORDER BY oa.segment_seq DESC, oa.created_at DESC LIMIT 1`,
+		w.cfg.SiteID, taskID, it.stepKey).Scan(&toNode)
+	if err == store.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if toNode == "" {
+		return false, nil
+	}
+	node, pose, perr := w.vehiclePosition(ctx, deviceID)
+	if perr != nil {
+		return false, perr
+	}
+	return node == toNode && poseUsable(pose), nil
 }

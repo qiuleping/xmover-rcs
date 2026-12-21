@@ -1,1 +1,5 @@
 /bin/
+
+# Q0 门禁运行产物（覆盖率剖面、go test -json 原始输出、skip 台账）；基线在
+# scripts/gates/baselines/ 下入库，运行产物不入库。
+/artifacts/

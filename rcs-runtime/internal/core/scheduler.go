@@ -1146,6 +1146,14 @@ func (sc *Scheduler) domainVehicles(snap *Snapshot, domainID string) []*contract
 // planRoutes 为匹配生成有界备选路径（主策略 A*，基线 Dijkstra；失败转基线）。
 func (sc *Scheduler) planRoutes(ctx context.Context, snap *Snapshot, cfg *policy.Config,
 	v *VehicleState, t *TaskState, now time.Time) contract.RouteResult {
+	return sc.planRoutesTo(ctx, snap, cfg, v, t.StationNode, now)
+}
+
+// planRoutesTo 生成到指定终点的有界备选路径：续段规划与首段调度共用同一路径策略
+// 与同一份快照约束（机型限制、保护资源封路、有界步数、主策略失败转基线），
+// 避免续段走另一套搜索而绕开调度约束。
+func (sc *Scheduler) planRoutesTo(ctx context.Context, snap *Snapshot, cfg *policy.Config,
+	v *VehicleState, goalNode string, now time.Time) contract.RouteResult {
 	kc := resolveKindConfig(cfg, v.DomainID, contract.KindRoute)
 	main, ok := sc.reg.Lookup(contract.KindRoute, kc.PolicyID, kc.ImplementationVersion, kc.InterfaceVersion)
 	baseline, bok := sc.reg.Lookup(contract.KindRoute, kc.FallbackPolicyID, kc.FallbackImplementationVersion, kc.InterfaceVersion)
@@ -1156,7 +1164,7 @@ func (sc *Scheduler) planRoutes(ctx context.Context, snap *Snapshot, cfg *policy
 		baseline, _ = sc.reg.Lookup(contract.KindRoute, "baseline.dijkstra", "1.0", "v1")
 	}
 	in := contract.RouteInput{
-		SiteID: snap.SiteID, Snapshot: snap, Vehicle: v, GoalNode: t.StationNode,
+		SiteID: snap.SiteID, Snapshot: snap, Vehicle: v, GoalNode: goalNode,
 		MachineType: v.MachineType, Blocked: protectedResources(snap), K: maxRouteAlternates,
 		Budget: sc.policyBudget, Seed: 0, Now: now,
 	}
@@ -1188,8 +1196,130 @@ func (sc *Scheduler) planRoutes(ctx context.Context, snap *Snapshot, cfg *policy
 	return result
 }
 
-// ---------- 滚动时窗交通 ----------
+// SegmentPlan 是续段规划结果（D+A）：是否可得、是否已在目标节点、下一段有向边，
+// 以及该段的等待点/资源容量约束（提交授权时按同一口径复核）。
+type SegmentPlan struct {
+	Found   bool
+	Arrived bool
+	Hop     graphHop
+	Reason  string
+	NoRoute bool
+	// Blocked 表示不可达是封路/保护导致（不封路时可达），调用方应保持等待，
+	// 不得回退“已授权前缀”继续推进。
+	Blocked      bool
+	WaitPointID  string
+	WaitCapacity int32
+}
 
+// PlanContinuationSegment 用与调度同口径的路径策略计算续段的下一段（D+A）：
+//   - 调度域：车辆所属域必须已登记且未冻结；
+//   - 机型：任务要求机型与车辆机型不一致即不可得；
+//   - 禁行：保护资源（实占/未知）所在边由路径策略封路；
+//   - 等待点与冲突组容量：按快照容量视图在提交授权时复核（这里返回约束）。
+//
+// 起点使用车辆最新可信图节点（startNode），避免快照位置滞后导致规划起点漂移。
+func (sc *Scheduler) PlanContinuationSegment(ctx context.Context, siteID, taskID, vehicleID,
+	startNode, goalNode string) (SegmentPlan, error) {
+	out := SegmentPlan{}
+	snap, err := sc.store.BuildSnapshot(ctx, siteID, []string{taskID})
+	if err != nil {
+		return out, err
+	}
+	t := snap.Tasks[taskID]
+	if t == nil {
+		out.Reason = "任务不在调度快照中"
+		return out, nil
+	}
+	v := snap.Vehicles[vehicleID]
+	if v == nil {
+		out.Reason = "车辆不在调度快照中（无可信状态）"
+		return out, nil
+	}
+	dom := snap.Domains[v.DomainID]
+	if dom == nil {
+		out.Reason = "调度域未登记"
+		return out, nil
+	}
+	if dom.Frozen {
+		out.Reason = "调度域已冻结，暂停放行"
+		return out, nil
+	}
+	if t.RequiredMachineType != "" && t.RequiredMachineType != v.MachineType {
+		out.Reason = "任务要求机型与车辆机型不一致"
+		return out, nil
+	}
+	goal := goalNode
+	if goal == "" {
+		goal = t.StationNode
+	}
+	if goal == "" {
+		out.Reason = "缺少目标节点"
+		return out, nil
+	}
+	planned := *v
+	if startNode != "" {
+		planned.PositionNode = startNode
+	}
+	if planned.PositionNode == "" {
+		out.Reason = "车辆缺少可信位置节点"
+		return out, nil
+	}
+	if planned.PositionNode == goal {
+		out.Found, out.Arrived = true, true
+		return out, nil
+	}
+	cfg, err := sc.store.LoadPolicyConfig(ctx, snap.SiteID, t.PolicyRevision)
+	if err != nil {
+		return out, err
+	}
+	res := sc.planRoutesTo(ctx, snap, cfg, &planned, goal, time.Now().UTC())
+	if len(res.Routes) == 0 {
+		out.Reason = res.Reason
+		out.NoRoute = true
+		out.Blocked = res.Blocked
+		return out, nil
+	}
+	route := res.Routes[0]
+	if len(route.Edges) == 0 {
+		out.Found, out.Arrived = true, true
+		return out, nil
+	}
+	edge := route.Edges[0]
+	out.Hop = graphHop{
+		EdgeID: edge.EdgeID, StartNode: edge.StartNode, EndNode: edge.EndNode,
+		Cost: edge.Cost.Seconds(), ResourceID: edge.ResourceID,
+	}
+	out.WaitPointID, out.WaitCapacity = edge.WaitPointID, edge.WaitCapacity
+	// 等待点容量在授权事务内复核（CommitContinuationSegment）：规划阶段不预判，
+	// 因为本任务已持有的等待位会占用快照容量，预判会把同段重试误判成“等待点已满”。
+	// 冲突组容量：资源当前已满则不可放行。本任务已持有的占用不计入“他人占用”，
+	// 否则同段重试会被自己的预约判成容量已满；容量权威复核仍在授权事务内。
+	if edge.ResourceID != "" {
+		rv := snap.Resources[edge.ResourceID]
+		if rv == nil {
+			out.Reason = "资源未登记授权父行"
+			return out, nil
+		}
+		if rv.State == "OCCUPIED" || rv.State == "UNKNOWN" || rv.State == "FROZEN" {
+			out.Reason = "资源处于现场保护（" + rv.State + "）"
+			return out, nil
+		}
+		own := int32(0)
+		for _, h := range rv.Holders {
+			if h.TaskID == taskID {
+				own++
+			}
+		}
+		if rv.Capacity > 0 && rv.Used-own >= rv.Capacity {
+			out.Reason = "资源容量已满"
+			return out, nil
+		}
+	}
+	out.Found = true
+	return out, nil
+}
+
+// ---------- 滚动时窗交通 ----------
 // scheduleTraffic 整批请求在滚动时域内协调进入顺序（主策略滚动时窗，基线逐车）。
 func (sc *Scheduler) scheduleTraffic(ctx context.Context, snap *Snapshot, cfg *policy.Config,
 	domainID string, requests []*contract.TrafficRequest, now time.Time) contract.TrafficResult {

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -90,8 +91,17 @@ func compileReleaseArtifacts(releaseID string, snap *DraftSnapshot, format strin
 	if err != nil {
 		return nil, status.Error(codes.Internal, "INTERNAL_ERROR: 发布清单编码失败")
 	}
+	// 发布侧提前拦（23Q0 §11.5）：mapRevision 必须是 16 位小写十六进制内容哈希。
+	// 核心激活校验仍是权威门禁，这里只避免非法版本进入制品库。
+	if rev := manifest.GetVersions().GetMapRevision(); !mapRevisionFormatPattern.MatchString(rev) {
+		return nil, status.Errorf(codes.InvalidArgument,
+			"MAP_REVISION_FORMAT_INVALID: 清单 mapRevision %q 必须是 16 位小写十六进制内容哈希", rev)
+	}
 	return &releaseCompiled{docs: docs, refs: refs, manifest: manifest, manifestJSON: manifestJSON}, nil
 }
+
+// mapRevisionFormatPattern 是地图内容版本的合法形态（16 位小写十六进制）。
+var mapRevisionFormatPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
 // FreezeRelease 冻结验证通过的草稿：生成不可变 releaseId，保存清单与制品（事务）。
 // 制品摘要针对发布时保存的原始字节计算（08契约 §5），发布后不可变。

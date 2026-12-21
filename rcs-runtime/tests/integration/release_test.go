@@ -737,9 +737,10 @@ func TestActivationCapabilitiesAndManifestFormat(t *testing.T) {
 		t.Fatalf("v2 缺版本拒绝结果错误: %+v", missing)
 	}
 
-	// v2 版本齐备：激活生效。
+	// v2 版本齐备：激活生效。mapRevision 必须是 16 位小写十六进制内容哈希
+	// （23Q0 §11.5：内容指纹，不是序号/可读标签）。
 	versions := &rcsv1.VersionSet{
-		ReleaseId: "rel-v2-ok", MapRevision: "m1", DomainRevision: "d1",
+		ReleaseId: "rel-v2-ok", MapRevision: "a1b2c3d4e5f60718", DomainRevision: "d1",
 		DeviceProfileRevision: "p1",
 	}
 	okManifest := activationFixture(t, testURL, "rel-v2-ok", versions)
@@ -750,6 +751,37 @@ func TestActivationCapabilitiesAndManifestFormat(t *testing.T) {
 	})
 	if err != nil || active.GetState() != rcsv1.ReleaseView_ACTIVE {
 		t.Fatalf("v2 齐备应激活: view=%+v err=%v", active, err)
+	}
+
+	// v2 mapRevision 非 16 位十六进制：REJECTED + MANIFEST_MAP_REVISION_INVALID，
+	// 且不得投影（map_node_poses 无新增行）。
+	badVersions := &rcsv1.VersionSet{
+		ReleaseId: "rel-v2-badrev", MapRevision: "m1", DomainRevision: "d1",
+		DeviceProfileRevision: "p1",
+	}
+	badManifest := activationFixture(t, testURL, "rel-v2-badrev", badVersions)
+	var posesBefore int
+	_ = pgxMustConn(t, testURL).QueryRow(context.Background(),
+		`SELECT count(*) FROM rcs_core.map_node_poses WHERE site_id=$1`, "site-rel",
+	).Scan(&posesBefore)
+	badRev, err := coreRelease.ActivateRelease(ctx, &rcsv1.ActivateReleaseRequest{
+		Context: reqCtx, ActivationId: "act-v2-badrev", ReleaseId: "rel-v2-badrev",
+		Manifest: badManifest, FormatVersion: "v2",
+		RequestedBy: &rcsv1.BusinessActor{PrincipalId: "test-operator"},
+	})
+	if err != nil {
+		t.Fatalf("非法 mapRevision 不应返回 gRPC 错误: %v", err)
+	}
+	if badRev.GetState() != rcsv1.ReleaseView_REJECTED ||
+		!hasIssue(badRev.GetIssues(), "MANIFEST_MAP_REVISION_INVALID", "") {
+		t.Fatalf("非法 mapRevision 应拒绝激活: %+v", badRev)
+	}
+	var posesAfter int
+	_ = pgxMustConn(t, testURL).QueryRow(context.Background(),
+		`SELECT count(*) FROM rcs_core.map_node_poses WHERE site_id=$1`, "site-rel",
+	).Scan(&posesAfter)
+	if posesAfter != posesBefore {
+		t.Errorf("拒绝激活不得投影：map_node_poses %d→%d", posesBefore, posesAfter)
 	}
 
 	// 空格式：按 v1 放行且不读取清单（清单无版本四项仍应激活），附 Issue。

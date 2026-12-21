@@ -74,8 +74,11 @@ type fakeRobotAdapter struct {
 	ledger     *actionLedger
 	commands   map[string]string // commandId -> actionType
 	lastOrder  *rcsv1.RobotOrder // 最近一次收到的类型化订单（协议字段断言）
-	mu         sync.Mutex
-	sendCalls  int
+	// D+A 续段用例：记录最近一次命令与协议引用，供测试在“车辆到达段末”后手工回证。
+	lastCommandID   string
+	lastProtocolRef *rcsv1.ProtocolCommandRef
+	mu              sync.Mutex
+	sendCalls       int
 }
 
 // newFakeRobotAdapter 登记设备会话并上报自动模式快照（位置节点 N1）。
@@ -104,7 +107,8 @@ func newFakeRobotAdapter(t *testing.T, store *core.Store, siteID, deviceID,
 			SnapshotSeq: uint64(time.Now().UnixNano()),
 			ObservedAt:  timestamppb.Now(),
 			Mode:        rcsv1.DeviceSnapshot_AUTOMATIC,
-			Pose:        &rcsv1.Pose{FrameId: "N1"},
+			// R04 起订单编译要求起点带地图与真实坐标（禁止 0 坐标兜底）。
+			Pose: &rcsv1.Pose{FrameId: "N1", MapId: "map-lab", XM: 11, YM: 22},
 		},
 		FullSnapshot: true,
 	}); err != nil {
@@ -135,6 +139,8 @@ func (f *fakeRobotAdapter) SendCommand(ctx context.Context, in *rcsv1.SendComman
 		}
 	}
 	f.commands[in.GetCommandId()] = cmdType
+	f.lastCommandID = in.GetCommandId()
+	f.lastProtocolRef = protocolRef
 	f.mu.Unlock()
 	f.ledger.run(in.GetCommandId(), cmdType)
 	if f.autoReport {
@@ -186,10 +192,17 @@ func (f *fakeRobotAdapter) QueryExecution(ctx context.Context, in *rcsv1.QueryEx
 	}}, nil
 }
 
-// GetCapabilities 返回类型化订单能力（R1 订单链路断言）。
+// GetCapabilities 返回类型化订单能力（R1 订单链路断言）：现场按命令 ID 幂等去重
+// 且能回答 QueryExecution，因此如实声明 CanDeduplicate/CanQueryResult（R05 依据）。
 func (f *fakeRobotAdapter) GetCapabilities(context.Context, *rcsv1.DeviceRequest,
 	...grpc.CallOption) (*rcsv1.DeviceCapabilities, error) {
-	return &rcsv1.DeviceCapabilities{SupportsTypedOrder: true}, nil
+	return &rcsv1.DeviceCapabilities{
+		SupportsTypedOrder: true,
+		Actions: []*rcsv1.SupportedAction{
+			{ActionType: "pick", CanQueryResult: true, CanDeduplicate: true},
+			{ActionType: "drop", CanQueryResult: true, CanDeduplicate: true},
+		},
+	}, nil
 }
 
 // GetDeviceState 返回当前自动模式快照。
@@ -200,7 +213,7 @@ func (f *fakeRobotAdapter) GetDeviceState(context.Context, *rcsv1.DeviceRequest,
 		SnapshotSeq: uint64(time.Now().UnixNano()),
 		ObservedAt:  timestamppb.Now(),
 		Mode:        rcsv1.DeviceSnapshot_AUTOMATIC,
-		Pose:        &rcsv1.Pose{FrameId: "N1"},
+		Pose:        &rcsv1.Pose{FrameId: "N1", MapId: "map-lab", XM: 11, YM: 22},
 	}, nil
 }
 
@@ -211,6 +224,9 @@ func seedWorkerSite(t *testing.T, testURL, siteID, vehicleID string) {
 	seedVehicle(t, testURL, siteID, vehicleID, "dom-1", "AGV")
 	seedGraphEdge(t, testURL, siteID, "edge-1", "N1", "P-01", 1.0, "R1", "cg-1", "N1", 2)
 	seedResourceAuth(t, testURL, siteID, "R1", 1, "cg-1")
+	// D+A：订单 targetPose 只取激活版本的地图几何（缺少时核心 fail-closed）。
+	seedActiveActivation(t, testURL, siteID, "act-worker")
+	seedMapNodePose(t, testURL, siteID, "act-worker", "map-lab", "P-01", 30, 40)
 }
 
 // submitLoadWaitUnload 提交 WMS 有序动作 load → wait → unload 任务并返回 taskID。

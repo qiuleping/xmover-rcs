@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"google.golang.org/grpc/codes"
@@ -185,6 +186,12 @@ func (s *Store) ActivateRelease(ctx context.Context, siteID string,
 	// 空值/v1 不读取清单（A1/A2），保持既有激活路径不变。
 	if check.format == manifestFormatV2 {
 		if issue := validateManifestVersions(ctx, tx, releaseID, manifest); issue != nil {
+			return s.rejectActivation(ctx, tx, siteID, req, activationID, releaseID, issue)
+		}
+	} else if manifest != nil {
+		// v1（legacy）：mapRevision 允许为空；非空时仍必须是 16 位小写十六进制
+		// 内容哈希（23Q0 §11.5），否则同样拒绝，避免把非内容标识当版本使用。
+		if issue := validateLegacyMapRevision(ctx, tx, releaseID, manifest); issue != nil {
 			return s.rejectActivation(ctx, tx, siteID, req, activationID, releaseID, issue)
 		}
 	}
@@ -560,7 +567,46 @@ func validateManifestVersions(ctx context.Context, tx store.Tx, releaseID string
 			Message:  "v2 清单必填版本缺失（releaseId/mapRevision/domainRevision/deviceProfileRevision）",
 		}
 	}
+	// mapRevision 是地图内容指纹（23Q0 §11.5）：必须是 16 位小写十六进制，禁止序号/
+	// 人类可读标签；格式非法直接拒绝激活，不投影、不写 map_node_poses。
+	if rev := versions.GetMapRevision(); !mapRevisionPattern.MatchString(rev) {
+		return &rcsv1.Issue{
+			Code:     manifestMapRevisionInvalid,
+			Severity: rcsv1.Issue_SEVERITY_BLOCKING,
+			Message: fmt.Sprintf("清单 mapRevision %q 必须是 16 位小写十六进制内容哈希",
+				rev),
+		}
+	}
 	return nil
+}
+
+// manifestMapRevisionInvalid 是清单地图版本格式非法的业务码（激活拒绝原因）。
+const manifestMapRevisionInvalid = "MANIFEST_MAP_REVISION_INVALID"
+
+// mapRevisionPattern 是地图内容版本的合法形态：16 位小写十六进制（23Q0 §11.5）。
+var mapRevisionPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+// validateLegacyMapRevision 校验 v1 清单的 mapRevision：允许为空（legacy），
+// 非空必须符合内容哈希格式。v1 旧制品读取失败时保持既有激活路径（不新增拒绝）。
+func validateLegacyMapRevision(ctx context.Context, tx store.Tx, releaseID string,
+	ref *rcsv1.ArtifactRef) *rcsv1.Issue {
+	content, err := loadVerifiedArtifact(ctx, tx, releaseID, ref)
+	if err != nil {
+		return nil
+	}
+	var manifest rcsv1.ReleaseManifest
+	if err := protojson.Unmarshal(content, &manifest); err != nil {
+		return nil
+	}
+	rev := manifest.GetVersions().GetMapRevision()
+	if rev == "" || mapRevisionPattern.MatchString(rev) {
+		return nil
+	}
+	return &rcsv1.Issue{
+		Code:     manifestMapRevisionInvalid,
+		Severity: rcsv1.Issue_SEVERITY_BLOCKING,
+		Message:  fmt.Sprintf("清单 mapRevision %q 必须是 16 位小写十六进制内容哈希", rev),
+	}
 }
 
 // artifactIssueCode 把制品读取错误映射为契约业务码：摘要/长度不符保留

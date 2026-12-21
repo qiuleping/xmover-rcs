@@ -81,6 +81,26 @@ type actionState struct {
 	ActionStatus string `json:"actionStatus"`
 }
 
+// nodeState 是状态报文中的节点到达/释放证据（R02 完成判定输入）。
+type nodeState struct {
+	NodeId     string `json:"nodeId"`
+	SequenceId int    `json:"sequenceId"`
+	Released   bool   `json:"released"`
+}
+
+// edgeState 是状态报文中的边走完/释放证据（R02 完成判定输入）。
+type edgeState struct {
+	EdgeId     string `json:"edgeId"`
+	SequenceId int    `json:"sequenceId"`
+	Released   bool   `json:"released"`
+}
+
+// mapRef 是状态报文 maps[] 中的已装载地图与版本（R02 订单版本校验输入）。
+type mapRef struct {
+	MapId      string `json:"mapId"`
+	MapVersion string `json:"mapVersion"`
+}
+
 // loadItem 是载荷项。
 type loadItem struct {
 	LoadId   string  `json:"loadId"`
@@ -106,17 +126,25 @@ type errorMsg struct {
 // 身份字段可省略：标准状态报文通常不含身份，设备身份由主题绑定确定；
 // 显式携带时用于与绑定核对（R01），serialNum 是 EP 旧车型别名。
 type stateMessage struct {
-	HeaderId       int                `json:"headerId"`
-	Timestamp      string             `json:"timestamp"`
-	Version        string             `json:"version"`
-	SerialNumber   string             `json:"serialNumber,omitempty"`
-	SerialNum      string             `json:"serialNum,omitempty"`
-	OrderId        string             `json:"orderId"`
-	OrderUpdateId  int                `json:"orderUpdateId"`
-	Driving        bool               `json:"driving"`
-	ActionStates   []actionState      `json:"actionStates"`
-	AgvPosition    pos                `json:"agvPosition"`
-	LastNodeId     string             `json:"lastNodeId,omitempty"` // 车辆最后已知图节点（调度位置基线）
+	HeaderId      int           `json:"headerId"`
+	Timestamp     string        `json:"timestamp"`
+	Version       string        `json:"version"`
+	SerialNumber  string        `json:"serialNumber,omitempty"`
+	SerialNum     string        `json:"serialNum,omitempty"`
+	OrderId       string        `json:"orderId"`
+	OrderUpdateId int           `json:"orderUpdateId"`
+	Driving       bool          `json:"driving"`
+	ActionStates  []actionState `json:"actionStates"`
+	AgvPosition   pos           `json:"agvPosition"`
+	LastNodeId    string        `json:"lastNodeId,omitempty"` // 车辆最后已知图节点（调度位置基线）
+	// R02 完成证据：节点/边释放状态与最后到达节点序号。缺省或空集合表示车端
+	// 未上报，判定层必须回退 UNKNOWN（禁止用 driving=false 推断成功）。
+	NodeStates         []nodeState `json:"nodeStates,omitempty"`
+	EdgeStates         []edgeState `json:"edgeStates,omitempty"`
+	LastNodeSequenceId *int        `json:"lastNodeSequenceId,omitempty"`
+	// R02 地图版本证据：车端声明已装载的地图与版本（VDA 5050 state.maps）。
+	// 缺省或空集合表示车端未上报，订单声明 mapRevision 时不得判成功。
+	Maps           []mapRef           `json:"maps,omitempty"`
 	Velocity       map[string]float64 `json:"velocity"`
 	Load           loadInfo           `json:"load"`
 	OperatingMode  string             `json:"operatingMode"`
@@ -160,15 +188,6 @@ func topics(ns, version, deviceID string) map[string]string {
 		"order":          p + topicOrder + deviceID,
 		"instantActions": p + topicInstantActions + deviceID,
 	}
-}
-
-// parseState 解析状态报文并校验协议版本（非预期版本拒绝）。
-func parseState(payload []byte) (*stateMessage, error) {
-	var s stateMessage
-	if err := json.Unmarshal(payload, &s); err != nil {
-		return nil, fmt.Errorf("状态报文解析失败: %w", err)
-	}
-	return &s, nil
 }
 
 // parseConnection 解析连接报文。
