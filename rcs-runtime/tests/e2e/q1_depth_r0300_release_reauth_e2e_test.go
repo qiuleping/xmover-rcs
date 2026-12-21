@@ -9,23 +9,30 @@ package e2e
 // 场景（真 PG + 六服务 + simulator，窄道 R-N1P01 容量 1）：
 //   - 车辆 sim-agv-21 执行 load@P-01 任务，走完 N1→P-01；
 //   - 末段成功后断言预约行完成 RESERVED→…→RELEASED、released_at 非空、
+//     释放审计三列取值（released_by_evidence 属三要素，保护两列被清空）、
 //     窄道活跃占用水位归零，且站点级授权父行 resource_authorizations.state
 //     从占用态回到 RELEASED（容量可再授权）；
 //   - 随后 sim-agv-22 请求同一窄道：必须拿到新授权（预约行 vehicle_id 为第二台车、
 //     authorization_version 单调递增、授权父行重新进入派发态）并真实下发订单推进
 //     （send_attempts 可查）。
 //
-// 权威口径（架构纠正）：
+// 权威口径：
 //   - 当前 schema 没有 resource_occupancy 表；站点级物理占用/保护的权威是
 //     rcs_core.resource_authorizations.state（迁移 0001：OCCUPIED/UNKNOWN/FROZEN）；
-//   - rcs_core.resource_reservations 只是“任务级许可”：它的 state/released_at
-//     说明本任务这一段许可是否已释放，不能单独当作站点物理占用权威；
-//   - 因此本条用 reservations.{state,released_at} + resource_authorizations.state
-//     的组合断言：许可释放 + 父行回到可再授权状态，才算“容量真的回来了”；
-//   - 释放理由不由 reservations 上的证据列承担（测试不假定 released_by_evidence
-//     等契约外列存在），而由 settleOccupancy 的 departureEvidence 原因码承担：
-//     OBSERVATION_BEFORE_ENTRY（进入前观测到的 clear 不算离开证据）与
-//     ENTRY_TIME_UNKNOWN（entered_at 为空，进入时间不可证明）。
+//   - rcs_core.resource_reservations 是“任务级许可”，并承载释放审计三列
+//     protection_reason / protected_since / released_by_evidence
+//     （迁移 0025，纯 add-only，见 0025_occupancy_protection.sql）；
+//   - 因此本条用 reservations.{state, released_at, released_by_evidence,
+//     protection_reason, protected_since} + resource_authorizations.state 的组合断言：
+//     许可按证据释放（审计三列取值自洽）+ 父行回到可再授权状态，才算“容量真的回来了”；
+//   - 释放证据只有三要素：position-departed（可信位姿已到该段授权出口节点）/
+//     occupancy=clear（设施上报空且新鲜、来源可信、授权版本不落后）/ never-entered
+//     （从未放行）。releaseReservation 在释放语句里同写 state='RELEASED'、
+//     released_at=now()、released_by_evidence，并清空 protection_reason/protected_since；
+//     未获证据时只写 protection_reason（不释放）。
+//   - “未获证据保持占用”与“非证据释放（超窗撤销，released_by_evidence IS NULL）”
+//     两态由 tests/ha 的 TestQ1ACCR0300ReleaseEvidenceStates 覆盖：本 e2e 的六服务
+//     闭环无法稳定造出“车辆离线/离开位姿未上报”和“超窗撤销”两条分支。
 //
 // P0 放行门禁：本用例与四段闭环同属 release 门禁套件，命名 TestSixService* 以便
 // `-run 'TestSixService'` 一并执行；RCS_E2E_RELEASE_GATE=1 时缺真 PG 直接失败。
@@ -182,21 +189,27 @@ func TestSixServiceReleaseReauthorizationE2E(t *testing.T) {
 			siteID, task1).Scan(&state) == nil && state == 9
 	})
 
-	// 释放断言：预约行终态 RELEASED 且 released_at 非空（离开证据成立）。
+	// 释放断言：预约行终态 RELEASED、released_at 非空，且释放审计三列自洽
+	// （0025 add-only：released_by_evidence 属三要素之一，保护两列必须被清空）。
 	type resRow struct {
-		state      string
-		releasedAt *time.Time
-		version    int64
-		vehicle    string
+		state            string
+		releasedAt       *time.Time
+		evidence         *string
+		protectionReason *string
+		protectedSince   *time.Time
+		version          int64
+		vehicle          string
 	}
 	firstRes := func() resRow {
 		var r resRow
 		if err := conn.QueryRow(ctx,
-			`SELECT state, released_at, authorization_version, COALESCE(vehicle_id,'')
+			`SELECT state, released_at, released_by_evidence, protection_reason,
+			        protected_since, authorization_version, COALESCE(vehicle_id,'')
 			 FROM rcs_core.resource_reservations
 			 WHERE site_id=$1 AND task_id=$2 AND physical_resource_id='R-N1P01'
 			 ORDER BY created_at LIMIT 1`, siteID, task1).
-			Scan(&r.state, &r.releasedAt, &r.version, &r.vehicle); err != nil {
+			Scan(&r.state, &r.releasedAt, &r.evidence, &r.protectionReason,
+				&r.protectedSince, &r.version, &r.vehicle); err != nil {
 			t.Fatalf("R03-00：读取第一任务预约行失败: %v", err)
 		}
 		return r
@@ -205,8 +218,32 @@ func TestSixServiceReleaseReauthorizationE2E(t *testing.T) {
 		return firstRes().state == "RELEASED"
 	})
 	rc := firstRes()
+	// 行为错：状态机没走到 RELEASED / 缺释放时刻 / 残留保护标记（与 RELEASED 自相矛盾）。
+	if rc.state != "RELEASED" {
+		t.Errorf("R03-00 行为错：离开证据成立后预约必须 RELEASED，实际 %q", rc.state)
+	}
 	if rc.releasedAt == nil {
-		t.Errorf("R03-00：释放必须有 released_at（离开证据时间），实际为空")
+		t.Errorf("R03-00 行为错：释放必须有 released_at（离开证据时间），实际为空")
+	}
+	if rc.protectionReason != nil {
+		t.Errorf("R03-00 行为错：证据释放必须清空 protection_reason，"+
+			"实际残留 %q（仍是保护态却写成 RELEASED）", *rc.protectionReason)
+	}
+	if rc.protectedSince != nil {
+		t.Errorf("R03-00 行为错：证据释放必须清空 protected_since，"+
+			"实际残留 %v（仍是保护态却写成 RELEASED）", *rc.protectedSince)
+	}
+	// 证据缺失：释放不可查（I09）——释放理由必须落 released_by_evidence。
+	allowedEvidence := map[string]bool{
+		"position-departed": true, "occupancy=clear": true, "never-entered": true,
+	}
+	switch {
+	case rc.evidence == nil || *rc.evidence == "":
+		t.Errorf("R03-00 证据缺失：RELEASED 行未记录 released_by_evidence" +
+			"（释放理由不可查，I09）；期望取值属 {position-departed, occupancy=clear, never-entered}")
+	case !allowedEvidence[*rc.evidence]:
+		t.Errorf("R03-00 行为错：release 不由三要素之一成立，released_by_evidence=%q，"+
+			"期望属 {position-departed, occupancy=clear, never-entered}", *rc.evidence)
 	}
 	if rc.vehicle != firstVehicle {
 		t.Errorf("R03-00：预约行应归属第一台车 %s，实际 %q", firstVehicle, rc.vehicle)
@@ -297,9 +334,19 @@ func TestSixServiceReleaseReauthorizationE2E(t *testing.T) {
 	_ = conn.QueryRow(ctx,
 		`SELECT state FROM rcs_core.tasks WHERE site_id=$1 AND task_id=$2`,
 		siteID, task2).Scan(&secondState)
-	t.Logf("R03-00 证据：第一任务预约 state=%s released_at=%v 版本=%d；"+
+	evidenceText := "<nil>"
+	if rc.evidence != nil {
+		evidenceText = *rc.evidence
+	}
+	protectionText := "<nil>"
+	if rc.protectionReason != nil {
+		protectionText = *rc.protectionReason
+	}
+	t.Logf("R03-00 证据：第一任务预约 state=%s released_at=%v released_by_evidence=%s "+
+		"protection_reason=%s protected_since=%v 版本=%d；"+
 		"窄道授权父行 释放后=%s(版本 %d) 再授权后=%s(版本 %d)；"+
-		"第二任务授权版本=%d 任务状态=%d", rc.state, rc.releasedAt, rc.version,
+		"第二任务授权版本=%d 任务状态=%d", rc.state, rc.releasedAt, evidenceText,
+		protectionText, rc.protectedSince, rc.version,
 		authAfterFirst.state, authAfterFirst.version, secondAuth.state, secondAuth.version,
 		secondVersion, secondState)
 }
