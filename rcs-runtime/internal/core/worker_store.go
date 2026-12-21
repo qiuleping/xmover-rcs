@@ -5,15 +5,27 @@ package core
 
 import (
 	"context"
+	"encoding/json"
+	"log/slog"
 	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 	"rcs.local/runtime/internal/store"
 )
+
+// occupancyMaxAge 是“可信位置/设施反馈”作为离开证据的最长时效（R03）：
+// 超过该时长的观测不能用于释放资源，只能保持保护。
+const occupancyMaxAge = 5 * time.Minute
+
+// logger 返回数据层日志出口（未注入时用默认 logger）。
+func (s *Store) logger() *slog.Logger {
+	return slog.Default()
+}
 
 // workerTaskRow 是工作者事务内锁定的任务行。
 type workerTaskRow struct {
@@ -118,6 +130,37 @@ func (s *Store) AssignTaskFromGrant(ctx context.Context, siteID, taskID, vehicle
 	return tx.Commit(ctx)
 }
 
+// commitFenceTx 在事务内统一执行 R08 提交栅栏：生产租约 + 站点代次。
+//
+// 代次判定分两档：
+//   - 门禁权威代次已确认（生产常态）：用 guard 代次与库内 current_site_epoch 比对，
+//     旧主/脑裂一律零业务写；
+//   - 本进程代次尚未确认（兼容/待确认窗口）：退化为库内代次 + 请求代次复核，
+//     仍然拒绝旧代次与缺失代次（enforce 策略），不放松租约与旧代次拒绝。
+func (s *Store) commitFenceTx(ctx context.Context, tx store.Tx, siteID, op string) error {
+	if err := s.requireLeaseTx(ctx, tx, siteID); err != nil {
+		return err
+	}
+	if s.ha != nil && s.ha.Enabled() {
+		if _, confirmed := s.ha.CurrentEpoch(); confirmed {
+			declared, _ := requestEpochFrom(ctx)
+			if _, denial, err := s.resolveEpochFenceTx(ctx, tx, siteID, declared, op); err != nil {
+				return s.failCommitFence(ctx, tx, denial, err)
+			}
+			return nil
+		}
+	}
+	if err := s.recheckEpochTx(ctx, tx, siteID); err != nil {
+		declared, _ := requestEpochFrom(ctx)
+		denial := &epochFenceDenial{
+			SiteID: siteID, Op: op, Code: "STALE_EPOCH",
+			Reason: err.Error(), Epoch: declared,
+		}
+		return s.failCommitFence(ctx, tx, denial, err)
+	}
+	return nil
+}
+
 // MarkTaskRunning 推进任务进入 RUNNING 并投影当前 WMS 动作（load/unload）；
 // 状态与投影都未变化时幂等返回；投影变化时写 WMS 回传事件。
 func (s *Store) MarkTaskRunning(ctx context.Context, siteID, taskID, wmsState string) error {
@@ -126,6 +169,10 @@ func (s *Store) MarkTaskRunning(ctx context.Context, siteID, taskID, wmsState st
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// R08：旧代次/旧租约不得推进任务状态（零业务写）。
+	if err := s.commitFenceTx(ctx, tx, siteID, commitOpTaskRunning); err != nil {
+		return err
+	}
 	r, err := lockWorkerTask(ctx, tx, siteID, taskID)
 	if err != nil {
 		return err
@@ -166,7 +213,14 @@ func (s *Store) MarkTaskRunning(ctx context.Context, siteID, taskID, wmsState st
 }
 
 // CompleteTaskExecution 将任务收敛到终态（成功/失败），同事务写 WMS 回调事件、
-// 释放本任务预约与资源授权保护、解除车辆分配并推进已满足依赖的后置任务。
+// 结算本任务物理占用并推进已满足依赖的后置任务。
+//
+// R08：终态写入在事务内复核生产租约与站点代次（栅栏），旧代次的终态提交零业务写。
+// R03：任务终态与物理占用解耦——
+//   - 未放行预约（RESERVED）从未产生物理占用，直接释放；
+//   - 成功收敛（任务在授权终点完成，具备设备终态证据）视为离开证据，释放预约；
+//   - 失败/取消且没有离开证据时保持 OCCUPIED/UNKNOWN 占用并记录保护原因，
+//     容量水位不下降，预约行不删除（仍可按 taskId 查到）。
 func (s *Store) CompleteTaskExecution(ctx context.Context, siteID, taskID string,
 	succeeded bool, reason string) error {
 	tx, err := s.db.Begin(ctx)
@@ -174,6 +228,11 @@ func (s *Store) CompleteTaskExecution(ctx context.Context, siteID, taskID string
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// R08：先复核生产租约与站点代次栅栏（锁序保持不变：栅栏在任何业务行锁之前）。
+	if err := s.commitFenceTx(ctx, tx, siteID, commitOpTerminal); err != nil {
+		return err
+	}
 
 	r, err := lockWorkerTask(ctx, tx, siteID, taskID)
 	if err != nil {
@@ -203,42 +262,17 @@ func (s *Store) CompleteTaskExecution(ctx context.Context, siteID, taskID string
 		return err
 	}
 
-	// 释放本任务预约并复核资源授权状态（无其他有效预约且无实占保护时置 RELEASED）。
-	rows, err := tx.Query(ctx,
-		`SELECT DISTINCT physical_resource_id FROM rcs_core.resource_reservations
-		 WHERE site_id=$1 AND task_id=$2
-		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')`, siteID, taskID)
+	// R03：占用结算与任务终态解耦，逐个预约按离开证据决定释放还是保持保护。
+	released, err := s.settleOccupancy(ctx, tx, siteID, taskID)
 	if err != nil {
 		return err
 	}
-	resources := make(map[string]bool)
-	for rows.Next() {
-		var rid string
-		if err := rows.Scan(&rid); err != nil {
-			rows.Close()
-			return err
-		}
-		resources[rid] = true
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-	if len(resources) > 0 {
-		if _, err := tx.Exec(ctx,
-			`UPDATE rcs_core.resource_reservations
-			 SET state='RELEASED', released_at=now(), updated_at=now()
-			 WHERE site_id=$1 AND task_id=$2
-			   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')`,
-			siteID, taskID); err != nil {
-			return err
-		}
-		if err := s.cleanupAuthAfterRelease(ctx, tx, siteID, resources); err != nil {
+	if len(released) > 0 {
+		if err := s.cleanupAuthAfterRelease(ctx, tx, siteID, released); err != nil {
 			return err
 		}
 	}
-	// 解除车辆唯一分配并清理等待边。
+	// 解除车辆唯一分配并清理等待边（解绑不丢失任务与资源关联：预约行仍在）。
 	if _, err := tx.Exec(ctx,
 		`UPDATE rcs_core.vehicles SET assigned_task_id=NULL, updated_at=now()
 		 WHERE site_id=$1 AND assigned_task_id=$2`, siteID, taskID); err != nil {
@@ -262,6 +296,279 @@ func (s *Store) CompleteTaskExecution(ctx context.Context, siteID, taskID string
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// settleOccupancy 结算任务占用的预约（R03）：返回已释放的资源集合（供授权父行清理）。
+//
+// 离开证据（三项缺一不可，23P0 §3.1、ACC-R03-00）：
+//   - 可信位置：车辆新鲜可信位姿已到达该段授权出口节点（已离开冲突区）；
+//   - 设施反馈：device_occupancy 上报 clear，且观测时间新鲜、来源可信；
+//   - 版本匹配：反馈的 authorization_version 不低于本预约登记版本。
+//
+// 只有「未放行（RESERVED，从未进入）」或上述离开证据成立才置 RELEASED；
+// 其余（含 UNKNOWN、读取失败、观测过期、版本不匹配）一律保持保护：预约行保留、
+// 容量继续计入、保护原因与起始时间落库。读取异常按“不可证明”处理，绝不回滚成释放。
+func (s *Store) settleOccupancy(ctx context.Context, tx store.Tx, siteID, taskID string) (map[string]bool, error) {
+	rows, err := tx.Query(ctx,
+		`SELECT reservation_id, physical_resource_id, state, authorization_version, vehicle_id,
+		        entered_at
+		 FROM rcs_core.resource_reservations
+		 WHERE site_id=$1 AND task_id=$2
+		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')
+		 FOR UPDATE`, siteID, taskID)
+	if err != nil {
+		return nil, err
+	}
+	type row struct {
+		id, resourceID, state, vehicleID string
+		authVersion                      int64
+		enteredAt                        *time.Time
+	}
+	var pending []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.resourceID, &r.state, &r.authVersion, &r.vehicleID,
+			&r.enteredAt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		pending = append(pending, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(pending) == 0 {
+		return map[string]bool{}, nil
+	}
+	// 任务授权段（R04 落库的订单授权）提供“资源 → 授权出口节点”的判据。
+	segments, err := taskAuthorizedSegments(ctx, tx, siteID, taskID)
+	if err != nil {
+		return nil, err
+	}
+	released := make(map[string]bool)
+	for _, r := range pending {
+		if r.state == "RESERVED" {
+			// 从未放行：不构成物理占用，直接释放。
+			if err := releaseReservation(ctx, tx, siteID, r.id, "never-entered"); err != nil {
+				return nil, err
+			}
+			released[r.resourceID] = true
+			continue
+		}
+		evidence, reason := s.departureEvidence(ctx, tx, siteID, segments, r.vehicleID,
+			r.resourceID, r.authVersion, r.enteredAt)
+		if evidence != "" {
+			if err := releaseReservation(ctx, tx, siteID, r.id, evidence); err != nil {
+				return nil, err
+			}
+			released[r.resourceID] = true
+			continue
+		}
+		// 保持保护：容量水位不下降，记录稳定原因码与保护起始时间。
+		if reason == "" {
+			reason = "DEPARTURE_UNPROVEN"
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE rcs_core.resource_reservations
+			 SET protection_reason=$3, protected_since=COALESCE(protected_since, now()),
+			     updated_at=now()
+			 WHERE reservation_id=$1 AND site_id=$2`,
+			r.id, siteID, reason); err != nil {
+			return nil, err
+		}
+	}
+	return released, nil
+}
+
+// releaseReservation 以离开证据释放预约（幂等：只释放仍在占用态的预约）。
+func releaseReservation(ctx context.Context, tx store.Tx, siteID, reservationID, evidence string) error {
+	_, err := tx.Exec(ctx,
+		`UPDATE rcs_core.resource_reservations
+		 SET state='RELEASED', released_at=now(), updated_at=now(),
+		     released_by_evidence=$3, protection_reason=NULL, protected_since=NULL
+		 WHERE reservation_id=$1 AND site_id=$2
+		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')`,
+		reservationID, siteID, evidence)
+	return err
+}
+
+// authorizedSegmentView 是订单授权段在结算侧的只读视图。
+type authorizedSegmentView struct {
+	ResourceID string
+	ExitNodeID string
+}
+
+// taskAuthorizedSegments 读取任务所有订单的授权段（R04 落库），无授权记录返回空。
+func taskAuthorizedSegments(ctx context.Context, q store.Querier, siteID, taskID string) ([]authorizedSegmentView, error) {
+	rows, err := q.Query(ctx,
+		`SELECT authorized_segments FROM rcs_core.order_authorization
+		 WHERE site_id=$1 AND task_id=$2
+		 ORDER BY created_at`, siteID, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []authorizedSegmentView
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var segments []struct {
+			ResourceIds []string `json:"resourceIds"`
+			ExitNodeId  string   `json:"exitNodeId"`
+		}
+		if err := json.Unmarshal(raw, &segments); err != nil {
+			// 授权段不可解析时不下结论：按无授权段处理，全部保持保护。
+			continue
+		}
+		for _, seg := range segments {
+			for _, rid := range seg.ResourceIds {
+				out = append(out, authorizedSegmentView{ResourceID: rid, ExitNodeID: seg.ExitNodeId})
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
+// departureEvidence 判定单个预约是否具备离开证据，返回证据摘要或保持保护的原因。
+//
+// R03：设施反馈必须在“本次预约进入（entered_at）之后”观测到；进入前的 clear 只说明
+// 资源曾经空，不能证明本次占用已离开，按 OBSERVATION_BEFORE_ENTRY 继续保护。
+// entered_at 为空表示进入时间不可证明，此时任何 clear 都不构成离开证据
+// （ENTRY_TIME_UNKNOWN），不得用 reservation.created_at 冒充进入时间。
+func (s *Store) departureEvidence(ctx context.Context, tx store.Tx, siteID string,
+	segments []authorizedSegmentView, vehicleID, resourceID string, authVersion int64,
+	enteredAt *time.Time) (string, string) {
+	// 1) 可信位置：车辆位姿新鲜且已在该段授权出口节点（已离开冲突区）。
+	if vehicleID != "" {
+		node, fresh, err := trustedVehicleNode(ctx, tx, siteID, vehicleID, occupancyMaxAge)
+		if err != nil {
+			s.logger().Warn("departure position read failed: keep protection",
+				"siteId", siteID, "vehicleId", vehicleID, "resourceId", resourceID,
+				"error", err.Error())
+		} else if fresh {
+			for _, seg := range segments {
+				if seg.ResourceID == resourceID && seg.ExitNodeID != "" && seg.ExitNodeID == node {
+					return "position-departed", ""
+				}
+			}
+		}
+	}
+	// 2) 设施反馈：clear + 新鲜 + 来源可信 + 授权版本匹配。
+	obs, err := occupancyObservation(ctx, tx, siteID, resourceID)
+	if err != nil {
+		// 读取失败不作任何推断：保持保护，不回滚终态事务。
+		s.logger().Warn("occupancy observation read failed: keep protection",
+			"siteId", siteID, "resourceId", resourceID, "error", err.Error())
+		return "", "OBSERVATION_READ_FAILED"
+	}
+	if obs == nil {
+		return "", protectionReasonFor(vehicleID, segments, resourceID)
+	}
+	if obs.sourceID == "" {
+		return "", "OBSERVATION_UNTRUSTED"
+	}
+	if obs.observedAt.IsZero() || time.Since(obs.observedAt) > occupancyMaxAge {
+		return "", "OBSERVATION_STALE"
+	}
+	if enteredAt == nil || enteredAt.IsZero() {
+		// 进入时间不可证明：clear 可能发生在进入前，不能当离开证据。
+		return "", "ENTRY_TIME_UNKNOWN"
+	}
+	if obs.observedAt.Before(*enteredAt) {
+		// 进入前的 clear 不是本次占用的离开证据。
+		return "", "OBSERVATION_BEFORE_ENTRY"
+	}
+	if obs.occupancy != "clear" {
+		return "", protectionReason(obs.occupancy)
+	}
+	if obs.authVersion < authVersion {
+		return "", "AUTH_VERSION_STALE"
+	}
+	return "occupancy=clear", ""
+}
+
+// occupancyObs 是 device_occupancy 的只读观测。
+type occupancyObs struct {
+	occupancy   string
+	sourceID    string
+	authVersion int64
+	observedAt  time.Time
+}
+
+// occupancyObservation 读取资源实占观测；无观测返回 nil（不得据此推断为空）。
+//
+// R03：来源可信只认上报来源字段 sensor_or_source_id；缺省即“来源不可识别”，
+// 不得回退 device_id（写入设备不等于观测来源，回退会让 UNKNOWN 来源冒充可信）。
+func occupancyObservation(ctx context.Context, q store.Querier, siteID, resourceID string) (*occupancyObs, error) {
+	var obs occupancyObs
+	err := q.QueryRow(ctx,
+		`SELECT occupancy, COALESCE(sensor_or_source_id,''), authorization_version, observed_at
+		 FROM rcs_core.device_occupancy
+		 WHERE site_id=$1 AND physical_resource_id=$2`, siteID, resourceID).
+		Scan(&obs.occupancy, &obs.sourceID, &obs.authVersion, &obs.observedAt)
+	if err == store.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &obs, nil
+}
+
+// trustedVehicleNode 读取车辆可信位姿的图节点并判断新鲜度（超出阈值视为不可用）。
+func trustedVehicleNode(ctx context.Context, q store.Querier, siteID, vehicleID string,
+	maxAge time.Duration) (string, bool, error) {
+	var raw []byte
+	err := q.QueryRow(ctx,
+		`SELECT snapshot FROM rcs_core.device_states
+		 WHERE site_id=$1 AND device_id=$2`, siteID, vehicleID).Scan(&raw)
+	if err == store.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	var snap rcsv1.DeviceSnapshot
+	if err := protojson.Unmarshal(raw, &snap); err != nil {
+		return "", false, err
+	}
+	if maxAge > 0 {
+		if at := snap.GetObservedAt(); at != nil && time.Since(at.AsTime()) > maxAge {
+			return "", false, nil
+		}
+	}
+	node := snap.GetLastNodeId()
+	if node == "" {
+		node = snap.GetPose().GetFrameId()
+	}
+	return node, node != "", nil
+}
+
+// protectionReason 把占用观测映射为稳定原因码（告警与对账可定位）。
+func protectionReason(occupancy string) string {
+	switch occupancy {
+	case "occupied":
+		return "OCCUPANCY_OCCUPIED"
+	case "unknown":
+		return "OCCUPANCY_UNKNOWN"
+	}
+	return "DEPARTURE_UNPROVEN"
+}
+
+// protectionReasonFor 在既无位置证明也无设施观测时给出可定位的保持保护原因。
+func protectionReasonFor(vehicleID string, segments []authorizedSegmentView, resourceID string) string {
+	if vehicleID == "" {
+		return "NO_VEHICLE_POSITION"
+	}
+	for _, seg := range segments {
+		if seg.ResourceID == resourceID && seg.ExitNodeID != "" {
+			return "POSITION_NOT_DEPARTED"
+		}
+	}
+	return "NO_DEPARTURE_EVIDENCE"
 }
 
 // promoteDependents 把前驱全部成功完成的后置任务从 WAITING_DEPENDENCY 置为 READY。
@@ -314,14 +621,82 @@ func promoteDependents(ctx context.Context, tx store.Tx, siteID, completedTaskID
 	return nil
 }
 
-// setIntentResultLocal 写入本地步骤（等待/不支持动作）的终态结果。
+// setIntentResultLocal 写入本地判定的命令结果（等待/不支持动作/许可永久拒绝）。
+//
+// 可写条件是“尚未终态”：`result_state` 为空、`committed` 或 `attempted`。
+// 只判空会漏掉已下发的情况——`RegisterSendAttempt` 在登记发送尝试时已把
+// `result_state` 写成 `attempted`，此后许可永久拒绝再写 `rejected` 会命中 0 行，
+// 意图永远停在 `attempted`：任务既不收敛也不释放，且每轮都会重复告警。
+// 终态（succeeded/failed/rejected/unknown/recovered）保持首次判定，不被后来的本地判定覆盖。
 func (s *Store) setIntentResultLocal(ctx context.Context, siteID, taskID, intentID, result string) error {
-	_, err := s.db.Exec(ctx,
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// R08：旧代次/旧租约不得改写命令结果（零业务写）。
+	if err := s.commitFenceTx(ctx, tx, siteID, commitOpIntentResult); err != nil {
+		return err
+	}
+	if err := setIntentResultTx(ctx, tx, siteID, taskID, intentID, result); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// setIntentResultTx 在给定事务内写命令意图结果：只改写未终态的结果，终态保持
+// 首次判定（同一事务的段末推进在这里落“段成功”）。
+func setIntentResultTx(ctx context.Context, q store.Querier, siteID, taskID,
+	intentID, result string) error {
+	_, err := q.Exec(ctx,
 		`UPDATE rcs_core.command_intents
 		 SET result_state=$4, state=$4
-		 WHERE intent_id=$1 AND site_id=$2 AND task_id=$3 AND result_state IS NULL`,
+		 WHERE intent_id=$1 AND site_id=$2 AND task_id=$3
+		   AND (result_state IS NULL OR result_state IN ('committed','attempted'))`,
 		intentID, siteID, taskID, result)
 	return err
+}
+
+// recordOrderContractEvent 写订单契约判定台账（I09）：observe 记“本应拒绝/本应冻结”，
+// enforce 记实际拒绝/冻结；按站点、任务与命令键可定位。
+func (s *Store) recordOrderContractEvent(ctx context.Context, siteID, taskID, objectKey string,
+	mode OrderContractMode, result, reason string) {
+	detail, err := json.Marshal(map[string]any{
+		"reason": reason, "orderContractMode": string(mode),
+	})
+	if err != nil {
+		detail = []byte(`{}`)
+	}
+	if _, err := s.db.Exec(ctx,
+		`INSERT INTO rcs_core.audit_log
+		 (site_id, request_id, principal_id, action, object_key, result, detail)
+		 VALUES ($1,$2,'rcs-core','order_contract',$3,$4,$5::jsonb)`,
+		siteID, newID(), taskID+"/"+objectKey, result, string(detail)); err != nil {
+		s.logger().Warn("order contract ledger write failed", "siteId", siteID,
+			"taskId", taskID, "result", result, "error", err.Error())
+	}
+}
+
+// FreezeIntentResult 把命令意图结果冻结为 unknown（R05 对账冻结）：只改写未终态
+// 的结果，幂等；同事务复核租约与代次（R08），旧代次零业务写。
+func (s *Store) FreezeIntentResult(ctx context.Context, siteID, taskID, intentID string) error {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := s.commitFenceTx(ctx, tx, siteID, commitOpIntentResult); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE rcs_core.command_intents
+		 SET result_state=$4, state=$4
+		 WHERE intent_id=$1 AND site_id=$2 AND task_id=$3
+		   AND (result_state IS NULL OR result_state NOT IN ('succeeded','failed','rejected','unknown','recovered'))`,
+		intentID, siteID, taskID, cmdUnknown); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // lockWorkerTask 事务内锁定任务行并读取工作者所需投影字段。

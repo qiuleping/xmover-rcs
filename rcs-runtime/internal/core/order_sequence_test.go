@@ -50,7 +50,7 @@ func TestProtocolRefForRobotOrder(t *testing.T) {
 		RobotOrderKey: "RO-TASK-1-load-1", UpdateIndex: 0, StartSequence: &start,
 	}
 	it := &workerIntent{intentID: "i-1", stepKey: "load-1"}
-	ref := protocolRefFor(it, "cmd-i-1", true, order, 2)
+	ref := protocolRefFor(it, "cmd-i-1", true, order, 2, "vda2.1.0")
 	if ref.GetOrderId() != "RO-TASK-1-load-1" || ref.GetOrderUpdateId() != 0 ||
 		ref.LastSequenceId == nil || *ref.LastSequenceId != 2 {
 		t.Errorf("机器人订单协议引用错误: %+v", ref)
@@ -58,7 +58,10 @@ func TestProtocolRefForRobotOrder(t *testing.T) {
 	if ref.GetActionId() != "" {
 		t.Errorf("类型化订单不应再写 actionId: %+v", ref)
 	}
-	periph := protocolRefFor(it, "cmd-i-1", false, nil, 0)
+	if ref.GetProtocolVersion() != "vda2.1.0" {
+		t.Errorf("类型化订单必须记录下发协议版本，实际 %q", ref.GetProtocolVersion())
+	}
+	periph := protocolRefFor(it, "cmd-i-1", false, nil, 0, "")
 	if periph.GetPeripheralRequestId() != "cmd-i-1" || periph.GetProtocolVersion() != "periph.sim" {
 		t.Errorf("外设协议引用错误: %+v", periph)
 	}
@@ -77,11 +80,15 @@ func TestBusinessPhaseAndOrderKey(t *testing.T) {
 			t.Errorf("%s 业务阶段=%s 期望 %s", action, got, want)
 		}
 	}
-	if robotOrderKey("T1", "load-1") != robotOrderKey("T1", "load-1") {
+	if robotOrderKey("T1", "load-1", 1) != robotOrderKey("T1", "load-1", 1) {
 		t.Errorf("订单键不稳定")
 	}
-	if robotOrderKey("T1", "load-1") == robotOrderKey("T1", "unload-1") {
+	if robotOrderKey("T1", "load-1", 1) == robotOrderKey("T1", "unload-1", 1) {
 		t.Errorf("不同步骤订单键冲突")
+	}
+	// D+A：同一步骤的续段必须换键，避免下一段覆盖上一段的证据与序号状态。
+	if robotOrderKey("T1", "load-1", 1) == robotOrderKey("T1", "load-1", 2) {
+		t.Errorf("续段订单键与上一段冲突")
 	}
 	// 业务动作映射车型能力表动作，并过滤车辆移动参数（避免 ParameterKeys 拒绝）。
 	if nodeActionTypeFor("load") != "pick" || nodeActionTypeFor("unload") != "drop" ||

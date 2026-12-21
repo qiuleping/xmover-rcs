@@ -311,5 +311,11 @@ func loadWorkerConfig(siteID string, logger *slog.Logger, luaAddr string,
 		}
 		cfg.Interval = time.Duration(ms) * time.Millisecond
 	}
+	// Q1 站点开关：orderContractMode=observe|enforce（缺省 observe）。
+	mode, err := core.ParseOrderContractMode(os.Getenv("RCS_ORDER_CONTRACT_MODE"))
+	if err != nil {
+		return core.WorkerConfig{}, err
+	}
+	cfg.OrderContractMode = mode
 	return cfg, nil
 }

@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 )
 
 // startBinary 构建并启动 cmd/<target> 二进制（环境变量透传 + 覆盖），测试结束 SIGTERM。
@@ -170,6 +172,47 @@ func seedResourceAuthE2E(t *testing.T, conn *pgx.Conn, siteID, resourceID string
 	}
 }
 
+// seedMapGeometryE2E 投影生效激活与节点真实几何（D+A：订单 targetPose 只来自
+// map_node_poses；几何缺失时核心拒绝下发，不再用车辆位姿占位）。
+// mapRevision 与位姿同源：来自激活清单 versions.mapRevision，订单声明它，车端
+// 状态 maps[] 必须声明同版本（R02 ACC-R02-03）。
+func seedMapGeometryE2E(t *testing.T, conn *pgx.Conn, siteID, mapRevision string,
+	nodes map[string][2]float64) {
+	t.Helper()
+	ctx := context.Background()
+	const activationID = "act-e2e"
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO rcs_core.active_activation (site_id, activation_id, release_id)
+		 VALUES ($1,$2,'rel-e2e')
+		 ON CONFLICT (site_id) DO UPDATE
+		 SET activation_id=$2, release_id='rel-e2e', updated_at=now()`,
+		siteID, activationID); err != nil {
+		t.Fatalf("插入生效激活指针失败: %v", err)
+	}
+	// 任务受理时锁定激活版本；清单版本供订单声明地图版本（R02）。
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO rcs_core.activations
+		 (activation_id, site_id, release_id, manifest, state, requested_by)
+		 VALUES ($1,$2,'rel-e2e',$3::jsonb,'active','e2e')
+		 ON CONFLICT (activation_id) DO UPDATE SET manifest=$3::jsonb`,
+		activationID, siteID,
+		`{"versions":{"releaseId":"rel-e2e","mapRevision":"`+mapRevision+`"}}`); err != nil {
+		t.Fatalf("插入激活清单失败: %v", err)
+	}
+	for nodeID, xy := range nodes {
+		if _, err := conn.Exec(ctx,
+			`INSERT INTO rcs_core.map_node_poses
+			 (site_id, activation_id, map_id, node_id, frame_id, x_m, y_m, heading_rad,
+			  map_revision)
+			 VALUES ($1,$2,'map-sim',$3,$3,$4,$5,0,$6)
+			 ON CONFLICT (site_id, activation_id, map_id, node_id) DO UPDATE
+			 SET x_m=$4, y_m=$5, map_revision=$6`,
+			siteID, activationID, nodeID, xy[0], xy[1], mapRevision); err != nil {
+			t.Fatalf("插入节点位姿投影失败: %v", err)
+		}
+	}
+}
+
 // wmsPublish 以 V2.13 信封向 rcs-api 发布任务（载荷与协议契约一致）。
 func wmsPublish(t *testing.T, apiAddr, clientID, id, priority string, tasks []map[string]any) map[string]any {
 	t.Helper()
@@ -208,8 +251,23 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 	applyE2EMigrations(t, conn)
 	seedDomainE2E(t, conn, siteID, "domain-1")
 	seedVehicleE2E(t, conn, siteID, "sim-agv-21", "domain-1")
-	seedGraphEdgeE2E(t, conn, siteID, "e1", "N1", "P-01", 2, "R-N1P01", "cg1", "WP-P01", 1)
+	// D+A 多订单续段：首段只到 B（P-01），B 点再申请 P-01→Q-01（C）授权；业务动作
+	// 只挂在真正到达 C 的续段订单上。unload 目标 D-01 需要 Q-01→D-01 的授权边。
+	// 段末等待点按核心口径必须与边终点同 ID（wait_point_id == end_node），否则
+	// N1→P-01→Q-01 会被并成同一段，B 点续段（iteration=2）永远不会创建。
+	seedGraphEdgeE2E(t, conn, siteID, "e1", "N1", "P-01", 2, "R-N1P01", "cg1", "P-01", 1)
 	seedResourceAuthE2E(t, conn, siteID, "R-N1P01", 1, "cg1")
+	seedGraphEdgeE2E(t, conn, siteID, "e2", "P-01", "Q-01", 2, "R-P01Q01", "cg2", "Q-01", 1)
+	seedResourceAuthE2E(t, conn, siteID, "R-P01Q01", 1, "cg2")
+	seedGraphEdgeE2E(t, conn, siteID, "e3", "Q-01", "D-01", 2, "R-Q01D01", "cg3", "D-01", 1)
+	seedResourceAuthE2E(t, conn, siteID, "R-Q01D01", 1, "cg3")
+	// D+A：订单 targetPose 与多跳续段都要求激活版本的地图几何（map-sim 与仿真一致）；
+	// 地图版本用 16 位内容哈希（23Q0 §11.5：mapRevision 是内容指纹，不是序号），
+	// 同时声明在激活清单与仿真车状态 maps[] 中（R02）。
+	const mapRevision = "a1b2c3d4e5f60718"
+	seedMapGeometryE2E(t, conn, siteID, mapRevision, map[string][2]float64{
+		"N1": {1, 1}, "P-01": {3, 1}, "Q-01": {5, 1}, "D-01": {7, 1},
+	})
 
 	// 嵌入式 MQTT broker（车辆/适配器共用）。
 	broker := startE2EBroker(t)
@@ -231,6 +289,14 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 		"RCS_GRPC_ADDR=" + luaAddr,
 		"RCS_LUA_ALLOWED_SITES=" + siteID,
 	})
+	// 7 进程（23P0 v4.1）：api/core/map/lua/vda5050/periph + simulator；map 是独立
+	// 服务，不能由仿真器顶替（地图编辑/发布/投影链必须真实存在）。
+	startBinary(t, "rcs-map", []string{
+		"RCS_SITE_ID=" + siteID,
+		"RCS_PG_URL=" + testURL,
+		"RCS_MAP_HTTP_ADDR=127.0.0.1:" + freePort(t),
+		"RCS_MAP_GRPC_ADDR=127.0.0.1:" + freePort(t),
+	})
 	startBinary(t, "rcs-periph", []string{
 		"RCS_PERIPH_SITE_ID=" + siteID,
 		"RCS_PERIPH_GRPC_ADDR=" + periphAddr,
@@ -251,6 +317,9 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 		"RCS_VDA_MQTT_ADDR=" + broker,
 		"RCS_VDA_NS=rcs/sim",
 		"RCS_VDA_VEHICLES=sim-agv-21:2.1.0",
+		// 显式声明夹具车型 SIM-01：地图版本能力来自 profile，未声明会落到
+		// fallback（能力 NONE），带 revision 的类型化订单被能力门禁拒绝。
+		"RCS_VDA_VEHICLE_TYPES=sim-agv-21=SIM-01",
 		"RCS_CORE_ADDR=" + coreAddr,
 	})
 	startBinary(t, "rcs-simulator", []string{
@@ -262,6 +331,8 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 		"RCS_SIM_MQTT_ADDR=" + broker,
 		"RCS_SIM_NS=rcs/sim",
 		"RCS_SIM_VEHICLES=sim-agv-21:2.1.0",
+		// R02：仿真车显式声明已装载地图版本（与激活清单 mapRevision 一致）。
+		"RCS_SIM_MAP_VERSION=" + mapRevision,
 	})
 	startBinary(t, "rcs-api", []string{
 		"RCS_SITE_ID=" + siteID,
@@ -293,14 +364,41 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 		return strings.Contains(frame, `"frameId": "N1"`)
 	})
 
-	// WMS 发布 load→wait→unload（首动作站点 P-01 为调度终点，车辆无需移动）。
+	// WMS 发布 load→wait→unload：load 目标 C（Q-01）使路线拆成 A→B（段订单）与
+	// B→C（续段订单），车辆必须在 B 点申请下一段授权后继续；unload 目标 D-01。
 	env := wmsPublish(t, apiAddr, "sim-wms-01", "E2E-T-1", "normal", []map[string]any{
-		{"Type": "load", "Station": "P-01", "Layer": 1},
-		{"Type": "wait", "Station": "P-01", "Layer": 1},
+		{"Type": "load", "Station": "Q-01", "Layer": 1},
+		{"Type": "wait", "Station": "Q-01", "Layer": 1},
 		{"Type": "unload", "Station": "D-01", "Layer": 1},
 	})
 	if v, _ := env["IsSuccess"].(bool); !v {
 		t.Fatalf("WMS 发布被拒: %+v", env)
+	}
+
+	// 断言 0（D+A 续段）：首段 A→B 到达后必须确认本段并为同一 WMS 步骤创建续段意图，
+	// 且此刻任务仍是 RUNNING（段成功不等于任务成功）。
+	var taskID string
+	waitCond(t, 90*time.Second, "B 点续段意图创建", func() bool {
+		if err := conn.QueryRow(ctx,
+			`SELECT task_id FROM rcs_core.tasks
+			 WHERE site_id=$1 AND external_task_id='E2E-T-1'`, siteID).Scan(&taskID); err != nil {
+			return false
+		}
+		var n int
+		_ = conn.QueryRow(ctx,
+			`SELECT count(*) FROM rcs_core.command_intents
+			 WHERE site_id=$1 AND task_id=$2 AND step_key='load-1' AND iteration=2`,
+			siteID, taskID).Scan(&n)
+		return n == 1
+	})
+	var runningState int32
+	if err := conn.QueryRow(ctx,
+		`SELECT state FROM rcs_core.tasks WHERE site_id=$1 AND task_id=$2`,
+		siteID, taskID).Scan(&runningState); err != nil {
+		t.Fatalf("查询任务状态失败: %v", err)
+	}
+	if rcsv1.TaskState(runningState) != rcsv1.TaskState_TASK_RUNNING {
+		t.Errorf("D+A：首段成功与续段创建时任务必须保持 RUNNING，实际 %d", runningState)
 	}
 
 	// 断言 1：任务终态 SUCCEEDED（state=9）且 WMS 投影 finished。
@@ -312,6 +410,26 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 			siteID).Scan(&state, &wms)
 		return err == nil && state == 9 && wms == "finished"
 	})
+
+	// 断言 1b（Q-08 段键）：同一 WMS 步骤恰好两段，第一段 A→B 为段订单且已确认，
+	// 第二段 B→C 用新订单键（s2）并在到达目标后挂业务动作。
+	seg1Key := "RO-" + taskID + "-load-1-s1"
+	seg2Key := "RO-" + taskID + "-load-1-s2"
+	assertSegmentRowE2E(t, conn, siteID, seg1Key, 1, "confirmed", true, "N1", "P-01")
+	assertSegmentRowE2E(t, conn, siteID, seg2Key, 2, "confirmed", false, "P-01", "Q-01")
+	if n := queryCountE2E(t, conn,
+		`SELECT count(*) FROM rcs_core.order_authorization
+		 WHERE site_id=$1 AND task_id=$2 AND step_key='load-1'`, siteID, taskID); n != 2 {
+		t.Errorf("Q-08：同一 WMS 步骤应恰好两段订单，实际 %d 段", n)
+	}
+	// 段键三处一致：order_authorization.order_key = order_sequence_state.robot_order_key
+	// = send_attempts.protocol_ref.orderId。
+	if n := queryCountE2E(t, conn,
+		`SELECT count(*) FROM rcs_core.order_sequence_state
+		 WHERE site_id=$1 AND robot_order_key IN ($2,$3)
+		   AND last_confirmed_seq > 0`, siteID, seg1Key, seg2Key); n != 2 {
+		t.Errorf("Q-08：两段订单序号状态都应确认，实际 %d 条", n)
+	}
 
 	// 断言 2：车辆物理动作 pick/drop 各一次（核心业务动作按车型能力映射）（records：kind=action）。
 	waitCond(t, 30*time.Second, "车辆动作计数", func() bool {
@@ -338,7 +456,7 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 		return n == 0
 	})
 
-	// 断言 5：WMS 回调接收端收到 finished 状态回传并入账。
+	// 断言 5：WMS 回调接收端收到 finished 状态回传并入账，且恰好一次。
 	waitCond(t, 60*time.Second, "WMS 回调 finished", func() bool {
 		stats := controlJSON(t, "GET", "http://"+simCtrlAddr+"/api/v1/sim/stats", nil)
 		recv, ok := stats["receiver"].(map[string]any)
@@ -347,6 +465,70 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 		}
 		return recv["received"].(float64) >= 1 && simBookingFinished(t, simCtrlAddr, "E2E-T-1")
 	})
+	if n := simBookingFinishedCount(t, simCtrlAddr, "E2E-T-1"); n != 1 {
+		t.Errorf("业务断言：finished 回传必须恰好一次，实际 %d 次", n)
+	}
+}
+
+// assertSegmentRowE2E 断言订单授权段行的段序、状态、段语义与进出口节点。
+func assertSegmentRowE2E(t *testing.T, conn *pgx.Conn, siteID, orderKey string,
+	wantSeq int, wantState string, wantPartial bool, wantFrom, wantTo string) {
+	t.Helper()
+	var seq int
+	var state, fromNode, toNode string
+	var partial *bool
+	if err := conn.QueryRow(context.Background(),
+		`SELECT segment_seq, segment_state, from_node_id, to_node_id,
+		        (target_pose->>'stepPartial')::boolean
+		 FROM rcs_core.order_authorization
+		 WHERE site_id=$1 AND order_key=$2`, siteID, orderKey).
+		Scan(&seq, &state, &fromNode, &toNode, &partial); err != nil {
+		t.Fatalf("读取续段行失败(%s): %v", orderKey, err)
+	}
+	if seq != wantSeq || state != wantState {
+		t.Errorf("%s：段序/状态应为 %d/%s，实际 %d/%s", orderKey, wantSeq, wantState, seq, state)
+	}
+	if partial == nil || *partial != wantPartial {
+		t.Errorf("%s：stepPartial 应为 %v，实际 %v", orderKey, wantPartial, partial)
+	}
+	if fromNode != wantFrom || toNode != wantTo {
+		t.Errorf("%s：进出口应为 %s→%s，实际 %s→%s", orderKey, wantFrom, wantTo, fromNode, toNode)
+	}
+}
+
+// queryCountE2E 返回计数查询结果（失败返回 -1，便于断言直接失败）。
+func queryCountE2E(t *testing.T, conn *pgx.Conn, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := conn.QueryRow(context.Background(), query, args...).Scan(&n); err != nil {
+		t.Fatalf("计数查询失败: %v", err)
+	}
+	return n
+}
+
+// simBookingFinishedCount 返回回调接收端入账的 finished 次数（业务断言“恰好一次”）。
+func simBookingFinishedCount(t *testing.T, ctrlAddr, taskID string) int {
+	t.Helper()
+	var payload struct {
+		Records []struct {
+			Kind    string `json:"kind"`
+			Subject string `json:"subject"`
+			Detail  string `json:"detail"`
+		} `json:"records"`
+	}
+	resp, err := http.Get("http://" + ctrlAddr + "/api/v1/sim/records")
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	_ = json.NewDecoder(resp.Body).Decode(&payload)
+	n := 0
+	for _, r := range payload.Records {
+		if r.Kind == "booking" && r.Subject == "status:"+taskID && strings.HasPrefix(r.Detail, "finished ") {
+			n++
+		}
+	}
+	return n
 }
 
 // waitReady 轮询健康探针直到 200。

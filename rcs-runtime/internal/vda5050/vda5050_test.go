@@ -7,10 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -23,6 +25,10 @@ func testDevice(version string) *deviceState {
 	return &deviceState{
 		cfg:          &VehicleConfig{ID: "AGV-1", Protocol: version, Model: "sim-agv"},
 		actionStates: make(map[string]string),
+		// 夹具车型声明支持地图版本（LOAD_CONFIRM 事件型，TTL=0）：与生产路径
+		// 从 profile 注入的能力位一致，避免把“未注入”误当能力 N/A。
+		mapRevisionSupported: true,
+		mapRevisionSource:    gateway.MapRevisionSourceLoadConfirm,
 	}
 }
 
@@ -146,12 +152,14 @@ func TestApplyConnectionGeneration(t *testing.T) {
 
 func TestInferExecutionState(t *testing.T) {
 	d := testDevice(VersionVDA210)
-	// 订单：车辆当前订单匹配、无活动动作、停止 → SUCCEEDED。
+	// R02 纠正：订单匹配、无活动动作且已停车，只说明“当前没有在跑的动作”，
+	// 不代表已到终点。缺少 nodeStates/edgeStates/lastNodeSequenceId 与终点位置等
+	// 完成证据时必须保持 UNKNOWN，禁止把“停车即成功”固化为期望。
 	if !applyState(d, statePayload("2.1.0", "ORD-1", 2, 1), time.Now()) {
 		t.Fatalf("状态应接受")
 	}
-	if st := inferOrderState(d, &rcsv1.ProtocolCommandRef{OrderId: "ORD-1", OrderUpdateId: protoUint32(2)}); st != rcsv1.ExecutionState_EXECUTION_SUCCEEDED {
-		t.Errorf("终态订单应 SUCCEEDED，got %v", st)
+	if st := inferOrderState(d, &rcsv1.ProtocolCommandRef{OrderId: "ORD-1", OrderUpdateId: protoUint32(2)}); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
+		t.Errorf("缺少终点/边/动作证据时应 UNKNOWN，got %v", st)
 	}
 	// 车辆当前订单不同 → UNKNOWN。
 	if st := inferOrderState(d, &rcsv1.ProtocolCommandRef{OrderId: "ORD-9", OrderUpdateId: protoUint32(2)}); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
@@ -176,6 +184,232 @@ func TestInferExecutionState(t *testing.T) {
 	if st := inferActionState(d, "act-missing"); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
 		t.Errorf("缺失动作应 UNKNOWN，got %v", st)
 	}
+}
+
+// TestOrderMapRevisionEvidence（ACC-R02-03）：订单声明 mapRevision 时，车端同 mapId
+// 旧版本或未上报都不得判成功；只有版本一致且其它完成证据齐备才 SUCCEEDED。
+func TestOrderMapRevisionEvidence(t *testing.T) {
+	order := &rcsv1.RobotOrder{
+		RobotOrderKey: "ORD-MAP", UpdateIndex: 0, MapRevision: "5",
+		Nodes: []*rcsv1.RouteNode{
+			{NodeId: "A", Pose: &rcsv1.Pose{MapId: "map-lab", FrameId: "A", XM: 1, YM: 1}},
+			{NodeId: "C", Pose: &rcsv1.Pose{MapId: "map-lab", FrameId: "C", XM: 5, YM: 1}},
+		},
+		Edges: []*rcsv1.RouteEdge{{EdgeId: "E-AC", StartNodeId: "A", EndNodeId: "C"}},
+	}
+	// deviceMapVersion 为空表示车端未上报 maps（地图版本不可证明）。
+	build := func(deviceMapVersion string) *deviceState {
+		d := testDevice(VersionVDA301)
+		d.staleAfter = time.Hour
+		trueVal := true
+		seq := 2
+		s := statePayload("3.0.1", "ORD-MAP", 0, 1)
+		s.Timestamp = "2026-12-21T10:00:00.000Z"
+		s.AgvPosition = pos{X: 5, Y: 1, MapId: "map-lab", PositionInitialized: &trueVal}
+		s.LastNodeId = "C"
+		s.LastNodeSequenceId = &seq
+		s.NodeStates = []nodeState{{NodeId: "A", Released: true},
+			{NodeId: "C", SequenceId: 2, Released: true}}
+		s.EdgeStates = []edgeState{{EdgeId: "E-AC", SequenceId: 1, Released: true}}
+		if deviceMapVersion != "" {
+			s.Maps = []mapRef{{MapId: "map-lab", MapVersion: deviceMapVersion}}
+		}
+		if !applyState(d, s, time.Now()) {
+			t.Fatalf("状态应接受（车辆地图版本 %q）", deviceMapVersion)
+		}
+		d.mu.Lock()
+		d.orderEvidence = orderEvidenceOf(order)
+		d.mu.Unlock()
+		return d
+	}
+	ref := &rcsv1.ProtocolCommandRef{OrderId: "ORD-MAP", OrderUpdateId: protoUint32(0)}
+	// 同 mapId 旧版本：完成证据齐备也不得判成功。
+	if st := inferOrderState(build("4"), ref); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
+		t.Errorf("同 mapId 旧 revision 不得判成功，got %v", st)
+	}
+	// 车端未上报地图版本：不可证明，回退 UNKNOWN。
+	if st := inferOrderState(build(""), ref); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
+		t.Errorf("缺地图版本证据应 UNKNOWN，got %v", st)
+	}
+	// 版本一致：正例判成功。
+	if st := inferOrderState(build("5"), ref); st != rcsv1.ExecutionState_EXECUTION_SUCCEEDED {
+		t.Errorf("版本一致且证据齐备应 SUCCEEDED，got %v", st)
+	}
+	// 快照须把车端地图版本上报核心（可核对证据）。
+	if maps := buildSnapshot(build("5")).GetMaps(); len(maps) != 1 ||
+		maps[0].GetMapId() != "map-lab" || maps[0].GetMapVersion() != "5" {
+		t.Errorf("快照应携带车端地图版本，got %+v", maps)
+	}
+}
+
+// TestMapRevisionCapabilityGate 覆盖能力位在运行时的两个消费点：
+//   - 下发门禁：订单要求 revision 时按 profile 能力码拒绝；
+//   - normalize 判定：能力 N/A 以 profile 为依据，而非只看 maps[] 是否为空。
+func TestMapRevisionCapabilityGate(t *testing.T) {
+	start := uint32(0)
+	order := &rcsv1.RobotOrder{RobotOrderKey: "O-1", StartSequence: &start, MapRevision: "a1b2c3d4e5f60718"}
+	if !orderRequiresMapRevision(order) {
+		t.Errorf("带起始序号且声明 revision 的订单应进入能力门禁")
+	}
+	if orderRequiresMapRevision(&rcsv1.RobotOrder{MapRevision: "a1b2c3d4e5f60718"}) {
+		t.Errorf("legacy 订单（无起始序号）不应进入 revision 门禁")
+	}
+
+	cases := []struct {
+		name     string
+		support  bool
+		source   gateway.MapRevisionSource
+		ttl      time.Duration
+		wantCode string
+	}{
+		{"不支持", false, gateway.MapRevisionSourceNone, 0, "MAP_REVISION_CAPABILITY_MISSING"},
+		{"装载确认", true, gateway.MapRevisionSourceLoadConfirm, 0, ""},
+		{"事件型带TTL", true, gateway.MapRevisionSourceLoadConfirm, 5 * time.Second, "MAP_REVISION_TTL_INVALID"},
+		{"factsheet未启用", true, gateway.MapRevisionSourceFactsheet, time.Hour, "MAP_REVISION_SOURCE_NOT_EFFECTIVE"},
+		{"来源NONE", true, gateway.MapRevisionSourceNone, 0, "MAP_REVISION_CAPABILITY_MISSING"},
+	}
+	for _, c := range cases {
+		d := testDevice(VersionVDA210)
+		d.mapRevisionSupported = c.support
+		d.mapRevisionSource = c.source
+		d.mapRevisionTTL = c.ttl
+		if code, _ := d.mapRevisionGate(); code != c.wantCode {
+			t.Errorf("%s：能力码应为 %q，实际 %q", c.name, c.wantCode, code)
+		}
+	}
+
+	// 能力 N/A 由 profile 决定：即使车端声明了 maps[]，不支持 revision 的车型
+	// 仍判能力 N/A；支持车型未声明 maps[] 则是证据缺失（not declared）。
+	d := testDevice(VersionVDA210)
+	d.mapVersions = map[string]string{"map-lab": "a1b2c3d4e5f60718"}
+	d.mapRevisionSupported = false
+	if got := d.mapRevisionVerdictOf("map-lab", "a1b2c3d4e5f60718"); got != mapRevisionCapabilityNA {
+		t.Errorf("profile 不支持时应判能力 N/A，实际 %v", got)
+	}
+	d.mapRevisionSupported = true
+	d.mapVersions = nil
+	if got := d.mapRevisionVerdictOf("map-lab", "a1b2c3d4e5f60718"); got != mapRevisionNotDeclared {
+		t.Errorf("支持车型未声明 maps[] 应判证据缺失，实际 %v", got)
+	}
+}
+
+// TestExpectedLastNodeSequenceIdAbsentIsUnknown（R02-01）：终到序号未声明时完成
+// 判定必须保持 UNKNOWN，不得用“已停车/无活动动作”推断段成功。
+func TestExpectedLastNodeSequenceIdAbsentIsUnknown(t *testing.T) {
+	d := testDevice(VersionVDA210)
+	d.driving = false
+	seq := 2
+	d.lastNodeSequenceID = &seq
+	d.lastOrderUpdateID = 2
+	d.orderEvidence = orderEvidenceRecord{
+		has: true, orderID: "ORD-1", update: 2,
+		terminalSeqDeclared: false, // 未声明终到序号
+	}
+	st := inferOrderState(d, &rcsv1.ProtocolCommandRef{
+		OrderId: "ORD-1", OrderUpdateId: protoUint32(2),
+	})
+	if st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
+		t.Errorf("expectedLastNodeSequenceId 缺省时必须 UNKNOWN，实际 %v", st)
+	}
+}
+
+// TestOrderContractZeroPoseAndEmptySegments（R02-S4）：显式全零 targetPose 与空
+// authorizedSegments 必须在下发前被识别为契约违规，禁止用 0 坐标或空授权补齐。
+func TestOrderContractZeroPoseAndEmptySegments(t *testing.T) {
+	released := uint32(2)
+	bad := &rcsv1.RobotOrder{
+		RobotOrderKey: "RO-T-ZERO", ReleasedThroughSequence: &released,
+		Nodes: []*rcsv1.RouteNode{
+			{NodeId: "N1", Pose: &rcsv1.Pose{MapId: "map-lab"}},
+			{NodeId: "N2", Pose: &rcsv1.Pose{MapId: "map-lab"}},
+		},
+		TargetPose: &rcsv1.Pose{MapId: "map-lab"}, // mapId 有值但 xM/yM 全零
+	}
+	got := orderContractViolations(bad)
+	var hasSeg, hasPose bool
+	for _, v := range got {
+		switch v {
+		case "AUTHORIZED_SEGMENTS_MISSING":
+			hasSeg = true
+		case "TARGET_POSE_UNUSABLE":
+			hasPose = true
+		}
+	}
+	if !hasSeg || !hasPose {
+		t.Errorf("全零位姿/空授权段必须判违例，实际 %v", got)
+	}
+}
+
+// TestOrderMapRevisionEmptyVerdict 覆盖空 revision 的两条分支（23Q0 §11.6 / Q-10）：
+//   - v2 段订单（StartSequence 声明）空版本：完成判定必须 UNKNOWN，并留下
+//     MAP_REVISION_MISSING 证据，绝不能判成功；
+//   - legacy 直接订单（无 StartSequence）空版本：按其余证据判定成功，
+//     证据记 LEGACY_NO_REVISION（R02 记 N/A，不构成版本匹配）。
+func TestOrderMapRevisionEmptyVerdict(t *testing.T) {
+	start := uint32(0)
+	build := func(withStart bool) *deviceState {
+		order := &rcsv1.RobotOrder{
+			RobotOrderKey: "ORD-EMPTY", UpdateIndex: 0,
+			Nodes: []*rcsv1.RouteNode{
+				{NodeId: "A", Pose: &rcsv1.Pose{MapId: "map-lab", FrameId: "A", XM: 1, YM: 1}},
+				{NodeId: "C", Pose: &rcsv1.Pose{MapId: "map-lab", FrameId: "C", XM: 5, YM: 1}},
+			},
+			Edges: []*rcsv1.RouteEdge{{EdgeId: "E-AC", StartNodeId: "A", EndNodeId: "C"}},
+		}
+		if withStart {
+			order.StartSequence = &start
+		}
+		d := testDevice(VersionVDA301)
+		d.staleAfter = time.Hour
+		trueVal := true
+		seq := 2
+		s := statePayload("3.0.1", "ORD-EMPTY", 0, 1)
+		s.Timestamp = "2026-12-21T10:00:00.000Z"
+		s.AgvPosition = pos{X: 5, Y: 1, MapId: "map-lab", PositionInitialized: &trueVal}
+		s.LastNodeId = "C"
+		s.LastNodeSequenceId = &seq
+		s.NodeStates = []nodeState{{NodeId: "A", Released: true},
+			{NodeId: "C", SequenceId: 2, Released: true}}
+		s.EdgeStates = []edgeState{{EdgeId: "E-AC", SequenceId: 1, Released: true}}
+		if !applyState(d, s, time.Now()) {
+			t.Fatalf("状态应接受（withStart=%v）", withStart)
+		}
+		d.mu.Lock()
+		d.orderEvidence = orderEvidenceOf(order)
+		d.mu.Unlock()
+		return d
+	}
+	ref := &rcsv1.ProtocolCommandRef{OrderId: "ORD-EMPTY", OrderUpdateId: protoUint32(0)}
+
+	// v2 段订单：空版本 → UNKNOWN + MAP_REVISION_MISSING。
+	v2 := build(true)
+	if st := inferOrderState(v2, ref); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
+		t.Errorf("v2 单空 revision 必须 UNKNOWN，got %v", st)
+	}
+	if !hasFaultCode(buildSnapshot(v2).GetFaults(), "MAP_REVISION_MISSING") {
+		t.Errorf("v2 单空 revision 应留 MAP_REVISION_MISSING 证据: %+v",
+			buildSnapshot(v2).GetFaults())
+	}
+
+	// legacy 直接订单：空版本 → 其余证据齐备判成功，证据记 LEGACY_NO_REVISION。
+	legacy := build(false)
+	if st := inferOrderState(legacy, ref); st != rcsv1.ExecutionState_EXECUTION_SUCCEEDED {
+		t.Errorf("legacy 单空 revision 应按其余证据判成功，got %v", st)
+	}
+	if !hasFaultCode(buildSnapshot(legacy).GetFaults(), "LEGACY_NO_REVISION") {
+		t.Errorf("legacy 单应留 LEGACY_NO_REVISION 证据: %+v",
+			buildSnapshot(legacy).GetFaults())
+	}
+}
+
+// hasFaultCode 判断快照故障列表中是否存在指定业务码。
+func hasFaultCode(faults []*rcsv1.Issue, code string) bool {
+	for _, f := range faults {
+		if f.GetCode() == code {
+			return true
+		}
+	}
+	return false
 }
 
 // TestBuildOrderStrictEncoding 订单严格编码：节点/边交错序号、续单衔接与非法订单拒绝（Q03）。
@@ -771,5 +1005,119 @@ func TestOrderHasTypedFields(t *testing.T) {
 	if !orderHasTypedFields(&rcsv1.RobotOrder{Nodes: nodes, Edges: edges,
 		ReleasedThroughSequence: protoUint32(0)}) {
 		t.Errorf("含释放边界应判定为类型化")
+	}
+}
+
+// fakePublishToken 是 mqtt.Token 的同步成功替身（发布在测试内即时完成）。
+type fakePublishToken struct{}
+
+func (fakePublishToken) Wait() bool                     { return true }
+func (fakePublishToken) WaitTimeout(time.Duration) bool { return true }
+func (fakePublishToken) Error() error                   { return nil }
+func (fakePublishToken) Done() <-chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}
+
+// fakeMQTTClient 是 mqtt.Client 的零外发替身：只统计 Publish 次数，
+// 用于断言拒绝前置路径上没有任何出站报文（SendCommand 外发为 0）。
+type fakeMQTTClient struct {
+	mu        sync.Mutex
+	published int
+}
+
+func (f *fakeMQTTClient) IsConnected() bool      { return true }
+func (f *fakeMQTTClient) IsConnectionOpen() bool { return true }
+func (f *fakeMQTTClient) Connect() mqtt.Token    { return fakePublishToken{} }
+func (f *fakeMQTTClient) Disconnect(uint)        {}
+func (f *fakeMQTTClient) Publish(string, byte, bool, interface{}) mqtt.Token {
+	f.mu.Lock()
+	f.published++
+	f.mu.Unlock()
+	return fakePublishToken{}
+}
+func (f *fakeMQTTClient) Subscribe(string, byte, mqtt.MessageHandler) mqtt.Token {
+	return fakePublishToken{}
+}
+func (f *fakeMQTTClient) SubscribeMultiple(map[string]byte, mqtt.MessageHandler) mqtt.Token {
+	return fakePublishToken{}
+}
+func (f *fakeMQTTClient) Unsubscribe(...string) mqtt.Token        { return fakePublishToken{} }
+func (f *fakeMQTTClient) AddRoute(string, mqtt.MessageHandler)    {}
+func (f *fakeMQTTClient) DeleteRoute(string)                      {}
+func (f *fakeMQTTClient) OptionsReader() mqtt.ClientOptionsReader { return mqtt.ClientOptionsReader{} }
+
+// count 返回已发生的 Publish 次数。
+func (f *fakeMQTTClient) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.published
+}
+
+// fakePermitClient 是核心发令许可的最小成功替身（默认无限期有效）。
+type fakePermitClient struct{}
+
+func (fakePermitClient) CheckCommandPermit(_ context.Context, _ *rcsv1.CheckCommandPermitRequest,
+	_ ...grpc.CallOption) (*rcsv1.CheckCommandPermitReply, error) {
+	return &rcsv1.CheckCommandPermitReply{}, nil
+}
+
+// TestOrderContractEmptySegmentsRejectedInObserve 负例（R02-S4）：空授权段属安全前置，
+// observe 模式同样不得外发——拒绝回复、零 MQTT 发布，并按 rejected（而非 would_reject）
+// 记入契约台账。
+func TestOrderContractEmptySegmentsRejectedInObserve(t *testing.T) {
+	cfg := Config{
+		SiteID: "site-a", Namespace: "ns", OrderContractMode: OrderContractObserve,
+		Vehicles: []VehicleConfig{
+			{ID: "AGV-1", Protocol: VersionVDA210, SupportsTypedOrder: true},
+		},
+	}
+	client := &fakeMQTTClient{}
+	s := NewServiceWithPermit(cfg, nil, fakePermitClient{})
+	s.client = client
+	nodes, edges := orderTestNodes("A", "B")
+	rep, err := s.SendCommand(context.Background(), &rcsv1.SendCommandRequest{
+		Context:   &rcsv1.RequestContext{SiteId: "site-a", RequestId: "R1"},
+		Target:    &rcsv1.DeviceSession{DeviceId: "AGV-1"},
+		CommandId: "CMD-EMPTY-SEG",
+		Payload: &rcsv1.SendCommandRequest_RobotOrder{
+			RobotOrder: &rcsv1.RobotOrder{
+				RobotOrderKey: "RK-EMPTY", Nodes: nodes, Edges: edges,
+				StartSequence:           protoUint32(0),
+				TargetPose:              &rcsv1.Pose{MapId: "map-sim", FrameId: "B", XM: 1, YM: 2},
+				ReleasedThroughSequence: protoUint32(2),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("空授权段应返回拒绝回复而非错误: %v", err)
+	}
+	if rep.GetDisposition() != rcsv1.SendCommandReply_REJECTED_BEFORE_SEND ||
+		rep.GetReason().GetCode() != "ORDER_CONTRACT_VIOLATION" {
+		t.Fatalf("observe 模式空授权段必须拒绝外发: %+v", rep)
+	}
+	if !strings.Contains(rep.GetReason().GetMessage(), "AUTHORIZED_SEGMENTS_MISSING") {
+		t.Errorf("拒绝原因应含 AUTHORIZED_SEGMENTS_MISSING: %q", rep.GetReason().GetMessage())
+	}
+	if got := client.count(); got != 0 {
+		t.Errorf("空授权段订单不得外发，实际发布 %d 条", got)
+	}
+	// 台账记为 rejected：安全前置不是兼容性收紧，不得记 would_reject。
+	d := s.device("AGV-1")
+	d.mu.Lock()
+	notes := append([]*rcsv1.Issue(nil), d.contractNotes...)
+	d.mu.Unlock()
+	rejected := false
+	for _, note := range notes {
+		if note.GetCode() == "ORDER_CONTRACT_REJECTED" && note.GetSubject() == "CMD-EMPTY-SEG" {
+			rejected = true
+		}
+		if note.GetCode() == "ORDER_CONTRACT_WOULD_REJECT" {
+			t.Errorf("空授权段不应只记 would_reject: %+v", note)
+		}
+	}
+	if !rejected {
+		t.Errorf("空授权段应记 ORDER_CONTRACT_REJECTED 台账: %+v", notes)
 	}
 }

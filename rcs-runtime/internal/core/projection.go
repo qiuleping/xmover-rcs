@@ -29,6 +29,101 @@ import (
 // defaultProjectionDomain 是地图与设备配置都未声明调度域时的兜底域（单域站点）。
 const defaultProjectionDomain = "default"
 
+// validateProjectionWaitPoints 校验“段末等待点”的可解析性，而不是要求
+// wait_point_id == end_node：走廊边 A→B 的等待点可以指向更远的 B2，订单编译
+// 正是靠它在 B 不停、继续走到 B2 收段。激活只拒绝三类不可执行制品：
+//  1. 等待点在本次发布中没有节点位姿（p.nodes 缺失；边端点不能代替，否则激活
+//     通过、编单取段末位姿才失败，任务卡在该段）；
+//  2. 等待点从边终点沿已发布有向边不可达（超过 32 跳上限）。
+//
+// 只校验等待点，且仅在发布声明了节点位姿时校验存在性：没有节点几何的发布视为
+// 纯拓扑发布（历史/观察用地图），其订单几何缺失由编单 fail-closed 拦；普通边端点
+// 允许只在拓扑中出现，不承担段末位姿。
+//
+// 段末的最终判定在订单编译期（hop.EndNode == station 或
+// hop.WaitPointID == hop.EndNode 才收段）。
+//
+// 复杂度：反向图构建 O(E)，每个不同等待点做一次限深 32 的反向 BFS 并缓存，
+// 常见发布（等待点远少于边）接近 O(V+E)，避免逐边 BFS 的 O(E·(V+E))。
+func validateProjectionWaitPoints(p *releaseProjection) error {
+	// 节点位姿按 mapId\x00nodeId 去重存多图，这里按裸 nodeId 聚合存在性：
+	// 等待点只要在任一本图节点中有位姿即可解析。
+	nodeIDs := make(map[string]bool, len(p.nodes))
+	for _, pose := range p.nodes {
+		if pose.NodeID != "" {
+			nodeIDs[pose.NodeID] = true
+		}
+	}
+	reach := newWaitPointReachability(p.edges)
+	for edgeID, e := range p.edges {
+		if e.WaitPointID == "" {
+			continue
+		}
+		// 节点存在性只认发布位姿（p.nodes），不能把边端点当作“节点存在”；
+		// 纯拓扑发布（无任何节点位姿）跳过存在性校验，方向可达性仍然校验。
+		if len(nodeIDs) > 0 && !nodeIDs[e.WaitPointID] {
+			return status.Errorf(codes.FailedPrecondition,
+				"EDGE_WAIT_POINT_INVALID: 边 %s（%s→%s）的等待点 %q 在本次发布中没有节点位姿",
+				edgeID, e.StartNode, e.EndNode, e.WaitPointID)
+		}
+		if !reach.canReach(e.EndNode, e.WaitPointID) {
+			return status.Errorf(codes.FailedPrecondition,
+				"EDGE_WAIT_POINT_INVALID: 边 %s（%s→%s）的等待点 %q 从段末节点沿已发布边"+
+					"超过 %d 跳不可达", edgeID, e.StartNode, e.EndNode, e.WaitPointID,
+				maxWaitPointHops)
+		}
+	}
+	return nil
+}
+
+// maxWaitPointHops 是“段末节点→等待点”的解析上限，与订单编译的段内跳数上限一致。
+const maxWaitPointHops = 32
+
+// waitPointReachability 缓存“哪些节点能在 32 跳内到达某等待点”：
+// 反向图只构建一次，每个等待点做一次限深反向 BFS，结果按等待点复用。
+type waitPointReachability struct {
+	rev   map[string][]string
+	cache map[string]map[string]bool
+}
+
+func newWaitPointReachability(edges map[string]projectionEdge) *waitPointReachability {
+	rev := make(map[string][]string, len(edges))
+	for _, e := range edges {
+		rev[e.EndNode] = append(rev[e.EndNode], e.StartNode)
+	}
+	return &waitPointReachability{rev: rev, cache: make(map[string]map[string]bool)}
+}
+
+// canReach 判断 from 能否在 maxWaitPointHops 跳内沿有向边到达 waitPoint（含 0 跳）。
+func (r *waitPointReachability) canReach(from, waitPoint string) bool {
+	set, ok := r.cache[waitPoint]
+	if !ok {
+		set = make(map[string]bool)
+		type item struct {
+			node string
+			hops int
+		}
+		queue := []item{{waitPoint, 0}}
+		set[waitPoint] = true
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if cur.hops >= maxWaitPointHops {
+				continue
+			}
+			for _, prev := range r.rev[cur.node] {
+				if set[prev] {
+					continue
+				}
+				set[prev] = true
+				queue = append(queue, item{prev, cur.hops + 1})
+			}
+		}
+		r.cache[waitPoint] = set
+	}
+	return set[from]
+}
+
 // manifestArtifactID 是清单制品的固定 artifactId（与 rcs-map 冻结约定一致）。
 const manifestArtifactID = "manifest"
 
@@ -68,13 +163,29 @@ type projectionVehicle struct {
 	MachineType string
 }
 
+// projectionNodePose 是地图节点位姿的执行域投影（订单 targetPose 的唯一几何来源，
+// 迁移 0026 的 map_node_poses）：几何缺失时订单编译 fail-closed。
+// MapRevision 与位姿同源（激活清单 versions.mapRevision），订单声明它、车端
+// maps[] 声明版本，三方一致才构成 R02 完成证据。
+type projectionNodePose struct {
+	MapID       string
+	MapRevision string
+	NodeID      string
+	FrameID     string
+	XM          float64
+	YM          float64
+	HeadingRad  float64
+}
+
 // releaseProjection 汇总一次发布制品中的执行域数据，按稳定 ID 去重后统一落库。
 type releaseProjection struct {
-	hasMap    bool // 发布是否包含地图文档（决定是否整体替换调度图）
-	domains   map[string]bool
-	edges     map[string]projectionEdge
-	resources map[string]*projectionResource
-	vehicles  map[string]*projectionVehicle
+	hasMap      bool // 发布是否包含地图文档（决定是否整体替换调度图）
+	mapRevision string
+	domains     map[string]bool
+	edges       map[string]projectionEdge
+	resources   map[string]*projectionResource
+	vehicles    map[string]*projectionVehicle
+	nodes       map[string]projectionNodePose
 }
 
 // newReleaseProjection 构造空投影汇总。
@@ -84,6 +195,7 @@ func newReleaseProjection() *releaseProjection {
 		edges:     make(map[string]projectionEdge),
 		resources: make(map[string]*projectionResource),
 		vehicles:  make(map[string]*projectionVehicle),
+		nodes:     make(map[string]projectionNodePose),
 	}
 }
 
@@ -107,6 +219,8 @@ func (s *Store) projectRelease(ctx context.Context, tx store.Tx, siteID, activat
 			"INVALID_ARTIFACT: 发布清单没有文档制品")
 	}
 	p := newReleaseProjection()
+	// R02：清单声明的地图版本随位姿一起投影，订单的 mapRevision 只从这里来。
+	p.mapRevision = manifestDoc.GetVersions().GetMapRevision()
 	for _, ref := range artifacts {
 		if ref.GetArtifactId() == "" {
 			return nil, status.Error(codes.FailedPrecondition,
@@ -294,6 +408,21 @@ func (p *releaseProjection) addMapDocument(md *rcsv1.MapDocument) {
 	waitCapacity := make(map[string]int32, len(md.GetNodes()))
 	for _, n := range md.GetNodes() {
 		waitCapacity[n.GetNodeId()] = int32(n.GetWaitingCapacity())
+		// D+A：节点位姿随激活投影到执行域，订单 targetPose 只从执行域读取几何。
+		nodeID := n.GetNodeId()
+		if nodeID == "" {
+			continue
+		}
+		pose := n.GetPose()
+		mapID := md.GetMapId()
+		if pose.GetMapId() != "" {
+			mapID = pose.GetMapId()
+		}
+		// 0027/§11.10：多地图站点同 node_id 在各图下独立投影，去重键必须带 mapId。
+		p.nodes[mapID+"\x00"+nodeID] = projectionNodePose{
+			MapID: mapID, MapRevision: p.mapRevision, NodeID: nodeID, FrameID: nodeID,
+			XM: pose.GetXM(), YM: pose.GetYM(), HeadingRad: pose.GetHeadingRad(),
+		}
 	}
 	for _, e := range md.GetEdges() {
 		p.addEdge(md, e, groups, waitCapacity)
@@ -431,8 +560,49 @@ func (s *Store) applyReleaseProjection(ctx context.Context, tx store.Tx, siteID,
 			`DELETE FROM rcs_core.scheduling_graph WHERE site_id=$1`, siteID); err != nil {
 			return nil, err
 		}
+		// 本次激活的节点位姿整体替换（同一 activationId 重投影幂等）；旧激活版本
+		// 的位姿保留但不再被订单编译读取（只 JOIN 生效指针）。
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM rcs_core.map_node_poses
+			 WHERE site_id=$1 AND activation_id=$2`, siteID, activationID); err != nil {
+			return nil, err
+		}
+		for _, nodeID := range sortedKeys(p.nodes) {
+			n := p.nodes[nodeID]
+			if _, err := tx.Exec(ctx,
+				`INSERT INTO rcs_core.map_node_poses
+				 (site_id, activation_id, map_id, node_id, frame_id, x_m, y_m, heading_rad,
+				  map_revision, release_id)
+				 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+				siteID, activationID, n.MapID, n.NodeID, n.FrameID,
+				n.XM, n.YM, n.HeadingRad, n.MapRevision, releaseID); err != nil {
+				return nil, err
+			}
+		}
+		// 段末可解析性校验（不是全边 wait_point_id == end_node）：走廊边的等待点
+		// 可以指向更远的等待位，订单编译按“段末到达第一个合法续段点”收段。
+		// 校验内容：等待点在发布的节点位姿中存在（有节点几何时），且从边终点沿
+		// 已发布有向边 ≤32 跳可达；不满足则整体回滚激活，不产生半套执行图。
+		//
+		// release 路径的边界（重要）：addEdge 恒把 WaitPointID 派生为 ToNodeId
+		// （见 addEdge 的 waitPoint := e.GetToNodeId()），发布制品格式本身无法表达
+		// “入口侧等待点”，因此本处校验守的是端节点位姿/可达性，而不是“等待点填错
+		// 方向”那类制品错误——后者只会在绕过发布、直接写调度图时出现，需靠下面
+		// 的审计 SQL 兜底，不要以为它守住了发布侧。
+		//
+		// 审计 SQL（段末候选边，用于直写库环境巡检）：
+		//   SELECT edge_id, start_node, end_node, wait_point_id
+		//     FROM rcs_core.scheduling_graph
+		//    WHERE site_id=$1 AND wait_point_id <> end_node;
+		if err := validateProjectionWaitPoints(p); err != nil {
+			return nil, err
+		}
 		for _, edgeID := range sortedKeys(p.edges) {
 			e := p.edges[edgeID]
+			if e.WaitPointID == "" {
+				// 未显式声明等待点时按段末节点补齐，保持 wait_point_id == end_node。
+				e.WaitPointID = e.EndNode
+			}
 			if _, err := tx.Exec(ctx,
 				`INSERT INTO rcs_core.scheduling_graph
 				 (site_id, graph_version, edge_id, start_node, end_node, cost_seconds,

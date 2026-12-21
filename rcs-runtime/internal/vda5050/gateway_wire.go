@@ -156,25 +156,32 @@ func fallbackVehicleProfile(v VehicleConfig, wire gateway.WireVersion) *gateway.
 	if family == "" {
 		family = "LAB"
 	}
+	// R05-04/I07：未登记 Factsheet 的车型不得默认“可查询 + 可去重”，否则核心
+	// 会按原命令 ID 重发，可能造成重复物理动作。两项能力一律 false，等签收后
+	// 由 profile_data 显式声明。
 	actions := []gateway.VehicleAction{
 		{ActionType: "pick", Scope: gateway.ScopeNode, BlockingType: "HARD",
-			ParameterKeys: []string{"station", "container"}, CanDeduplicate: true},
+			ParameterKeys: []string{"station", "container"}},
 		{ActionType: "drop", Scope: gateway.ScopeNode, BlockingType: "HARD",
-			ParameterKeys: []string{"station", "container"}, CanDeduplicate: true},
-		{ActionType: "startCharging", Scope: gateway.ScopeNode, BlockingType: "HARD", CanDeduplicate: true},
+			ParameterKeys: []string{"station", "container"}},
+		{ActionType: "startCharging", Scope: gateway.ScopeNode, BlockingType: "HARD"},
 		{ActionType: "cancelOrder", Scope: gateway.ScopeInstant, BlockingType: "HARD",
-			ParameterKeys: []string{"cancelMode"}, CanDeduplicate: true},
+			ParameterKeys: []string{"cancelMode"}},
 		{ActionType: "finishResponse", Scope: gateway.ScopeInstant, BlockingType: "HARD",
-			ParameterKeys: []string{"target"}, CanDeduplicate: true},
+			ParameterKeys: []string{"target"}},
 	}
 	return &gateway.VehicleProfile{
 		VehicleTypeID: vehicleType, TopicFamily: family,
 		WireVersion: wire, Factsheet: "", FactsheetStatus: gateway.FactsheetMissing,
 		Actions: actions, SupportsCancel: true,
 		CancelMode: "STOP_AT_NEXT_NODE", SupportsFinishHandshake: true,
+		SupportsMapRevision: false,
+		MapRevisionSource:   gateway.MapRevisionSourceNone,
 		Gaps: []string{
 			"车型未登记专用 Factsheet，沿用同线版本标准能力配置，不得视为现场签收",
 			"动作参数、取消停车与结束握手语义待 D20 按车型与固件确认",
+			"未签收车型不声明结果可查询与按命令 ID 去重（I07/R05-04），核心据此类能力冻结对账、禁止重发",
+			"车端不提供地图版本装载确认，mapRevision 只能记 N/A，订单声明版本时需在下发前拒绝",
 		},
 	}
 }
@@ -220,6 +227,21 @@ func orderInputFromContract(order *rcsv1.RobotOrder, req *rcsv1.SendCommandReque
 			StartNodeID: e.GetStartNodeId(), EndNodeID: e.GetEndNodeId(),
 			Actions: gatewayActions(e.GetActions()),
 		})
+	}
+	// R04/R02：授权段与目标位姿随段订单下发，报文级可核对“只执行授权边 + 真实几何”。
+	for _, seg := range order.GetAuthorizedSegments() {
+		in.AuthorizedSegments = append(in.AuthorizedSegments, gateway.OrderSegment{
+			SegmentID:    seg.GetSegmentId(),
+			FromSequence: int(seg.GetFromSequence()), ToSequence: int(seg.GetToSequence()),
+			EntryNodeID: seg.GetEntryNodeId(), ExitNodeID: seg.GetExitNodeId(),
+			GrantVersion: seg.GetGrantVersion(), ResourceIDs: seg.GetResourceIds(),
+		})
+	}
+	if pose := order.GetTargetPose(); pose != nil {
+		in.TargetPose = &gateway.OrderTargetPose{
+			MapID: pose.GetMapId(), FrameID: pose.GetFrameId(),
+			XM: pose.GetXM(), YM: pose.GetYM(), MapRevision: pose.GetMapRevision(),
+		}
 	}
 	return in
 }

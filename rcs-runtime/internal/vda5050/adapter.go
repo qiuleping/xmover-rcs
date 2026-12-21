@@ -44,6 +44,28 @@ type orderTrack struct {
 	lastNodeID string
 }
 
+// orderEvidenceRecord 是最近一次下发订单的完成判定基准（R02）：
+// 期望终点序号、已释放边集合、订单动作、终点节点与地图版本。缺任一项都不得判定成功。
+type orderEvidenceRecord struct {
+	orderID     string
+	update      int
+	terminalSeq int
+	// terminalSeqDeclared 区分“声明为 0”（单节点订单的合法期望终点）与“未声明”。
+	terminalSeqDeclared bool
+	terminalNodeID      string
+	mapID               string
+	// mapRevision 是订单声明的执行地图版本：车端同 mapId 版本不一致或未上报时
+	// 不得判成功（ACC-R02-03）。
+	mapRevision string
+	// revisionRequired 标记“本单必须声明地图版本”：新核心订单一定带 StartSequence，
+	// legacy 直接订单不带（union 标记，不新增线协议字段、不读 DB）。为空版本时
+	// required 判 UNKNOWN（MAP_REVISION_MISSING），非 required 才允许按 legacy 处理。
+	revisionRequired bool
+	releasedEdges    []string
+	actionIDs        []string
+	has              bool
+}
+
 // deviceState 是适配器维护的车辆现场状态（按报文顺序合并，旧报文不推进）。
 type deviceState struct {
 	mu                sync.Mutex
@@ -63,11 +85,30 @@ type deviceState struct {
 	pose              *rcsv1.Pose
 	poseAt            time.Time // 最近一次有效定位更新的接收时间（心跳不刷新）
 	faults            []*rcsv1.Issue
-	currentMapID      string                 // 车辆最新状态声明的地图
-	pendingMap        *rcsv1.PrepareRobotMap // 待装载地图（D11 简化：状态核对）
-	snapshotSeq       uint64
-	lastStateAt       time.Time
-	sentOrder         orderTrack // 最近成功发布的订单图尾段（续单依据）
+	currentMapID      string            // 车辆最新状态声明的地图
+	mapVersions       map[string]string // 车端声明已装载地图的版本（mapId→mapVersion）
+	// 地图版本能力（ACC-R02-03，来自车型 profile）：下发前门禁与状态判定共用。
+	mapRevisionSupported bool
+	mapRevisionSource    gateway.MapRevisionSource
+	mapRevisionTTL       time.Duration
+	pendingMap           *rcsv1.PrepareRobotMap // 待装载地图（D11 简化：状态核对）
+	snapshotSeq          uint64
+	lastStateAt          time.Time
+	sentOrder            orderTrack // 最近成功发布的订单图尾段（续单依据）
+
+	// R02 完成证据（车端上报，缺省即不可证明）。
+	lastNodeID         string
+	lastNodeSequenceID *int
+	// contractNotes 是订单契约判定台账（observe 的“本应拒绝”/enforce 的实际拒绝），
+	// 随快照上报到核心并落 device_states，可按设备与环境定位（I09）。
+	contractNotes []*rcsv1.Issue
+	// revisionNotes 是地图版本能力 N/A 证据（R02）：车型不提供 maps[] 或订单未声明
+	// 版本时登记，用于验收区分“能力 N/A”与“通过”，不得把 N/A 当 pass。
+	revisionNotes   []*rcsv1.Issue
+	revisionNANoted string
+	nodeStates      []*rcsv1.ProtocolNodeState
+	edgeStates      []*rcsv1.ProtocolEdgeState
+	orderEvidence   orderEvidenceRecord
 }
 
 // inboundRoute 是入站主题到设备与通道的绑定（R01）。设备身份由配置渲染出的
@@ -101,6 +142,9 @@ type Service struct {
 	logger     *slog.Logger
 	mu         sync.Mutex // 出站报文序号
 	header     int
+	// orderContractMode 是订单契约兼容窗口站点开关（observe/enforce）：
+	// 只影响证据不足时的业务处置记录，不放宽协议层成功判定（23Q0 §3）。
+	orderContractMode OrderContractMode
 
 	// 协议层（D11-2）：每车绑定 profile 与编译器；订单续单跟踪按
 	// 设备+订单键保存最近一次成功编译结果，供续段锚点与更新号校验。
@@ -134,6 +178,10 @@ func NewServiceWithPermit(cfg Config, logger *slog.Logger, permit PermitClient) 
 		gateways:   make(map[string]*gatewayRuntime, len(cfg.Vehicles)),
 		orderState: make(map[string]*gateway.CompiledOrder),
 	}
+	if cfg.OrderContractMode == "" {
+		cfg.OrderContractMode = OrderContractObserve
+	}
+	s.orderContractMode = cfg.OrderContractMode
 	for i := range cfg.Vehicles {
 		v := cfg.Vehicles[i]
 		if len(v.Actions) == 0 {
@@ -154,6 +202,13 @@ func NewServiceWithPermit(cfg Config, logger *slog.Logger, permit PermitClient) 
 			continue
 		}
 		s.gateways[v.ID] = runtime
+		// 能力位进入设备状态：下发门禁与 normalize 判定都以 profile 为依据，
+		// 不能只看车端 maps[] 是否为空。
+		if d := s.devices[v.ID]; d != nil && runtime.binding.Vehicle != nil {
+			d.mapRevisionSupported = runtime.binding.Vehicle.SupportsMapRevision
+			d.mapRevisionSource = runtime.binding.Vehicle.MapRevisionSource
+			d.mapRevisionTTL = runtime.binding.Vehicle.MapRevisionTTL
+		}
 		if runtime.binding.Vehicle.FactsheetStatus != gateway.FactsheetConfirmed {
 			logger.Warn("vehicle profile not signed off", "deviceId", v.ID,
 				"vehicleType", runtime.binding.VehicleTypeID,
@@ -278,17 +333,17 @@ func (s *Service) handleMessage(_ mqtt.Client, msg mqtt.Message) {
 }
 
 // handleState 解析状态报文并应用（非预期版本与旧报文被拒绝）。
+//
+// R02：入站归一化入口切到 gateway.NormalizeState——版本、身份与完成证据
+// （nodeStates/edgeStates/lastNodeSequenceId）都在协议层收口，随后再由
+// stateMessage 转换进入状态机做单调与乱序校验，避免出现两套证据解析。
 func (s *Service) handleState(d *deviceState, payload []byte) {
-	st, err := parseState(payload)
+	normalized, err := gateway.NormalizeState(payload, s.stateBinding(d), nil)
 	if err != nil {
 		s.logger.Warn("state parse", "device", d.cfg.ID, "error", err)
 		return
 	}
-	// 报文头身份核对（R01）：显式携带序列号时必须与主题绑定的设备一致。
-	if err := s.checkInboundIdentity(d, st.SerialNumber, st.SerialNum); err != nil {
-		s.logger.Warn("state identity rejected", "device", d.cfg.ID, "error", err)
-		return
-	}
+	st := stateMessageFromNormalized(normalized)
 	now := time.Now()
 	accepted := applyState(d, st, now)
 	if !accepted {
@@ -301,6 +356,99 @@ func (s *Service) handleState(d *deviceState, payload []byte) {
 		d.pendingMap = nil // 装载确认，后续 QueryExecution 按命令表返回 SUCCEEDED
 	}
 	d.mu.Unlock()
+}
+
+// stateBinding 返回入站状态归一化使用的设备绑定：已配置协议 profile 的设备用
+// 真实绑定；未配置的降级设备按既有车辆配置合成最小绑定（版本与序列号口径
+// 与 R01 身份核对一致），保证入口只有一条归一化路径。
+func (s *Service) stateBinding(d *deviceState) *gateway.DeviceBinding {
+	if runtime := s.gateways[d.cfg.ID]; runtime != nil {
+		return runtime.binding
+	}
+	serial := d.cfg.SerialNumber
+	if serial == "" {
+		serial = d.cfg.ID
+	}
+	wire := gateway.WireVersion(d.cfg.Protocol)
+	return &gateway.DeviceBinding{
+		SiteID: s.siteID, DeviceID: d.cfg.ID, VehicleTypeID: d.cfg.Model,
+		SerialNumber: serial, VehicleFamily: d.cfg.VehicleFamily,
+		Protocol: &gateway.ProtocolProfile{
+			ID: "legacy-" + d.cfg.Protocol, WireVersion: wire, Manufacturer: "legacy",
+		},
+		Vehicle: &gateway.VehicleProfile{
+			VehicleTypeID: d.cfg.Model, WireVersion: wire,
+			AllowsSerialNumAlias: wire == gateway.WireXMoverEP200,
+		},
+	}
+}
+
+// stateMessageFromNormalized 把协议层归一化结果转换为状态机输入：只做字段搬运，
+// 不再重新解释语义（未知/缺省保持缺省，避免二次推断）。
+func stateMessageFromNormalized(n *gateway.NormalizedState) *stateMessage {
+	if n == nil {
+		return &stateMessage{}
+	}
+	st := &stateMessage{
+		HeaderId:           n.HeaderID,
+		Timestamp:          n.Timestamp,
+		Version:            n.WireVersion,
+		SerialNumber:       n.SerialNumber,
+		OrderId:            n.OrderID,
+		OrderUpdateId:      n.OrderUpdateID,
+		Driving:            n.Driving,
+		Paused:             n.Paused,
+		OperatingMode:      n.OperatingMode,
+		LastNodeId:         n.LastNodeID,
+		ActionStates:       make([]actionState, 0, len(n.ActionStates)),
+		LastNodeSequenceId: n.LastNodeSequenceID,
+	}
+	// R02：车端声明的地图版本随状态进入状态机（订单声明 mapRevision 时用于比较）。
+	for _, m := range n.Maps {
+		st.Maps = append(st.Maps, mapRef{MapId: m.MapID, MapVersion: m.Version})
+	}
+	for id, status := range n.ActionStates {
+		st.ActionStates = append(st.ActionStates, actionState{
+			ActionId: id, ActionStatus: status,
+		})
+	}
+	if p := n.Position; p != nil {
+		initialized := p.Initialized
+		st.AgvPosition = pos{
+			X: p.X, Y: p.Y, Theta: p.Theta, MapId: p.MapID,
+			PositionInitialized: &initialized,
+		}
+	}
+	for _, e := range n.Errors {
+		st.Errors = append(st.Errors, errorMsg{
+			ErrorType: e.Type, ErrorLevel: e.Level, ErrorText: e.Text,
+		})
+	}
+	if b := n.Battery; b != nil && b.SocPercent != nil {
+		soc := *b.SocPercent
+		st.BatteryState = &soc
+	}
+	if l := n.Load; l != nil {
+		st.Load = loadInfo{LoadState: l.State}
+		if l.LoadID != "" || l.LoadType != "" {
+			item := loadItem{LoadId: l.LoadID, LoadType: l.LoadType}
+			if l.WeightKg != nil {
+				item.Weight = *l.WeightKg
+			}
+			st.Load.Loads = []loadItem{item}
+		}
+	}
+	for _, ns := range n.NodeStates {
+		st.NodeStates = append(st.NodeStates, nodeState{
+			NodeId: ns.NodeID, SequenceId: ns.SequenceID, Released: ns.Released,
+		})
+	}
+	for _, es := range n.EdgeStates {
+		st.EdgeStates = append(st.EdgeStates, edgeState{
+			EdgeId: es.EdgeID, SequenceId: es.SequenceID, Released: es.Released,
+		})
+	}
+	return st
 }
 
 // handleConnection 应用连接报文（ONLINE 递增代次，OFFLINE 置离线模式）。
@@ -388,6 +536,9 @@ func (s *Service) GetCapabilities(ctx context.Context, req *rcsv1.DeviceRequest)
 	// 车型能力矩阵（pick/drop/startCharging/cancelOrder/finishResponse）必须
 	// 进入能力结果，核心据此编排业务动作，而不只看到 robotOrder 等通道能力。
 	if runtime := s.gateways[cfg.ID]; runtime != nil {
+		// R05-04/I07：结果可查询与按命令 ID 去重只能来自已签收 Factsheet 的显式声明；
+		// 未签收车型（含 fallback）一律 false，核心据此冻结对账而不是按原 ID 重发。
+		confirmed := runtime.binding.Vehicle.FactsheetStatus == gateway.FactsheetConfirmed
 		for _, a := range runtime.binding.Vehicle.Actions {
 			if _, ok := seen[a.ActionType]; ok {
 				continue
@@ -396,7 +547,8 @@ func (s *Service) GetCapabilities(ctx context.Context, req *rcsv1.DeviceRequest)
 			schema := "vda5050." + a.ActionType + ".v1"
 			actions = append(actions, &rcsv1.SupportedAction{
 				ActionType: a.ActionType, ParameterSchemaId: schema,
-				CanQueryResult: true, CanDeduplicate: a.CanDeduplicate,
+				CanQueryResult: a.CanQueryResult && confirmed,
+				CanDeduplicate: a.CanDeduplicate && confirmed,
 			})
 		}
 	}
@@ -408,8 +560,12 @@ func (s *Service) GetCapabilities(ctx context.Context, req *rcsv1.DeviceRequest)
 	// 在此显式可见，不把仿真可用等同现场签收（D20）。
 	profileRevision := cfg.Model
 	if runtime := s.gateways[cfg.ID]; runtime != nil {
+		m := runtime.binding.Vehicle
 		profileRevision = cfg.Model + "|" + runtime.binding.Protocol.ID +
-			"|factsheet=" + string(runtime.binding.Vehicle.FactsheetStatus)
+			"|factsheet=" + string(m.FactsheetStatus) +
+			"|vehicleType=" + m.VehicleTypeID +
+			"|mapRevision=" + string(m.MapRevisionSource) +
+			"|mapRevisionTTL=" + m.MapRevisionTTL.String()
 	}
 	return &rcsv1.DeviceCapabilities{
 		DeviceId: cfg.ID, ProfileRevision: profileRevision, ProtocolVersion: cfg.Protocol,
@@ -495,6 +651,17 @@ func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest
 			"设备能力 supportsTypedOrder=false，拒绝类型化订单与点边动作"), nil
 	}
 
+	// 地图版本能力门禁（ACC-R02-03）：订单要求 revision（带起始序号且声明版本）时，
+	// 车型 profile 必须声明支持且来源在本期生效（仅 LOAD_CONFIRM 事件型，TTL=0）。
+	// 能力缺失不得放行下发，必须带明确能力码拒绝。
+	if orderRequiresMapRevision(req.GetRobotOrder()) {
+		if code, reason := d.mapRevisionGate(); code != "" {
+			s.logger.Warn("map revision order rejected", "device", d.cfg.ID,
+				"commandId", req.GetCommandId(), "code", code)
+			return rejectedReply(req, ref, code, reason), nil
+		}
+	}
+
 	// 发令许可（R15）：MQTT 发布前调用核心复核命令身份、会话与计划协议引用；
 	// 核心不可达或许可被拒时零发布（fail-closed），返回 REJECTED_BEFORE_SEND。
 	if s.permit == nil {
@@ -514,9 +681,37 @@ func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest
 			"commandId", req.GetCommandId(), "error", err)
 		return rejectedReply(req, ref, permitRejectCode(err), err.Error()), nil
 	}
+	// R08：发布必须落在许可有效窗口内（PermittedUntil）；窗口已过即零发布，
+	// 交由核心重新许可（旧代次/旧尝试号不得借旧窗口外发）。
+	if until := permit.GetPermittedUntil(); until != nil {
+		if now := time.Now(); !now.Before(until.AsTime()) {
+			s.logger.Warn("command permit window expired", "device", d.cfg.ID,
+				"commandId", req.GetCommandId(), "permittedUntil", until.AsTime())
+			return rejectedReply(req, ref, "PERMIT_EXPIRED",
+				"许可有效期已过（PERMIT_EXPIRED），拒绝发布"), nil
+		}
+	}
 
 	switch ref.kind {
 	case "order":
+		// 订单契约校验（23Q0 §3、§11.2）：缺授权段/目标位姿不可用属安全前置
+		// （订单本身不具备可执行授权或可解析目标），observe 与 enforce 都不得外发，
+		// 必须在发送前拒绝（REJECTED_BEFORE_SEND）；只有兼容性收紧类（如旧核心
+		// 未带释放边界）才在 observe 下记“本应拒绝”台账并继续。
+		if violations := orderContractViolations(req.GetRobotOrder()); len(violations) > 0 {
+			fatal := false
+			for _, v := range violations {
+				if orderContractFatal(v) {
+					fatal = true
+				}
+			}
+			if s.orderContractMode == OrderContractEnforce || fatal {
+				s.noteContractViolation(d, req.GetCommandId(), violations, "rejected")
+				return rejectedReply(req, ref, "ORDER_CONTRACT_VIOLATION",
+					strings.Join(violations, ",")), nil
+			}
+			s.noteContractViolation(d, req.GetCommandId(), violations, "would_reject")
+		}
 		// 车辆状态已确认同一订单版本（重启后按原命令恢复）：跳过三值核对，
 		// 由发布路径按现场幂等跳过重复发布，不重复执行物理动作。
 		prev := orderTrack{}
@@ -536,6 +731,7 @@ func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest
 		}
 		d.mu.Lock()
 		d.sentOrder = track
+		d.orderEvidence = orderEvidenceOf(req.GetRobotOrder())
 		d.mu.Unlock()
 	case "action":
 		if err := s.publishGatewayAction(d, req); err != nil {
@@ -608,6 +804,39 @@ func orderHasTypedFields(order *rcsv1.RobotOrder) bool {
 		}
 	}
 	return false
+}
+
+// orderRequiresMapRevision 判断订单是否要求车端地图版本证据：新核心订单带起始序号
+// 且声明了 mapRevision（legacy 直接订单不带起始序号，不在门禁范围）。
+func orderRequiresMapRevision(order *rcsv1.RobotOrder) bool {
+	return order != nil && order.StartSequence != nil && order.GetMapRevision() != ""
+}
+
+// mapRevisionGate 返回下发前地图版本能力门禁结果（空码表示放行）。
+//
+// ACC-R02-03：能力位来自车型 profile；本期只有 LOAD_CONFIRM 事件型生效，
+// 且 TTL 必须为 0（会话/重启/地图切换即失效）。FACTSHEET 本期顺延，不生效。
+func (d *deviceState) mapRevisionGate() (code, reason string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.mapRevisionSupported {
+		return "MAP_REVISION_CAPABILITY_MISSING",
+			"车型 profile 不支持地图版本证据（SupportsMapRevision=false），拒绝下发带 revision 的订单"
+	}
+	switch d.mapRevisionSource {
+	case gateway.MapRevisionSourceLoadConfirm:
+		if d.mapRevisionTTL != 0 {
+			return "MAP_REVISION_TTL_INVALID",
+				"LOAD_CONFIRM 为事件型证据，TTL 必须为 0，拒绝下发带 revision 的订单"
+		}
+		return "", ""
+	case gateway.MapRevisionSourceFactsheet:
+		return "MAP_REVISION_SOURCE_NOT_EFFECTIVE",
+			"FACTSHEET 地图版本来源本期未启用，拒绝下发带 revision 的订单"
+	default:
+		return "MAP_REVISION_CAPABILITY_MISSING",
+			"车型 profile 未声明有效地图版本来源，拒绝下发带 revision 的订单"
+	}
 }
 
 // orderTrackForPublish 复核续单序号三值一致（R1/M5）：订单 startSequence、
@@ -705,12 +934,20 @@ func (s *Service) buildProtocolRef(d *deviceState, kind string, req *rcsv1.SendC
 		ref.OrderUpdateId = protoUint32(order.GetUpdateIndex())
 		// 计划尾序号（ProtocolCommandRef.lastSequenceId=6）：start+2(n-1)，
 		// 仅记录本尝试计划值，不参与核心 permit 比对（R1/S3）。
+		// R02：同一尾序号同时作为 expectedLastNodeSequenceId——车端
+		// lastNodeSequenceId 未达该值时判定层不得判成功。
 		if order.StartSequence != nil && len(order.GetNodes()) > 0 {
 			planned := int(*order.StartSequence) + 2*(len(order.GetNodes())-1)
 			if planned >= 0 {
 				seq := uint32(planned)
 				ref.LastSequenceId = &seq
+				expected := uint32(planned)
+				ref.ExpectedLastNodeSequenceId = &expected
 			}
+		} else if len(order.GetNodes()) > 0 {
+			// 基础单未声明起始序号时按 0 起始推导终点序号。
+			expected := uint32(2 * (len(order.GetNodes()) - 1))
+			ref.ExpectedLastNodeSequenceId = &expected
 		}
 	case "action":
 		ref.ActionId = req.GetCommandId() // 即时动作以命令 ID 为稳定 actionId
@@ -718,6 +955,99 @@ func (s *Service) buildProtocolRef(d *deviceState, kind string, req *rcsv1.SendC
 		ref.ActionId = req.GetPrepareRobotMap().GetMapId()
 	}
 	return ref
+}
+
+// orderContractViolations 检查外发订单是否满足 Q0 契约字段（R04）：授权段、
+// 目标位姿与释放边界缺一不可。空订单（基础动作）不参与校验。
+func orderContractViolations(order *rcsv1.RobotOrder) []string {
+	if order == nil || len(order.GetNodes()) == 0 {
+		return nil
+	}
+	var out []string
+	if len(order.GetAuthorizedSegments()) == 0 {
+		out = append(out, "AUTHORIZED_SEGMENTS_MISSING")
+	}
+	pose := order.GetTargetPose()
+	if pose == nil || pose.GetMapId() == "" || (pose.GetXM() == 0 && pose.GetYM() == 0) {
+		out = append(out, "TARGET_POSE_UNUSABLE")
+	}
+	if order.ReleasedThroughSequence == nil {
+		out = append(out, "RELEASE_BOUNDARY_MISSING")
+	}
+	return out
+}
+
+// orderContractFatal 判断契约违规项是否属安全前置（两种模式都必须拒绝）：
+// 空授权段、目标位姿不可用（缺地图/全零坐标）。释放边界缺失属兼容性收紧，
+// observe 下只记 would_reject 并继续，enforce 下随模式拒绝。
+func orderContractFatal(violation string) bool {
+	switch violation {
+	case "AUTHORIZED_SEGMENTS_MISSING", "TARGET_POSE_UNUSABLE":
+		return true
+	default:
+		return false
+	}
+}
+
+// noteContractViolation 记录订单契约判定台账（保留最近 10 条，随快照上报核心）。
+func (s *Service) noteContractViolation(d *deviceState, commandID string,
+	violations []string, result string) {
+	issue := &rcsv1.Issue{
+		Code:    "ORDER_CONTRACT_" + strings.ToUpper(result),
+		Subject: commandID,
+		Message: strings.Join(violations, ","),
+	}
+	d.mu.Lock()
+	d.contractNotes = append(d.contractNotes, issue)
+	if len(d.contractNotes) > 10 {
+		d.contractNotes = d.contractNotes[len(d.contractNotes)-10:]
+	}
+	d.mu.Unlock()
+	s.logger.Warn("order contract violation", "device", d.cfg.ID, "commandId", commandID,
+		"violations", strings.Join(violations, ","), "result", result,
+		"orderContractMode", string(s.orderContractMode))
+}
+
+// orderEvidenceOf 从即将下发的订单提取完成判定基准（R02）：期望终点序号、
+// 已释放边集合、订单动作与终点节点/地图。空订单返回 has=false（不可判定）。
+func orderEvidenceOf(order *rcsv1.RobotOrder) orderEvidenceRecord {
+	if order == nil || order.GetRobotOrderKey() == "" || len(order.GetNodes()) == 0 {
+		return orderEvidenceRecord{}
+	}
+	start := 0
+	if order.StartSequence != nil {
+		start = int(*order.StartSequence)
+	}
+	releasedTo := start + 2*(len(order.GetNodes())-1)
+	if order.ReleasedThroughSequence != nil {
+		releasedTo = int(*order.ReleasedThroughSequence)
+	}
+	ev := orderEvidenceRecord{
+		has:                 true,
+		orderID:             order.GetRobotOrderKey(),
+		update:              int(order.GetUpdateIndex()),
+		terminalSeq:         releasedTo,
+		terminalSeqDeclared: true,
+		terminalNodeID:      order.GetNodes()[len(order.GetNodes())-1].GetNodeId(),
+		mapID:               order.GetNodes()[len(order.GetNodes())-1].GetPose().GetMapId(),
+		mapRevision:         order.GetMapRevision(),
+		// 新核心订单必带 StartSequence 指针（v2 段订单标记）；legacy 直接订单没有。
+		revisionRequired: order.StartSequence != nil,
+	}
+	for i, e := range order.GetEdges() {
+		// 边序号 = start+2i+1：释放边界之内才算已释放（未释放的 horizon 不要求回证）。
+		if start+2*i+1 <= releasedTo {
+			ev.releasedEdges = append(ev.releasedEdges, e.GetEdgeId())
+		}
+	}
+	for _, n := range order.GetNodes() {
+		for _, a := range n.GetActions() {
+			if a.GetActionId() != "" {
+				ev.actionIDs = append(ev.actionIDs, a.GetActionId())
+			}
+		}
+	}
+	return ev
 }
 
 // publishOrder 构造并发布 VDA 订单报文（2.1.0/3.0.1 共用结构）。
@@ -737,6 +1067,7 @@ func (s *Service) publishOrder(d *deviceState, req *rcsv1.SendCommandRequest, pr
 	}
 	d.mu.Lock()
 	d.sentOrder = track
+	d.orderEvidence = orderEvidenceOf(req.GetRobotOrder())
 	d.mu.Unlock()
 	return nil
 }

@@ -37,14 +37,18 @@ const (
 )
 
 // VehicleSpec 描述一台仿真车辆：设备 ID、VDA 5050 协议版本，以及 EP 车型
-// 家族/序列号与状态 QoS 覆盖。Family 为空时按设备 ID 推导，StateQoS<0 表示
-// 使用 profile 默认投递策略。
+// 家族/序列号、状态 QoS 与已装载地图版本（state.maps[].mapVersion）。
+// Family 为空时按设备 ID 推导，StateQoS<0 表示使用 profile 默认投递策略。
 type VehicleSpec struct {
 	ID           string
 	Version      string
 	Family       string
 	SerialNumber string
 	StateQoS     int
+	MapVersion   string // 车端声明已装载地图版本（空=不上报 maps，R02 判定回退 UNKNOWN）
+	// StateIntervalMs 是周期状态心跳间隔（毫秒）：真实车辆按固定频率上报状态，
+	// 核心的定位新鲜度与订单证据依赖持续状态；0 表示不上报。
+	StateIntervalMs int
 }
 
 // SimConfig 是独立仿真器配置：站点与 WMS 身份、各监听地址、MQTT 与固定种子。
@@ -100,6 +104,20 @@ func LoadConfig(getenv func(string) string) (SimConfig, error) {
 		problems = append(problems, err)
 	}
 	cfg.Vehicles = vehicles
+	// R02：仿真车声明已装载地图版本（与激活清单 mapRevision 一致时订单才可判成功）。
+	if mv := strings.TrimSpace(getenv("RCS_SIM_MAP_VERSION")); mv != "" {
+		for i := range cfg.Vehicles {
+			cfg.Vehicles[i].MapVersion = mv
+		}
+	}
+	// 周期状态心跳间隔（毫秒，默认 2000；0 关闭）。
+	interval := envInt(getenv, "RCS_SIM_STATE_INTERVAL_MS", 2000)
+	if interval < 0 {
+		problems = append(problems, errors.New("RCS_SIM_STATE_INTERVAL_MS must be >= 0"))
+	}
+	for i := range cfg.Vehicles {
+		cfg.Vehicles[i].StateIntervalMs = interval
+	}
 	facilities, err := parseFacilities(envOr(getenv, "RCS_SIM_FACILITIES", defaultFacilities))
 	if err != nil {
 		problems = append(problems, err)
