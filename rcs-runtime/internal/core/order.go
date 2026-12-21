@@ -225,11 +225,8 @@ func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID stri
 			// D+A：几何缺失在 observe/enforce 两种模式都 fail-closed，不再发占位坐标。
 			return nil, w.rejectPoseGeometry(ctx, taskID, it, hop.EndNode, perr)
 		}
-		// 起点节点位姿同样来自地图几何：单节点与多节点订单都不使用车辆位姿占位。
-		startPose, perr = w.mapNodePose(ctx, hop.StartNode)
-		if perr != nil {
-			return nil, w.rejectPoseGeometry(ctx, taskID, it, hop.StartNode, perr)
-		}
+		// 起点位姿按 23Q0 §11.3 取车辆最新可信快照（起点不是执行几何，只用于
+		// 订单首节点描述）；终点位姿必须来自当前激活版本的地图几何。
 		plan.FromNode, plan.ToNode = hop.StartNode, hop.EndNode
 		plan.ResourceID = hop.ResourceID
 		plan.GrantVersion = grantVersion
@@ -572,6 +569,11 @@ func (w *Worker) nextSegmentPlan(ctx context.Context, taskID string,
 		 WHERE site_id=$1 AND task_id=$2 AND step_key=$3
 		 ORDER BY segment_seq DESC, created_at DESC LIMIT 1`,
 		w.cfg.SiteID, taskID, it.stepKey).Scan(&lastKey, &lastSeq, &lastState, &lastTo)
+	// Q-08：段键就是 order_authorization.order_key，RO-<task>-<step>-sN 只是命名约定；
+	// 旧键（无 -sN）按 legacy 段 1 处理，且绝不在途改写它（重试仍用原键）。
+	if lastKey != "" && lastSeq < 1 && lastKey != robotOrderKey(taskID, it.stepKey, 1) {
+		lastSeq = 1
+	}
 	switch {
 	case err == store.ErrNoRows:
 		plan.Seq = 1
@@ -670,14 +672,11 @@ func (s *Store) RecordOrderAuthorization(ctx context.Context, siteID, orderKey, 
 	return tx.Commit(ctx)
 }
 
-// orderPoseSource 标注订单节点位姿来源：多节点订单的后续节点必须来自地图几何
-// （pose_source=map）；单节点订单的位姿是车辆可信位姿本身。
+// orderPoseSource 标注订单节点位姿来源：所有订单的终点位姿都来自地图几何
+// （pose_source=map）；历史占位订单（placeholder）只存在于存量在途数据。
 func orderPoseSource(order *rcsv1.RobotOrder, plan segmentPlan) string {
 	if order == nil {
 		return ""
-	}
-	if len(order.GetNodes()) <= 1 {
-		return "vehicle-trusted-pose"
 	}
 	return segmentPoseSourceMap
 }

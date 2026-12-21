@@ -123,18 +123,28 @@ func seedMapNodePose(t *testing.T, testURL, siteID, activationID, mapID, nodeID 
 }
 
 // seedReservation 插入预约并返回 reservation_id。
+//
+// R03：已进入态（ENTER_GRANTED/OCCUPIED/UNKNOWN）必须同时给 entered_at（进入时间），
+// 离开证据只与 entered_at 比较；RESERVED 从未进入，entered_at 保持 NULL。
 func seedReservation(t *testing.T, testURL, siteID, domainID, resourceID, taskID, vehicleID,
 	state string, windowEnd time.Time, waitPoint string) string {
 	t.Helper()
 	seedReservationCounter++
 	reservationID := fmt.Sprintf("res-%d-%d", time.Now().UnixNano(), seedReservationCounter)
 	conn := pgxMustConn(t, testURL)
+	var enteredAt *time.Time
+	if state != "RESERVED" {
+		at := time.Now().Add(-time.Minute)
+		enteredAt = &at
+	}
 	if _, err := conn.Exec(context.Background(),
 		`INSERT INTO rcs_core.resource_reservations
 		 (reservation_id, site_id, domain_id, physical_resource_id, conflict_group_id,
-		  task_id, vehicle_id, capacity_unit, window_start, window_end, wait_point_id, state)
-		 VALUES ($1,$2,$3,$4,'cg',$5,$6,1,now(),$7,$8,$9)`,
-		reservationID, siteID, domainID, resourceID, taskID, vehicleID, windowEnd, waitPoint, state); err != nil {
+		  task_id, vehicle_id, capacity_unit, window_start, window_end, wait_point_id, state,
+		  entered_at)
+		 VALUES ($1,$2,$3,$4,'cg',$5,$6,1,now(),$7,$8,$9,$10)`,
+		reservationID, siteID, domainID, resourceID, taskID, vehicleID, windowEnd, waitPoint,
+		state, enteredAt); err != nil {
 		t.Fatalf("插入预约失败: %v", err)
 	}
 	return reservationID

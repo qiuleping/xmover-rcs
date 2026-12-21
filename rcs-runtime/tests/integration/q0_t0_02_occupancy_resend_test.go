@@ -8,6 +8,7 @@ package integration
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -306,5 +307,98 @@ func TestQ0T002UnknownResultDoesNotResendWithoutDedup(t *testing.T) {
 	if n := queryCount(t, testURL,
 		`SELECT count(*) FROM rcs_core.send_attempts WHERE command_id='cmd-q0-t002'`); n != 1 {
 		t.Errorf("R05：未知结果不得登记第二次发送尝试，实际 %d 次", n)
+	}
+}
+
+// TestQ0T002DepartureUsesEnteredAt（R03 进入时间口径）——离开证据的比较基准必须是
+// 预约的进入时间（entered_at），不是创建时间（created_at）：
+//   - created_at 很早但 entered_at 在观测之后：进入前的 clear 不得当离开证据；
+//   - created_at 很晚但 entered_at 在观测之前：观测在进入之后，构成离开证据。
+//
+// 断言依据：23Q0 §11（进入时间口径）、ACC-R03-00、不变量 I02/I03。
+func TestQ0T002DepartureUsesEnteredAt(t *testing.T) {
+	cases := []struct {
+		name        string
+		createdAgo  time.Duration
+		enteredAgo  time.Duration
+		observedAgo time.Duration
+		wantRelease bool
+		wantReason  string
+	}{
+		{name: "创建早于观测但进入晚于观测", createdAgo: 2 * time.Hour, enteredAgo: 0,
+			observedAgo: time.Minute, wantRelease: false, wantReason: "OBSERVATION_BEFORE_ENTRY"},
+		{name: "创建晚于观测但进入早于观测", createdAgo: 0, enteredAgo: time.Hour,
+			observedAgo: time.Minute, wantRelease: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const (
+				siteID     = "site-a"
+				resourceID = "RZ-1"
+			)
+			store, _, testURL := startScheduler(t, siteID)
+			seedDomain(t, testURL, siteID, "dom-1")
+			seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
+			seedResourceAuth(t, testURL, siteID, resourceID, 1, "cg-rz")
+			conn := pgxMustConn(t, testURL)
+			ctx := context.Background()
+			rep, err := store.SubmitTask(ctx, siteID, "test", "",
+				taskSpec("EXT-Q0-T002-ENTERED", rcsv1.TaskPriorityClass_TASK_PRIORITY_NORMAL,
+					actionSpec(rcsv1.TaskAction_LOAD, "P-01")))
+			if err != nil {
+				t.Fatalf("受理任务失败: %v", err)
+			}
+			taskID := rep.GetTask().GetTaskId()
+			if _, err := conn.Exec(ctx,
+				`UPDATE rcs_core.tasks SET state=$2 WHERE task_id=$1`,
+				taskID, int32(rcsv1.TaskState_TASK_RUNNING)); err != nil {
+				t.Fatalf("置任务 RUNNING 失败: %v", err)
+			}
+			now := time.Now()
+			reservationID := fmt.Sprintf("res-entered-%d", now.UnixNano())
+			if _, err := conn.Exec(ctx,
+				`INSERT INTO rcs_core.resource_reservations
+				 (reservation_id, site_id, domain_id, physical_resource_id, conflict_group_id,
+				  task_id, vehicle_id, capacity_unit, window_start, window_end, wait_point_id,
+				  state, created_at, entered_at)
+				 VALUES ($1,$2,'dom-1',$3,'cg-rz',$4,'V-1',1,now(),now()+interval '1 hour',
+				         'N1','OCCUPIED',$5,$6)`,
+				reservationID, siteID, resourceID, taskID,
+				now.Add(-tc.createdAgo), now.Add(-tc.enteredAgo)); err != nil {
+				t.Fatalf("插入预约失败: %v", err)
+			}
+			// 设施观测 clear：时间介于 created_at 与 entered_at 之间（第一种情形）。
+			if _, err := conn.Exec(ctx,
+				`INSERT INTO rcs_core.device_occupancy
+				 (site_id, physical_resource_id, device_id, sensor_or_source_id, occupancy,
+				  authorization_version, observed_at)
+				 VALUES ($1,$2,'sensor','sensor','clear',1,$3)`,
+				siteID, resourceID, now.Add(-tc.observedAgo)); err != nil {
+				t.Fatalf("插入实占观测失败: %v", err)
+			}
+
+			if err := store.CompleteTaskExecution(ctx, siteID, taskID, true, "测试离开证据口径"); err != nil {
+				t.Fatalf("终态收敛返回错误: %v", err)
+			}
+			var state string
+			var reason *string
+			if err := conn.QueryRow(ctx,
+				`SELECT state, protection_reason FROM rcs_core.resource_reservations
+				 WHERE reservation_id=$1`, reservationID).Scan(&state, &reason); err != nil {
+				t.Fatalf("查询预约失败: %v", err)
+			}
+			if tc.wantRelease {
+				if state != "RELEASED" {
+					t.Errorf("R03：观测在进入之后应释放，实际 %q（进入时间=%v）", state, tc.enteredAgo)
+				}
+				return
+			}
+			if state != "OCCUPIED" {
+				t.Errorf("R03：进入前的 clear 不得释放预约，实际 %q", state)
+			}
+			if reason == nil || *reason != tc.wantReason {
+				t.Errorf("R03：保护原因应为 %s，实际 %v", tc.wantReason, reason)
+			}
+		})
 	}
 }

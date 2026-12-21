@@ -96,11 +96,11 @@ type deviceState struct {
 	contractNotes []*rcsv1.Issue
 	// revisionNotes 是地图版本能力 N/A 证据（R02）：车型不提供 maps[] 或订单未声明
 	// 版本时登记，用于验收区分“能力 N/A”与“通过”，不得把 N/A 当 pass。
-	revisionNotes    []*rcsv1.Issue
-	revisionNANoted  string
-	nodeStates    []*rcsv1.ProtocolNodeState
-	edgeStates    []*rcsv1.ProtocolEdgeState
-	orderEvidence orderEvidenceRecord
+	revisionNotes   []*rcsv1.Issue
+	revisionNANoted string
+	nodeStates      []*rcsv1.ProtocolNodeState
+	edgeStates      []*rcsv1.ProtocolEdgeState
+	orderEvidence   orderEvidenceRecord
 }
 
 // inboundRoute 是入站主题到设备与通道的绑定（R01）。设备身份由配置渲染出的

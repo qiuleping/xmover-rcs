@@ -198,7 +198,101 @@ func TestQ1ContinuationSegmentOnSecondTick(t *testing.T) {
 	}
 }
 
-// TestQ1NoGeometryFailsClosedBothModes（D+A 负例）——缺少地图节点几何时，observe 与
+// TestQ1SingleNodeOrderUsesMapGeometry（R02/R04 正例）——起点即目标（startNode==station）
+// 时，订单节点位姿也必须来自地图几何，不得直接用车辆可信位姿；业务动作仍挂在该节点。
+func TestQ1SingleNodeOrderUsesMapGeometry(t *testing.T) {
+	const siteID = "site-a"
+	store, sched, testURL := startScheduler(t, siteID)
+	seedDomain(t, testURL, siteID, "dom-1")
+	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
+	seedActiveActivation(t, testURL, siteID, "act-single")
+	// 地图几何与车辆位姿故意不同：订单必须取地图几何（33/44），不是车辆位姿（11/22）。
+	seedMapNodePose(t, testURL, siteID, "act-single", "map-lab", "A", 33, 44)
+
+	ledger := newActionLedger()
+	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", true, ledger)
+	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
+	taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q1-DA-SINGLE", "A", "V-1")
+	seedRobotIntent(t, testURL, siteID, taskID, "intent-q1-da-single", "load-1",
+		"robot.load", "", `{"station":"A"}`)
+
+	luaClient := startLuaServer(t, []string{siteID})
+	runWorker(t, store, sched, core.WorkerConfig{
+		SiteID: siteID, Interval: 20 * time.Millisecond, ResendAfter: 50 * time.Millisecond,
+		Lua: luaClient, Robot: robot,
+	})
+	order := waitOrderKey(t, robot, fmt.Sprintf("RO-%s-load-1-s1", taskID), 5*time.Second)
+	if got := orderNodeIDs(order); len(got) != 1 || got[0] != "A" {
+		t.Fatalf("单节点订单节点应为 [A]，实际 %v", got)
+	}
+	node := order.GetNodes()[0]
+	if node.GetPose().GetXM() != 33 || node.GetPose().GetYM() != 44 {
+		t.Errorf("单节点订单必须取地图几何(33/44)，实际 (%v,%v)",
+			node.GetPose().GetXM(), node.GetPose().GetYM())
+	}
+	if node.GetPose().GetMapId() != "map-lab" || node.GetPose().GetFrameId() != "A" {
+		t.Errorf("单节点订单几何必须带地图与坐标系，实际 %+v", node.GetPose())
+	}
+	if tail := order.GetReleasedThroughSequence(); tail != 0 {
+		t.Errorf("单节点订单释放边界应为 0，实际 %d", tail)
+	}
+	if len(node.GetActions()) != 1 {
+		t.Errorf("单节点订单必须挂业务动作，实际 %d 个", len(node.GetActions()))
+	}
+}
+
+// TestQ1SingleNodeNoGeometryFailsClosed（R02/R04 负例）——起点即目标但激活版本没有
+// 该节点几何时，observe 与 enforce 都必须拒发（零订单、零发送尝试）。
+func TestQ1SingleNodeNoGeometryFailsClosed(t *testing.T) {
+	for _, mode := range []string{
+		string(core.OrderContractObserve), string(core.OrderContractEnforce),
+	} {
+		t.Run(mode, func(t *testing.T) {
+			const siteID = "site-a"
+			store, sched, testURL := startScheduler(t, siteID)
+			seedDomain(t, testURL, siteID, "dom-1")
+			seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
+
+			ledger := newActionLedger()
+			robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", true, ledger)
+			reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
+			taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q1-DA-SINGLE-NOGEO-"+mode,
+				"A", "V-1")
+			seedRobotIntent(t, testURL, siteID, taskID, "intent-q1-single-nogeo-"+mode,
+				"load-1", "robot.load", "", `{"station":"A"}`)
+
+			luaClient := startLuaServer(t, []string{siteID})
+			runWorker(t, store, sched, core.WorkerConfig{
+				SiteID: siteID, Interval: 20 * time.Millisecond, ResendAfter: 50 * time.Millisecond,
+				Lua: luaClient, Robot: robot,
+				OrderContractMode: core.OrderContractMode(mode),
+			})
+			time.Sleep(500 * time.Millisecond)
+
+			robot.mu.Lock()
+			calls := robot.sendCalls
+			robot.mu.Unlock()
+			if calls != 0 {
+				t.Errorf("%s：单节点几何缺失必须零外发，实际 SendCommand=%d", mode, calls)
+			}
+			if n := queryCount(t, testURL,
+				`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id=$1`, siteID); n != 0 {
+				t.Errorf("%s：几何缺失不得登记发送尝试，实际 %d 条", mode, n)
+			}
+			want := "would_reject"
+			if mode == string(core.OrderContractEnforce) {
+				want = "rejected"
+			}
+			if n := queryCount(t, testURL,
+				`SELECT count(*) FROM rcs_core.audit_log
+				 WHERE site_id=$1 AND action='order_contract' AND result=$2
+				   AND detail->>'reason'='POSE_GEOMETRY_UNAVAILABLE'`, siteID, want); n == 0 {
+				t.Errorf("%s：应记录 %s/POSE_GEOMETRY_UNAVAILABLE 台账，实际 0 条", mode, want)
+			}
+		})
+	}
+}
+
 // enforce 都必须拒绝下发（零订单、零发送尝试），且台账分别记录本应拒绝/已拒绝。
 func TestQ1NoGeometryFailsClosedBothModes(t *testing.T) {
 	cases := []struct {
