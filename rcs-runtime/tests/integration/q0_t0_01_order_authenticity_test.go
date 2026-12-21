@@ -280,42 +280,128 @@ func TestQ0T001OrderMatchesAuthorizedSegment(t *testing.T) {
 	}
 }
 
-// TestQ0T001UnreachableTargetRejected（R04 负例）——只登记并授权 A→B、目标 C 在
-// 调度图中不可达时，必须拒绝下发：不得生成 `[A B]` 订单，也不得把 load 落到首个
-// hop 终点 B；原始 `E-A-C` 伪边回归必须能被点名捕获。
-func TestQ0T001UnreachableTargetRejected(t *testing.T) {
-	const siteID = "site-a"
-	store, sched, testURL := startScheduler(t, siteID)
-	seedDomain(t, testURL, siteID, "dom-1")
-	seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
-	// 仅 A→B 登记并授权；B→C、A→C 均不存在，目标 C 不可达。
-	seedGraphEdge(t, testURL, siteID, "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "B", 1)
-	seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
+// TestQ0T001NoContinuationPointRejected（R04 负例，「段末不可解析」）——段末等待点
+// 无法解析成可安全停车并重新申请授权的点时，订单编译永远收不了段，走尽已授权前缀
+// 后必须拒绝下发：零订单、零发送调用、零 send_attempts。
+//
+// 三轮口径演变（本用例经三次改写，保留全过程便于复核，避免留下“语义已过时的绿”）：
+//  1. 第 1 轮（12a10db 之前，原名 TestQ0T001UnreachableTargetRejected）：
+//     以「目标 C 在调度图中不可达」作为拒绝前提。该前提在 D+A 分段实现下已失效——
+//     只要存在「段末即合法等待点」的已授权前缀，先编首段在段末等待续段是
+//     ACC-R04-00 的**正例**；旧用例只是碰巧因「地图几何缺失」零外发通过，
+//     并非真的触发了不可达拒绝。
+//  2. 第 2 轮（60f46d4）把拒绝前提收紧为「wait_point_id ≠ end_node」（等待点不是
+//     段末节点即判不可续）。5307eec 起这条前提也不成立：走廊边 A→B 的等待点本就
+//     允许指向更远的等待位 B2（正例见 TestQ0T001CorridorPrefixStopsAtFirstWaitPoint）。
+//  3. 第 3 轮（5307eec，现行口径）：投影等待点校验改为「段末可解析性」试金石，
+//     只拒绝两类制品——(1) 等待点节点不在发布节点集合中（漏发布/拼写错误）；
+//     (2) 等待点从段末节点沿已发布有向边超过 32 跳不可达（maxWaitPointHops=32，
+//     与订单编译 nextSegmentPath 的 32 跳预算同口径）。本用例即按这两类重写为
+//     真正的负例，并显式 seed 段末几何，排除「几何缺失」导致的偶然零外发。
+func TestQ0T001NoContinuationPointRejected(t *testing.T) {
+	// 子例 1：等待点指向不存在的节点——段末 B 永远等不到可解析的等待点。
+	t.Run("等待点节点不存在", func(t *testing.T) {
+		const siteID = "site-a"
+		store, sched, testURL := startScheduler(t, siteID)
+		seedDomain(t, testURL, siteID, "dom-1")
+		seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
+		// 仅 A→B 登记并授权；目标 C 不在图上。段末等待点写 "W-4100"（发布集合中不存在）。
+		seedGraphEdge(t, testURL, siteID, "E-A-B", "A", "B", 1.0, "R-AB", "cg-ab", "W-4100", 1)
+		seedResourceAuth(t, testURL, siteID, "R-AB", 1, "cg-ab")
+		seedActiveActivation(t, testURL, siteID, "act-q0-t001-nocont")
+		seedMapNodePose(t, testURL, siteID, "act-q0-t001-nocont", "map-lab", "B", 33, 44)
 
-	ledger := newActionLedger()
-	robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", true, ledger)
-	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
-	taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q0-T001-R04-NEG", "C", "V-1")
-	seedRobotIntent(t, testURL, siteID, taskID, "intent-q0-t001-neg", "load-1",
-		"robot.load", "", `{"station":"C"}`)
+		ledger := newActionLedger()
+		robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", true, ledger)
+		reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
+		taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q0-T001-R04-NEG", "C", "V-1")
+		seedRobotIntent(t, testURL, siteID, taskID, "intent-q0-t001-neg", "load-1",
+			"robot.load", "", `{"station":"C"}`)
 
-	order, attempts := runOrderWorker(t, store, sched, robot, testURL, siteID, 900*time.Millisecond)
-	// 零外发三重证据：适配器未收到订单、未登记发送尝试、无订单可核对。
-	if order != nil {
-		t.Errorf("R04：目标 C 不可达必须拒绝下发，实际下发订单 nodes=%v edges=%v；%s",
-			orderNodeIDs(order), orderEdgeIDs(order),
-			strings.Join(explainRouteAnomaly(t, testURL, siteID, order, "C",
-				map[string]bool{"E-A-B": true}), "；"))
-	}
-	robot.mu.Lock()
-	calls := robot.sendCalls
-	robot.mu.Unlock()
-	if calls != 0 {
-		t.Errorf("R04：目标不可达时适配器发送次数必须为 0，实际 %d", calls)
-	}
-	if attempts != 0 {
-		t.Errorf("R04：目标不可达时不得登记发送尝试，实际 %d 条", attempts)
-	}
+		order, attempts := runOrderWorker(t, store, sched, robot, testURL, siteID, 900*time.Millisecond)
+		// 零外发三重证据：适配器未收到订单、未登记发送尝试、无段行可核对。
+		if order != nil {
+			t.Errorf("R04：段末等待点不可解析时必须拒绝下发，实际下发订单 nodes=%v edges=%v；%s",
+				orderNodeIDs(order), orderEdgeIDs(order),
+				strings.Join(explainRouteAnomaly(t, testURL, siteID, order, "C",
+					map[string]bool{"E-A-B": true}), "；"))
+		}
+		robot.mu.Lock()
+		calls := robot.sendCalls
+		robot.mu.Unlock()
+		if calls != 0 {
+			t.Errorf("R04：段末等待点不可解析时适配器发送次数必须为 0，实际 %d", calls)
+		}
+		if attempts != 0 {
+			t.Errorf("R04：段末等待点不可解析时不得登记发送尝试，实际 %d 条", attempts)
+		}
+		if n := queryCount(t, testURL,
+			`SELECT count(*) FROM rcs_core.order_authorization
+			 WHERE site_id=$1 AND task_id=$2`, siteID, taskID); n != 0 {
+			t.Errorf("R04：拒绝下发时不得登记段授权证据，实际 %d 条", n)
+		}
+		// 台账点名拒绝原因：证明拦截来自段末可解析性，而不是其它前置条件（如几何缺失）。
+		if n := queryCount(t, testURL,
+			`SELECT count(*) FROM rcs_core.audit_log
+			 WHERE site_id=$1 AND action='order_contract' AND result='rejected'
+			   AND detail->>'reason'='SEGMENT_END_NOT_CONTINUABLE'`, siteID); n == 0 {
+			t.Errorf("R04：应记录 rejected/SEGMENT_END_NOT_CONTINUABLE 台账，实际 0 条")
+		}
+	})
+
+	// 子例 2：等待点在 32 跳之外——33 条边串成走廊 A→N01→…→N33，每条边的等待点都写
+	// 走廊末节点 N33：从 A 到 N33 需要 33 跳，超过 32 跳解析上限（maxWaitPointHops），
+	// 任何一跳都收不了段，编译走满 32 跳预算后必须拒绝。
+	t.Run("等待点超过32跳不可达", func(t *testing.T) {
+		const siteID = "site-a"
+		const hops = 33
+		store, sched, testURL := startScheduler(t, siteID)
+		seedDomain(t, testURL, siteID, "dom-1")
+		seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
+		prev := "A"
+		for i := 1; i <= hops; i++ {
+			node := fmt.Sprintf("N%02d", i)
+			seedGraphEdge(t, testURL, siteID, fmt.Sprintf("E-%02d", i), prev, node, 1.0,
+				fmt.Sprintf("R-%02d", i), fmt.Sprintf("cg-%02d", i), "N33", 1)
+			prev = node
+		}
+		// 目标 C 不在图上：只能沿走廊走，且没有任何一跳能在 32 跳内解析到等待点 N33。
+		seedActiveActivation(t, testURL, siteID, "act-q0-t001-far")
+
+		ledger := newActionLedger()
+		robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", true, ledger)
+		reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
+		taskID := seedAssignedTask(t, store, testURL, siteID, "EXT-Q0-T001-R04-FAR", "C", "V-1")
+		seedRobotIntent(t, testURL, siteID, taskID, "intent-q0-t001-far", "load-1",
+			"robot.load", "", `{"station":"C"}`)
+
+		// 观察窗放宽到 3s：33 跳走廊要逐跳走满 32 跳预算才会触发拒绝。
+		order, attempts := runOrderWorker(t, store, sched, robot, testURL, siteID, 3*time.Second)
+		if order != nil {
+			t.Errorf("R04：等待点超过 32 跳不可达时必须拒绝下发，实际下发订单 nodes=%v edges=%v",
+				orderNodeIDs(order), orderEdgeIDs(order))
+		}
+		robot.mu.Lock()
+		calls := robot.sendCalls
+		robot.mu.Unlock()
+		if calls != 0 {
+			t.Errorf("R04：等待点超过 32 跳不可达时适配器发送次数必须为 0，实际 %d", calls)
+		}
+		if attempts != 0 {
+			t.Errorf("R04：等待点超过 32 跳不可达时不得登记发送尝试，实际 %d 条", attempts)
+		}
+		if n := queryCount(t, testURL,
+			`SELECT count(*) FROM rcs_core.order_authorization
+			 WHERE site_id=$1 AND task_id=$2`, siteID, taskID); n != 0 {
+			t.Errorf("R04：拒绝下发时不得登记段授权证据，实际 %d 条", n)
+		}
+		if n := queryCount(t, testURL,
+			`SELECT count(*) FROM rcs_core.audit_log
+			 WHERE site_id=$1 AND action='order_contract' AND result='rejected'
+			   AND detail->>'reason'='SEGMENT_END_NOT_CONTINUABLE'`, siteID); n == 0 {
+			t.Errorf("R04：应记录 rejected/SEGMENT_END_NOT_CONTINUABLE 台账，实际 0 条")
+		}
+	})
 }
 
 // TestQ0T001MultiHopAuthorizedKeepsActionOffFirstHop（R04 负例，多跳）——A→B、B→C

@@ -190,7 +190,7 @@ func TestInferExecutionState(t *testing.T) {
 // 旧版本或未上报都不得判成功；只有版本一致且其它完成证据齐备才 SUCCEEDED。
 func TestOrderMapRevisionEvidence(t *testing.T) {
 	order := &rcsv1.RobotOrder{
-		RobotOrderKey: "ORD-MAP", UpdateIndex: 0, MapRevision: "5",
+		RobotOrderKey: "ORD-MAP", UpdateIndex: 0, MapRevision: "a1b2c3d4e5f60718",
 		Nodes: []*rcsv1.RouteNode{
 			{NodeId: "A", Pose: &rcsv1.Pose{MapId: "map-lab", FrameId: "A", XM: 1, YM: 1}},
 			{NodeId: "C", Pose: &rcsv1.Pose{MapId: "map-lab", FrameId: "C", XM: 5, YM: 1}},
@@ -223,8 +223,8 @@ func TestOrderMapRevisionEvidence(t *testing.T) {
 		return d
 	}
 	ref := &rcsv1.ProtocolCommandRef{OrderId: "ORD-MAP", OrderUpdateId: protoUint32(0)}
-	// 同 mapId 旧版本：完成证据齐备也不得判成功。
-	if st := inferOrderState(build("4"), ref); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
+	// 同 mapId 旧版本（16 位内容哈希）：完成证据齐备也不得判成功。
+	if st := inferOrderState(build("0f1e2d3c4b5a6978"), ref); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
 		t.Errorf("同 mapId 旧 revision 不得判成功，got %v", st)
 	}
 	// 车端未上报地图版本：不可证明，回退 UNKNOWN。
@@ -232,12 +232,12 @@ func TestOrderMapRevisionEvidence(t *testing.T) {
 		t.Errorf("缺地图版本证据应 UNKNOWN，got %v", st)
 	}
 	// 版本一致：正例判成功。
-	if st := inferOrderState(build("5"), ref); st != rcsv1.ExecutionState_EXECUTION_SUCCEEDED {
+	if st := inferOrderState(build("a1b2c3d4e5f60718"), ref); st != rcsv1.ExecutionState_EXECUTION_SUCCEEDED {
 		t.Errorf("版本一致且证据齐备应 SUCCEEDED，got %v", st)
 	}
 	// 快照须把车端地图版本上报核心（可核对证据）。
-	if maps := buildSnapshot(build("5")).GetMaps(); len(maps) != 1 ||
-		maps[0].GetMapId() != "map-lab" || maps[0].GetMapVersion() != "5" {
+	if maps := buildSnapshot(build("a1b2c3d4e5f60718")).GetMaps(); len(maps) != 1 ||
+		maps[0].GetMapId() != "map-lab" || maps[0].GetMapVersion() != "a1b2c3d4e5f60718" {
 		t.Errorf("快照应携带车端地图版本，got %+v", maps)
 	}
 }

@@ -29,6 +29,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -337,6 +338,18 @@ func (c *q1OrderCapture) get(orderID string) ([]byte, bool) {
 	return raw, ok
 }
 
+// orderIDs 返回已捕获的订单键集合（排序后），用于断言“报文层面段数”。
+func (c *q1OrderCapture) orderIDs() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]string, 0, len(c.orders))
+	for id := range c.orders {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // q1e2eCaptureOrders 在 broker 上订阅出站主题，捕获真实下发的订单报文。
 func q1e2eCaptureOrders(t *testing.T, broker string) *q1OrderCapture {
 	t.Helper()
@@ -421,6 +434,42 @@ func q1e2eAssertSegmentWire(t *testing.T, capture *q1OrderCapture, key, from, to
 	if order.ReleasedThroughSequence == nil || *order.ReleasedThroughSequence != maxTo {
 		t.Errorf("段 %s releasedThroughSequence 必须等于授权段上限 %d，实际 %v",
 			key, maxTo, order.ReleasedThroughSequence)
+	}
+	// 补强（逐段、非写死常量）：授权段区间必须从 sequenceId 0 起、彼此首尾相接，
+	// 且释放上限同时覆盖到订单末节点序号——避免“只覆盖首段”的订单也判通过。
+	type segRange struct{ from, to int }
+	ranges := make([]segRange, 0, len(order.AuthorizedSegments))
+	for _, seg := range order.AuthorizedSegments {
+		ranges = append(ranges, segRange{from: seg.FromSequence, to: seg.ToSequence})
+	}
+	if len(ranges) > 0 {
+		sort.Slice(ranges, func(i, j int) bool { return ranges[i].from < ranges[j].from })
+		if ranges[0].from != 0 {
+			t.Errorf("段 %s authorizedSegments 必须从 sequenceId 0 起，实际首段 %d..%d",
+				key, ranges[0].from, ranges[0].to)
+		}
+		for i := 1; i < len(ranges); i++ {
+			if ranges[i].from != ranges[i-1].to+1 {
+				t.Errorf("段 %s authorizedSegments 区间不连续：第 %d 段 %d..%d 未衔接上一段 %d..%d",
+					key, i+1, ranges[i].from, ranges[i].to, ranges[i-1].from, ranges[i-1].to)
+			}
+		}
+		if last := ranges[len(ranges)-1]; last.from > last.to {
+			t.Errorf("段 %s authorizedSegments 末段区间非法：%d..%d", key, last.from, last.to)
+		}
+	}
+	// 报文层面核对释放上限：releasedThroughSequence 必须等于订单末节点 sequenceId，
+	// 且节点序号自 0 起逐级递增（段内覆盖完整，不是只释放了首个节点）。
+	lastSeq := order.Nodes[len(order.Nodes)-1].SequenceID
+	for i, n := range order.Nodes {
+		if n.SequenceID != i*2 {
+			t.Errorf("段 %s 第 %d 个节点 sequenceId=%d，期望 %d（节点/边序号交错）",
+				key, i+1, n.SequenceID, i*2)
+		}
+	}
+	if order.ReleasedThroughSequence == nil || *order.ReleasedThroughSequence != lastSeq {
+		t.Errorf("段 %s releasedThroughSequence 必须等于末节点 sequenceId %d，实际 %v",
+			key, lastSeq, order.ReleasedThroughSequence)
 	}
 	if order.TargetPose == nil {
 		t.Errorf("段 %s 报文缺少 targetPose", key)
@@ -691,6 +740,14 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
 			}
 			wirePositions[nodeID] = pos
 		}
+	}
+	// 补强（报文级段数）：订单主题上出现的订单键必须**恰为**登记的 4 段键，
+	// 既证明四段都真的下发（不是只发首段），也证明没有多出来的旧段/重复段报文。
+	capturedIDs := orderCapture.orderIDs()
+	sortedWant := append([]string(nil), wantKeys...)
+	sort.Strings(sortedWant)
+	if strings.Join(capturedIDs, ",") != strings.Join(sortedWant, ",") {
+		t.Errorf("R02-00：报文层面应恰有 4 段订单键 %v，实际捕获 %v", sortedWant, capturedIDs)
 	}
 
 	// 断言 2：任务终态 SUCCEEDED 且 WMS 投影 finished；中间三段都已段末确认，
