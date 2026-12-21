@@ -745,14 +745,16 @@ func applyOccupancyEvidence(ctx context.Context, tx store.Tx, siteID, deviceID s
 		siteID, obs.GetResourceId()).Scan(&existingOcc, &existingVer, &existingObserved)
 	switch {
 	case err == store.ErrNoRows:
-		_, err = tx.Exec(ctx,
+		if _, err = tx.Exec(ctx,
 			`INSERT INTO rcs_core.device_occupancy
 			 (site_id, physical_resource_id, device_id, occupancy, authorization_version,
 			  sensor_or_source_id, observed_at)
 			 VALUES ($1,$2,$3,$4,$5,$6,$7)`,
 			siteID, obs.GetResourceId(), deviceID, occupancy, ver,
-			nullableString(obs.GetSensorOrSourceId()), observedAt)
-		return err
+			nullableString(obs.GetSensorOrSourceId()), observedAt); err != nil {
+			return err
+		}
+		return markReservationEnteredTx(ctx, tx, siteID, obs.GetResourceId(), occupancy, observedAt)
 	case err != nil:
 		return err
 	}
@@ -766,13 +768,32 @@ func applyOccupancyEvidence(ctx context.Context, tx store.Tx, siteID, deviceID s
 		nextOcc = "unknown"
 		nextVer = existingVer
 	}
-	_, err = tx.Exec(ctx,
+	if _, err = tx.Exec(ctx,
 		`UPDATE rcs_core.device_occupancy
 		 SET device_id=$3, occupancy=$4, authorization_version=$5,
 		     sensor_or_source_id=$6, observed_at=$7
 		 WHERE site_id=$1 AND physical_resource_id=$2`,
 		siteID, obs.GetResourceId(), deviceID, nextOcc, nextVer,
-		nullableString(obs.GetSensorOrSourceId()), observedAt)
+		nullableString(obs.GetSensorOrSourceId()), observedAt); err != nil {
+		return err
+	}
+	return markReservationEnteredTx(ctx, tx, siteID, obs.GetResourceId(), nextOcc, observedAt)
+}
+
+// markReservationEnteredTx 在实占证据明确“已占用”时记录进入时间（R03）：
+// entered_at 只写一次（首次证明进入的观测），后续 clear 不清除；离开证据比较
+// 只认这个时间，不用预约创建时间。
+func markReservationEnteredTx(ctx context.Context, tx store.Tx, siteID, resourceID,
+	occupancy string, observedAt time.Time) error {
+	if occupancy != "occupied" {
+		return nil
+	}
+	_, err := tx.Exec(ctx,
+		`UPDATE rcs_core.resource_reservations
+		 SET entered_at=COALESCE(entered_at, $3), updated_at=now()
+		 WHERE site_id=$1 AND physical_resource_id=$2
+		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')`,
+		siteID, resourceID, observedAt)
 	return err
 }
 

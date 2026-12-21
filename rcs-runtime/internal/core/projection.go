@@ -70,23 +70,27 @@ type projectionVehicle struct {
 
 // projectionNodePose 是地图节点位姿的执行域投影（订单 targetPose 的唯一几何来源，
 // 迁移 0026 的 map_node_poses）：几何缺失时订单编译 fail-closed。
+// MapRevision 与位姿同源（激活清单 versions.mapRevision），订单声明它、车端
+// maps[] 声明版本，三方一致才构成 R02 完成证据。
 type projectionNodePose struct {
-	MapID      string
-	NodeID     string
-	FrameID    string
-	XM         float64
-	YM         float64
-	HeadingRad float64
+	MapID       string
+	MapRevision string
+	NodeID      string
+	FrameID     string
+	XM          float64
+	YM          float64
+	HeadingRad  float64
 }
 
 // releaseProjection 汇总一次发布制品中的执行域数据，按稳定 ID 去重后统一落库。
 type releaseProjection struct {
-	hasMap    bool // 发布是否包含地图文档（决定是否整体替换调度图）
-	domains   map[string]bool
-	edges     map[string]projectionEdge
-	resources map[string]*projectionResource
-	vehicles  map[string]*projectionVehicle
-	nodes     map[string]projectionNodePose
+	hasMap      bool // 发布是否包含地图文档（决定是否整体替换调度图）
+	mapRevision string
+	domains     map[string]bool
+	edges       map[string]projectionEdge
+	resources   map[string]*projectionResource
+	vehicles    map[string]*projectionVehicle
+	nodes       map[string]projectionNodePose
 }
 
 // newReleaseProjection 构造空投影汇总。
@@ -120,6 +124,8 @@ func (s *Store) projectRelease(ctx context.Context, tx store.Tx, siteID, activat
 			"INVALID_ARTIFACT: 发布清单没有文档制品")
 	}
 	p := newReleaseProjection()
+	// R02：清单声明的地图版本随位姿一起投影，订单的 mapRevision 只从这里来。
+	p.mapRevision = manifestDoc.GetVersions().GetMapRevision()
 	for _, ref := range artifacts {
 		if ref.GetArtifactId() == "" {
 			return nil, status.Error(codes.FailedPrecondition,
@@ -318,7 +324,7 @@ func (p *releaseProjection) addMapDocument(md *rcsv1.MapDocument) {
 			mapID = pose.GetMapId()
 		}
 		p.nodes[nodeID] = projectionNodePose{
-			MapID: mapID, NodeID: nodeID, FrameID: nodeID,
+			MapID: mapID, MapRevision: p.mapRevision, NodeID: nodeID, FrameID: nodeID,
 			XM: pose.GetXM(), YM: pose.GetYM(), HeadingRad: pose.GetHeadingRad(),
 		}
 	}
@@ -469,10 +475,11 @@ func (s *Store) applyReleaseProjection(ctx context.Context, tx store.Tx, siteID,
 			n := p.nodes[nodeID]
 			if _, err := tx.Exec(ctx,
 				`INSERT INTO rcs_core.map_node_poses
-				 (site_id, activation_id, map_id, node_id, frame_id, x_m, y_m, heading_rad)
-				 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+				 (site_id, activation_id, map_id, node_id, frame_id, x_m, y_m, heading_rad,
+				  map_revision)
+				 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
 				siteID, activationID, n.MapID, n.NodeID, n.FrameID,
-				n.XM, n.YM, n.HeadingRad); err != nil {
+				n.XM, n.YM, n.HeadingRad, n.MapRevision); err != nil {
 				return nil, err
 			}
 		}

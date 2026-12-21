@@ -69,6 +69,10 @@ func buildSnapshot(d *deviceState) *rcsv1.DeviceSnapshot {
 	if len(d.contractNotes) > 0 {
 		snap.Faults = append(append([]*rcsv1.Issue{}, d.faults...), d.contractNotes...)
 	}
+	// 地图版本能力 N/A 证据随快照上报：验收按 N/A 记录，不得当作 pass。
+	if len(d.revisionNotes) > 0 {
+		snap.Faults = append(append([]*rcsv1.Issue{}, snap.Faults...), d.revisionNotes...)
+	}
 	if !d.lastStateAt.IsZero() {
 		snap.ObservedAt = timestamppb.New(d.lastStateAt)
 	}
@@ -300,6 +304,46 @@ func applyConnection(d *deviceState, c *connectionMessage, at time.Time) {
 	}
 }
 
+// mapRevisionVerdict 是订单地图版本的证据判定（ACC-R02-03）。
+type mapRevisionVerdict int
+
+const (
+	// mapRevisionMatch：车端声明了同 mapId 的同版本，构成完成证据。
+	mapRevisionMatch mapRevisionVerdict = iota
+	// mapRevisionMismatch：车端声明了地图版本但与订单不一致（旧版本/其他版本）。
+	mapRevisionMismatch
+	// mapRevisionCapabilityNA：车型/车端不提供地图版本能力（从未声明 maps[]）。
+	// 该情况下“版本一致”无法被证明，能力记为 N/A，绝不能记为 pass。
+	mapRevisionCapabilityNA
+)
+
+// mapRevisionVerdictOf 判定订单声明版本与车端 maps[] 声明的关系（调用方须持锁）。
+func (d *deviceState) mapRevisionVerdictOf(mapID, revision string) mapRevisionVerdict {
+	if len(d.mapVersions) == 0 {
+		return mapRevisionCapabilityNA
+	}
+	if mapID != "" && d.mapVersions[mapID] == revision {
+		return mapRevisionMatch
+	}
+	return mapRevisionMismatch
+}
+
+// noteRevisionCapabilityNA 记录“车型不提供地图版本能力”的证据（按订单去重）：
+// 能力 N/A 只用于验收台账与运维定位，不得据此放宽完成判定（仍回退 UNKNOWN）。
+func (d *deviceState) noteRevisionCapabilityNA(orderID string) {
+	if orderID == "" || d.revisionNANoted == orderID {
+		return
+	}
+	d.revisionNANoted = orderID
+	d.revisionNotes = append(d.revisionNotes, &rcsv1.Issue{
+		Code: "MAP_REVISION_CAPABILITY_NA", Subject: orderID,
+		Message: "车端未声明 maps[]，订单地图版本能力记为 N/A（不判成功）",
+	})
+	if len(d.revisionNotes) > 4 {
+		d.revisionNotes = d.revisionNotes[len(d.revisionNotes)-4:]
+	}
+}
+
 // inferOrderState 按设备最新状态推断订单执行状态（订单证据，R02）。
 //
 // 成功判定必须同时满足（23Q0 §2.1，任一不满足即 EXECUTION_UNKNOWN）：
@@ -385,11 +429,22 @@ func inferOrderState(d *deviceState, ref *rcsv1.ProtocolCommandRef) rcsv1.Execut
 		return rcsv1.ExecutionState_EXECUTION_UNKNOWN
 	}
 	// 地图版本证据（ACC-R02-03）：订单声明版本时，车端必须声明同 mapId 的同版本；
-	// 缺声明或版本不一致都不可证明，不得以“同 mapId + 停车 + 到达节点”判成功。
+	// 缺声明（能力 N/A）或版本不一致都不可证明，不得以“同 mapId + 停车 + 到达节点”
+	// 判成功。能力 N/A 只登记证据，不构成 pass。
 	if ev.mapRevision != "" {
-		if ev.mapID == "" || d.mapVersions[ev.mapID] != ev.mapRevision {
+		switch d.mapRevisionVerdictOf(ev.mapID, ev.mapRevision) {
+		case mapRevisionMatch:
+		case mapRevisionCapabilityNA:
+			d.noteRevisionCapabilityNA(ev.orderID)
+			return rcsv1.ExecutionState_EXECUTION_UNKNOWN
+		default:
 			return rcsv1.ExecutionState_EXECUTION_UNKNOWN
 		}
+	}
+	// 订单未声明版本（激活清单/投影没有 mapRevision）：版本能力 N/A，只登记证据，
+	// 验收不得记为 pass；完成判定仍按其余证据。
+	if ev.mapRevision == "" {
+		d.noteRevisionCapabilityNA(ev.orderID)
 	}
 	return rcsv1.ExecutionState_EXECUTION_SUCCEEDED
 }

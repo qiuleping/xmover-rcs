@@ -28,6 +28,8 @@ type ContinuationGrantInput struct {
 	VehicleID    string
 	EdgeID       string
 	ResourceID   string
+	WaitPointID  string
+	WaitCapacity int32
 	CapacityUnit int32
 	TTL          time.Duration
 }
@@ -143,6 +145,17 @@ func (s *Store) CommitContinuationSegment(ctx context.Context,
 	if conflictGroup != nil && *conflictGroup != "" {
 		cg = *conflictGroup
 	}
+	// 等待点容量复核（与首段放行同口径）：段末必须有可用等待位。
+	if in.WaitPointID != "" && in.WaitCapacity > 0 {
+		wpUsed, werr := s.repo.ActiveWaitPointCapacity(ctx, tx, in.SiteID, in.WaitPointID)
+		if werr != nil {
+			return 0, werr
+		}
+		if wpUsed+int64(capacityUnit) > int64(in.WaitCapacity) {
+			return 0, status.Errorf(codes.FailedPrecondition,
+				"CAPACITY_CONFLICT: 段末等待点 %s 已满", in.WaitPointID)
+		}
+	}
 	now := time.Now().UTC()
 	newVer := uint64(authVer) + 1
 	if _, err := tx.Exec(ctx,
@@ -175,10 +188,6 @@ func (s *Store) CommitContinuationSegment(ctx context.Context,
 // 落库，保证“同一动作只执行一次”的幂等口径不变；重复调用返回既有意图，不新增。
 func (s *Store) CreateContinuationIntent(ctx context.Context, siteID, taskID string,
 	base *workerIntent) (string, error) {
-	if base == nil || base.stepKey == "" || base.actionType == "" {
-		return "", status.Error(codes.InvalidArgument,
-			"INVALID_REQUEST: 续段意图缺少步骤或动作类型")
-	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return "", err
@@ -186,6 +195,24 @@ func (s *Store) CreateContinuationIntent(ctx context.Context, siteID, taskID str
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := s.commitFenceTx(ctx, tx, siteID, commitOpIntentResult); err != nil {
 		return "", err
+	}
+	intentID, err := createContinuationIntentTx(ctx, tx, siteID, taskID, base)
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return intentID, nil
+}
+
+// createContinuationIntentTx 在给定事务内创建续段意图（幂等：同步骤未下发的续段
+// 意图直接复用），供单独调用与“段末推进”原子事务共用。
+func createContinuationIntentTx(ctx context.Context, tx store.Tx, siteID, taskID string,
+	base *workerIntent) (string, error) {
+	if base == nil || base.stepKey == "" || base.actionType == "" {
+		return "", status.Error(codes.InvalidArgument,
+			"INVALID_REQUEST: 续段意图缺少步骤或动作类型")
 	}
 	var taskState int32
 	if err := tx.QueryRow(ctx,
@@ -204,15 +231,12 @@ func (s *Store) CreateContinuationIntent(ctx context.Context, siteID, taskID str
 	var existingID string
 	var existingIter int64
 	var existingCmd *string
-	err = tx.QueryRow(ctx,
+	err := tx.QueryRow(ctx,
 		`SELECT intent_id, iteration, command_id FROM rcs_core.command_intents
 		 WHERE task_id=$1 AND step_key=$2
 		 ORDER BY iteration DESC LIMIT 1`,
 		taskID, base.stepKey).Scan(&existingID, &existingIter, &existingCmd)
 	if err == nil && existingCmd == nil && int64(base.iteration) < existingIter {
-		if err := tx.Commit(ctx); err != nil {
-			return "", err
-		}
 		return existingID, nil
 	}
 	if err != nil && err != store.ErrNoRows {
@@ -237,8 +261,60 @@ func (s *Store) CreateContinuationIntent(ctx context.Context, siteID, taskID str
 		taskID, base.stepKey, iteration); err != nil {
 		return "", err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return "", err
-	}
 	return intentID, nil
+}
+
+// AdvanceOrderSegment 在单个事务内完成段末推进（D+A）：先确认本段并创建续段意图，
+// 最后才把旧命令置成功。
+//
+// 原子性（R08/D+A）：任何一步失败都整体回滚，不会留下“旧命令已成功、续段未建”
+// 的中间态导致业务动作被跳过；重复调用幂等（段确认与续段意图都按原型判重）。
+func (s *Store) AdvanceOrderSegment(ctx context.Context, siteID, deviceID, taskID string,
+	base *workerIntent) (bool, error) {
+	if base == nil || base.commandID == "" {
+		return false, nil
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := s.commitFenceTx(ctx, tx, siteID, commitOpIntentResult); err != nil {
+		return false, err
+	}
+	// 必须用“已下发命令”的订单键（发送尝试登记），不能用本轮新编译的续段键。
+	orderKey, err := latestAttemptOrderKeyTx(ctx, tx, siteID, deviceID, base.commandID)
+	if err != nil || orderKey == "" {
+		return false, err
+	}
+	partial, err := orderAuthorizationPartialTx(ctx, tx, siteID, orderKey)
+	if err != nil || !partial {
+		return false, err
+	}
+	// 段末证据：只有发送尝试已判“已执行”才推进，避免把未下发/未执行当完成。
+	disposition, err := latestAttemptDispositionTx(ctx, tx, siteID, deviceID, base.commandID)
+	if err != nil {
+		return false, err
+	}
+	if trimDisposition(disposition) != attemptSucceeded {
+		return false, nil
+	}
+	if err := confirmOrderSegmentTx(ctx, tx, siteID, orderKey); err != nil {
+		return false, err
+	}
+	nextIntentID, err := createContinuationIntentTx(ctx, tx, siteID, taskID, base)
+	if err != nil {
+		return false, err
+	}
+	// 最后置旧命令成功：顺序保证续段已落库后本段才收敛。
+	if err := setIntentResultTx(ctx, tx, siteID, taskID, base.intentID, cmdSucceeded); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	s.logger().Info("order segment confirmed; continuation planned",
+		"siteId", siteID, "taskId", taskID, "orderKey", orderKey,
+		"nextIntentId", nextIntentID, "stepKey", base.stepKey)
+	return true, nil
 }

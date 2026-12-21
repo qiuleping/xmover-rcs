@@ -930,48 +930,15 @@ func protocolRefFor(it *workerIntent, commandID string, isRobot bool,
 // 创建同一 WMS 步骤的续段意图、本段意图按“段成功”收敛，任务保持 RUNNING。
 //
 // 返回 advanced=true 表示本次调用完成了段推进；false 表示不是段订单或段末证据
-// 尚未落库（调用方继续原有核对/重发判断）。全程幂等：重复调用不会重复建意图。
+// 尚未落库（调用方继续原有核对/重发判断）。三个写入在同一个事务内完成，且顺序
+// 固定为“确认本段 → 建续段 → 置本段成功”，失败不会留下旧命令已成功而续段未建
+// 的中间态；重复调用幂等（段确认与续段意图都按原型判重）。
 func (w *Worker) advancePartialSegment(ctx context.Context, taskID, deviceID string,
 	it *workerIntent) (bool, error) {
 	if it == nil {
 		return false, nil
 	}
-	// 必须用“已下发命令”的订单键（发送尝试登记），不能用本轮新编译的续段键：
-	// 后者尚未外发，误判会让段末推进永远不触发。
-	orderKey, err := w.st.LatestAttemptOrderKey(ctx, w.cfg.SiteID, deviceID, it.commandID)
-	if err != nil {
-		return false, err
-	}
-	if orderKey == "" {
-		return false, nil
-	}
-	partial, err := w.st.OrderAuthorizationPartial(ctx, w.cfg.SiteID, orderKey)
-	if err != nil || !partial {
-		return false, err
-	}
-	// 段末证据：只有发送尝试已判“已执行”才推进，避免把未下发/未执行当完成。
-	disposition, err := w.st.LatestAttemptDisposition(ctx, w.cfg.SiteID, it.deviceID, it.commandID)
-	if err != nil {
-		return false, err
-	}
-	if trimDisposition(disposition) != attemptSucceeded {
-		return false, nil
-	}
-	if err := w.st.ConfirmOrderSegment(ctx, w.cfg.SiteID, orderKey); err != nil {
-		return false, err
-	}
-	nextIntentID, err := w.st.CreateContinuationIntent(ctx, w.cfg.SiteID, taskID, it)
-	if err != nil {
-		return false, err
-	}
-	// 本段意图收敛为“段成功”：任务仍为 RUNNING，由续段意图继续执行同一步骤。
-	if err := w.st.setIntentResultLocal(ctx, w.cfg.SiteID, taskID, it.intentID, cmdSucceeded); err != nil {
-		return false, err
-	}
-	w.cfg.Logger.Info("order segment confirmed; continuation planned",
-		"taskId", taskID, "orderKey", orderKey, "nextIntentId", nextIntentID,
-		"stepKey", it.stepKey)
-	return true, nil
+	return w.st.AdvanceOrderSegment(ctx, w.cfg.SiteID, deviceID, taskID, it)
 }
 
 // reconcilePendingIntent 恢复已有命令的意图：查询适配器证据，终态证据按
