@@ -49,8 +49,9 @@ func decodeKeyToken(token string) (string, error) {
 
 // ---------- 任务列表 ----------
 
-// consoleTaskFrom 是任务列表页查询的 FROM 片段（车辆/批次/最近步骤用 LATERAL 补齐）。
-const consoleTaskFrom = ` FROM rcs_core.tasks t
+// consoleTaskJoins 是任务列表页的展示补齐（当前分配车辆/批次/最近步骤）。
+// 只对"已分页的 ≤ pageSize+1 行"执行 LATERAL，避免对筛选全集逐行子查询。
+const consoleTaskJoins = `
  LEFT JOIN LATERAL (
    SELECT v.vehicle_id, COALESCE(v.machine_type,'') AS machine_type
    FROM rcs_core.vehicles v
@@ -84,8 +85,19 @@ func (s *Store) listConsoleTasks(ctx context.Context, siteID string,
 	if vehicleID != "" {
 		args = append(args, vehicleID)
 		n := "$" + itoa(len(args))
-		where += " AND (veh.vehicle_id=" + n + " OR t.program->>'requestedVehicleId'=" + n +
-			" OR COALESCE(t.wms_vehicle_id,'')=" + n + ")"
+		// 三个来源各自走独立索引后再 UNION 半连接，避免 OR + COALESCE + 逐行
+		// LATERAL 让优化器退化成整表扫描：
+		//   * 受理固化的请求车辆 → tasks(site_id, (program->>'requestedVehicleId'))
+		//   * WMS 投影车辆     → tasks(site_id, wms_vehicle_id)
+		//   * 当前分配车辆     → vehicles 按 vehicle_id 取 assigned_task_id
+		where += " AND t.task_id IN (" +
+			"SELECT t2.task_id FROM rcs_core.tasks t2 WHERE t2.site_id=$1" +
+			" AND t2.program->>'requestedVehicleId'=" + n +
+			" UNION SELECT t3.task_id FROM rcs_core.tasks t3 WHERE t3.site_id=$1" +
+			" AND t3.wms_vehicle_id=" + n +
+			" UNION SELECT v.assigned_task_id FROM rcs_core.vehicles v" +
+			" WHERE v.site_id=$1 AND v.vehicle_id=" + n +
+			" AND v.assigned_task_id IS NOT NULL)"
 	}
 	if sourceID := strings.TrimSpace(req.GetSourceId()); sourceID != "" {
 		args = append(args, sourceID)
@@ -94,7 +106,9 @@ func (s *Store) listConsoleTasks(ctx context.Context, siteID string,
 	if query != "" {
 		args = append(args, query)
 		n := "$" + itoa(len(args))
-		where += " AND (starts_with(t.task_id, " + n + ") OR strpos(t.external_task_id, " + n + ") > 0)"
+		// 前缀约束（不再做任意位置包含）：任务号走主键范围扫描，外部任务号
+		// 由站点+时间等前置条件下推后过滤，避免无界 strpos 全表扫描。
+		where += " AND (starts_with(t.task_id, " + n + ") OR starts_with(t.external_task_id, " + n + "))"
 	}
 	if req.GetFrom() != nil {
 		args = append(args, req.GetFrom().AsTime())
@@ -104,18 +118,11 @@ func (s *Store) listConsoleTasks(ctx context.Context, siteID string,
 		args = append(args, req.GetTo().AsTime())
 		where += " AND t.created_at <= $" + itoa(len(args))
 	}
-	// 总数：计数不依赖 LATERAL 的批次/步骤子查询；仅在按车辆筛选时补车辆子查询。
-	countFrom := " FROM rcs_core.tasks t"
-	if vehicleID != "" {
-		countFrom += ` LEFT JOIN LATERAL (
-   SELECT v.vehicle_id FROM rcs_core.vehicles v
-   WHERE v.site_id=t.site_id AND v.assigned_task_id=t.task_id
-   ORDER BY v.vehicle_id LIMIT 1
- ) veh ON true`
-	}
+	// 总数：不再为车辆筛选补相关 LATERAL；车辆分支已改成表达式/半连接谓词，
+	// 计数与分页共用同一 WHERE，避免每行一次子查询（Seq Scan 放大）。
 	var total int64
-	if err := s.db.QueryRow(ctx, `SELECT count(*)`+countFrom+` WHERE `+where, args...).
-		Scan(&total); err != nil {
+	if err := s.db.QueryRow(ctx,
+		`SELECT count(*) FROM rcs_core.tasks t WHERE `+where, args...).Scan(&total); err != nil {
 		return nil, err
 	}
 
@@ -133,9 +140,12 @@ func (s *Store) listConsoleTasks(ctx context.Context, siteID string,
 		        COALESCE(veh.vehicle_id,''), COALESCE(veh.machine_type,''),
 		        COALESCE(st.step_key,''), COALESCE(t.wms_state,''),
 		        t.wms_station, t.wms_layer, t.wms_vehicle_id, t.wms_op_time,
-		        t.created_at, t.updated_at, (t.archived_at IS NOT NULL)`+
-			consoleTaskFrom+` WHERE `+pageWhere+
-			` ORDER BY t.created_at DESC, t.task_id DESC LIMIT $`+itoa(len(pageArgs)),
+		        t.created_at, t.updated_at, (t.archived_at IS NOT NULL)
+		 FROM (
+		   SELECT * FROM rcs_core.tasks t WHERE `+pageWhere+
+			` ORDER BY t.created_at DESC, t.task_id DESC LIMIT $`+itoa(len(pageArgs))+`
+		 ) t`+consoleTaskJoins+`
+		 ORDER BY t.created_at DESC, t.task_id DESC`,
 		pageArgs...)
 	if err != nil {
 		return nil, err
@@ -486,8 +496,16 @@ func (s *Store) listConsoleDevices(ctx context.Context, siteID string,
 		return nil, err
 	}
 	siteMode := ""
-	if state, err := s.GetProductionState(ctx, siteID); err == nil && state.Exists {
+	modeOK := true
+	var modeErr error
+	if state, err := s.GetProductionState(ctx, siteID); err != nil {
+		// 生产模式读失败不能当作"无限制"：按不可用处理，防止前端看到
+		// dispatchable=true 的假正常态（进 blockErrors，由调用方渲染）。
+		modeOK = false
+		modeErr = err
+	} else if state.Exists {
 		siteMode = state.Mode
+		modeOK = siteMode == "" || siteMode == "ACTIVE_SYNC" || siteMode == "ACTIVE_DEGRADED"
 	}
 	staleAfter := consoleDeviceStaleAfter
 	args := []any{siteID}
@@ -501,17 +519,17 @@ func (s *Store) listConsoleDevices(ctx context.Context, siteID string,
 		where += " AND starts_with(v.vehicle_id, $" + itoa(len(args)) + ")"
 	}
 	// 派发门禁投影与 CheckCommandPermit 的只读前置条件保持一致（不构成发令授权）。
-	args = append(args, dispatchable, int64(staleAfter/time.Second), siteMode)
+	args = append(args, dispatchable, int64(staleAfter/time.Second), modeOK)
 	gateArg := itoa(len(args) - 2)
 	staleArg := itoa(len(args) - 1)
 	modeArg := itoa(len(args))
 	where += " AND ($" + gateArg + "::bool IS NULL OR ($" + gateArg + "::bool) = (" +
-		"s.device_id IS NOT NULL AND COALESCE(s.frozen,false)=false" +
+		"$" + modeArg + "::bool" +
+		" AND s.device_id IS NOT NULL AND COALESCE(s.frozen,false)=false" +
 		" AND st.snapshot IS NOT NULL" +
 		" AND COALESCE(st.snapshot->>'mode','') NOT IN ('MANUAL','FAULTED','OFFLINE')" +
 		" AND st.updated_at > now() - make_interval(secs => $" + staleArg + "::double precision)" +
-		" AND COALESCE(d.state,'') <> 'frozen'" +
-		" AND ($" + modeArg + " = '' OR $" + modeArg + " IN ('ACTIVE_SYNC','ACTIVE_DEGRADED'))))"
+		" AND COALESCE(d.state,'') <> 'frozen'))"
 
 	var total int64
 	if err := s.db.QueryRow(ctx, `SELECT count(*)`+consoleDeviceFrom+` WHERE `+where, args...).
@@ -598,18 +616,31 @@ func (s *Store) listConsoleDevices(ctx context.Context, siteID string,
 				}
 			}
 		}
-		item.Gate = deviceGate(&item, sessionGen != nil, domainState, siteMode, snapshotAt != nil, stale)
+		item.Gate = deviceGate(&item, sessionGen != nil, domainState, siteMode, modeOK,
+			snapshotAt != nil, stale)
 		reply.Items = append(reply.Items, &item)
 		lastID = item.DeviceId
+	}
+	if modeErr != nil {
+		reply.BlockErrors = append(reply.BlockErrors,
+			mapBlockError("siteMode", status.Error(codes.Unavailable,
+				"SITE_MODE_UNAVAILABLE: 生产模式不可读，派发门禁按不可用处理")))
 	}
 	return reply, rows.Err()
 }
 
 // deviceGate 组装派发门禁只读投影（与发令许可的前置条件同源，不构成授权）。
+// modeOK=false 表示生产模式读取失败或站点不处于可派发模式。
 func deviceGate(item *rcsv1.DeviceView, hasSession bool, domainState, siteMode string,
-	hasSnapshot, stale bool) *rcsv1.DispatchGate {
+	modeOK, hasSnapshot, stale bool) *rcsv1.DispatchGate {
 	gate := &rcsv1.DispatchGate{CheckedAt: timestamppb.New(time.Now().UTC()), SiteMode: siteMode}
 	reasons := map[string]bool{}
+	if siteMode != "" && siteMode != "ACTIVE_SYNC" && siteMode != "ACTIVE_DEGRADED" {
+		reasons["SITE_NOT_ACTIVE"] = true
+	} else if !modeOK {
+		// 生产模式读取失败：不当作"无限制"，按不可用阻断并进 blockErrors。
+		reasons["SITE_MODE_UNAVAILABLE"] = true
+	}
 	if domainState == "frozen" {
 		reasons["DOMAIN_FROZEN"] = true
 	}
@@ -636,9 +667,6 @@ func deviceGate(item *rcsv1.DeviceView, hasSession bool, domainState, siteMode s
 		if stale {
 			reasons["SNAPSHOT_STALE"] = true
 		}
-	}
-	if siteMode != "" && siteMode != "ACTIVE_SYNC" && siteMode != "ACTIVE_DEGRADED" {
-		reasons["SITE_NOT_ACTIVE"] = true
 	}
 	for reason := range reasons {
 		gate.BlockReasons = append(gate.BlockReasons, reason)

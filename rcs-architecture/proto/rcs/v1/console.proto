@@ -503,6 +503,9 @@ message ListDevicesReply {
   ConsolePage page = 2;
   string siteMode = 3;
   int64 staleAfterMs = 4;
+  // 子块读取失败（如生产模式/站点代次不可读）：此时逐项 gate 会带
+  // SITE_MODE_UNAVAILABLE，前端不得把整页当作“全部可派发”。
+  repeated BlockError blockErrors = 5;
 }
 
 message ListFacilitiesRequest {
