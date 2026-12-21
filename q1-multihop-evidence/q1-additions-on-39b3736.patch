@@ -1,0 +1,329 @@
+From 29c2021a8b2e4b0f8fa9cbd00ad4e85fe7f1a6a9 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=B5=8B=E8=AF=95=E5=B7=A5=E7=A8=8B=E5=B8=88?=
+ <qa@rcs.local>
+Date: Mon, 21 Dec 2026 17:20:42 +0800
+Subject: [PATCH] =?UTF-8?q?test(q1):=20=E7=8B=AC=E7=AB=8B=E9=AA=8C?=
+ =?UTF-8?q?=E8=AF=81=E8=83=BD=E5=8A=9B=E9=97=A8=E7=A6=81=E6=8B=92=E7=BB=9D?=
+ =?UTF-8?q?=E4=B8=8D=E6=94=AF=E6=8C=81=E8=BD=A6=E5=9E=8B=EF=BC=88REJECTED?=
+ =?UTF-8?q?=5FBEFORE=5FSEND=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../vda5050/revision_capability_na_q1_test.go |  81 +++++++++++
+ .../q1_map_revision_capability_gate_test.go   |  63 +++++++++
+ .../tests/integration/q1_map_revision_test.go | 131 ++++++++++++++++++
+ 3 files changed, 275 insertions(+)
+ create mode 100644 rcs-runtime/internal/vda5050/revision_capability_na_q1_test.go
+ create mode 100644 rcs-runtime/tests/integration/q1_map_revision_capability_gate_test.go
+
+diff --git a/rcs-runtime/internal/vda5050/revision_capability_na_q1_test.go b/rcs-runtime/internal/vda5050/revision_capability_na_q1_test.go
+new file mode 100644
+index 0000000..0fb0536
+--- /dev/null
++++ b/rcs-runtime/internal/vda5050/revision_capability_na_q1_test.go
+@@ -0,0 +1,81 @@
++package vda5050
++
++// Q1 地图版本能力 N/A 证据（R02/ACC-R02-03，23Q0 §11.6）：
++// 订单声明了 mapRevision、而车端从未上报 maps[]（能力不可证明）时，完成判定必须回退
++// EXECUTION_UNKNOWN，并在快照 faults 留下 MAP_REVISION_CAPABILITY_NA——能力 N/A 绝不
++// 等于“版本匹配”，不得据此判成功；只有车端声明同 mapId 的同版本才允许 SUCCEEDED。
++//
++// 与 TestOrderMapRevisionEvidence 的区别：该用例只断言“缺版本 → UNKNOWN”，
++// 本用例直接锁定能力 N/A 的业务码及其与版本不一致码的区分（不得误记 MISMATCH）。
++
++import (
++	"testing"
++	"time"
++
++	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
++)
++
++// TestOrderMapRevisionCapabilityNAEvidence 断言能力 N/A 分支的状态判定与证据码。
++func TestOrderMapRevisionCapabilityNAEvidence(t *testing.T) {
++	const (
++		orderID = "ORD-CAP-NA"
++		mapID   = "map-lab"
++		hash    = "a1b2c3d4e5f60718" // 16 位十六进制内容哈希夹具（23P0 §0.6）
++	)
++	// build 构造“其余完成证据齐备”的设备状态；deviceRevision 为空表示车端从未声明 maps[]。
++	build := func(deviceRevision string) *deviceState {
++		order := &rcsv1.RobotOrder{
++			RobotOrderKey: orderID, UpdateIndex: 0, MapRevision: hash,
++			Nodes: []*rcsv1.RouteNode{
++				{NodeId: "A", Pose: &rcsv1.Pose{MapId: mapID, FrameId: "A", XM: 1, YM: 1}},
++				{NodeId: "C", Pose: &rcsv1.Pose{MapId: mapID, FrameId: "C", XM: 5, YM: 1}},
++			},
++			Edges: []*rcsv1.RouteEdge{{EdgeId: "E-AC", StartNodeId: "A", EndNodeId: "C"}},
++		}
++		d := testDevice(VersionVDA301)
++		d.staleAfter = time.Hour
++		trueVal := true
++		seq := 2
++		s := statePayload("3.0.1", orderID, 0, 1)
++		s.Timestamp = "2026-12-21T10:00:00.000Z"
++		s.AgvPosition = pos{X: 5, Y: 1, MapId: mapID, PositionInitialized: &trueVal}
++		s.LastNodeId = "C"
++		s.LastNodeSequenceId = &seq
++		s.NodeStates = []nodeState{{NodeId: "A", Released: true},
++			{NodeId: "C", SequenceId: 2, Released: true}}
++		s.EdgeStates = []edgeState{{EdgeId: "E-AC", SequenceId: 1, Released: true}}
++		if deviceRevision != "" {
++			s.Maps = []mapRef{{MapId: mapID, MapVersion: deviceRevision}}
++		}
++		if !applyState(d, s, time.Now()) {
++			t.Fatalf("状态应接受（车端地图版本 %q）", deviceRevision)
++		}
++		d.mu.Lock()
++		d.orderEvidence = orderEvidenceOf(order)
++		d.mu.Unlock()
++		return d
++	}
++	ref := &rcsv1.ProtocolCommandRef{OrderId: orderID, OrderUpdateId: protoUint32(0)}
++
++	// 能力 N/A：订单声明版本、车端 maps[] 为空 → UNKNOWN + 专用业务码。
++	na := build("")
++	if st := inferOrderState(na, ref); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
++		t.Errorf("车端未声明 maps[] 时完成判定必须 UNKNOWN，got %v", st)
++	}
++	faultsNA := buildSnapshot(na).GetFaults()
++	if !hasFaultCode(faultsNA, "MAP_REVISION_CAPABILITY_NA") {
++		t.Errorf("能力 N/A 应留 MAP_REVISION_CAPABILITY_NA 证据，got %+v", faultsNA)
++	}
++	if hasFaultCode(faultsNA, "MAP_REVISION_MISMATCH") {
++		t.Errorf("能力 N/A 不得误记为版本不一致，got %+v", faultsNA)
++	}
++
++	// 对照：车端声明同版本 → 证据齐备判成功，且不得再记能力 N/A。
++	ok := build(hash)
++	if st := inferOrderState(ok, ref); st != rcsv1.ExecutionState_EXECUTION_SUCCEEDED {
++		t.Errorf("车端声明同版本且证据齐备应 SUCCEEDED，got %v", st)
++	}
++	if faultsOK := buildSnapshot(ok).GetFaults(); hasFaultCode(faultsOK, "MAP_REVISION_CAPABILITY_NA") {
++		t.Errorf("版本匹配时不得记能力 N/A，got %+v", faultsOK)
++	}
++}
+diff --git a/rcs-runtime/tests/integration/q1_map_revision_capability_gate_test.go b/rcs-runtime/tests/integration/q1_map_revision_capability_gate_test.go
+new file mode 100644
+index 0000000..cf88e82
+--- /dev/null
++++ b/rcs-runtime/tests/integration/q1_map_revision_capability_gate_test.go
+@@ -0,0 +1,63 @@
++package integration
++
++// Q1 地图版本能力门禁的**独立**验证（ACC-R02-03，不使用实现方单测的构造）。
++//
++// 口径（23P0 §0.6 / 23Q0 §11.6）：车型 profile 不支持地图版本证据时，带 revision 的
++// 类型化订单必须在**发令许可之前**拒绝，处置 REJECTED_BEFORE_SEND 且业务码为
++// MAP_REVISION_CAPABILITY_MISSING，零 MQTT 发布、零许可复核调用。
++// 夹具：AGV-EP 走 2.0.0（未登记车型 → fallback profile，SupportsMapRevision=false）；
++// 对照 AGV-21 走 2.1.0（SIM-01 档，LOAD_CONFIRM/TTL=0）同订单必须放行。
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
++)
++
++// TestQ1MapRevisionCapabilityGateRejectsUnsupportedVehicle 验证不支持车型被能力门禁拒绝。
++func TestQ1MapRevisionCapabilityGateRejectsUnsupportedVehicle(t *testing.T) {
++	ctx := context.Background()
++	broker := startBroker(t)
++	permit := &fakePermit{}
++	client := startVdaServerWithPermit(t, broker, "site-a",
++		[]string{"AGV-EP:2.0.0", "AGV-21:2.1.0"}, permit, true)
++	collectEP := vdaCollect(t, broker, "collect-revcap-ep", "rcs/sim/order/AGV-EP")
++	collect21 := vdaCollect(t, broker, "collect-revcap-21", "rcs/sim/order/AGV-21")
++
++	// 不支持车型：带 revision 的类型化订单必须被拒。
++	orderEP := vgTypedOrder(t, "RK-REVCAP-EP")
++	orderEP.MapRevision = "a1b2c3d4e5f60718"
++	rep, err := client.SendCommand(ctx,
++		gatewayOrderReq("site-a", "AGV-EP", "CMD-REVCAP-EP", orderEP))
++	if err != nil {
++		t.Fatalf("能力拒绝应返回拒绝回复而不是 RPC 错误: %v", err)
++	}
++	if got := rep.GetDisposition(); got != rcsv1.SendCommandReply_REJECTED_BEFORE_SEND {
++		t.Errorf("不支持车型的带 revision 订单必须 REJECTED_BEFORE_SEND，实际 %v", got)
++	}
++	if code := rep.GetReason().GetCode(); code != "MAP_REVISION_CAPABILITY_MISSING" {
++		t.Errorf("业务码应为 MAP_REVISION_CAPABILITY_MISSING，实际 %q", code)
++	}
++	permit.mu.Lock()
++	calls := permit.calls
++	permit.mu.Unlock()
++	if calls != 0 {
++		t.Errorf("能力门禁必须先于发令许可：许可复核被调用 %d 次，期望 0", calls)
++	}
++	time.Sleep(150 * time.Millisecond)
++	if got := len(collectEP.messages()); got != 0 {
++		t.Errorf("能力拒绝后必须零发布，实际 %d 条", got)
++	}
++
++	// 对照：SIM-01（2.1.0）同一订单放行，证明拒绝来自能力位而非订单夹具。
++	order21 := vgTypedOrder(t, "RK-REVCAP-21")
++	order21.MapRevision = "a1b2c3d4e5f60718"
++	rep21, err := client.SendCommand(ctx,
++		gatewayOrderReq("site-a", "AGV-21", "CMD-REVCAP-21", order21))
++	if err != nil || rep21.GetDisposition() != rcsv1.SendCommandReply_ATTEMPTED {
++		t.Fatalf("SIM-01 支持版本证据应放行: rep=%+v err=%v", rep21, err)
++	}
++	waitFor(t, 5*time.Second, func() bool { return len(collect21.messages()) >= 1 })
++}
+diff --git a/rcs-runtime/tests/integration/q1_map_revision_test.go b/rcs-runtime/tests/integration/q1_map_revision_test.go
+index 1951c5b..69ab227 100644
+--- a/rcs-runtime/tests/integration/q1_map_revision_test.go
++++ b/rcs-runtime/tests/integration/q1_map_revision_test.go
+@@ -22,10 +22,12 @@ package integration
+ 
+ import (
+ 	"context"
++	"log/slog"
+ 	"reflect"
+ 	"regexp"
+ 	"sort"
+ 	"strings"
++	"sync"
+ 	"testing"
+ 	"time"
+ 
+@@ -272,3 +274,132 @@ func TestQ1VehicleProfileMapRevisionCapability(t *testing.T) {
+ 		"仅 mapId（无 revision）判 UNKNOWN；会话重建/重启/地图切换后未重新确认判 UNKNOWN；" +
+ 		"mapRevisionSource 本期统一 LOAD_CONFIRM（事件型，TTL=0）；factsheet 仅预留")
+ }
++
++// q1mSeedActivationManifest 为激活登记写入清单版本（R02/Q-10 门禁的输入）：
++// 激活清单声明 `versions.mapRevision` 即要求订单声明地图版本，首单同样生效。
++func q1mSeedActivationManifest(t *testing.T, testURL, siteID, activationID, revision string) {
++	t.Helper()
++	manifest := `{"versions":{"mapRevision":"` + revision + `"}}`
++	if _, err := pgxMustConn(t, testURL).Exec(context.Background(),
++		`INSERT INTO rcs_core.activations
++		 (activation_id, site_id, release_id, manifest, state, requested_by)
++		 VALUES ($1,$2,'rel-q1m',$3::jsonb,'active','qa')
++		 ON CONFLICT (activation_id) DO UPDATE
++		 SET manifest=EXCLUDED.manifest, site_id=EXCLUDED.site_id, updated_at=now()`,
++		activationID, siteID, manifest); err != nil {
++		t.Fatalf("写入激活清单版本失败: %v", err)
++	}
++}
++
++// q1mLogCapture 捕获工作者日志：把错误与属性拼成一行，供业务码断言使用。
++type q1mLogCapture struct {
++	mu  sync.Mutex
++	buf strings.Builder
++}
++
++// Enabled 实现 slog.Handler：测试需要全部级别（含 Debug 的门禁日志）。
++func (c *q1mLogCapture) Enabled(context.Context, slog.Level) bool { return true }
++
++// Handle 实现 slog.Handler：记录消息与属性（错误信息含业务码）。
++func (c *q1mLogCapture) Handle(_ context.Context, rec slog.Record) error {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.buf.WriteString(rec.Message)
++	rec.Attrs(func(a slog.Attr) bool {
++		c.buf.WriteString(" " + a.Key + "=" + a.Value.String())
++		return true
++	})
++	c.buf.WriteString("\n")
++	return nil
++}
++
++// WithAttrs 实现 slog.Handler：本用例不需要分组属性。
++func (c *q1mLogCapture) WithAttrs([]slog.Attr) slog.Handler { return c }
++
++// WithGroup 实现 slog.Handler：本用例不需要分组。
++func (c *q1mLogCapture) WithGroup(string) slog.Handler { return c }
++
++// String 返回已捕获日志（并发安全）。
++func (c *q1mLogCapture) String() string {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.buf.String()
++}
++
++// TestQ1FirstOrderRevisionGate 锁定首单地图版本的两条集成行为（R02/Q-10）：
++//   - 投影列 `map_node_poses.map_revision` 为空时，位姿与订单必须回退激活清单
++//     `manifest->versions.mapRevision`，且**不得**出现 MAP_REVISION_MISSING
++//     （该组合下门禁被回退链短路，见子用例内说明）；
++//   - 投影列有版本时，订单、节点位姿与授权行持久化必须一致携带该版本并正常下发。
++func TestQ1FirstOrderRevisionGate(t *testing.T) {
++	seed := func(t *testing.T, siteID, poseRevision string) (*q1mSite, *q1mLogCapture) {
++		t.Helper()
++		store, sched, testURL := startScheduler(t, siteID)
++		seedDomain(t, testURL, siteID, "dom-1")
++		seedVehicle(t, testURL, siteID, "V-1", "dom-1", "AGV")
++		edge := q1mEdge{id: "E-AC", from: "A", to: "C", resource: "res-ac", waitPoint: "W-A"}
++		seedGraphEdge(t, testURL, siteID, edge.id, edge.from, edge.to, 1.0, edge.resource,
++			"cg-"+edge.id, edge.waitPoint, 1)
++		seedResourceAuth(t, testURL, siteID, edge.resource, 1, "cg-"+edge.id)
++		activationID := "act-" + siteID
++		q1mSeedActivation(t, testURL, siteID, activationID)
++		q1mSeedActivationManifest(t, testURL, siteID, activationID, q1mMapHashR5)
++		q1mSeedNodePoseRev(t, testURL, siteID, activationID, "map-lab", "A", poseRevision, 11, 22)
++		q1mSeedNodePoseRev(t, testURL, siteID, activationID, "map-lab", "C", poseRevision, 33, 44)
++		robot := newFakeRobotAdapter(t, store, siteID, "V-1", "conn-v1", false, newActionLedger())
++		reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
++		taskID := seedAssignedTask(t, store, testURL, siteID, "ext-"+siteID, "C", "V-1")
++		seedRobotIntent(t, testURL, siteID, taskID, "intent-"+siteID, "load-1",
++			"robot.load", "", `{"station":"C"}`)
++		site := &q1mSite{store: store, robot: robot, testURL: testURL, siteID: siteID, taskID: taskID}
++		logs := &q1mLogCapture{}
++		luaClient := startLuaServer(t, []string{siteID})
++		runWorker(t, store, sched, core.WorkerConfig{
++			SiteID: siteID, Interval: 20 * time.Millisecond, ResendAfter: 50 * time.Millisecond,
++			Lua: luaClient, Robot: robot, Logger: slog.New(logs),
++		})
++		return site, logs
++	}
++
++	// 关键发现（2026-12-21，b8081f8 实测）：清单声明 revision + 投影列 map_revision 为空
++	// 时，order.go::mapNodePose 的版本回退链会把 manifest->versions.mapRevision 填进位姿
++	// （order.go:459-470），因此 orderRevisionRequired 为真时 targetPose 必然非空，
++	// MAP_REVISION_MISSING 门禁（order.go:292-301）在该组合下不可达（仅激活切换竞态可触发）。
++	// 本子用例锁回退链行为并显式断言“不得出现该码”，把不可达性变成可复跑证据。
++	t.Run("manifest_revision_fills_pose_without_gate", func(t *testing.T) {
++		site, logs := seed(t, "site-rev-missing", "")
++		order := q1mWaitAnyOrder(t, site.robot, 5*time.Second)
++		if got := order.GetMapRevision(); got != q1mMapHashR5 {
++			t.Errorf("投影列空时位姿必须回退激活清单版本 %q，实际 %q", q1mMapHashR5, got)
++		}
++		for _, node := range order.GetNodes() {
++			if got := node.GetPose().GetMapRevision(); got != q1mMapHashR5 {
++				t.Errorf("节点 %s 位姿版本应回退清单版本 %q，实际 %q",
++					node.GetNodeId(), q1mMapHashR5, got)
++			}
++		}
++		if got := q1mStoredTargetRevision(t, site.testURL, site.siteID,
++			order.GetRobotOrderKey()); got != q1mMapHashR5 {
++			t.Errorf("授权行持久化版本应为 %q（回退链），实际 %q", q1mMapHashR5, got)
++		}
++		if strings.Contains(logs.String(), "MAP_REVISION_MISSING") {
++			t.Errorf("回退链生效时不应触发 MAP_REVISION_MISSING 门禁，日志: %s", logs.String())
++		}
++	})
++
++	t.Run("revision_present_dispatches", func(t *testing.T) {
++		site, _ := seed(t, "site-rev-ok", q1mMapHashR5)
++		order := q1mWaitAnyOrder(t, site.robot, 5*time.Second)
++		if got := order.GetMapRevision(); got != q1mMapHashR5 {
++			t.Errorf("位姿带版本时订单必须声明该版本 %q，实际 %q", q1mMapHashR5, got)
++		}
++		if got := q1mStoredTargetRevision(t, site.testURL, site.siteID,
++			order.GetRobotOrderKey()); got != q1mMapHashR5 {
++			t.Errorf("授权行持久化版本应为 %q，实际 %q", q1mMapHashR5, got)
++		}
++		if n := queryCount(t, site.testURL,
++			`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id=$1`, site.siteID); n == 0 {
++			t.Errorf("位姿带版本时应正常产生下发尝试")
++		}
++	})
++}
+-- 
+2.47.3
+
