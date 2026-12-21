@@ -245,12 +245,12 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 	const siteID = "sim-site"
 	ctx := context.Background()
 
-	// 真 PG：一次性临时库 + 全量迁移 + 调度种子（车辆 SIM-01 初始图节点 N1）。
+	// 真 PG：一次性临时库 + 全量迁移 + 调度种子（车辆 sim-agv-21 初始图节点 N1）。
 	testURL := newTestDB(t, testPGURL(t))
 	conn := pgxE2EConn(t, testURL)
 	applyE2EMigrations(t, conn)
 	seedDomainE2E(t, conn, siteID, "domain-1")
-	seedVehicleE2E(t, conn, siteID, "SIM-01", "domain-1")
+	seedVehicleE2E(t, conn, siteID, "sim-agv-21", "domain-1")
 	seedGraphEdgeE2E(t, conn, siteID, "e1", "N1", "P-01", 2, "R-N1P01", "cg1", "WP-P01", 1)
 	seedResourceAuthE2E(t, conn, siteID, "R-N1P01", 1, "cg1")
 	// D+A 多订单续段：首段只到 B（P-01），B 点再申请 P-01→Q-01（C）授权；业务动作
@@ -314,7 +314,7 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 		"RCS_VDA_GRPC_ADDR=" + vdaAddr,
 		"RCS_VDA_MQTT_ADDR=" + broker,
 		"RCS_VDA_NS=rcs/sim",
-		"RCS_VDA_VEHICLES=SIM-01:2.1.0",
+		"RCS_VDA_VEHICLES=sim-agv-21:2.1.0",
 		"RCS_CORE_ADDR=" + coreAddr,
 	})
 	startBinary(t, "rcs-simulator", []string{
@@ -325,7 +325,7 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 		"RCS_SIM_HTTP_ADDR=" + simCtrlAddr,
 		"RCS_SIM_MQTT_ADDR=" + broker,
 		"RCS_SIM_NS=rcs/sim",
-		"RCS_SIM_VEHICLES=SIM-01:2.1.0",
+		"RCS_SIM_VEHICLES=sim-agv-21:2.1.0",
 		// R02：仿真车显式声明已装载地图版本（与激活清单 mapRevision 一致）。
 		"RCS_SIM_MAP_VERSION=" + mapRevision,
 	})
@@ -353,7 +353,7 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 	waitCond(t, 60*time.Second, "仿真车位置上报核心", func() bool {
 		var frame string
 		_ = conn.QueryRow(ctx,
-			`SELECT snapshot::text FROM rcs_core.device_states WHERE site_id=$1 AND device_id='SIM-01'`,
+			`SELECT snapshot::text FROM rcs_core.device_states WHERE site_id=$1 AND device_id='sim-agv-21'`,
 			siteID).Scan(&frame)
 		// protojson 输出带空格（"frameId": "N1"）。
 		return strings.Contains(frame, `"frameId": "N1"`)
@@ -436,7 +436,7 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 	waitCond(t, 30*time.Second, "车辆解绑", func() bool {
 		var assigned *string
 		err := conn.QueryRow(ctx,
-			`SELECT assigned_task_id FROM rcs_core.vehicles WHERE site_id=$1 AND vehicle_id='SIM-01'`,
+			`SELECT assigned_task_id FROM rcs_core.vehicles WHERE site_id=$1 AND vehicle_id='sim-agv-21'`,
 			siteID).Scan(&assigned)
 		return err == nil && (assigned == nil || *assigned == "")
 	})
@@ -562,7 +562,7 @@ func simActionCounts(t *testing.T, ctrlAddr string) map[string]int {
 	defer resp.Body.Close()
 	_ = json.NewDecoder(resp.Body).Decode(&payload)
 	for _, r := range payload.Records {
-		if r.Kind == "action" && r.Subject == "SIM-01" {
+		if r.Kind == "action" && r.Subject == "sim-agv-21" {
 			out[r.Detail]++
 		}
 	}

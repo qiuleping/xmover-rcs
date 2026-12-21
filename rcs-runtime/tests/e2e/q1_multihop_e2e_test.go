@@ -101,7 +101,7 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
 	conn := pgxE2EConn(t, testURL)
 	applyE2EMigrations(t, conn)
 	seedDomainE2E(t, conn, siteID, "domain-1")
-	seedVehicleE2E(t, conn, siteID, "SIM-01", "domain-1")
+	seedVehicleE2E(t, conn, siteID, "sim-agv-21", "domain-1")
 	// 两跳路线：N1 → P-01 → D-01（仿真车初始图节点 N1）。
 	seedGraphEdgeE2E(t, conn, siteID, "e1", "N1", "P-01", 2, "R-N1P01", "cg1", "WP-P01", 1)
 	seedResourceAuthE2E(t, conn, siteID, "R-N1P01", 1, "cg1")
@@ -144,7 +144,7 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
 		"RCS_VDA_GRPC_ADDR=" + vdaAddr,
 		"RCS_VDA_MQTT_ADDR=" + broker,
 		"RCS_VDA_NS=rcs/sim",
-		"RCS_VDA_VEHICLES=SIM-01:2.1.0",
+		"RCS_VDA_VEHICLES=sim-agv-21:2.1.0",
 		"RCS_CORE_ADDR=" + coreAddr,
 	})
 	startBinary(t, "rcs-simulator", []string{
@@ -155,7 +155,7 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
 		"RCS_SIM_HTTP_ADDR=" + simCtrlAddr,
 		"RCS_SIM_MQTT_ADDR=" + broker,
 		"RCS_SIM_NS=rcs/sim",
-		"RCS_SIM_VEHICLES=SIM-01:2.1.0",
+		"RCS_SIM_VEHICLES=sim-agv-21:2.1.0",
 	})
 	startBinary(t, "rcs-api", []string{
 		"RCS_SITE_ID=" + siteID,
@@ -179,7 +179,7 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
 		var snapshot string
 		_ = conn.QueryRow(ctx,
 			`SELECT snapshot::text FROM rcs_core.device_states
-			 WHERE site_id=$1 AND device_id='SIM-01'`, siteID).Scan(&snapshot)
+			 WHERE site_id=$1 AND device_id='sim-agv-21'`, siteID).Scan(&snapshot)
 		return strings.Contains(snapshot, `"frameId": "N1"`)
 	})
 
@@ -284,7 +284,7 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
 	waitCond(t, 30*time.Second, "车辆动作计数 pick=1/drop=1", func() bool {
 		cnt := map[string]int{}
 		for _, r := range q1e2eRecords(t, simCtrlAddr) {
-			if r.Kind == "action" && r.Subject == "SIM-01" {
+			if r.Kind == "action" && r.Subject == "sim-agv-21" {
 				cnt[r.Detail]++
 			}
 		}
@@ -312,7 +312,7 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
 		var n int
 		if err := conn.QueryRow(ctx,
 			`SELECT count(*) FROM rcs_core.send_attempts
-			 WHERE site_id=$1 AND device_id='SIM-01'
+			 WHERE site_id=$1 AND device_id='sim-agv-21'
 			   AND protocol_ref->>'orderId'=$2`, siteID, seg.key).Scan(&n); err != nil {
 			t.Fatalf("统计段 %s 发送尝试失败: %v", seg.key, err)
 		}
