@@ -101,6 +101,12 @@ type edgeStateMsg struct {
 	Released   bool   `json:"released"`
 }
 
+// mapStateMsg 是状态报文 maps[] 的已装载地图声明（R02 订单地图版本校验输入）。
+type mapStateMsg struct {
+	MapId      string `json:"mapId"`
+	MapVersion string `json:"mapVersion"`
+}
+
 // stateMsg 是 VDA 5050 状态报文。
 type stateMsg struct {
 	HeaderId      int              `json:"headerId"`
@@ -112,6 +118,8 @@ type stateMsg struct {
 	ActionStates  []actionStateMsg `json:"actionStates"`
 	AgvPosition   posMessage       `json:"agvPosition"`
 	LastNodeId    string           `json:"lastNodeId,omitempty"` // 车辆最后已知图节点（调度位置基线）
+	// R02 地图版本证据：车端声明已装载地图与版本（VDA 5050 state.maps）。
+	Maps []mapStateMsg `json:"maps,omitempty"`
 	// R02：节点/边释放状态与最后到达节点序号——核心据此判定订单是否真的到达终点，
 	// 缺省的停车帧只能判 UNKNOWN（这是 23Q0 §2.1 的契约，模拟车必须如实上报）。
 	NodeStates         []nodeStateMsg     `json:"nodeStates,omitempty"`
@@ -172,6 +180,7 @@ type VehicleSim struct {
 	fault       string
 	lastPos     posMessage
 	lastNodeID  string          // 车辆最后已知图节点（初始为仿真图起点，行驶时更新）
+	mapVersion  string          // 车端声明已装载地图版本（空=不上报 maps）
 	seenActions map[string]bool // 已处理即时动作 ID（重复下发不重复执行）
 }
 
@@ -202,6 +211,7 @@ func NewVehicleWithSpec(spec VehicleSpec, ns, broker string, rec *Recorder, logg
 		rec: rec, logger: logger,
 		lastPos:     posMessage{X: 1, Y: 1, Theta: 0, MapId: "map-sim"},
 		lastNodeID:  "N1",
+		mapVersion:  spec.MapVersion,
 		seenActions: make(map[string]bool),
 	}
 }
@@ -721,6 +731,14 @@ func (v *VehicleSim) publishState(s stateMsg) {
 	v.mu.Lock()
 	v.headerID++
 	s.HeaderId = v.headerID
+	// R02：声明已装载地图版本；帧内未带位姿时沿用最近位置的地图标识。
+	if v.mapVersion != "" {
+		mapID := s.AgvPosition.MapId
+		if mapID == "" {
+			mapID = v.lastPos.MapId
+		}
+		s.Maps = []mapStateMsg{{MapId: mapID, MapVersion: v.mapVersion}}
+	}
 	v.mu.Unlock()
 	s.Timestamp = nowString()
 	s.Version = v.version

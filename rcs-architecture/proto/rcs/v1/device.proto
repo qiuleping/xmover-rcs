@@ -102,6 +102,13 @@ message ProtocolEdgeState {
   google.protobuf.Timestamp observedAt = 4;
 }
 
+// DeviceMapRef 是车端状态声明已装载的地图及其版本（VDA 5050 state.maps[]）。
+// R02：订单声明的 mapRevision 必须与同 mapId 的 mapVersion 一致，否则不得判成功。
+message DeviceMapRef {
+  string mapId = 1;
+  string mapVersion = 2;
+}
+
 message DeviceSnapshot {
   enum OperatingMode {
     OPERATING_MODE_UNSPECIFIED = 0;
@@ -126,6 +133,9 @@ message DeviceSnapshot {
   repeated ProtocolEdgeState edgeStates = 12;   // 已走完边（含已释放边）
   optional uint32 lastNodeSequenceId = 13;       // 车端最后到达的节点序号；缺省=未上报
   string lastNodeId = 14;                       // 车端最后到达的节点 ID；空=未上报
+  // R02 地图版本证据：车端声明已装载地图与版本（VDA 5050 state.maps）。
+  // 订单声明 mapRevision 时，缺该证据按“不可证明”处理，不得判成功。
+  repeated DeviceMapRef maps = 15;
 }
 
 message ResourceAuthorization {
@@ -192,6 +202,10 @@ message RobotOrder {
   // R04 语义必填：目标位姿必须含 mapId、frameId、xM、yM；缺失或全零视为未标定，拒绝下发。
   // proto3 无法表达必填，由 rcs-core 在下发前校验（见 08 §订单校验）。
   Pose targetPose = 9;
+  // R02 订单声明的执行地图版本（任务绑定激活版本的 mapRevision）。判定层必须把
+  // 它与车端 DeviceSnapshot.maps[].mapVersion 比较：同 mapId 版本不一致或车端未
+  // 上报时不得判成功（回退 EXECUTION_UNKNOWN）。空=未声明，不构成匹配证据。
+  string mapRevision = 10;
 }
 
 message DeviceAction {

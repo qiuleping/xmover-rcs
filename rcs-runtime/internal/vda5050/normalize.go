@@ -5,6 +5,7 @@ package vda5050
 // 版本差异（主题、字段）在此收口；非预期版本与旧报文不推进当前状态。
 
 import (
+	"sort"
 	"strings"
 	"time"
 
@@ -105,6 +106,20 @@ func buildSnapshot(d *deviceState) *rcsv1.DeviceSnapshot {
 		snap.LastNodeSequenceId = &seq
 	}
 	snap.LastNodeId = d.lastNodeID
+	// 地图版本证据（R02）：车端最近声明的已装载地图版本，供核心判定同 mapId 版本。
+	if len(d.mapVersions) > 0 {
+		ids := make([]string, 0, len(d.mapVersions))
+		for mapID := range d.mapVersions {
+			ids = append(ids, mapID)
+		}
+		sort.Strings(ids)
+		snap.Maps = make([]*rcsv1.DeviceMapRef, 0, len(ids))
+		for _, mapID := range ids {
+			snap.Maps = append(snap.Maps, &rcsv1.DeviceMapRef{
+				MapId: mapID, MapVersion: d.mapVersions[mapID],
+			})
+		}
+	}
 	return snap
 }
 
@@ -248,6 +263,18 @@ func applyState(d *deviceState, s *stateMessage, at time.Time) bool {
 	} else {
 		d.edgeStates = nil
 	}
+	// 地图版本证据（R02）：车端 maps[] 声明已装载地图版本。空集合表示未上报，
+	// 保留最近已知版本（地图装载版本不会逐帧变化，心跳帧常省略该数组）。
+	if len(s.Maps) > 0 {
+		versions := make(map[string]string, len(s.Maps))
+		for _, m := range s.Maps {
+			if m.MapId == "" {
+				continue
+			}
+			versions[m.MapId] = m.MapVersion
+		}
+		d.mapVersions = versions
+	}
 	d.lastStateAt = at
 	d.snapshotSeq++
 	return true
@@ -280,7 +307,8 @@ func applyConnection(d *deviceState, c *connectionMessage, at time.Time) {
 //  2. 期望终点序号已声明，且车端 lastNodeSequenceId ≥ 该序号；
 //  3. 本订单已释放的边全部出现在车端 edgeStates 中（且标记已释放）；
 //  4. 本订单的动作全部到达 FINISHED（缺失视为不可证明）；
-//  5. 车辆未在行驶，且位姿可信、新鲜、与订单地图一致、停在终点节点。
+//  5. 车辆未在行驶，且位姿可信、新鲜、与订单地图一致、停在终点节点；
+//  6. 订单声明 mapRevision 时，车端 maps[] 必须声明同 mapId 的同版本（ACC-R02-03）。
 //
 // 禁止用“车辆已停 + 无活动动作”推断成功（I01）：这类停车帧只能得到 UNKNOWN。
 func inferOrderState(d *deviceState, ref *rcsv1.ProtocolCommandRef) rcsv1.ExecutionState {
@@ -355,6 +383,13 @@ func inferOrderState(d *deviceState, ref *rcsv1.ProtocolCommandRef) rcsv1.Execut
 	}
 	if ev.mapID != "" && d.pose.GetMapId() != "" && d.pose.GetMapId() != ev.mapID {
 		return rcsv1.ExecutionState_EXECUTION_UNKNOWN
+	}
+	// 地图版本证据（ACC-R02-03）：订单声明版本时，车端必须声明同 mapId 的同版本；
+	// 缺声明或版本不一致都不可证明，不得以“同 mapId + 停车 + 到达节点”判成功。
+	if ev.mapRevision != "" {
+		if ev.mapID == "" || d.mapVersions[ev.mapID] != ev.mapRevision {
+			return rcsv1.ExecutionState_EXECUTION_UNKNOWN
+		}
 	}
 	return rcsv1.ExecutionState_EXECUTION_SUCCEEDED
 }

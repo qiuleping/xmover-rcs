@@ -180,6 +180,62 @@ func TestInferExecutionState(t *testing.T) {
 	}
 }
 
+// TestOrderMapRevisionEvidence（ACC-R02-03）：订单声明 mapRevision 时，车端同 mapId
+// 旧版本或未上报都不得判成功；只有版本一致且其它完成证据齐备才 SUCCEEDED。
+func TestOrderMapRevisionEvidence(t *testing.T) {
+	order := &rcsv1.RobotOrder{
+		RobotOrderKey: "ORD-MAP", UpdateIndex: 0, MapRevision: "5",
+		Nodes: []*rcsv1.RouteNode{
+			{NodeId: "A", Pose: &rcsv1.Pose{MapId: "map-lab", FrameId: "A", XM: 1, YM: 1}},
+			{NodeId: "C", Pose: &rcsv1.Pose{MapId: "map-lab", FrameId: "C", XM: 5, YM: 1}},
+		},
+		Edges: []*rcsv1.RouteEdge{{EdgeId: "E-AC", StartNodeId: "A", EndNodeId: "C"}},
+	}
+	// deviceMapVersion 为空表示车端未上报 maps（地图版本不可证明）。
+	build := func(deviceMapVersion string) *deviceState {
+		d := testDevice(VersionVDA301)
+		d.staleAfter = time.Hour
+		trueVal := true
+		seq := 2
+		s := statePayload("3.0.1", "ORD-MAP", 0, 1)
+		s.Timestamp = "2026-12-21T10:00:00.000Z"
+		s.AgvPosition = pos{X: 5, Y: 1, MapId: "map-lab", PositionInitialized: &trueVal}
+		s.LastNodeId = "C"
+		s.LastNodeSequenceId = &seq
+		s.NodeStates = []nodeState{{NodeId: "A", Released: true},
+			{NodeId: "C", SequenceId: 2, Released: true}}
+		s.EdgeStates = []edgeState{{EdgeId: "E-AC", SequenceId: 1, Released: true}}
+		if deviceMapVersion != "" {
+			s.Maps = []mapRef{{MapId: "map-lab", MapVersion: deviceMapVersion}}
+		}
+		if !applyState(d, s, time.Now()) {
+			t.Fatalf("状态应接受（车辆地图版本 %q）", deviceMapVersion)
+		}
+		d.mu.Lock()
+		d.orderEvidence = orderEvidenceOf(order)
+		d.mu.Unlock()
+		return d
+	}
+	ref := &rcsv1.ProtocolCommandRef{OrderId: "ORD-MAP", OrderUpdateId: protoUint32(0)}
+	// 同 mapId 旧版本：完成证据齐备也不得判成功。
+	if st := inferOrderState(build("4"), ref); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
+		t.Errorf("同 mapId 旧 revision 不得判成功，got %v", st)
+	}
+	// 车端未上报地图版本：不可证明，回退 UNKNOWN。
+	if st := inferOrderState(build(""), ref); st != rcsv1.ExecutionState_EXECUTION_UNKNOWN {
+		t.Errorf("缺地图版本证据应 UNKNOWN，got %v", st)
+	}
+	// 版本一致：正例判成功。
+	if st := inferOrderState(build("5"), ref); st != rcsv1.ExecutionState_EXECUTION_SUCCEEDED {
+		t.Errorf("版本一致且证据齐备应 SUCCEEDED，got %v", st)
+	}
+	// 快照须把车端地图版本上报核心（可核对证据）。
+	if maps := buildSnapshot(build("5")).GetMaps(); len(maps) != 1 ||
+		maps[0].GetMapId() != "map-lab" || maps[0].GetMapVersion() != "5" {
+		t.Errorf("快照应携带车端地图版本，got %+v", maps)
+	}
+}
+
 // TestBuildOrderStrictEncoding 订单严格编码：节点/边交错序号、续单衔接与非法订单拒绝（Q03）。
 func TestBuildOrderStrictEncoding(t *testing.T) {
 	node := func(id string) *rcsv1.RouteNode {

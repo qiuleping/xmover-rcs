@@ -45,7 +45,7 @@ type orderTrack struct {
 }
 
 // orderEvidenceRecord 是最近一次下发订单的完成判定基准（R02）：
-// 期望终点序号、已释放边集合、订单动作与终点节点。缺任一项都不得判定成功。
+// 期望终点序号、已释放边集合、订单动作、终点节点与地图版本。缺任一项都不得判定成功。
 type orderEvidenceRecord struct {
 	orderID     string
 	update      int
@@ -54,9 +54,12 @@ type orderEvidenceRecord struct {
 	terminalSeqDeclared bool
 	terminalNodeID      string
 	mapID               string
-	releasedEdges       []string
-	actionIDs           []string
-	has                 bool
+	// mapRevision 是订单声明的执行地图版本：车端同 mapId 版本不一致或未上报时
+	// 不得判成功（ACC-R02-03）。
+	mapRevision   string
+	releasedEdges []string
+	actionIDs     []string
+	has           bool
 }
 
 // deviceState 是适配器维护的车辆现场状态（按报文顺序合并，旧报文不推进）。
@@ -79,6 +82,7 @@ type deviceState struct {
 	poseAt            time.Time // 最近一次有效定位更新的接收时间（心跳不刷新）
 	faults            []*rcsv1.Issue
 	currentMapID      string                 // 车辆最新状态声明的地图
+	mapVersions       map[string]string      // 车端声明已装载地图的版本（mapId→mapVersion）
 	pendingMap        *rcsv1.PrepareRobotMap // 待装载地图（D11 简化：状态核对）
 	snapshotSeq       uint64
 	lastStateAt       time.Time
@@ -931,6 +935,7 @@ func orderEvidenceOf(order *rcsv1.RobotOrder) orderEvidenceRecord {
 		terminalSeqDeclared: true,
 		terminalNodeID:      order.GetNodes()[len(order.GetNodes())-1].GetNodeId(),
 		mapID:               order.GetNodes()[len(order.GetNodes())-1].GetPose().GetMapId(),
+		mapRevision:         order.GetMapRevision(),
 	}
 	for i, e := range order.GetEdges() {
 		// 边序号 = start+2i+1：释放边界之内才算已释放（未释放的 horizon 不要求回证）。

@@ -95,6 +95,12 @@ type edgeState struct {
 	Released   bool   `json:"released"`
 }
 
+// mapRef 是状态报文 maps[] 中的已装载地图与版本（R02 订单版本校验输入）。
+type mapRef struct {
+	MapId      string `json:"mapId"`
+	MapVersion string `json:"mapVersion"`
+}
+
 // loadItem 是载荷项。
 type loadItem struct {
 	LoadId   string  `json:"loadId"`
@@ -133,17 +139,20 @@ type stateMessage struct {
 	LastNodeId    string        `json:"lastNodeId,omitempty"` // 车辆最后已知图节点（调度位置基线）
 	// R02 完成证据：节点/边释放状态与最后到达节点序号。缺省或空集合表示车端
 	// 未上报，判定层必须回退 UNKNOWN（禁止用 driving=false 推断成功）。
-	NodeStates         []nodeState        `json:"nodeStates,omitempty"`
-	EdgeStates         []edgeState        `json:"edgeStates,omitempty"`
-	LastNodeSequenceId *int               `json:"lastNodeSequenceId,omitempty"`
-	Velocity           map[string]float64 `json:"velocity"`
-	Load               loadInfo           `json:"load"`
-	OperatingMode      string             `json:"operatingMode"`
-	Errors             []errorMsg         `json:"errors"`
-	Paused             bool               `json:"paused"`
-	NewBaseRequest     bool               `json:"newBaseRequest"`
-	BatteryState       *float64           `json:"batteryState"`
-	Information        []json.RawMessage  `json:"information"` // 3.0.1 信息字段，归一化忽略
+	NodeStates         []nodeState `json:"nodeStates,omitempty"`
+	EdgeStates         []edgeState `json:"edgeStates,omitempty"`
+	LastNodeSequenceId *int        `json:"lastNodeSequenceId,omitempty"`
+	// R02 地图版本证据：车端声明已装载的地图与版本（VDA 5050 state.maps）。
+	// 缺省或空集合表示车端未上报，订单声明 mapRevision 时不得判成功。
+	Maps           []mapRef           `json:"maps,omitempty"`
+	Velocity       map[string]float64 `json:"velocity"`
+	Load           loadInfo           `json:"load"`
+	OperatingMode  string             `json:"operatingMode"`
+	Errors         []errorMsg         `json:"errors"`
+	Paused         bool               `json:"paused"`
+	NewBaseRequest bool               `json:"newBaseRequest"`
+	BatteryState   *float64           `json:"batteryState"`
+	Information    []json.RawMessage  `json:"information"` // 3.0.1 信息字段，归一化忽略
 }
 
 // connectionMessage 是连接状态报文（身份字段同状态报文，可省略）。

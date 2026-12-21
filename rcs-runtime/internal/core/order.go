@@ -281,6 +281,12 @@ func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID stri
 	if len(edges) > 0 {
 		tail = uint32(2 * (len(nodes) - 1))
 	}
+	// R02：订单声明任务绑定激活版本的地图版本，车端须在状态 maps[] 中声明同版本，
+	// 否则完成判定回退 UNKNOWN（ACC-R02-03）；未绑定激活时为空=未声明。
+	mapRevision, err := w.orderMapRevision(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
 	order := &rcsv1.RobotOrder{
 		RobotOrderKey:           plan.OrderKey,
 		UpdateIndex:             0,
@@ -291,6 +297,7 @@ func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID stri
 		BusinessPhase:           businessPhaseFor(deviceAction),
 		AuthorizedSegments:      segments,
 		TargetPose:              targetPose,
+		MapRevision:             mapRevision,
 	}
 	return &robotOrderPlan{
 		Order: order, Planned: int(tail), Segment: plan,
@@ -406,6 +413,29 @@ func (w *Worker) mapNodePose(ctx context.Context, nodeID string) (*rcsv1.Pose, e
 		return nil, errPoseGeometryMissing
 	}
 	return pose, nil
+}
+
+// orderMapRevision 返回任务绑定激活版本声明的地图版本（清单 versions.mapRevision），
+// 作为订单的 mapRevision 下发（R02）。任务未绑定激活或清单无版本时返回空（未声明），
+// 判定层不把“未声明”当作与车端地图匹配的证据。
+func (w *Worker) orderMapRevision(ctx context.Context, taskID string) (string, error) {
+	var revision *string
+	err := w.st.db.QueryRow(ctx,
+		`SELECT a.manifest->'versions'->>'mapRevision'
+		 FROM rcs_core.tasks t
+		 LEFT JOIN rcs_core.activations a
+		   ON a.site_id=t.site_id AND a.activation_id=t.activation_id
+		 WHERE t.site_id=$1 AND t.task_id=$2`, w.cfg.SiteID, taskID).Scan(&revision)
+	if err == store.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if revision == nil {
+		return "", nil
+	}
+	return *revision, nil
 }
 
 // nextSegmentHop 返回 startNode→station 的下一段有向边（D+A 段序推进）。
