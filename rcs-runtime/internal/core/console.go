@@ -122,10 +122,11 @@ func (s *Service) consoleAuthorize(ctx context.Context, reqCtx *rcsv1.RequestCon
 	}
 	allowed, err := s.store.HasConsoleGrant(ctx, s.siteID, principal, action)
 	if err != nil {
-		// 授权表不可读时不放行（22 契约 §3.3 fail-closed）。
+		// 授权表不可读是瞬时可重试故障：不放行（fail-closed），但返回 503
+		// AUTH_STORE_UNAVAILABLE 而不是 403，避免把基础设施故障误报成无权限。
 		s.logger.Warn("console grant lookup failed", "action", action, "error", err)
-		return "", consoleError(codes.PermissionDenied, "ACTION_ACCESS_DENIED",
-			"授权不可用，按拒绝处理", nil)
+		return "", consoleError(codes.Unavailable, "AUTH_STORE_UNAVAILABLE",
+			"授权存储不可读，请稍后重试", nil)
 	}
 	if !allowed {
 		s.recordConsoleDenied(ctx, reqCtx, principal, action, reqCtxObject(reqCtx),

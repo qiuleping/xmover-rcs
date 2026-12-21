@@ -160,12 +160,19 @@ func TestConsoleReadTasksPaginationAndFilters(t *testing.T) {
 		{"分配车辆", "/console/tasks?vehicleId=V-3", "1"},
 		{"时间窗", "/console/tasks?from=" + base.Add(2*time.Second).Format(time.RFC3339Nano) +
 			"&to=" + base.Add(3*time.Second).Format(time.RFC3339Nano), "2"},
+		{"关键字前缀", "/console/tasks?q=task-page", "5"},
+		{"关键字非前缀不命中", "/console/tasks?q=page-", "0"},
 	}
 	for _, tc := range cases {
 		status, _, raw := h.request(http.MethodGet,
 			"/api/v1/sites/"+consoleSite+tc.path, "console-ok", "", nil)
 		body := readJSON(t, status, raw)
-		if got := jsonStr(jsonMap(body, "page"), "totalCount"); got != tc.total {
+		got := jsonStr(jsonMap(body, "page"), "totalCount")
+		if got == "" {
+			// protojson 省略零值：0 不出现。
+			got = "0"
+		}
+		if got != tc.total {
 			t.Fatalf("%s 筛选 totalCount 期望 %s，实际 %s", tc.name, tc.total, got)
 		}
 	}

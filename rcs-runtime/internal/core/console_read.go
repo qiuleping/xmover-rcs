@@ -318,7 +318,12 @@ func (s *Service) GetProductionState(ctx context.Context, req *rcsv1.GetProducti
 			Epoch: snap.Epoch, TimelineId: snap.TimelineID,
 			HasEpoch: snap.HasEpoch, Enforcement: snap.Enforcement,
 		}
-		if detail, err := s.store.currentEpochDetail(ctx, s.siteID); err == nil && detail != nil {
+		if detail, err := s.store.currentEpochDetail(ctx, s.siteID); err != nil {
+			// 代次明细（晋升人/时间/原因）读取失败不能静默丢字段：
+			// 基础代次照常返回，明细按子块标注不可用。
+			view.BlockErrors = append(view.BlockErrors, mapBlockError("epochDetail", err))
+			view.UnavailableBlocks = append(view.UnavailableBlocks, "epochDetail")
+		} else if detail != nil {
 			epoch.PromotedAt = tsOrNil(detail.PromotedAt)
 			epoch.PromotedBy = detail.PromotedBy
 			epoch.Reason = detail.Reason
