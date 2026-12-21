@@ -1,0 +1,12 @@
+ ...273\243\347\240\201\346\217\217\350\277\260.md" |   1 +
+ rcs-runtime/internal/vda5050/adapter.go            |  73 ++-
+ rcs-runtime/internal/vda5050/gateway/profile.go    |  59 ++-
+ .../internal/vda5050/gateway/profile_data.go       |  50 ++-
+ rcs-runtime/internal/vda5050/gateway_wire.go       |   3 +
+ rcs-runtime/internal/vda5050/normalize.go          |  47 +-
+ rcs-runtime/internal/vda5050/vda5050_test.go       |  55 +++
+ rcs-runtime/tests/e2e/closed_loop_e2e_test.go      |   3 +
+ rcs-runtime/tests/e2e/q1_multihop_e2e_test.go      | 493 ++++++++++++++++++---
+ .../tests/integration/vda5050_gateway_flow_test.go |  14 +-
+ rcs-runtime/tests/integration/vda5050_test.go      |  13 +
+ 11 files changed, 729 insertions(+), 82 deletions(-)
