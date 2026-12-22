@@ -7,6 +7,7 @@ package periph
 
 import (
 	"context"
+	"io"
 	"sort"
 	"sync"
 	"time"
@@ -47,8 +48,9 @@ type deviceState struct {
 	snapshotSeq uint64
 }
 
-// NewService 构造适配器服务；设备按配置清单登记（站点内分组）。
-func NewService(cfg Config) *Service {
+// NewService 构造适配器服务：设备按配置清单登记（站点内分组）。驱动按 profile
+// 选择（模拟驱动只是其中一种），任一设施无法构造驱动即拒绝启动（不回落模拟）。
+func NewService(cfg Config) (*Service, error) {
 	s := &Service{
 		siteID:         cfg.SiteID,
 		staleAfter:     time.Duration(cfg.StaleAfter) * time.Second,
@@ -58,13 +60,35 @@ func NewService(cfg Config) *Service {
 		telemetryQuota: newQuota(telemetryQuotaSize),
 		queryQuota:     newQuota(queryQuotaSize),
 	}
+	if s.staleAfter <= 0 {
+		s.staleAfter = defaultStaleAfter * time.Second
+	}
 	for i := range cfg.Devices {
 		d := cfg.Devices[i]
-		s.devices[d.ID] = &deviceState{
-			cfg: &d, driver: newDriver(&d), generation: 1,
+		driver, err := NewDriver(cfg.SiteID, &d)
+		if err != nil {
+			// 已构造的驱动需要回收，避免半启动状态下泄漏连接。
+			_ = s.Close()
+			return nil, err
+		}
+		s.devices[d.ID] = &deviceState{cfg: &d, driver: driver, generation: 1}
+	}
+	return s, nil
+}
+
+// Close 关闭实现了 io.Closer 的驱动（进程退出与测试清理）。
+func (s *Service) Close() error {
+	var firstErr error
+	for _, d := range s.devices {
+		closer, ok := d.driver.(io.Closer)
+		if !ok {
+			continue
+		}
+		if err := closer.Close(); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	return s
+	return firstErr
 }
 
 // quota 是工作额度（有界并发）。
@@ -132,7 +156,7 @@ func (s *Service) TerminalExecutions() map[string][]*rcsv1.ExecutionEvidence {
 			out[id] = append(out[id], &rcsv1.ExecutionEvidence{
 				CommandId: commandID,
 				ProtocolRef: &rcsv1.ProtocolCommandRef{
-					ProtocolVersion:     "periph.sim",
+					ProtocolVersion:     ProfileOf(d.cfg),
 					PeripheralRequestId: commandID,
 				},
 				State:          state,
@@ -142,6 +166,17 @@ func (s *Service) TerminalExecutions() map[string][]*rcsv1.ExecutionEvidence {
 		}
 	}
 	return out
+}
+
+// DeviceObservation 返回设备的统一观测投影（诊断/控制台读取，以及 P1-b
+// PeripheralObservation 契约字段落 proto 之前的过渡入口）：充电阶段与持有者
+// 在此可分列读取，"启充命令成功"不等于"充电业务结束"。
+func (s *Service) DeviceObservation(deviceID string) (Observation, bool) {
+	d := s.device(deviceID)
+	if d == nil {
+		return Observation{}, false
+	}
+	return d.driver.Observe(), true
 }
 
 // terminalPeriphState 判断设施命令状态是否为需要上报核心的终态。
@@ -196,7 +231,7 @@ func (s *Service) GetCapabilities(ctx context.Context, req *rcsv1.DeviceRequest)
 		return nil, status.Error(codes.NotFound, "DEVICE_NOT_CONFIGURED")
 	}
 	return &rcsv1.DeviceCapabilities{
-		DeviceId: d.cfg.ID, ProfileRevision: "periph.sim.v1", ProtocolVersion: "periph.sim",
+		DeviceId: d.cfg.ID, ProfileRevision: ProfileOf(d.cfg), ProtocolVersion: ProfileOf(d.cfg),
 		Actions: d.driver.Capabilities(),
 	}, nil
 }
@@ -213,7 +248,9 @@ func (s *Service) GetDeviceState(ctx context.Context, req *rcsv1.DeviceRequest) 
 	return s.buildSnapshot(d), nil
 }
 
-// buildSnapshot 组装设备快照（模式、故障、观测时间）。
+// buildSnapshot 把驱动统一观测投影成设备快照：通信健康映射模式（故障/失联），
+// 多故障逐条上报，资源占用来自设施侧观测（未知不当作空闲）；
+// 充电中属于设备阶段（Observation.Phase），不改变模式，也不代表充电结束。
 func (s *Service) buildSnapshot(d *deviceState) *rcsv1.DeviceSnapshot {
 	obs := d.driver.Observe()
 	d.mu.Lock()
@@ -226,18 +263,54 @@ func (s *Service) buildSnapshot(d *deviceState) *rcsv1.DeviceSnapshot {
 		SnapshotSeq: seq,
 		Mode:        rcsv1.DeviceSnapshot_AUTOMATIC,
 	}
-	if obs.Fault != "" {
-		snap.Mode = rcsv1.DeviceSnapshot_FAULTED
-		snap.Faults = []*rcsv1.Issue{{Code: obs.Fault, Subject: d.cfg.ID, Message: "设施故障"}}
+	now := time.Now()
+	health := obs.Health
+	if health == "" {
+		health = HealthOnline
 	}
-	if !obs.LastActivity.IsZero() {
-		snap.ObservedAt = timestamppb.New(obs.LastActivity)
+	if health == HealthOnline && obs.stale(now, s.staleAfter) {
+		health = HealthOffline
+	}
+	switch health {
+	case HealthFaulted:
+		snap.Mode = rcsv1.DeviceSnapshot_FAULTED
+	case HealthOffline:
 		// 状态失联：超过阈值无活动标记离线（04 §3 对账或停发条件）。
-		if time.Since(obs.LastActivity) > s.staleAfter {
-			snap.Mode = rcsv1.DeviceSnapshot_OFFLINE
+		snap.Mode = rcsv1.DeviceSnapshot_OFFLINE
+	}
+	for _, fault := range obs.Faults {
+		if fault == "" {
+			continue
 		}
+		snap.Faults = append(snap.Faults,
+			&rcsv1.Issue{Code: fault, Subject: d.cfg.ID, Message: "设施故障"})
+	}
+	if observed := obs.lastEvidence(); !observed.IsZero() {
+		snap.ObservedAt = timestamppb.New(observed)
+	}
+	for _, r := range obs.Resources {
+		item := &rcsv1.ResourceObservation{
+			ResourceId:       r.ResourceID,
+			Occupancy:        occupancyState(r.Occupancy),
+			SensorOrSourceId: r.SourceID,
+		}
+		if !r.ObservedAt.IsZero() {
+			item.ObservedAt = timestamppb.New(r.ObservedAt)
+		}
+		snap.ResourceObservations = append(snap.ResourceObservations, item)
 	}
 	return snap
+}
+
+// occupancyState 把设施侧占用判定映射成契约枚举（未知不得当作空闲）。
+func occupancyState(occupancy string) rcsv1.OccupancyState {
+	switch occupancy {
+	case OccupancyOccupied:
+		return rcsv1.OccupancyState_OCCUPANCY_OCCUPIED
+	case OccupancyFree:
+		return rcsv1.OccupancyState_OCCUPANCY_CLEAR
+	}
+	return rcsv1.OccupancyState_OCCUPANCY_UNKNOWN
 }
 
 // SendCommand 下发设施动作：Schema 校验、会话校验、驱动握手。
@@ -282,7 +355,7 @@ func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest
 		AttemptNo:   req.GetAttemptNo(),
 		Disposition: rcsv1.SendCommandReply_ATTEMPTED,
 		ProtocolRef: &rcsv1.ProtocolCommandRef{
-			ProtocolVersion:     "periph.sim",
+			ProtocolVersion:     ProfileOf(d.cfg),
 			PeripheralRequestId: req.GetCommandId(),
 		},
 	}, nil

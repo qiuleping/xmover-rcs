@@ -151,6 +151,10 @@ type TrafficWait struct {
 	Reason           string
 	BlockerTaskID    string
 	BlockerVehicleID string
+	// BlockerReservationID/BlockerHandoffID 是无车持有（cargoTransfer）的阻塞者身份：
+	// 无车可指时仍要能追溯到预约/交接单，不能只留"容量已满"。
+	BlockerReservationID string
+	BlockerHandoffID     string
 }
 
 // TrafficInput 是滚动窗口交通管制输入（13 §3.3）。

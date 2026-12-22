@@ -32,7 +32,12 @@ func startPeriphServer(t *testing.T, siteID string, devices []string) rcsv1.Peri
 	}
 	lis := bufconn.Listen(1 << 20)
 	gs := grpc.NewServer()
-	rcsv1.RegisterPeripheralAdapterServer(gs, periph.NewService(cfg))
+	svc, err := periph.NewService(cfg)
+	if err != nil {
+		t.Fatalf("构造外设服务失败: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	rcsv1.RegisterPeripheralAdapterServer(gs, svc)
 	go func() { _ = gs.Serve(lis) }()
 	t.Cleanup(gs.Stop)
 	conn, err := grpc.NewClient("passthrough:///bufconn",
