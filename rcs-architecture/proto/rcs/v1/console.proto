@@ -48,6 +48,17 @@ service ConsoleOps {
   rpc GetWaitingGraph(GetWaitingGraphRequest) returns (WaitingGraphView);
   rpc ListAlarms(ListAlarmsRequest) returns (ListAlarmsReply);
   rpc GetProductionState(GetProductionStateRequest) returns (ProductionStateView);
+
+  // D23/D24 控制台处置写入口（V1.2）：六个任务动作细码
+  // （task.cancel / task.pause / task.resume / task.reassign /
+  //  takeover.create / takeover.confirm）。授权仍按动作码查 console_grants
+  // （单人实名 + 逐条审计）；**双人确认只限三类**：载货取消、已载货腿改派、
+  // 强制接管。其余动作必须单人执行，携带令牌也不改变判定。
+  //
+  // 令牌由第二操作者调用 IssueTaskActionToken 取得，按「动作 + 目标」维度绑定，
+  // 一次性、短时有效；ApplyTaskAction 的 confirmationToken 原样透传到核心校验。
+  rpc IssueTaskActionToken(IssueTaskActionTokenRequest) returns (TaskActionTokenView);
+  rpc ApplyTaskAction(ApplyTaskActionRequest) returns (TaskActionReply);
 }
 
 message PreviewCallbackResendRequest {
@@ -810,4 +821,74 @@ message ProductionStateView {
   // 整块不可见的子块名（当前为 isolationEvidence）；与 unavailableBlocks 区分：
   // 前者是权限策略，后者是读取失败。
   repeated string redactedBlocks = 12;
+}
+
+// ---------- D23/D24 控制台处置写入口 ----------
+
+// IssueTaskActionTokenRequest 由**第二操作者**为待决动作签发一次性确认令牌。
+message IssueTaskActionTokenRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;    // 签发人（复核人）身份，必须与提交人不同
+  string operationId = 3;     // 幂等流水（审计关联）
+  // 动作码：只有 task.cancel / task.reassign / takeover.create 可能出现双人确认，
+  // 其余动作码请求令牌返回 DUAL_CONFIRMATION_NOT_REQUIRED。
+  string action = 4;
+  // 目标类型：TASK（取消/改派/接管创建均以任务为目标）或 TAKEOVER（接管确认）。
+  string targetKind = 5;
+  string targetId = 6;        // taskId 或 takeoverId；目标不存在时拒绝签发
+}
+
+// TaskActionTokenView 是一次性确认令牌的签发结果（令牌原文只在签发时返回一次）。
+message TaskActionTokenView {
+  string action = 1;
+  string targetKind = 2;
+  string targetId = 3;
+  string confirmationToken = 4;
+  google.protobuf.Timestamp expiresAt = 5;
+  string issuerPrincipalId = 6; // 签发人（复核人），审计与前端双人确认展示用
+}
+
+// ApplyTaskActionRequest 是六个任务动作细码的统一写入口。
+message ApplyTaskActionRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;    // 提交人（第一操作者）身份
+  string operationId = 3;     // 幂等键：同 operationId 重放返回既有结果
+  string action = 4;          // 六个动作细码之一
+  string taskId = 5;          // 取消/暂停/恢复/改派/接管创建必填
+  // 恢复与改派的前置任务版本；不一致返回 TASK_VERSION_CONFLICT（不自动覆盖）。
+  optional uint64 expectedTaskVersion = 6;
+  string reason = 7;          // 操作原因（进审计，可选）
+  // 双人确认令牌：仅「载货取消、已载货腿改派、强制接管」需要；缺失返回
+  // DUAL_CONFIRMATION_REQUIRED，错目标/过期/复用返回 DUAL_CONFIRMATION_INVALID。
+  string confirmationToken = 8;
+  // takeover.create 专用：true = 强制接管（需双人确认），false = 常规协助接管。
+  bool forced = 9;
+  // takeover.confirm 专用：现场确认备注（实名 + 审计，不进物理动作）。
+  string confirmNote = 10;
+  string takeoverId = 11;     // takeover.confirm 必填
+}
+
+// TaskActionReply 是统一写入口的返回：四个任务动作返回 operation，接管两段返回 takeover。
+message TaskActionReply {
+  string action = 1;          // 实际执行的动作码
+  string taskId = 2;
+  OperationView operation = 3;
+  TakeoverView takeover = 4;
+}
+
+// TakeoverView 是人工接管工单视图（N04 三段式第一、二段的状态载体）。
+message TakeoverView {
+  string takeoverId = 1;
+  string taskId = 2;
+  string kind = 3;            // FORCED / ASSIST / CARGO_DROP
+  string state = 4;           // PENDING / ACKNOWLEDGED / SETTLED / CANCELED
+  bool forced = 5;
+  string reason = 6;
+  string createdBy = 7;
+  string confirmedBy = 8;     // 空 = 尚未现场确认
+  string confirmNote = 9;
+  string cargoId = 10;        // 载货场景的货物标识，空 = 不涉及货物
+  string positionNode = 11;   // 载货场景的货物位置快照节点
+  google.protobuf.Timestamp createdAt = 12;
+  google.protobuf.Timestamp updatedAt = 13;
 }

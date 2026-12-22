@@ -49,6 +49,8 @@ func (h *AdminHandler) registerConsoleRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/dispatch-reevaluations/{reevaluationId}", h.consoleGetReevaluation)
 	// D22 运营态势只读（V1.1「运营只读版」）：任务/设备/设施/资源/等待图/告警/生产控制面。
 	h.registerConsoleReadRoutes(mux)
+	// D23/D24 处置写入口（V1.2）：取消/暂停/恢复/改派、接管两段与双人确认令牌签发。
+	h.registerConsoleWriteRoutes(mux)
 }
 
 // consoleAuth 校验控制台令牌与站点，返回主体身份与请求 ID。
