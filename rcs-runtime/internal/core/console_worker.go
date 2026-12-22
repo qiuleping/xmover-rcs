@@ -870,6 +870,11 @@ func (w *ConsoleWorker) checkHandoverEvidence(ctx context.Context, row *reevalua
 
 // cleanup 过期制品与台账：制品 24h、状态 7 天、幂等台账 30 天、令牌 24h。
 func (w *ConsoleWorker) cleanup(ctx context.Context) error {
+	// N04 超时兜底（§4.3）：超过冻结窗口的 FORCED/PENDING 工单只解除冻结并落审计，
+	// 不代操作者确认；写在令牌清理之前，避免依赖令牌行仍存在。
+	if _, err := w.store.MarkFreezeExpired(ctx, w.siteID, freezeAuditPrincipalPrefix+w.siteID); err != nil {
+		return err
+	}
 	if _, err := w.store.db.Exec(ctx,
 		`UPDATE rcs_core.evidence_exports SET state='EXPIRED', artifact=NULL
 		 WHERE site_id=$1 AND state IN ('READY','FAILED') AND expires_at < now()`, w.siteID); err != nil {

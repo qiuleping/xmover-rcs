@@ -782,7 +782,12 @@ func (w *Worker) activeDomains(ctx context.Context) ([]string, error) {
 	return out, rows.Err()
 }
 
-// schedulableTaskIDs 查询可调度任务：已受理/就绪、非无优先级、无车辆与预约占用。
+// schedulableTaskIDs 查询可调度任务：已受理/就绪、非无优先级、无车辆与预约占用，
+// 并排除处于接管冻结中的任务（N04 §4.3：FORCED 工单建单即冻结整任务派发）。
+//
+// 排序按业务优先级与“有效等待起点”：冻结与接管期间不计等待龄期（§4.4 第 4 条），
+// 因此队列时间 = created_at + 该任务已发生的 FORCED 冻结时长，避免以故障时长
+// 换取插队优势。
 func (w *Worker) schedulableTaskIDs(ctx context.Context) ([]string, error) {
 	rows, err := w.st.db.Query(ctx,
 		`SELECT t.task_id FROM rcs_core.tasks t
@@ -794,7 +799,22 @@ func (w *Worker) schedulableTaskIDs(ctx context.Context) ([]string, error) {
 		   AND NOT EXISTS (SELECT 1 FROM rcs_core.resource_reservations r
 		                   WHERE r.site_id=t.site_id AND r.task_id=t.task_id
 		                     AND r.state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN'))
-		 ORDER BY t.priority_class, t.created_at`, w.cfg.SiteID)
+		   AND NOT EXISTS (SELECT 1 FROM rcs_core.manual_takeovers m
+		                   WHERE m.site_id=t.site_id AND m.task_id=t.task_id
+		                     AND m.kind='FORCED' AND m.state='PENDING'
+		                     AND now() < m.created_at + ($2::int * interval '1 second'))
+		 ORDER BY t.priority_class,
+		          t.created_at + COALESCE((
+		              SELECT sum(LEAST(
+		                         CASE WHEN m.state='PENDING' THEN now()
+		                              ELSE COALESCE(m.confirmed_at, m.updated_at) END,
+		                         m.created_at + ($2::int * interval '1 second'))
+		                     - m.created_at)
+		                FROM rcs_core.manual_takeovers m
+		               WHERE m.site_id=t.site_id AND m.task_id=t.task_id
+		                 AND m.kind='FORCED'), interval '0'),
+		          t.created_at`,
+		w.cfg.SiteID, w.st.freezeTimeoutSeconds())
 	if err != nil {
 		return nil, err
 	}
@@ -858,6 +878,12 @@ func (w *Worker) driveTask(ctx context.Context, taskID, externalID string) error
 	if err != nil {
 		return err
 	}
+	// N04 接管冻结：在途命令不取消、按原回执链自然收尾；冻结期间不新建段与命令。
+	// 与 task.pause 两套机制可叠加，这里只影响“是否继续求值下一步”。
+	takeoverFrozen, err := w.st.TaskFreezeActive(ctx, w.cfg.SiteID, taskID)
+	if err != nil {
+		return err
+	}
 	var active, failed, frozen *workerIntent
 	for i := range intents {
 		it := &intents[i]
@@ -884,16 +910,20 @@ func (w *Worker) driveTask(ctx context.Context, taskID, externalID string) error
 		return w.st.CompleteTaskExecution(ctx, w.cfg.SiteID, taskID, false, reason)
 	}
 	if active != nil {
-		return w.driveIntent(ctx, taskID, vehicleID, active, false)
+		return w.driveIntent(ctx, taskID, vehicleID, active, false, takeoverFrozen)
 	}
 	if frozen != nil {
-		return w.probeFrozenIntent(ctx, taskID, vehicleID, frozen)
+		return w.probeFrozenIntent(ctx, taskID, vehicleID, frozen, takeoverFrozen)
 	}
 	// D23：段边界暂停——无在途动作即边界，先把待决暂停落为 PAUSED，再决定是否继续
 	// 求值下一步（暂停期间不下发新动作，开关关闭时本调用恒为 no-op）。
 	if paused, err := w.st.ApplyPauseBoundaryIfPending(ctx, w.cfg.SiteID, taskID); err != nil {
 		return err
 	} else if paused {
+		return nil
+	}
+	if takeoverFrozen {
+		// §4.3 第 1 条：冻结期间新段、续段意图恒为 0（工单确认/超时解冻后自动恢复求值）。
 		return nil
 	}
 	return w.evaluateWorkflow(ctx, taskID, externalID, vehicleID)
@@ -904,7 +934,7 @@ func (w *Worker) driveTask(ctx context.Context, taskID, externalID string) error
 // 即恢复正常派发（新尝试处置为 attempted，连续失败段自然清零）；仍失败则下一轮重新
 // 冻结（台账按 dedup 窗口限频），任务始终 RUNNING。
 func (w *Worker) probeFrozenIntent(ctx context.Context, taskID, vehicleID string,
-	it *workerIntent) error {
+	it *workerIntent, takeoverFrozen bool) error {
 	deviceID := it.deviceID
 	if deviceID == "" {
 		deviceID = vehicleID
@@ -930,7 +960,7 @@ func (w *Worker) probeFrozenIntent(ctx context.Context, taskID, vehicleID string
 		"stepKey", it.stepKey)
 	thawed := *it
 	thawed.resultState = ""
-	return w.driveIntent(ctx, taskID, vehicleID, &thawed, true)
+	return w.driveIntent(ctx, taskID, vehicleID, &thawed, true, takeoverFrozen)
 }
 
 // permitUnfreezeInterval 返回冻结意图的复核周期：预算用尽后的下一档退避（上限 30s）。
@@ -1007,7 +1037,7 @@ func (w *Worker) taskIntents(ctx context.Context, taskID string) ([]workerIntent
 // driveIntent 推进单条命令意图：本地步骤直接完成；设备步骤登记尝试、
 // 复核许可后下发适配器；已有命令则按查询证据判断是否需要重发。
 func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *workerIntent,
-	probe bool) error {
+	probe bool, takeoverFrozen bool) error {
 	switch it.actionType {
 	case "task.wait":
 		// 等待步骤不产生设备动作，作为流程屏障本地完成。
@@ -1037,6 +1067,13 @@ func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *
 		if perr != nil {
 			return perr
 		}
+	}
+	// N04 §4.3 第 1 条：接管冻结期间不新建命令，也不为未外发意图推进任务执行态。
+	// 只拦 commandID 为空的意图；已有命令的在途收尾与重发仍按原回执链处理。
+	if it.commandID == "" && takeoverFrozen {
+		w.cfg.Logger.Debug("dispatch held by takeover freeze",
+			"taskId", taskID, "stepKey", it.stepKey, "actionType", it.actionType)
+		return nil
 	}
 	// 任务进入执行态并投影当前 WMS 动作（load/unload），仅在状态变化时写事件。
 	wmsState := wmsStateForStep(it.stepKey, it.actionType)

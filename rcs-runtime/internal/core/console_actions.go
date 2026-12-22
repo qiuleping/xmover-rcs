@@ -16,12 +16,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 	"rcs.local/runtime/internal/store"
 )
 
@@ -59,7 +61,11 @@ func requiresDualConfirm(action string, riskyContext bool) bool {
 }
 
 // actionTokenTTL 是一次性确认令牌的有效期（与事件维度同一量级，短时有效）。
+// §4.6：双人确认窗口与令牌有效期一致，均为 10 分钟。
 const actionTokenTTL = 10 * time.Minute
+
+// auditResultIssued 是确认令牌签发审计的结果码（detail.tokenEvent=issued）。
+const auditResultIssued = "issued"
 
 // TaskActionTokenTTL 返回任务动作确认令牌的有效期（控制台写入口向调用方回显）。
 func TaskActionTokenTTL() time.Duration { return actionTokenTTL }
@@ -84,14 +90,17 @@ func requiresActionToken(action string) bool {
 func (s *Store) IssueActionConfirmationToken(ctx context.Context, siteID, action, targetKind,
 	targetID, principalID string) (string, error) {
 	token, _, err := s.IssueActionConfirmationTokenWithExpiry(ctx, siteID, action, targetKind,
-		targetID, principalID)
+		targetID, principalID, "")
 	return token, err
 }
 
 // IssueActionConfirmationTokenWithExpiry 与 IssueActionConfirmationToken 相同，额外返回
 // 落库的失效时刻（控制台写入口需要把 expiresAt 透出给前端与审计）。
+//
+// §4.6：每次签发落一条审计（不落令牌原文），携带签发人、签发时刻、失效时刻与
+// 重签次数（同一动作＋目标的第几次签发，≥2 表示发生过超时重签）。
 func (s *Store) IssueActionConfirmationTokenWithExpiry(ctx context.Context, siteID, action,
-	targetKind, targetID, principalID string) (string, time.Time, error) {
+	targetKind, targetID, principalID, requestID string) (string, time.Time, error) {
 	if siteID == "" || action == "" || targetID == "" || principalID == "" {
 		return "", time.Time{}, status.Error(codes.InvalidArgument,
 			"INVALID_REQUEST: 缺少站点、动作、目标或发起人")
@@ -104,7 +113,20 @@ func (s *Store) IssueActionConfirmationTokenWithExpiry(ctx context.Context, site
 	sum := sha256.Sum256([]byte(token))
 	now := time.Now().UTC()
 	expiresAt := now.Add(actionTokenTTL)
-	if _, err := s.db.Exec(ctx,
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// 重签次数：同 (站点, 动作, 目标类型, 目标) 已签发过的令牌数 + 1。
+	var prior int
+	if err := tx.QueryRow(ctx,
+		`SELECT count(*) FROM rcs_core.console_confirmation_tokens
+		 WHERE site_id=$1 AND action=$2 AND target_kind=$3 AND target_id=$4`,
+		siteID, action, targetKind, targetID).Scan(&prior); err != nil {
+		return "", time.Time{}, err
+	}
+	if _, err := tx.Exec(ctx,
 		`INSERT INTO rcs_core.console_confirmation_tokens
 		 (token_id, site_id, event_id, destination_id, payload_digest, delivery_attempt,
 		  principal_id, jti, issued_at, expires_at, action, target_kind, target_id)
@@ -113,15 +135,42 @@ func (s *Store) IssueActionConfirmationTokenWithExpiry(ctx context.Context, site
 		now, expiresAt, action, targetKind, targetID); err != nil {
 		return "", time.Time{}, err
 	}
+	detail, err := json.Marshal(map[string]any{
+		"action": action, "targetKind": targetKind, "targetId": targetID,
+		"tokenEvent": "issued", "dualConfirmIssuer": principalID,
+		"dualConfirmIssuedAt": now, "dualConfirmExpiresAt": expiresAt,
+		"dualConfirmAttempts": prior + 1,
+	})
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	if err := recordAuditTx(ctx, tx, siteID, &rcsv1.AuditRecord{
+		RequestId: requestID, PrincipalId: principalID, Action: action,
+		ObjectKey: targetID, Result: auditResultIssued, Detail: string(detail),
+	}); err != nil {
+		return "", time.Time{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", time.Time{}, err
+	}
 	return token, expiresAt, nil
+}
+
+// dualConfirmConsumption 是消费令牌后回填审计的令牌事实（§4.6）。
+type dualConfirmConsumption struct {
+	Issuer    string
+	IssuedAt  time.Time
+	ExpiresAt time.Time
+	Attempts  int
 }
 
 // requireDualConfirmTx 在事务内校验并消费双人确认令牌（一次性、绑定动作与目标、
 // 复核人不得与发起人相同）。令牌缺失稳定拒绝 DUAL_CONFIRMATION_REQUIRED。
+// 返回实际消费令牌的签发事实，供调用方写入审计（不含令牌原文）。
 func (s *Store) requireDualConfirmTx(ctx context.Context, tx store.Tx, siteID, action,
-	targetKind, targetID, principalID, token string) error {
+	targetKind, targetID, principalID, token string) (*dualConfirmConsumption, error) {
 	if strings.TrimSpace(token) == "" {
-		return status.Errorf(codes.FailedPrecondition,
+		return nil, status.Errorf(codes.FailedPrecondition,
 			"%s: 该动作需要第二操作者确认，请先发放并在提交时携带确认令牌",
 			refuseDualConfirmRequired)
 	}
@@ -129,40 +178,50 @@ func (s *Store) requireDualConfirmTx(ctx context.Context, tx store.Tx, siteID, a
 	tokenID := hex.EncodeToString(sum[:])
 	var (
 		storedAction, storedKind, storedTarget, issuer string
-		expiresAt                                      time.Time
+		issuedAt, expiresAt                            time.Time
 		usedAt                                         *time.Time
 	)
 	err := tx.QueryRow(ctx,
-		`SELECT action, target_kind, target_id, principal_id, expires_at, used_at
+		`SELECT action, target_kind, target_id, principal_id, issued_at, expires_at, used_at
 		 FROM rcs_core.console_confirmation_tokens
 		 WHERE site_id=$1 AND token_id=$2 FOR UPDATE`, siteID, tokenID).
-		Scan(&storedAction, &storedKind, &storedTarget, &issuer, &expiresAt, &usedAt)
+		Scan(&storedAction, &storedKind, &storedTarget, &issuer, &issuedAt, &expiresAt, &usedAt)
 	if err == store.ErrNoRows {
-		return status.Errorf(codes.FailedPrecondition, "%s: 确认令牌不存在", refuseDualConfirmInvalid)
+		return nil, status.Errorf(codes.FailedPrecondition, "%s: 确认令牌不存在", refuseDualConfirmInvalid)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	switch {
 	case usedAt != nil:
-		return status.Errorf(codes.FailedPrecondition, "%s: 确认令牌已使用", refuseDualConfirmInvalid)
+		return nil, status.Errorf(codes.FailedPrecondition, "%s: 确认令牌已使用", refuseDualConfirmInvalid)
 	case time.Now().UTC().After(expiresAt):
-		return status.Errorf(codes.FailedPrecondition, "%s: 确认令牌已过期", refuseDualConfirmInvalid)
+		return nil, status.Errorf(codes.FailedPrecondition, "%s: 确认令牌已过期", refuseDualConfirmInvalid)
 	case storedAction != action:
-		return status.Errorf(codes.FailedPrecondition, "%s: 确认令牌动作不匹配", refuseDualConfirmInvalid)
+		return nil, status.Errorf(codes.FailedPrecondition, "%s: 确认令牌动作不匹配", refuseDualConfirmInvalid)
 	case storedKind != "" && storedKind != targetKind:
-		return status.Errorf(codes.FailedPrecondition, "%s: 确认令牌目标类型不匹配", refuseDualConfirmInvalid)
+		return nil, status.Errorf(codes.FailedPrecondition, "%s: 确认令牌目标类型不匹配", refuseDualConfirmInvalid)
 	case storedTarget != targetID:
-		return status.Errorf(codes.FailedPrecondition, "%s: 确认令牌目标不匹配", refuseDualConfirmInvalid)
+		return nil, status.Errorf(codes.FailedPrecondition, "%s: 确认令牌目标不匹配", refuseDualConfirmInvalid)
 	case issuer == principalID:
 		// 双人确认的语义要求：发起人与复核人不得为同一主体。
-		return status.Errorf(codes.FailedPrecondition,
+		return nil, status.Errorf(codes.FailedPrecondition,
 			"%s: 双人确认需由另一操作者提交", refuseDualConfirmInvalid)
+	}
+	// 重签次数：同一动作＋目标累计签发的令牌数（含本次消费的令牌）。
+	var attempts int
+	if err := tx.QueryRow(ctx,
+		`SELECT count(*) FROM rcs_core.console_confirmation_tokens
+		 WHERE site_id=$1 AND action=$2 AND target_kind=$3 AND target_id=$4`,
+		siteID, action, targetKind, targetID).Scan(&attempts); err != nil {
+		return nil, err
 	}
 	if _, err := tx.Exec(ctx,
 		`UPDATE rcs_core.console_confirmation_tokens SET used_at=now()
 		 WHERE site_id=$1 AND token_id=$2 AND used_at IS NULL`, siteID, tokenID); err != nil {
-		return err
+		return nil, err
 	}
-	return nil
+	return &dualConfirmConsumption{
+		Issuer: issuer, IssuedAt: issuedAt, ExpiresAt: expiresAt, Attempts: attempts,
+	}, nil
 }

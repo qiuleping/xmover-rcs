@@ -150,7 +150,7 @@ func (s *Service) IssueTaskActionToken(ctx context.Context,
 		return nil, wrapStoreErr(err, "确认令牌目标")
 	}
 	token, expiresAt, err := s.store.IssueActionConfirmationTokenWithExpiry(ctx, s.siteID,
-		action, targetKind, targetID, principal)
+		action, targetKind, targetID, principal, req.GetContext().GetRequestId())
 	if err != nil {
 		return nil, wrapStoreErr(err, "确认令牌签发")
 	}
@@ -362,12 +362,15 @@ func (s *Store) CreateTakeover(ctx context.Context,
 			"%s: 终态任务不可创建接管工单", refuseStateConflict)
 	}
 	kind := takeoverKindAssist
+	var dual *dualConfirmConsumption
 	if in.Forced {
 		// 强制接管：第二操作者签发的令牌绑定到该任务本身。
-		if err := s.requireDualConfirmTx(ctx, tx, in.SiteID, consoleActionTakeoverNew,
-			takeoverTargetTask, in.TaskID, in.PrincipalID, in.ConfirmationToken); err != nil {
+		consumed, err := s.requireDualConfirmTx(ctx, tx, in.SiteID, consoleActionTakeoverNew,
+			takeoverTargetTask, in.TaskID, in.PrincipalID, in.ConfirmationToken)
+		if err != nil {
 			return nil, err
 		}
+		dual = consumed
 		kind = takeoverKindForced
 	}
 	// 同一任务同时只允许一张未收尾工单（0034 部分唯一索引，这里预判给出稳定码）。
@@ -384,12 +387,15 @@ func (s *Store) CreateTakeover(ctx context.Context,
 		return nil, err
 	}
 	takeoverID := newID()
-	if _, err := tx.Exec(ctx,
+	// 冻结起算点取数据库 created_at（§4.3：超时判定以工单 created_at 为起点）。
+	var createdAt time.Time
+	if err := tx.QueryRow(ctx,
 		`INSERT INTO rcs_core.manual_takeovers
 		 (takeover_id, site_id, task_id, kind, forced, state, reason, created_by, operation_id)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		 RETURNING created_at`,
 		takeoverID, in.SiteID, in.TaskID, kind, in.Forced, takeoverStatePending,
-		in.Reason, in.PrincipalID, in.OperationID); err != nil {
+		in.Reason, in.PrincipalID, in.OperationID).Scan(&createdAt); err != nil {
 		return nil, err
 	}
 	opView := &rcsv1.OperationView{
@@ -400,9 +406,27 @@ func (s *Store) CreateTakeover(ctx context.Context,
 		},
 		Reason: &rcsv1.Issue{Message: "已创建接管工单 " + takeoverID + "，等待现场确认"},
 	}
+	// §4.6 审计：两段都只写工单与审计；本段只登记，不改任务状态（前后一致）。
+	detail := takeoverAuditDetail{
+		Action: consoleActionTakeoverNew, TakeoverID: takeoverID, TaskID: in.TaskID,
+		Kind: kind, Forced: in.Forced, StateBefore: "", StateAfter: takeoverStatePending,
+		TaskStateBefore: taskStateName(int32(before)), TaskStateAfter: taskStateName(int32(before)),
+		DegradedChecks: []string{}, EvidenceRefs: []string{},
+		At: time.Now().UTC().Format(time.RFC3339),
+	}
+	if dual != nil {
+		detail.DualConfirmIssuer = &dual.Issuer
+		detail.DualConfirmIssuedAt = &dual.IssuedAt
+		detail.DualConfirmExpiresAt = &dual.ExpiresAt
+		detail.DualConfirmAttempts = intPtr(dual.Attempts)
+	}
+	if in.Forced {
+		// FORCED 建单即冻结整任务派发，冻结起点即工单创建时刻。
+		detail.FreezeFrom = &createdAt
+	}
 	if err := writeTakeoverLedgersTx(ctx, tx, in.SiteID, in.PrincipalID, in.RequestID,
 		consoleActionTakeoverNew, in.OperationID, takeoverID, controlActionTakeoverCreate,
-		opView); err != nil {
+		opView, detail); err != nil {
 		return nil, err
 	}
 	view, err := loadTakeoverViewTx(ctx, tx, in.SiteID, takeoverID)
@@ -458,11 +482,15 @@ func (s *Store) ConfirmTakeover(ctx context.Context,
 		consoleActionTakeoverOK); err != nil {
 		return nil, err
 	}
-	var taskID, state string
+	var (
+		taskID, state, kind string
+		createdAt, dbNow    time.Time
+	)
+	// now() 取数据库时间：冻结窗口与超时判定同源（§4.3 起算点为工单 created_at）。
 	err = tx.QueryRow(ctx,
-		`SELECT task_id, state FROM rcs_core.manual_takeovers
+		`SELECT task_id, state, kind, created_at, now() FROM rcs_core.manual_takeovers
 		 WHERE site_id=$1 AND takeover_id=$2 FOR UPDATE`, in.SiteID, in.TakeoverID).
-		Scan(&taskID, &state)
+		Scan(&taskID, &state, &kind, &createdAt, &dbNow)
 	if err == store.ErrNoRows {
 		return nil, status.Errorf(codes.NotFound, "%s: 接管工单 %s 不存在",
 			refuseTakeoverNotFound, in.TakeoverID)
@@ -473,6 +501,13 @@ func (s *Store) ConfirmTakeover(ctx context.Context,
 	if state != takeoverStatePending {
 		return nil, status.Errorf(codes.FailedPrecondition,
 			"%s: 接管工单当前状态 %s，只有 PENDING 可确认", refuseTakeoverStateConflict, state)
+	}
+	// 任务状态只读：确认段不改任务状态（§4.2：PENDING → ACKNOWLEDGED，任务不变）。
+	var taskState int64
+	if err := tx.QueryRow(ctx,
+		`SELECT state FROM rcs_core.tasks WHERE site_id=$1 AND task_id=$2`,
+		in.SiteID, taskID).Scan(&taskState); err != nil {
+		return nil, err
 	}
 	if _, err := tx.Exec(ctx,
 		`UPDATE rcs_core.manual_takeovers
@@ -486,9 +521,31 @@ func (s *Store) ConfirmTakeover(ctx context.Context,
 		OperationId: in.OperationID, TaskId: taskID, State: rcsv1.OperationView_SUCCEEDED,
 		Reason: &rcsv1.Issue{Message: "接管工单 " + in.TakeoverID + " 已现场确认"},
 	}
+	detail := takeoverAuditDetail{
+		Action: consoleActionTakeoverOK, TakeoverID: in.TakeoverID, TaskID: taskID,
+		Kind: kind, Forced: kind == takeoverKindForced,
+		StateBefore: takeoverStatePending, StateAfter: "ACKNOWLEDGED",
+		TaskStateBefore: taskStateName(int32(taskState)),
+		TaskStateAfter:  taskStateName(int32(taskState)),
+		DegradedChecks:  []string{}, ForceNote: "", EvidenceRefs: []string{},
+		At: time.Now().UTC().Format(time.RFC3339),
+	}
+	if kind == takeoverKindForced {
+		// 解冻时点按“任一先到”：确认先到记 CONFIRMED，超时先到记 TIMEOUT，
+		// 冻结截止取确认时刻与 created_at+窗口的较早者（不把确认后的时间算进冻结）。
+		freezeUntil := createdAt.Add(s.FreezeTimeout())
+		reason := freezeEndReasonConfirmed
+		to := dbNow
+		if !dbNow.Before(freezeUntil) {
+			reason, to = freezeEndReasonTimeout, freezeUntil
+		}
+		detail.FreezeFrom = &createdAt
+		detail.FreezeTo = &to
+		detail.FreezeEndReason = stringPtr(reason)
+	}
 	if err := writeTakeoverLedgersTx(ctx, tx, in.SiteID, in.PrincipalID, in.RequestID,
 		consoleActionTakeoverOK, in.OperationID, in.TakeoverID, controlActionTakeoverConfirm,
-		opView); err != nil {
+		opView, detail); err != nil {
 		return nil, err
 	}
 	view, err := loadTakeoverViewTx(ctx, tx, in.SiteID, in.TakeoverID)
@@ -533,10 +590,10 @@ func consoleOperationRef(ctx context.Context, tx store.Tx, siteID, action,
 }
 
 // writeTakeoverLedgersTx 在同一事务内写幂等台账（console_operations）、控制操作台账
-// （operations）与审计，三步不可拆开提交。
+// （operations）与审计（§4.6 固定字段集），三步不可拆开提交。
 func writeTakeoverLedgersTx(ctx context.Context, tx store.Tx, siteID, principalID,
 	requestID, action, operationID, takeoverID string, ledgerAction int32,
-	opView *rcsv1.OperationView) error {
+	opView *rcsv1.OperationView, detail takeoverAuditDetail) error {
 	sum := sha256.Sum256([]byte(action + "|" + operationID + "|" + takeoverID))
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO rcs_core.console_operations
@@ -557,16 +614,9 @@ func writeTakeoverLedgersTx(ctx context.Context, tx store.Tx, siteID, principalI
 		opView.GetState().String(), string(opJSON)); err != nil {
 		return err
 	}
-	detail, err := json.Marshal(map[string]any{
-		"action": action, "takeoverId": takeoverID,
-		"at": time.Now().UTC().Format(time.RFC3339),
-	})
-	if err != nil {
-		return err
-	}
 	return recordAuditTx(ctx, tx, siteID, &rcsv1.AuditRecord{
 		RequestId: requestID, PrincipalId: principalID, Action: action,
-		ObjectKey: takeoverID, Result: auditResultOK, Detail: string(detail),
+		ObjectKey: takeoverID, Result: auditResultOK, Detail: detail.marshal(),
 	})
 }
 
