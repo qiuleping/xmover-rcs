@@ -144,6 +144,20 @@ func (s *Service) TerminalExecutions() map[string][]*rcsv1.ExecutionEvidence {
 	return out
 }
 
+// CargoLiftState 返回货物提升机现场快照（9 阶段、货物位、楼层、寄存器写入
+// 证据），供 P-31–P-34 与出口预授权/无车持有候选锚点核对；非提升机返回 false。
+func (s *Service) CargoLiftState(deviceID string) (CargoLiftState, bool) {
+	d := s.device(deviceID)
+	if d == nil || d.cfg.Kind != KindCargoLift {
+		return CargoLiftState{}, false
+	}
+	drv, ok := d.driver.(*cargoLiftDriver)
+	if !ok {
+		return CargoLiftState{}, false
+	}
+	return drv.CargoState(), true
+}
+
 // terminalPeriphState 判断设施命令状态是否为需要上报核心的终态。
 func terminalPeriphState(state rcsv1.ExecutionState) bool {
 	switch state {
@@ -196,7 +210,7 @@ func (s *Service) GetCapabilities(ctx context.Context, req *rcsv1.DeviceRequest)
 		return nil, status.Error(codes.NotFound, "DEVICE_NOT_CONFIGURED")
 	}
 	return &rcsv1.DeviceCapabilities{
-		DeviceId: d.cfg.ID, ProfileRevision: "periph.sim.v1", ProtocolVersion: "periph.sim",
+		DeviceId: d.cfg.ID, ProfileRevision: profileRevisionFor(d.cfg.Kind), ProtocolVersion: "periph.sim",
 		Actions: d.driver.Capabilities(),
 	}, nil
 }

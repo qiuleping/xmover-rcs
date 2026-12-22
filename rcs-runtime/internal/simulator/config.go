@@ -18,7 +18,8 @@ const (
 	defaultNamespace   = "rcs/sim"
 	defaultSeed        = int64(20261216)
 	defaultVehicles    = "sim-agv-21:2.1.0,sim-agv-30:3.0.1"
-	defaultFacilities  = "door-01:door,elev-01:elevator,roll-01:roller,charge-01:charger"
+	defaultFacilities  = "door-01:door,elev-01:elevator,roll-01:roller,charge-01:charger," +
+		"clift-01:cargoLift:1:ON_EXIT,clift-02:cargoLift:2:TARGET_WRITE"
 )
 
 // 支持的 VDA 5050 协议版本（2.0.0 为 XMover 车端网关 EP 线协议）。
@@ -30,10 +31,11 @@ const (
 
 // 支持的设施类型。
 const (
-	KindDoor     = "door"
-	KindElevator = "elevator"
-	KindRoller   = "roller"
-	KindCharger  = "charger"
+	KindDoor      = "door"
+	KindElevator  = "elevator"
+	KindRoller    = "roller"
+	KindCharger   = "charger"
+	KindCargoLift = "cargoLift" // 货物提升机（24 §8），与电梯 elevator 独立
 )
 
 // VehicleSpec 描述一台仿真车辆：设备 ID、VDA 5050 协议版本，以及 EP 车型
@@ -170,23 +172,45 @@ func parseVehicles(s string) ([]VehicleSpec, error) {
 	return out, nil
 }
 
-// parseFacilities 解析 "id:kind,id:kind" 设施清单。
+// parseFacilities 解析 "id:kind[:channel[:moveTrigger]]" 设施清单。
+// channel/moveTrigger 仅 cargoLift 可用（24 §8.1/§8.3），非法值直接拒绝启动。
 func parseFacilities(s string) ([]string, error) {
 	if strings.TrimSpace(s) == "" {
 		return nil, nil
 	}
 	var out []string
 	for _, item := range strings.Split(s, ",") {
-		parts := strings.SplitN(strings.TrimSpace(item), ":", 2)
-		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" {
-			return nil, fmt.Errorf("设施配置 %q 应为 id:kind", item)
+		parts := strings.Split(strings.TrimSpace(item), ":")
+		if len(parts) < 2 || len(parts) > 4 || strings.TrimSpace(parts[0]) == "" {
+			return nil, fmt.Errorf("设施配置 %q 应为 id:kind[:channel[:moveTrigger]]", item)
 		}
+		id := strings.TrimSpace(parts[0])
 		kind := strings.TrimSpace(parts[1])
 		switch kind {
 		case KindDoor, KindElevator, KindRoller, KindCharger:
-			out = append(out, strings.TrimSpace(parts[0])+":"+kind)
+			if len(parts) > 2 {
+				return nil, fmt.Errorf("设施 %s 类型 %s 不支持 channel/moveTrigger", id, kind)
+			}
+			out = append(out, id+":"+kind)
+		case KindCargoLift:
+			channel, moveTrigger := 1, MoveTriggerOnExit
+			if len(parts) >= 3 && strings.TrimSpace(parts[2]) != "" {
+				n, err := strconv.Atoi(strings.TrimSpace(parts[2]))
+				if err != nil || n < 1 || n > CargoLiftChannelMax {
+					return nil, fmt.Errorf("设施 %s 提升机通道 %q 非法（1–%d）", id, parts[2], CargoLiftChannelMax)
+				}
+				channel = n
+			}
+			if len(parts) == 4 && strings.TrimSpace(parts[3]) != "" {
+				moveTrigger = strings.TrimSpace(parts[3])
+			}
+			if moveTrigger != MoveTriggerOnExit && moveTrigger != MoveTriggerTargetWrite {
+				return nil, fmt.Errorf("设施 %s moveTrigger %q 非法（%s/%s）",
+					id, moveTrigger, MoveTriggerOnExit, MoveTriggerTargetWrite)
+			}
+			out = append(out, fmt.Sprintf("%s:%s:%d:%s", id, kind, channel, moveTrigger))
 		default:
-			return nil, fmt.Errorf("设施 %s 类型 %q 不支持（door/elevator/roller/charger）", parts[0], kind)
+			return nil, fmt.Errorf("设施 %s 类型 %q 不支持（door/elevator/roller/charger/cargoLift）", id, kind)
 		}
 	}
 	return out, nil
