@@ -98,6 +98,9 @@ function explain(status, code, reason) {
     BACKPRESSURE: 'BACKPRESSURE：队列已满，请按 retryAfterMs 退避',
     IDEMPOTENCY_CONFLICT: 'IDEMPOTENCY_CONFLICT：同 operationId 不同业务参数',
     DEPENDENCY_UNAVAILABLE: 'DEPENDENCY_UNAVAILABLE：核心 ConsoleOps 不可达（gRPC 未就绪/连接失败）',
+    // 接管工单只读查询（PR #73）：未配 RCS_CONSOLE_TAKEOVER_DSN 时该路由单独 503，不影响其它控制台路由。
+    CONSOLE_TAKEOVER_READ_DISABLED: 'CONSOLE_TAKEOVER_READ_DISABLED：未配置 RCS_CONSOLE_TAKEOVER_DSN，接管工单只读查询未开启',
+    CONSOLE_TAKEOVER_READ_FAILED: 'CONSOLE_TAKEOVER_READ_FAILED：接管工单查询执行失败（按 requestId 追查）',
     PAYLOAD_OVERRIDE_FORBIDDEN: 'PAYLOAD_OVERRIDE_FORBIDDEN：请求包含禁止字段（禁止改报文/批量）',
     INTERNAL: 'INTERNAL：后端内部错误，请按 requestId 追查',
   };
@@ -221,6 +224,9 @@ export const consoleApi = {
 export const consoleReadApi = {
   tasks: (query) => request('/console/tasks', { query }),
   taskDetail: (taskId, query) => request(`/console/tasks/${encodeURIComponent(taskId)}`, { query }),
+  // D23/D24 第二段（现场确认）：按任务查接管工单（PR #73 只读路由，task.read）。
+  // 返回 { taskId, items[] }；未配置 RCS_CONSOLE_TAKEOVER_DSN 时 503 CONSOLE_TAKEOVER_READ_DISABLED。
+  taskTakeovers: (taskId) => request(`/console/tasks/${encodeURIComponent(taskId)}/takeovers`),
   devices: (query) => request('/console/devices', { query }),
   facilities: (query) => request('/console/facilities', { query }),
   resources: (query) => request('/console/resources', { query }),
