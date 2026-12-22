@@ -25,9 +25,14 @@ export const SAMPLE_SOURCE = {
 // SAMPLE_WRITE_BLOCKED 是样本数据写入口的统一禁用标注。
 export const SAMPLE_WRITE_BLOCKED = '样本数据不可提交';
 
-// CONSOLE_READ_ONLY 是 V1.1 只读版策略：处置入口在界面上全部置灰，
-// actions.js 在入口再做一次兜底判定，确保不会因误绑定而发出写请求。
+// CONSOLE_READ_ONLY 是 V1.1 只读版策略：Q9 回传重投 / Q11 证据导出 / Q12 派发门禁复核
+// 三个入口在界面上置灰，actions.js 在入口再做一次兜底判定。
 export const CONSOLE_READ_ONLY = true;
+
+// CONSOLE_ACTION_WRITE 是 D23/D24 任务处置写入口开关（PR #70 已落地七条 POST）。
+// 与 CONSOLE_READ_ONLY 分开表达：只读版限制的是 Q9/Q11/Q12，不覆盖取消/暂停/恢复/
+// 改派/接管；任务处置能否真正生效仍由服务端按动作码（console_grants）判定。
+export const CONSOLE_ACTION_WRITE = true;
 
 // taskSourceOf 判定 taskId 的数据来源；缺省视为「来源不可确认」。
 export function taskSourceOf(taskId) {

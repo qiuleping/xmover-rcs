@@ -5,9 +5,14 @@
 //   通过 blockErrors[] / unavailableBlocks[] 标注，页面按子块降级，不整页报错；
 // - includePayload=false 时省略 payload，页面不显示载荷块；
 // - 64 位整数为字符串、零值字段省略、时间为 RFC3339。
-// 派发门禁申请与证据导出属写操作，V1.1 只读版继续置灰。
+//
+// 处置入口（V1.2 · PR #70）：取消/暂停/恢复/改派/发起接管走 actions.js 的真实写路由；
+// 阶段判定是**前端推导**（只读契约没有 phase 字段），一律标注推导依据，最终以服务端
+// 稳定拒绝码为准（C4 交接中无法提前判定，交给服务端返回 *_IN_TRANSFER）。
+// 派发门禁申请与证据导出仍属 V1.1 只读版，继续置灰。
 
-import { consoleReadApi, consoleApi } from '../api.js';
+import { consoleReadApi, consoleApi, REASON_HINTS } from '../api.js';
+import { openTaskAction, openTakeoverConfirm, localTakeovers } from '../actions.js';
 import {
   pageHead, card, kv, table, tabs, notice, apiPanel, sourceBanner, gapState, emptyState,
   esc, badge, outcomeBadge, loadingState, errorState, bindRetry, openDrawer, wmsStateBadge,
@@ -58,10 +63,267 @@ function wmsProjection(wms) {
     + `${wms.vehicleId ? `<div class="tiny muted-2 mono">${esc(wms.vehicleId)}</div>` : ''}`;
 }
 
-// summaryPanel 概要：任务标识 + 阻塞 + 时间；summary 必有（404 已在加载层处理）。
-function summaryPanel(d) {
+// ---------- D23/D24 处置区：阶段判定、动作使能、原因与下一步 ----------
+//
+// 判定来源声明：只读契约（TaskDetailView）没有 phase / holdState / handoffState 字段，
+// 所以 C0–C5 只能由「state + 步骤 command_id/result_state + summary.reasonCode」推导，
+// 界面上必须写明「前端推导」，并保留服务端稳定拒绝码作为最终判定（D23 §2.1 唯一判定表）。
+const TERMINAL_STATES = ['TASK_SUCCEEDED', 'TASK_FAILED', 'TASK_CANCELED'];
+const LOCKED_STATES = ['TASK_CANCELING', 'TASK_RECONCILING'];
+
+// cargoEvidence 判断界面能否看到载货事实（只用于提前提示「可能要双人」，不作为判定）。
+// 依据：交接记录带 loadId、计划动作含 LOAD/UNLOAD、步骤动作含 load/unload、取消待落货原因码。
+function cargoEvidence(d) {
   const s = d.summary || {};
-  return `<div class="grid two">
+  const steps = d.steps || [];
+  const planned = ((d.payload || {}).plannedActions) || [];
+  const byHandover = (d.handovers || []).some((h) => h.loadId);
+  const byPlan = planned.some((a) => /LOAD|UNLOAD/.test(String(a.actionType || '').toUpperCase()));
+  const byStep = steps.some((st) => /load|unload|pick|drop/i.test(String(st.actionType || '')));
+  const byReason = s.reasonCode === 'CANCEL_CARGO_PENDING_DROP';
+  return byHandover || byPlan || byStep || byReason;
+}
+
+// stageOf 推导取消阶段（C0–C5 + DONE/CANCELING）。basis 逐条列出依据，避免黑箱结论。
+function stageOf(d) {
+  const s = d.summary || {};
+  const state = s.state || '';
+  const steps = d.steps || [];
+  const unknownStep = steps.some((st) => String(st.state || '').toUpperCase() === 'UNKNOWN');
+  const hasCommand = steps.some((st) => st.commandId);
+  const inFlight = steps.some((st) => ['COMMITTED', 'ATTEMPTED'].includes(String(st.state || '').toUpperCase()));
+  const basis = [];
+  const out = { code: 'C0', label: '等待态（未下发）', ambiguous: false, basis, inFlight, hasCommand, unknownStep };
+  if (TERMINAL_STATES.includes(state)) {
+    return { ...out, code: 'DONE', label: '终态（幂等返回）', basis: [`state=${state}`] };
+  }
+  if (state === 'TASK_CANCELING') {
+    return { ...out, code: 'CANCELING', label: '取消处理中（等停稳证据收尾）', basis: ['state=TASK_CANCELING'] };
+  }
+  if (state === 'TASK_RECONCILING' || unknownStep || s.reasonCode === 'RESULT_UNKNOWN') {
+    if (state === 'TASK_RECONCILING') basis.push('state=TASK_RECONCILING');
+    if (unknownStep) basis.push('存在 result_state=UNKNOWN 的命令意图');
+    if (s.reasonCode === 'RESULT_UNKNOWN') basis.push('summary.reasonCode=RESULT_UNKNOWN');
+    return { ...out, code: 'C5', label: '待对账 / 结果未知（只登记意图，零物理写）' };
+  }
+  if (['TASK_ACCEPTED', 'TASK_WAITING_DEPENDENCY', 'TASK_READY'].includes(state)) {
+    return { ...out, code: 'C0', label: '等待态（未下发）', basis: [`state=${state}`] };
+  }
+  if (state === 'TASK_ASSIGNED') {
+    basis.push('state=TASK_ASSIGNED', hasCommand ? '步骤已有 commandId' : '步骤均无 commandId');
+    return { ...out, code: hasCommand ? 'C2' : 'C1', label: hasCommand ? '已下发未启动' : '已分配未下发' };
+  }
+  if (state === 'TASK_RUNNING') {
+    basis.push('state=TASK_RUNNING');
+    if (inFlight) basis.push('存在在途动作（COMMITTED/ATTEMPTED）');
+    return { ...out, code: 'C3', label: '执行中（在途、未进交接）' };
+  }
+  if (state === 'TASK_PAUSED') {
+    basis.push('state=TASK_PAUSED', 'C0/C3 分界取决于授出预约与持货，前端不可见');
+    return { ...out, code: 'C0/C3', label: '暂停中（由服务端按授出预约与持货判定）', ambiguous: true };
+  }
+  basis.push(`state=${state}`);
+  return { ...out, code: 'C5', label: '未识别阶段（按对账态保守处理）' };
+}
+
+// stageBlock 渲染「阶段判定」块（弹窗内复用，保证判定只算一次、只写一处）。
+function stageBlock(d) {
+  const st = stageOf(d);
+  return notice('', `阶段判定：${st.code} · ${st.label}（前端推导，服务端为准）`,
+    `<div class="tiny">依据：${esc(st.basis.join(' · ') || '无')}</div>
+     <div class="tiny mt6">C4（货物交接中）无法由只读契约提前判定（未暴露 handoffState）；若交接仍在进行，
+       服务端会返回 <span class="mono">CANCEL_IN_TRANSFER</span> / <span class="mono">PAUSE_IN_TRANSFER</span> /
+       <span class="mono">REASSIGN_IN_TRANSFER</span>。取消范围固定为 <span class="mono">CURRENT_SEGMENT_END</span>：
+       只截断未来，已授出/已占用不撤销。</div>`);
+}
+
+// actionRows 计算四个任务动作 + 接管创建的使能结论；why 写清「置灰原因 + 预计拒绝码」。
+function actionRows(d) {
+  const s = d.summary || {};
+  const state = s.state || '';
+  const st = stageOf(d);
+  const terminal = TERMINAL_STATES.includes(state);
+  const locked = LOCKED_STATES.includes(state);
+  const noVehicle = !s.vehicleId;
+  const cargo = cargoEvidence(d);
+  const rows = [];
+
+  let cancelWhy = '';
+  if (terminal) cancelWhy = '任务已终态：取消为幂等返回，不会改变状态';
+  else if (state === 'TASK_CANCELING') cancelWhy = `已在取消处理中（${s.reasonCode || 'CANCELING'}）：重复取消只会再登记一次意图，不会推进停稳证据`;
+  rows.push({
+    action: 'task.cancel',
+    label: state === 'TASK_CANCELING' ? '取消处理中' : '取消任务',
+    code: 'task.cancel',
+    dual: cargo ? '载货时需双人' : '',
+    enabled: !terminal && state !== 'TASK_CANCELING',
+    why: cancelWhy,
+    note: state === 'TASK_RECONCILING' ? 'C5：只登记取消意图（APPLYING），零物理写' : '',
+    danger: true,
+  });
+
+  let pauseWhy = '';
+  if (terminal) pauseWhy = '任务已终态（预计 TASK_STATE_CONFLICT）';
+  else if (locked) pauseWhy = `取消处理中/对账中不可暂停（预计 TASK_STATE_CONFLICT）`;
+  else if (state === 'TASK_PAUSED') pauseWhy = '任务已暂停：重复请求为幂等返回，无需再点';
+  rows.push({
+    action: 'task.pause',
+    label: state === 'TASK_PAUSED' ? '已暂停' : '暂停',
+    code: 'task.pause',
+    dual: '',
+    enabled: !terminal && !locked && state !== 'TASK_PAUSED',
+    why: pauseWhy,
+    note: st.inFlight ? '有在途动作：提交后记 PAUSE_REQUESTED，到段边界才落「已暂停」' : '无在途动作：提交即生效',
+  });
+
+  rows.push({
+    action: 'task.resume',
+    label: '恢复',
+    code: 'task.resume',
+    dual: '',
+    enabled: state === 'TASK_PAUSED',
+    why: state === 'TASK_PAUSED' ? '' : '只有已暂停的任务能恢复（预计 TASK_STATE_CONFLICT）',
+    note: state === 'TASK_PAUSED' ? '六项校验逐项由服务端判定，不提供强制恢复' : '',
+  });
+
+  let reassignWhy = '';
+  if (terminal) reassignWhy = '终态不可改派（预计 TASK_STATE_CONFLICT）';
+  else if (locked) reassignWhy = '取消处理中或对账中不可改派（预计 TASK_IN_RECONCILIATION）';
+  else if (noVehicle) reassignWhy = '任务当前没有绑定车辆，无可改派对象（预计 NO_VEHICLE_ASSIGNED）';
+  else if (st.inFlight) reassignWhy = '存在在途动作（预计 REASSIGN_REQUIRES_BOUNDARY）：先暂停到段边界或等段末';
+  rows.push({
+    action: 'task.reassign',
+    label: '改派',
+    code: 'task.reassign',
+    dual: cargo ? '载货时需双人' : '',
+    enabled: !terminal && !locked && !noVehicle && !st.inFlight,
+    why: reassignWhy,
+    note: cargo ? '已载货腿默认禁止（REASSIGN_WITH_CARGO_FORBIDDEN）；落货后改派受站点开关控制' : '',
+  });
+
+  rows.push({
+    action: 'takeover.create',
+    label: '发起接管',
+    code: 'takeover.create',
+    dual: '强制需双人',
+    enabled: !terminal,
+    why: terminal ? '终态任务不可创建接管工单（预计 TASK_STATE_CONFLICT）' : '',
+    note: '只登记工单，不改任务状态、不发物理动作',
+  });
+  return rows;
+}
+
+// actionButton 渲染动作按钮；disabled 的 title 带上置灰原因与预计拒绝码。
+function actionButton(row) {
+  const mark = row.dual ? `<span class="stub">${esc(row.dual)}</span>` : '';
+  const title = row.enabled
+    ? `${row.code}${row.note ? ` · ${row.note}` : ''}`
+    : `${row.why}${row.note ? ` · ${row.note}` : ''}`;
+  return `<button class="btn sm ${row.danger ? 'danger' : ''}" data-task-action="${esc(row.action)}"
+    ${row.enabled ? '' : 'disabled'} title="${esc(title)}">${esc(row.label)}${mark}</button>`;
+}
+
+// riskStrip 是三段式风险条：状态徽标 → 原因码（可展开人话）→ 下一步（可点击）。
+// 只在 CANCELING / PAUSED / RECONCILING / 有原因码 / 有待决控制时出现。
+function riskStrip(d, taskId) {
+  const s = d.summary || {};
+  const state = s.state || '';
+  const code = s.reasonCode || '';
+  const pending = s.pendingControl || '';
+  const notable = code || pending || ['TASK_CANCELING', 'TASK_PAUSED', 'TASK_RECONCILING'].includes(state);
+  if (!notable) return '';
+  const tone = state === 'TASK_RECONCILING' ? 'danger' : 'warn';
+  const hint = code ? REASON_HINTS[code] : null;
+  const steps = d.steps || [];
+  const last = steps.length ? steps[steps.length - 1] : null;
+  const rows = actionRows(d).filter((r) => r.enabled);
+  const buttons = rows.slice(0, 3).map((r) => actionButton(r)).join('');
+  return notice(tone, `${state}${code ? ` · ${code}` : ''}`,
+    `<div class="small">${hint ? esc(hint[0]) : (code ? '未映射原因码：按原码处理，不做模糊翻译' : '服务端未返回原因码')}</div>
+     <div class="tiny mt6">停在哪：当前步骤 <span class="mono">${esc(s.currentStepId || '—')}</span>
+       ${last ? `· 最近一步 <span class="mono">${esc(last.stepId)}</span>（${esc(last.actionType || '—')} → ${esc(last.targetResourceId || '—')}，结果 ${esc(last.state || '—')}）` : ''}
+       · 取消范围/停靠点：契约暂无字段（不补造）</div>
+     ${pending ? `<div class="tiny mt6">待决控制 <span class="mono">${esc(pending)}</span>：${
+    pending === 'PAUSE_REQUESTED' ? '暂停排队中，任务仍为执行中；到段边界（无在途动作）才落「已暂停」。本版没有「撤销暂停意图」接口，也没有边界超时告警码（对照稿提议的 PAUSE_BOUNDARY_TIMEOUT 未落地），只能等到段末或转人工接管'
+      : '服务端登记了待决控制标记，按原因码与下一步处置'}</div>` : ''}
+     <div class="tiny mt6">下一步：${esc(s.nextAction || (hint ? hint[1] : '按阶段判定选择可用动作'))}</div>
+     ${buttons ? `<div class="row mt6" style="flex-wrap:wrap;gap:6px">${buttons}</div>` : ''}`);
+}
+
+// actionPanel 是处置区卡片：阶段判定 + 动作矩阵 + 双人确认范围 + 本机未收尾工单。
+function actionPanel(d, taskId) {
+  const st = stageOf(d);
+  const rows = actionRows(d);
+  const list = takeoversOf(taskId);
+  const btns = rows.map((r) => actionButton(r)).join('');
+  const matrix = table({
+    compact: true,
+    columns: [
+      { label: '动作', render: (r) => `<span class="strong">${esc(r.label)}</span>${r.dual ? `<div class="tiny muted-2">${esc(r.dual)}</div>` : ''}` },
+      { label: '动作码', cls: 'mono tiny', render: (r) => esc(r.code) },
+      { label: '判定', render: (r) => (r.enabled
+        ? badge('可用', 'ok')
+        : `${badge('置灰', '')}<div class="tiny muted-2">${esc(r.why)}</div>`) },
+      { label: '说明', cls: 'tiny', render: (r) => `${esc(r.note || '—')}` },
+      { label: '操作', cls: 'nowrap', render: (r) => actionButton(r) },
+    ],
+    rows,
+  });
+  return card({
+    title: '处置区（D23/D24）',
+    hint: 'POST /console/tasks/{taskId}/{cancel|pause|resume|reassign} · /console/takeovers',
+    body: `${notice(st.ambiguous ? 'warn' : '', `阶段判定：${st.code} · ${st.label}`,
+    `<div class="tiny">前端推导依据：${esc(st.basis.join(' · ') || '无')}；最终以服务端稳定拒绝码为准。</div>
+       <div class="tiny mt6">C4（货物交接中）无法提前判定：契约未暴露 handoffState，交接中提交会被服务端拒绝
+         （<span class="mono">CANCEL_IN_TRANSFER</span> / <span class="mono">PAUSE_IN_TRANSFER</span> / <span class="mono">REASSIGN_IN_TRANSFER</span>）。</div>`)}
+      <div class="mt14">${matrix}</div>
+      <div class="mt10">${notice('', '双人确认只限三类', '载货取消、已载货腿改派、强制接管：由第二操作者签发一次性令牌（绑定动作+目标、10 分钟、一次性），签发人必须与提交人不同。其余动作为 L1 单人实名 + 逐条审计；界面按动作码提示，级别最终由服务端现场事实判定。')}</div>
+      ${takeoverBlock(list)}`,
+  });
+}
+
+// takeoverBlock 渲染本机记录（服务端暂无「按任务查接管工单」的只读接口）。
+function takeoverBlock(list) {
+  if (!list.length) return '';
+  const rows = list.map((t) => `<tr>
+      <td class="mono tiny">${esc(t.takeoverId)}</td>
+      <td>${badge(t.kind || '—', t.forced ? 'danger' : 'info')}</td>
+      <td>${badge(t.state || '—', t.state === 'PENDING' ? 'warn' : 'ok')}</td>
+      <td class="tiny mono">${esc(fmtAt(t.createdAt, true))}</td>
+      <td class="nowrap">${t.state === 'PENDING'
+    ? `<button class="btn sm" data-takeover-confirm="${esc(t.takeoverId)}">现场确认</button>`
+    : `<span class="tiny muted-2">已确认${t.confirmedBy ? ` · ${esc(t.confirmedBy)}` : ''}</span>`}</td>
+    </tr>`).join('');
+  return `<div class="mt10">${card({
+    title: '未收尾接管工单（本机记录）',
+    hint: 'takeover.confirm · 服务端无列表接口',
+    body: `${table({
+      compact: true,
+      columns: [
+        { label: 'takeoverId' }, { label: '类型' }, { label: '状态' }, { label: '创建时间' }, { label: '操作' },
+      ],
+      rows: [],
+      bodyHtml: rows,
+    })}<div class="tiny muted-2 mt6">该列表来自本机记录（创建接管时写入 localStorage），不是服务端工单列表；换终端/清缓存后需按 takeoverId 从审计追查。</div>`,
+  })}</div>`;
+}
+
+function takeoversOf(taskId) {
+  try {
+    return localTakeovers(taskId);
+  } catch {
+    return [];
+  }
+}
+
+// summaryPanel 概要：任务标识 + 阻塞 + 时间；summary 必有（404 已在加载层处理）。
+function summaryPanel(d, taskId) {
+  const s = d.summary || {};
+  const pending = s.pendingControl || '';
+  const reasonCode = s.reasonCode || '';
+  return `${riskStrip(d, taskId)}
+  <div class="mt14">${actionPanel(d, taskId)}</div>
+  <div class="grid two mt14">
     ${card({
       title: '任务标识',
       hint: 'summary',
@@ -75,6 +337,15 @@ function summaryPanel(d) {
         ['taskVersion', `<span class="mono">v${esc(strNum(s.taskVersion))}</span>`],
         ['当前步骤', `<span class="mono">${esc(s.currentStepId || '—')}</span>`],
         ['车辆 / 车型', `${esc(s.vehicleId || '—')} · ${esc(s.machineType || '—')}`],
+        ['待决控制', pending
+          ? `${badge(pending, 'warn')}<div class="tiny muted-2">${esc(pending === 'PAUSE_REQUESTED'
+            ? '暂停排队中：任务仍为执行中，到段边界才落「已暂停」'
+            : '服务端登记的待决控制标记')}</div>`
+          : '<span class="muted-2">无（pendingControl 为空）</span>'],
+        ['原因码 / 下一步', reasonCode
+          ? `<span class="mono">${esc(reasonCode)}</span>${REASON_HINTS[reasonCode] ? ` · ${esc(REASON_HINTS[reasonCode][0])}` : ' · <span class="muted-2">未映射原因码（保留原码）</span>'}
+             <div class="tiny muted-2">下一步：${esc(s.nextAction || (REASON_HINTS[reasonCode] || [])[1] || '—')}</div>`
+          : '<span class="muted-2">无（reasonCode 为空 = 无需说明）</span>'],
         ['激活版本', `<span class="mono">${esc(s.activationId || '—')}</span>`],
         ['创建 / 更新', `${esc(fmtAt(s.createdAt, true))} / ${esc(fmtAt(s.updatedAt, true))}`],
         ['归档', boolOf(s.archived) ? badge('已归档', '') : '<span class="muted-2">否</span>'],
@@ -235,14 +506,14 @@ function gatePanel(taskId, summary) {
 
 export function render(ctx) {
   const taskId = ctx.taskId || '';
+  // 处置按钮要在读到任务状态/版本后才能算使能，先占位、加载完成后填充（见 mount）。
   const actions = [
     '<label class="tiny muted" style="display:inline-flex;gap:6px;align-items:center"><input type="checkbox" id="tdPayload" checked> 包含载荷</label>',
-    '<button class="btn sm" disabled title="V1.1 只读版不提供任务控制（暂停/恢复接口待接入）">暂停/恢复<span class="stub">只读版</span></button>',
-    '<button class="btn sm danger" disabled title="V1.1 只读版不提供人工接管入口（接口待接入）">发起接管<span class="stub">只读版</span></button>',
+    '<span class="row" style="gap:6px;flex-wrap:wrap" data-action-slot><span class="tiny muted-2">读取任务状态后给出处置判定…</span></span>',
     '<a class="btn sm ghost" href="#/tasks">返回列表</a>',
   ].join('');
   return `
-    ${pageHead(`${taskId || '（缺失 taskId）'} · 任务详情`, 'GET /console/tasks/{taskId} · D22 只读接口；子块失败按契约降级展示', actions)}
+    ${pageHead(`${taskId || '（缺失 taskId）'} · 任务详情`, 'GET /console/tasks/{taskId} · D22 只读接口；处置区按 D23/D24 阶段判定启用按钮', actions)}
     ${sourceBanner('live', '任务概要/步骤/VersionSet/载荷/交接来自 D22 只读接口；命令证据仍走 Q11 只读接口。')}
     <div class="mt14">
       ${tabs(TABS, 'summary')}
@@ -255,11 +526,17 @@ export function render(ctx) {
     </div>
     ${apiPanel([
       { status: 'existing', path: 'GET /api/v1/sites/{siteId}/console/tasks/{taskId}', note: 'D22 任务详情（真实只读，task.read；支持 includePayload）' },
+      { status: 'existing', path: 'POST /api/v1/sites/{siteId}/console/tasks/{taskId}/cancel', note: 'D23 取消（写；载货取消需双人确认令牌）' },
+      { status: 'existing', path: 'POST /api/v1/sites/{siteId}/console/tasks/{taskId}/pause', note: 'D23 暂停（写；执行中只接段边界，记 PAUSE_REQUESTED）' },
+      { status: 'existing', path: 'POST /api/v1/sites/{siteId}/console/tasks/{taskId}/resume', note: 'D23 恢复（写；六项校验，不提供强制恢复）' },
+      { status: 'existing', path: 'POST /api/v1/sites/{siteId}/console/tasks/{taskId}/reassign', note: 'D24 腿级改派（写；已载货腿需双人确认）' },
+      { status: 'existing', path: 'POST /api/v1/sites/{siteId}/console/takeovers', note: 'N04 第一段：接管工单（写；forced=true 需双人确认）' },
+      { status: 'existing', path: 'POST /api/v1/sites/{siteId}/console/takeovers/{takeoverId}/confirm', note: 'N04 第二段：现场确认（写；单人实名）' },
+      { status: 'existing', path: 'POST /api/v1/sites/{siteId}/console/task-action-tokens', note: '双人确认令牌签发（写；第二操作者签发，一次性 10 分钟）' },
       { status: 'existing', path: 'GET /api/v1/sites/{siteId}/evidence/commands', note: 'Q11 命令证据（真实只读，evidence.read；需人工点击查询）' },
       { status: 'existing', path: 'POST /api/v1/sites/{siteId}/evidence-exports', note: 'Q11 异步导出（写；V1.1 只读版不调用）' },
       { status: 'existing', path: 'POST /api/v1/sites/{siteId}/dispatch-reevaluations', note: 'Q12 申请复核（写；V1.1 只读版不调用）' },
-      { status: 'none', path: 'POST /api/v1/sites/{siteId}/tasks/{taskId}/control', note: '契约未覆盖（Q11 仅证据与导出，不含任务控制），待后端排期' },
-    ], { note: '子块失败语义（契约 §2.4）：versions/steps/payload/handovers 失败时 HTTP 仍 200，页面按 blockErrors / unavailableBlocks 降级。' })}`;
+    ], { note: '子块失败语义（契约 §2.4）：versions/steps/payload/handovers 失败时 HTTP 仍 200，页面按 blockErrors / unavailableBlocks 降级；处置写入失败按服务端稳定拒绝码展示（不翻译成模糊文案）。' })}`;
 }
 
 // evidenceShell 命令证据：Q11 只读，需人工点击才查询（避免 URL taskId 自动触发）。
@@ -280,8 +557,20 @@ function evidenceShell() {
 export async function mount(root, ctx) {
   const taskId = ctx.taskId || '';
   const payloadToggle = root.querySelector('#tdPayload');
+  const actionSlot = root.querySelector('[data-action-slot]');
   let summary = null;
+  let detail = null;
   let includePayload = true;
+
+  // setActions 在读到任务状态后填充页头处置按钮（阶段判定与处置区卡片同源）。
+  const setActions = (d) => {
+    if (!actionSlot) return;
+    if (!d) {
+      actionSlot.innerHTML = '<span class="tiny muted-2">任务状态未读到，处置入口不可用</span>';
+      return;
+    }
+    actionSlot.innerHTML = actionRows(d).map((r) => actionButton(r)).join('');
+  };
 
   const setPanel = (name, html) => {
     const el = root.querySelector(`[data-tab-body="${name}"]`);
@@ -298,7 +587,9 @@ export async function mount(root, ctx) {
       const query = includePayload ? {} : { includePayload: 'false' };
       const d = await consoleReadApi.taskDetail(taskId, query);
       summary = d.summary || null;
-      setPanel('summary', summaryPanel(d));
+      detail = d;
+      setActions(d);
+      setPanel('summary', summaryPanel(d, taskId));
       setPanel('steps', stepsPanel(d));
       setPanel('payload', payloadPanel(d, includePayload));
       setPanel('handover', handoverPanel(d));
@@ -315,10 +606,36 @@ export async function mount(root, ctx) {
         ? emptyState('任务不存在', '契约返回 TASK_NOT_FOUND：taskId 可能已过保留期或输入有误；请回到任务列表重新选择。', '<a class="btn sm" href="#/tasks">返回任务列表</a>')
         : errorState(err, '任务详情读取失败（task.read）');
       setPanel('summary', hint);
+      setActions(null);
       ['steps', 'payload', 'handover', 'gate'].forEach((k) => setPanel(k, gapState('任务概要读取失败，子块未加载。')));
       bindRetry(root.querySelector('[data-tab-body="summary"]'), loadDetail);
     }
   };
+
+  // 处置区动作：按钮在页头与卡片内各有一份，统一用事件委托（data-task-action）。
+  root.addEventListener('click', (e) => {
+    const actionBtn = e.target.closest('[data-task-action]');
+    if (actionBtn && detail) {
+      const action = actionBtn.getAttribute('data-task-action');
+      openTaskAction({
+        action,
+        taskId,
+        task: detail.summary || {},
+        stageHtml: stageBlock(detail),
+        dualSuspected: cargoEvidence(detail),
+        onChanged: loadDetail,
+      });
+      return;
+    }
+    const confirmBtn = e.target.closest('[data-takeover-confirm]');
+    if (confirmBtn) {
+      openTakeoverConfirm({
+        takeoverId: confirmBtn.getAttribute('data-takeover-confirm'),
+        taskId,
+        onChanged: loadDetail,
+      });
+    }
+  });
 
   root.querySelectorAll('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
