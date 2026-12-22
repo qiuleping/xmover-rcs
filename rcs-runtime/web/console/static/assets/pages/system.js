@@ -163,17 +163,14 @@ function modeCard(d) {
   });
 }
 
-// gateActors 渲染门禁审批信息：actor/ticket/approvers/scope/bootId 五项同属
-// redactedFields 的 gates[] 路径，打码时整格显示灰锁，避免逐项 — 被误读为缺失。
+// gateActors 渲染门禁审批信息：actor/ticket 与 approvers/scope/bootId 同属
+// redactedFields 的 gates[] 路径，整格统一打码为灰锁；字段清单见卡片脚注。
 function gateActors(d, g) {
   const paths = ['gates[].actor', 'gates[].ticket', 'gates[].approvers', 'gates[].scope', 'gates[].bootId'];
   if (paths.some((p) => isRedacted(d, p))) {
     return lockedValue('', '无权限读取：gates[].actor/ticket/approvers/scope/bootId 由服务端按 redactedFields 打码（需要 system.read.sensitive）');
   }
-  const approvers = (g.approvers || []).map((v) => esc(v)).join('、') || '—';
-  return `${esc(g.actor || '—')}<div class="muted-2 mono tiny">${esc(g.ticket || '—')}</div>
-    <div class="muted-2">批准：${approvers}</div>
-    <div class="muted-2 mono tiny">${esc(g.scope || '—')} · ${esc(g.bootId || '—')}</div>`;
+  return `${esc(g.actor || '—')}<div class="muted-2 mono">${esc(g.ticket || '')}</div>`;
 }
 
 function gatesCard(d) {
@@ -196,7 +193,7 @@ function gatesCard(d) {
         { label: 'gate', cls: 'mono', render: (g) => esc(g.gate || '—') },
         { label: 'approved', render: (g) => (boolOf(g.approved) ? badge('已放行', 'ok') : badge('未放行', 'danger')) },
         { label: 'epoch', cls: 'num mono', render: (g) => (g.epoch === undefined ? '—' : esc(g.epoch)) },
-        { label: 'actor / ticket / 批准', cls: 'tiny', render: (g) => gateActors(d, g) },
+        { label: 'actor / ticket', cls: 'tiny', render: (g) => gateActors(d, g) },
         { label: 'approvedAt / expiresAt', cls: 'tiny mono', render: (g) => `${esc(fmtAt(g.approvedAt, true))}<div class="muted-2">${esc(fmtAt(g.expiresAt, true))}</div>` },
         { label: 'reason / error', cls: 'tiny', render: (g) => `${esc(g.reason || '—')}${g.error ? `<div style="color:var(--danger)">${esc(g.error)}</div>` : ''}` },
       ],
