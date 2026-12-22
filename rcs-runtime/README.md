@@ -68,8 +68,8 @@ Linux CI 定义见 [.github/workflows/ci.yml](../.github/workflows/ci.yml)（Q09
 
 | 层 | 触发条件 | 检查内容 |
 | --- | --- | --- |
-| fast（PR 快层） | `pull_request`（open/synchronize/reopen/label） | `gofmt -l`、`go vet`、`go build ./cmd/...`、`scripts/check-generated.sh`、`go test ./internal/... ./tests/contract/...` |
-| full（集成 + e2e） | `push` 到 `master`、`schedule`（UTC 18:30 / 北京 02:30 夜间）、`workflow_dispatch`、PR 打上 `full-ci` 标签 | 快层全部检查 + `docker compose config` 编排校验 + 真实 PostgreSQL 集成 + 多进程 e2e |
+| fast（PR 快层） | `pull_request`（open/synchronize/reopen/label） | `gofmt -l`、`go vet`、`go build ./cmd/...`、`scripts/check-generated.sh`、`go test $UNIT_TEST_PKGS`（即 `./internal/... ./tests/contract/...`） |
+| full（集成 + e2e） | `push` 到 `master`、`schedule`（UTC 18:30 / 北京 02:30 夜间）、`workflow_dispatch`、PR 打上 `full-ci` 标签 | 快层全部检查 + `tests/ha` 故障注入 + `docker compose config` 编排校验 + 真实 PostgreSQL 集成 + 多进程 e2e（集成与 e2e 各只跑一次，单元步骤不再重复跑这两个包） |
 
 PR 默认只付快层成本，集成与 e2e 合批到 master 之后（或夜间、或手动加 `full-ci` 标签）才跑；脚本仍以显式 `bash` 调用且 Git 记录可执行位，集成/e2e 脚本在依赖不健康、无场景或必需用例被跳过（`--- SKIP`）时明确失败。
 
@@ -297,3 +297,5 @@ PR 默认只付快层成本，集成与 e2e 合批到 master 之后（或夜间�
 PostgreSQL 口径核对：`deploy/compose.dev.yaml`、`scripts/test-integration.sh`、`scripts/test-e2e.sh` 三处同为 17.12（后两者改为从 compose 读取镜像标签并断言 `17.12`，漂移即失败），本次核对未发现版本偏差。沙箱无 Docker 且未设置 `RCS_TEST_PG_URL` 时由 embedded-postgres 16.4 兜底，属环境限制，未据此改动测试逻辑；真 PG 17.12 由 CI 全量层与 `test-integration.sh` 覆盖。
 
 `scripts/test-affected.sh` 已在副本仓库按 `internal/core/policy`、`internal/lua`、`tests/contract`、`internal/store`、工程外文档、无 Go 包目录等场景逐条验证：可归属包精确到最近 Go 包并补齐反向依赖，共享路径与推断失败均退回全量单测。
+
+2026-12-22 合批后全量层去重（基线 `origin/master` `794e827`）：`构建与单元测试` 原用 `go test ./...`，`tests/integration` 在该步用 embedded-postgres 又跑一遍（CI 约 203s），紧接着 `依赖健康与集成门禁` 再用 compose（PostgreSQL 17.12 + redis + mosquitto）在真库上跑一遍（约 228s），同一套集成用例付两次成本。现将单元/契约范围收敛为工作流级 `UNIT_TEST_PKGS`（`./internal/... ./tests/contract/...`），快层 `fast` 与全量层该步骤共用同一份定义；该步骤命令改为 `go vet ./...`、`go test $UNIT_TEST_PKGS ./tests/ha/...`、`go build ./cmd/...`，即只额外挂 `tests/ha`（进程内 embedded-postgres，不依赖编排，保留原有覆盖）。`tests/integration` 与 `tests/e2e` 只由各自的 compose 门禁各跑一次；`go vet ./...` 仍覆盖这两个被排除的包，编译问题不漏检。本地等价实测（Go 依赖缓存预热、`go test -count=1`）：旧命令 `go vet ./... && go test ./... && go build ./cmd/...` 393s（其中 `tests/integration` 328.5s、`tests/e2e` 20.2s、`tests/ha` 36.7s），新命令 83s（`tests/ha` 33.4s），单次全量层减少约 310s；按 CI 实测口径（集成 203s）预计 master 合批反馈缩短约 3.5 分钟。
