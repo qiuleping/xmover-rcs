@@ -778,6 +778,28 @@ func facilityActionPrefixPredicate(kind string) string {
 	return "(" + strings.Join(parts, " OR ") + ")"
 }
 
+// facilityClassifiedKinds 是可归类的设施 kind 全集（与 facilityKindOf 的输出一致，
+// 不含 RESOURCE/UNKNOWN 这两个非类别取值）。
+var facilityClassifiedKinds = []string{"GATE", "ELEVATOR", "CARGO_LIFT", "CONVEYOR", "CHARGER"}
+
+// facilityUnclassifiedPredicate 生成「未归类资源」的只读谓词：不属于任何已知设施
+// 动作前缀（门/电梯/提升机/输送线/充电桩）。前缀仍取自 periph.FacilityKindPrefixes，
+// 与 facilityKindOf 的 RESOURCE 回落口径同源，避免筛选与展示不一致。
+func facilityUnclassifiedPredicate() string {
+	parts := make([]string, 0, len(facilityClassifiedKinds))
+	for _, kind := range facilityClassifiedKinds {
+		predicate := facilityActionPrefixPredicate(kind)
+		if predicate == "false" {
+			continue
+		}
+		parts = append(parts, predicate)
+	}
+	if len(parts) == 0 {
+		return "true"
+	}
+	return "NOT (" + strings.Join(parts, " OR ") + ")"
+}
+
 // listConsoleFacilities 返回设施清单与未决动作。
 func (s *Store) listConsoleFacilities(ctx context.Context, siteID string,
 	req *rcsv1.ListFacilitiesRequest, query, kind string) (*rcsv1.ListFacilitiesReply, error) {
@@ -808,8 +830,9 @@ func (s *Store) listConsoleFacilities(ctx context.Context, siteID string,
 			// 推导结果不会出现 UNKNOWN（未知前缀一律回落 RESOURCE）。
 			where += " AND false"
 		case "RESOURCE":
-			// 非充电桩的非充电动作资源（含无设施动作的普通资源）。
-			where += " AND q.charger_id='' AND q.last_action_type NOT LIKE 'charger.%'"
+			// 未归类资源：无充电桩主数据，且动作前缀不属于任何已知设施类别
+			// （门/电梯/提升机/输送线/充电桩），与 facilityKindOf 回落 RESOURCE 同口径。
+			where += " AND q.charger_id='' AND " + facilityUnclassifiedPredicate()
 		case "CHARGER":
 			// 充电桩主数据优先；无主数据但动作前缀为 charger. 也归充电桩。
 			where += " AND (q.charger_id <> '' OR q.last_action_type LIKE 'charger.%')"
