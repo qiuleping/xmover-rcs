@@ -108,8 +108,6 @@ func TestSixServiceReleaseReauthorizationE2E(t *testing.T) {
 	mapAddr := freePort(t)
 	mapHTTPAddr := freePort(t)
 	apiAddr := freePort(t)
-	simCtrlAddr := freePort(t)
-	simCBAddr := freePort(t)
 
 	startBinary(t, "rcs-lua", []string{
 		"RCS_SITE_ID=" + siteID, "RCS_GRPC_ADDR=" + luaAddr,
@@ -136,37 +134,40 @@ func TestSixServiceReleaseReauthorizationE2E(t *testing.T) {
 		"RCS_VDA_VEHICLE_TYPES=" + firstVehicle + "=SIM-01," + secondVehicle + "=SIM-01",
 		"RCS_CORE_ADDR=" + coreAddr,
 	})
-	startBinary(t, "rcs-api", []string{
-		"RCS_SITE_ID=" + siteID, "RCS_WMS_CLIENT_ID=sim-wms-01",
-		"RCS_CORE_ADDR=" + coreAddr, "RCS_HTTP_ADDR=" + apiAddr,
-		"RCS_WMS_CALLBACK_STATUS_URL=http://" + simCBAddr + "/external/v2.0/task/status",
-		"RCS_WMS_CALLBACK_CLIENT_ID=RCS-01",
-	})
 	for _, probe := range []struct{ addr, what string }{
 		{luaAddr, "rcs-lua"}, {periphAddr, "rcs-periph"}, {coreAddr, "rcs-core"},
 		{mapAddr, "rcs-map gRPC"}, {mapHTTPAddr, "rcs-map HTTP"},
-		{vdaAddr, "rcs-vda5050"}, {apiAddr, "rcs-api"},
+		{vdaAddr, "rcs-vda5050"},
 	} {
 		waitTCP(t, probe.addr, probe.what)
 	}
 	waitReady(t, "http://"+mapHTTPAddr+"/readyz", "rcs-map 就绪")
-	waitReady(t, "http://"+apiAddr+"/readyz", "rcs-api 就绪")
 
 	// 地图几何只能经 rcs-map 发布链路产生（禁止测试直插几何）。
 	release := q1e2eActivateMap(t, mapAddr, siteID)
 	mapRevision := q1e2eMapRevision(t, conn, siteID, release)
 	q1e2eAssertProjection(t, conn, siteID, release, mapRevision)
 
-	startBinary(t, "rcs-simulator", []string{
+	// 仿真器控制/回调端口由内核在子进程 bind 瞬间分配（127.0.0.1:0 + 打印实际地址），
+	// 避免预分配端口的 TOCTOU 抢占；api 的回传地址必须指向真实回调端口，故 api 后启动。
+	simCtrlAddr, simCBAddr, simProc := startSimulatorPrinted(t, []string{
 		"RCS_SIM_SITE_ID=" + siteID, "RCS_SIM_WMS_CLIENT_ID=sim-wms-01",
-		"RCS_SIM_API_ADDR=http://" + apiAddr, "RCS_SIM_CB_ADDR=" + simCBAddr,
-		"RCS_SIM_HTTP_ADDR=" + simCtrlAddr, "RCS_SIM_MQTT_ADDR=" + broker,
+		"RCS_SIM_API_ADDR=http://" + apiAddr,
+		"RCS_SIM_MQTT_ADDR=" + broker,
 		"RCS_SIM_NS=rcs/sim",
 		"RCS_SIM_VEHICLES=" + firstVehicle + ":2.1.0," + secondVehicle + ":2.1.0",
 		"RCS_SIM_MAP_VERSION=" + mapRevision,
 	})
-	waitTCP(t, simCtrlAddr, "rcs-simulator 控制")
-	waitReady(t, "http://"+simCtrlAddr+"/readyz", "rcs-simulator 就绪")
+	startBinary(t, "rcs-api", []string{
+		"RCS_SITE_ID=" + siteID, "RCS_WMS_CLIENT_ID=sim-wms-01",
+		"RCS_CORE_ADDR=" + coreAddr, "RCS_HTTP_ADDR=" + apiAddr,
+		"RCS_WMS_CALLBACK_STATUS_URL=http://" + simCBAddr + "/external/v2.0/task/status",
+		"RCS_WMS_CALLBACK_CLIENT_ID=RCS-01",
+	})
+	waitTCP(t, apiAddr, "rcs-api")
+	waitReady(t, "http://"+apiAddr+"/readyz", "rcs-api 就绪")
+	waitTCP(t, simCtrlAddr, "rcs-simulator 控制", simProc)
+	waitReady(t, "http://"+simCtrlAddr+"/readyz", "rcs-simulator 就绪", simProc)
 
 	// 两台车都必须上线并上报位姿：订单编译要求起点带地图与真实坐标。
 	for _, vehicleID := range []string{firstVehicle, secondVehicle} {
