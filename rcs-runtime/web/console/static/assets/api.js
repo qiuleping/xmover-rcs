@@ -21,8 +21,69 @@ export class ApiError extends Error {
   }
 }
 
+// codeOf 从「稳定码: 说明」形式的 msg 里取出稳定码。
+//
+// PR #70 的写路由里，业务拒绝由核心用 status.Errorf(codes.X, "CODE: 说明") 返回，
+// 只有一部分错误附带 ErrorDetail（reason 字段）。所以稳定码既可能出现在信封的
+// reason 上，也可能是 msg 的首段——两者都要能取到，界面才能显示码而不是只显示中文。
+export function codeOf(text) {
+  const m = /^\s*([A-Z][A-Z0-9_]{3,})\s*:/.exec(String(text || ''));
+  return m ? m[1] : '';
+}
+
+// REASON_HINTS 是任务处置与任务状态的稳定原因码字典（只做「人话 + 下一步」解释，
+// 不改变任何判定）。口径来源：PR #70 的 core 拒绝码常量（internal/core/control.go、
+// reassign.go、console_write.go）与详情投影 controlReasonHints。
+// 未收录的码一律原样展示并标注「未映射」，与 fleet.js 的 BLOCK_REASONS 约定一致。
+export const REASON_HINTS = {
+  // ---- 双人确认（载货取消 / 已载货腿改派 / 强制接管）----
+  DUAL_CONFIRMATION_REQUIRED: ['该动作需第二操作者确认', '由另一名操作者签发确认令牌后，携带令牌重新提交；本次未产生任何物理动作'],
+  DUAL_CONFIRMATION_INVALID: ['确认令牌不可用', '令牌可能过期、已被使用、动作/目标不匹配，或由同一主体签发并提交；请重新签发（一次性，10 分钟）'],
+  DUAL_CONFIRMATION_NOT_REQUIRED: ['该动作不需要双人确认', '单人实名执行即可，令牌不参与判定'],
+  // ---- 取消 ----
+  CANCEL_IN_TRANSFER: ['货物交接中不允许普通取消', '等交接收尾后重试，或转人工接管（takeover.create）；本次零物理写'],
+  NO_SAFE_STOP_POINT: ['执行中取消缺少合法停靠点', '改查站点冻结停靠点配置，或转人工接管'],
+  // ---- 暂停 ----
+  PAUSE_IN_TRANSFER: ['交接中或持货时不允许暂停', '等交接完成（货物落位）后再暂停'],
+  // 对照稿提议的边界超时告警码，服务端本期未落地；仅用于「万一上游加了这个码」时不显示原码裸奔。
+  PAUSE_BOUNDARY_TIMEOUT: ['暂停到段边界超时（对照稿提议码，本期服务端未落地）', '继续等待段末并核对告警；本版没有撤销暂停意图的接口'],
+  // ---- 恢复六项校验 ----
+  TASK_VERSION_CONFLICT: ['任务版本已推进', '重新读取任务详情，用最新 taskVersion 再试'],
+  VEHICLE_REBOUND: ['车辆绑定已变化', '改走腿级改派，不要期望原地恢复'],
+  AUTHORIZATION_EXPIRED: ['授权已过期或版本已变', '原段失效：服务端按 REDISPATCH 回待调度重新派车'],
+  SITE_NOT_READY: ['站点非生产态', '等站点恢复生产态与租约后再恢复'],
+  BINDING_VERSION_CHANGED: ['地图/流程/激活版本已变化', '走 D09 在途兼容流程，不要强制恢复'],
+  RESOURCE_PROTECTED: ['目标段资源被他人占用/冻结', '等资源释放，或改派到其它车'],
+  // ---- 状态与改派 ----
+  TASK_STATE_CONFLICT: ['当前任务状态不接受该动作', '按详情页阶段判定重选动作（已暂停才能恢复、终态不可再控制）'],
+  CANCEL_STALLED: ['取消停在处理中（对照稿提议码，服务端暂未返回）', '按停稳证据等待收尾，或转人工接管'],
+  REASSIGN_REQUIRES_BOUNDARY: ['存在在途动作，不能立刻改派', '先暂停到段边界（或等到段末）再改派'],
+  REASSIGN_WITH_CARGO_FORBIDDEN: ['已载货腿默认禁止改派', '站点未开启「落货后改派」；先落货，或转人工接管'],
+  REASSIGN_WITH_CARGO_PENDING_DROP: ['货物尚未落位', '先完成落货，再改派'],
+  REASSIGN_IN_TRANSFER: ['车辆交接中不可改派', '等交接完成后重试'],
+  REASSIGN_DISABLED: ['站点未启用在途控制', '该站点 RCS_D23_CONTROL_MODE=off，腿级改派不可用'],
+  NO_VEHICLE_ASSIGNED: ['任务当前没有绑定车辆', '无需改派：任务已在等待调度'],
+  TASK_IN_RECONCILIATION: ['取消处理中或对账中不可改派', '等对账/取消收尾后再决定'],
+  // ---- 接管 ----
+  TAKEOVER_DISABLED: ['站点未启用在途控制', '接管工单不可用，需运维确认 RCS_D23_CONTROL_MODE'],
+  TAKEOVER_NOT_FOUND: ['接管工单不存在', '可能已过保留期或 takeoverId 有误'],
+  TAKEOVER_STATE_CONFLICT: ['接管工单状态不允许该操作', '只有 PENDING 可现场确认；已确认的工单不再重复确认'],
+  TAKEOVER_ALREADY_OPEN: ['该任务已有未收尾接管工单', '先处理已有工单（现场确认或收尾），不要重复开单'],
+  // ---- 任务详情的解释性原因码（详情投影 controlReasonHints）----
+  CANCEL_SCOPE_MISSING: ['取消范围未固定', '补齐取消范围后等待停稳证据'],
+  CANCEL_AWAITING_STOP_EVIDENCE: ['取消处理中：等待车辆停稳证据', '等车辆在合法停靠点停稳后自动收尾；无需重复发起取消'],
+  CANCEL_CARGO_PENDING_DROP: ['载货取消待落货', '处理待落货接管工单（现场落货并确认）后收尾'],
+  PAUSED: ['已暂停', '恢复需通过六项校验；车辆绑定变化时走改派'],
+  PAUSED_REDISPATCHED: ['已回待调度重新派车', '等待调度重新选车；无需再点恢复'],
+  PAUSE_PENDING_BOUNDARY: ['暂停排队中：到段边界才生效', '任务仍是执行中，在途动作不中断；到段末自动落「已暂停」'],
+  RESULT_UNKNOWN: ['命令结果未知', '先对账确认现场结果，再做取消/恢复/改派'],
+  RESOURCE_PROTECTED_HINT: ['目标资源被保护', '等释放或改派'],
+  ACTION_ACCESS_DENIED: ['缺少该动作码授权', '需要服务端 console_grants 授予对应动作码；不提示授权表内部细节'],
+};
+
 // explain 在服务端未给 msg 时给出稳定原因码解释（22 / 22-1 契约）。
 function explain(status, code, reason) {
+  if (reason && REASON_HINTS[reason]) return `${reason}：${REASON_HINTS[reason][0]}`;
   const byReason = {
     UNAUTHORIZED: 'UNAUTHORIZED：控制台令牌缺失或未登记（RCS_API_CONSOLE_TOKENS）',
     SITE_ACCESS_DENIED: 'SITE_ACCESS_DENIED：令牌站点、路径站点或服务端站点不一致',
@@ -104,11 +165,13 @@ export async function request(path, { method = 'GET', query, body, token, meta }
     const bodyReason = payload && payload.reason;
     const bodyCode = payload && payload.code;
     const rawMsg = (payload && payload.msg) || explain(resp.status, bodyCode, bodyReason);
+    // 稳定码优先取信封 reason；缺失时从「CODE: 说明」的 msg 首段提取（PR #70 写路由常见形态）。
+    const stable = bodyReason || codeOf(rawMsg);
     throw new ApiError({
       status: resp.status,
       code: bodyCode,
-      msg: sanitizeMsg(resp.status, rawMsg, bodyReason),
-      reason: bodyReason,
+      msg: sanitizeMsg(resp.status, rawMsg, bodyReason || stable),
+      reason: stable,
       issues: payload && payload.issues,
       path: url,
       requestId,
@@ -165,8 +228,30 @@ export const consoleReadApi = {
   productionState: (meta) => request('/console/production-state', { meta }),
 };
 
-// downloadExport 以 Bearer 拉取已就绪制品并触发浏览器保存。
-// 返回 { sizeBytes, sha256 }（十六进制），供页面与服务端 sha256 比对。
+// D23/D24 处置写端点（PR #70 · feat/d23-d24-console-write）。
+//
+// 七个 POST：四个任务动作（cancel/pause/resume/reassign）、接管创建、接管现场确认、
+// 以及第二操作者签发一次性确认令牌。请求体字段由 api/console_write.go 的
+// DisallowUnknownFields 严格校验：多一个字段就 400 INVALID_REQUEST，所以这里只传
+// 契约里存在的键（不要传 undefined 之外的“猜字段”）。
+//
+// 令牌语义（core.requireDualConfirmTx）：绑定「动作 + 目标」，一次性、10 分钟有效，
+// 且**签发人不得等于提交人**；因此界面上的第二人只能「签发令牌」，提交仍由发起人完成。
+export const consoleActionApi = {
+  taskAction: (taskId, action, body, meta) => request(
+    `/console/tasks/${encodeURIComponent(taskId)}/${action}`, { method: 'POST', body, meta },
+  ),
+  createTakeover: (body, meta) => request('/console/takeovers', { method: 'POST', body, meta }),
+  confirmTakeover: (takeoverId, body, meta) => request(
+    `/console/takeovers/${encodeURIComponent(takeoverId)}/confirm`, { method: 'POST', body, meta },
+  ),
+  // token 传入第二操作者自己的控制台令牌：本请求的 principal 就是签发人。
+  issueActionToken: (body, token) => request('/console/task-action-tokens', {
+    method: 'POST', body, token,
+  }),
+};
+
+// downloadExport 以 Bearer 拉取已就绪制品并触发浏览器保存。// 返回 { sizeBytes, sha256 }（十六进制），供页面与服务端 sha256 比对。
 export async function downloadExport(exportId, filename) {
   const url = `/api/v1/sites/${encodeURIComponent(state.siteId)}/evidence-exports/${encodeURIComponent(exportId)}/download`;
   const resp = await fetch(url, { headers: { Authorization: `Bearer ${state.token}` } });

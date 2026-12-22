@@ -36,6 +36,14 @@ export const PERMISSIONS = [
   { code: 'evidence.export', label: '证据导出' },
   { code: 'dispatch.reevaluate', label: '派发门禁申请复核' },
   { code: 'dispatch.reevaluation.read', label: '派发门禁复核查看' },
+  // D23/D24 任务处置六细码（PR #70，与 rcs-core 的 console_grants 行同名）。
+  // task.control 保留为粗粒度兜底，实际判定用下面六个细码。
+  { code: 'task.cancel', label: '取消任务' },
+  { code: 'task.pause', label: '暂停任务' },
+  { code: 'task.resume', label: '恢复任务' },
+  { code: 'task.reassign', label: '腿级改派' },
+  { code: 'takeover.create', label: '创建接管工单' },
+  { code: 'takeover.confirm', label: '接管现场确认' },
 ];
 
 const ALL = PERMISSIONS.map((p) => p.code);
@@ -53,7 +61,9 @@ export const ROLES = [
     perms: ['dashboard.read', 'task.read', 'task.control', 'fleet.read', 'map.read',
       'alarm.read', 'alarm.ack', 'takeover.request', 'report.read', 'ops.read',
       'system.read',
-      'callback.read', 'evidence.read', 'dispatch.reevaluate', 'dispatch.reevaluation.read'],
+      'callback.read', 'evidence.read', 'dispatch.reevaluate', 'dispatch.reevaluation.read',
+      // D23/D24：调度员执行四个任务动作并创建常规接管；强制接管仍需现场负责人确认。
+      'task.cancel', 'task.pause', 'task.resume', 'task.reassign', 'takeover.create'],
   },
   {
     roleId: 'ops',
@@ -72,6 +82,7 @@ export const ROLES = [
     desc: '现场处置：确认接管、模式与载荷核对、恢复确认',
     scopeType: 'area',
     scopeId: 'F1-B',
+    // 现场负责人已含 takeover.confirm：它既是 V1.1 的粗粒度码，也是 D23/D24 的细码。
     perms: ['dashboard.read', 'task.read', 'fleet.read', 'alarm.read',
       'takeover.request', 'takeover.confirm', 'evidence.read', 'dispatch.reevaluation.read'],
   },
