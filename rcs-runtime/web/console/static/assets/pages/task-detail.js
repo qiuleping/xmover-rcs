@@ -1,6 +1,6 @@
 // 任务详情：对接 D22 只读接口 GET /console/tasks/{taskId}。
 //
-// 契约见 doc/22-1D22运营态势只读接口契约.md §4：
+// 契约见 rcs-runtime/doc/22-1D22运营态势只读接口契约.md §4：
 // - 概要/步骤/VersionSet/载荷/交接来自详情响应；子块失败时 HTTP 仍 200，
 //   通过 blockErrors[] / unavailableBlocks[] 标注，页面按子块降级，不整页报错；
 // - includePayload=false 时省略 payload，页面不显示载荷块；

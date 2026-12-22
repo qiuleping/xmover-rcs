@@ -1,6 +1,6 @@
 // 车辆 / 设施 / 资源与交通：对接 D22 只读接口。
 //
-// 契约见 doc/22-1D22运营态势只读接口契约.md §5–§8：
+// 契约见 rcs-runtime/doc/22-1D22运营态势只读接口契约.md §5–§8：
 // - GET /console/devices：车辆清单、在线/位姿/门禁 blockReasons/快照龄期；
 // - GET /console/facilities：设施清单与未决动作（含 inventoryBasis / gaps）；
 // - GET /console/resources：资源账本、预约、冻结/未知计数；
