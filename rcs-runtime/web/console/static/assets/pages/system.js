@@ -189,18 +189,28 @@ function modeCard(d) {
   });
 }
 
+// gateMissingHtml 渲染 gates 子块降级时「字段未下发」的占位：
+// 契约 22-1 新增把 gates 列入 blockErrors[].block / unavailableBlocks[]，此时门禁表仍按
+// 已下发内容渲染，缺失字段用本占位标注，既不读成空值（—），也不读成打码灰锁（无权限）。
+function gateMissingHtml() {
+  return '<span class="locked" title="gates 子块降级（blockErrors / unavailableBlocks 含 gates），该字段本次未下发，不是空值，也不是无权限">未下发</span>';
+}
+
 // gateActorCell 渲染操作者与工单：两个字段逐一按 redactedFields 打码，不再整格吞掉（G-05）。
-function gateActorCell(d, g) {
-  return `${val(d, 'gates[].actor', esc(g.actor || '—'))}<div class="muted-2 mono tiny">${val(d, 'gates[].ticket', esc(g.ticket || '—'))}</div>`;
+// missing 为 true 表示 gates 子块降级、该字段本次未下发。
+function gateActorCell(d, g, missing) {
+  const actor = val(d, 'gates[].actor', g.actor ? esc(g.actor) : (missing ? gateMissingHtml() : esc('—')));
+  const ticket = val(d, 'gates[].ticket', g.ticket ? esc(g.ticket) : (missing ? gateMissingHtml() : esc('—')));
+  return `${actor}<div class="muted-2 mono tiny">${ticket}</div>`;
 }
 
 // gateApprovalCell 给审批人/范围/bootId 留固定展示位（G-05）：运维看到原值，
-// 调度员逐项落到灰锁；三个字段缺失时显示 —，与「无权限」区分。
-function gateApprovalCell(d, g) {
-  const approvers = (g.approvers || []).map((v) => esc(v)).join('、') || '—';
-  return `<div class="tiny">审批人 ${val(d, 'gates[].approvers', approvers)}</div>
-    <div class="tiny">范围 ${val(d, 'gates[].scope', esc(g.scope || '—'))}</div>
-    <div class="tiny mono">bootId ${val(d, 'gates[].bootId', esc(g.bootId || '—'))}</div>`;
+// 调度员逐项落到灰锁；gates 子块降级时未下发的字段落到「未下发」占位。
+function gateApprovalCell(d, g, missing) {
+  const approvers = (g.approvers || []).map((v) => esc(v)).join('、');
+  return `<div class="tiny">审批人 ${val(d, 'gates[].approvers', approvers || (missing ? gateMissingHtml() : esc('—')))}</div>
+    <div class="tiny">范围 ${val(d, 'gates[].scope', g.scope ? esc(g.scope) : (missing ? gateMissingHtml() : esc('—')))}</div>
+    <div class="tiny mono">bootId ${val(d, 'gates[].bootId', g.bootId ? esc(g.bootId) : (missing ? gateMissingHtml() : esc('—')))}</div>`;
 }
 
 // FILE_GATES 是契约固定的两条文件门禁及其顺序：write 是派生态，不是第三个门禁文件。
@@ -250,11 +260,15 @@ function writeState(d) {
   const scopeOK = !!actions && actions.includes('ingress.accept');
 
   // 读失败的块在判定依据里显示「读取失败」，不复用 exists=false / 未发现 等空态措辞。
+  // gates 子块降级时字段可能仍在下发：照样强制 UNKNOWN（见下方 failed 判定），
+  // 已下发的 ingress.approved 只作为参考值展示，不计入判定。
+  const gatesFailed = prodBlockFailed(d, 'gates');
   const modeVal = prodBlockFailed(d, 'mode') ? '读取失败'
     : (boolOf(mode.exists) ? (modeName || '—') : 'mode.exists=false');
   const leaseVal = prodBlockFailed(d, 'lease') ? '读取失败'
     : (boolOf(lease.found) ? (boolOf(lease.active) ? '持有中' : '未激活') : '未发现');
-  const ingressVal = prodBlockFailed(d, 'gates') ? '读取失败'
+  const ingressVal = gatesFailed
+    ? (ingress ? `${boolOf(ingress.approved) ? '已放行' : '未放行'}（降级读取，不计入判定）` : '读取失败')
     : (ingress ? (boolOf(ingress.approved) ? '已放行' : '未放行') : '未返回');
   const grantVal = prodBlockFailed(d, 'degradedGrant') ? '读取失败'
     : (boolOf(grant.found) ? (grantOK ? '当前有效' : (grant.invalidReason || '不可用')) : '未发现');
@@ -262,7 +276,7 @@ function writeState(d) {
   const items = [
     { k: '生产模式', v: modeVal, ok: modeOK },
     { k: '生产租约', v: leaseVal, ok: leaseOK },
-    { k: 'ingress 门禁', v: ingressVal, ok: ingressOK },
+    { k: 'ingress 门禁', v: ingressVal, ok: ingressOK && !gatesFailed },
   ];
   if (degraded) {
     items.push({ k: '降级授权', v: grantVal, ok: grantOK });
@@ -303,12 +317,20 @@ function writeStateBlock(d) {
 
 function gatesCard(d) {
   const gatePaths = ['gates[].actor', 'gates[].ticket', 'gates[].approvers', 'gates[].scope', 'gates[].bootId'];
+  // 契约 22-1 把 gates 也列入 blockErrors[].block / unavailableBlocks[]：
+  // 这是「降级但字段仍可能在场」，不是「字段被省略」，因此表格照常渲染已下发的门禁。
+  const gatesFailed = prodBlockFailed(d, 'gates');
+  const rows = orderedGates(d);
   const write = writeStateBlock(d);
-  const degraded = prodBlockNotice('gates', d);
-  if (degraded) {
-    return card({ id: PV_IDS.gates, cls: 'span-2', title: '三重门禁', hint: '两条文件门禁 + 一个派生写入态', body: `${degraded}${write}` });
-  }
-  if (!boolOf(d.haEnabled)) {
+  const degraded = gatesFailed
+    ? `${prodBlockNotice('gates', d)}<div class="tiny muted-2 mt6">门禁表按本次已下发的 <b>${rows.length}</b> 条照常渲染，缺失字段显示「未下发」占位（不是空值，也不是无权限）；派生写入态因门禁子块降级<strong>一律为 UNKNOWN</strong>，即使门禁字段仍在下发也不判 OPEN。</div>`
+    : '';
+  const note = `<div class="tiny muted-2 mt6">本卡是<strong>两条文件门禁</strong>（<span class="mono">ingress</span>、<span class="mono">dispatch</span>）加<strong>一个派生写入态</strong>，不是三个门禁文件。
+    派生 <span class="mono">write</span> 只读 <span class="mono">ingress</span>，<span class="mono">dispatch</span> 不参与判定，两者可能不一致，不要合并成一个结论。
+    降级态（<span class="mono">ACTIVE_DEGRADED</span>）还需降级授权当前有效且 <span class="mono">scopeJson.allowedActions</span> 含 <span class="mono">ingress.accept</span>。</div>`;
+
+  // 既无门禁也无降级（HA 未启用）：保留空态，不渲染空表。
+  if (!gatesFailed && !boolOf(d.haEnabled) && !rows.length) {
     return card({
       id: PV_IDS.gates,
       cls: 'span-2',
@@ -322,28 +344,32 @@ function gatesCard(d) {
     id: PV_IDS.gates,
     cls: 'span-2',
     title: '三重门禁',
-    hint: '两条文件门禁 + 一个派生写入态',
+    hint: gatesFailed ? '门禁子块降级（可重试）' : '两条文件门禁 + 一个派生写入态',
     right: redactedBadge(d, gatePaths),
-    body: `<div class="mb10">${write}</div>${table({
+    body: `${degraded}<div class="mb10">${write}</div>${table({
       compact: true,
       columns: [
         { label: 'gate', cls: 'mono', render: (g) => esc(g.gate || '—') },
         // siteId 按契约 §9.1 对调度员同样可见，单独成列便于与门禁文件逐项比对（G-04）。
-        { label: 'siteId', cls: 'mono tiny', render: (g) => esc(g.siteId || '—') },
+        { label: 'siteId', cls: 'mono tiny', render: (g) => (g.siteId ? esc(g.siteId) : (gatesFailed ? gateMissingHtml() : '—')) },
         { label: 'approved', render: (g) => (boolOf(g.approved) ? badge('已放行', 'ok') : badge('未放行', 'danger')) },
         { label: 'epoch', cls: 'num mono', render: (g) => (g.epoch === undefined ? '—' : esc(g.epoch)) },
-        { label: 'actor / ticket', cls: 'tiny', render: (g) => gateActorCell(d, g) },
-        { label: '审批人 / 范围 / bootId', cls: 'tiny', render: (g) => gateApprovalCell(d, g) },
+        { label: 'actor / ticket', cls: 'tiny', render: (g) => gateActorCell(d, g, gatesFailed) },
+        { label: '审批人 / 范围 / bootId', cls: 'tiny', render: (g) => gateApprovalCell(d, g, gatesFailed) },
         { label: 'approvedAt / expiresAt', cls: 'tiny mono', render: (g) => `${esc(fmtAt(g.approvedAt, true))}<div class="muted-2">${esc(fmtAt(g.expiresAt, true))}</div>` },
-        { label: 'reason / error', cls: 'tiny', render: (g) => `${esc(g.reason || '—')}${g.error ? `<div style="color:var(--danger)">${esc(g.error)}</div>` : ''}` },
+        // gates[].error 与门禁块降级同源时不再重复一遍错误文本，只指向同一条降级提示。
+        { label: 'reason / error', cls: 'tiny', render: (g) => `${esc(g.reason || '—')}${g.error
+          ? (gatesFailed
+            ? '<div class="tiny muted-2">门禁自身错误：见上方降级提示（同一原因，不重复展开）</div>'
+            : `<div style="color:var(--danger)">${esc(g.error)}</div>`)
+          : ''}` },
       ],
-      rows: orderedGates(d),
-      empty: '门禁列表为空',
-      emptyDesc: 'HA 启用时两条文件门禁应逐项返回；空列表表示服务端未返回，不代表已放行。',
-    })}${redactedFootnote(d, gatePaths)}
-    <div class="tiny muted-2 mt6">本卡是<strong>两条文件门禁</strong>（<span class="mono">ingress</span>、<span class="mono">dispatch</span>）加<strong>一个派生写入态</strong>，不是三个门禁文件。
-    派生 <span class="mono">write</span> 只读 <span class="mono">ingress</span>，<span class="mono">dispatch</span> 不参与判定，两者可能不一致，不要合并成一个结论。
-    降级态（<span class="mono">ACTIVE_DEGRADED</span>）还需降级授权当前有效且 <span class="mono">scopeJson.allowedActions</span> 含 <span class="mono">ingress.accept</span>。</div>`,
+      rows,
+      empty: gatesFailed ? '本次未下发门禁条目' : '门禁列表为空',
+      emptyDesc: gatesFailed
+        ? '门禁子块降级（可重试）；空表不代表已放行，派生写入态为 UNKNOWN。'
+        : 'HA 启用时两条文件门禁应逐项返回；空列表表示服务端未返回，不代表已放行。',
+    })}${redactedFootnote(d, gatePaths)}${note}`,
   });
 }
 
