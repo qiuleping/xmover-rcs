@@ -1,0 +1,4854 @@
+{
+  "generatedFor": "integration/rcs2.0-20261217",
+  "note": "固定种子 20261218；虚拟时钟 10m0s / 预热 1m0s；仅内存调度层（无 PostgreSQL/MQTT）；策略预算 200ms；候选 K=8，截断规则=cost。",
+  "results": [
+    {
+      "scenario": "hotspot",
+      "vehicles": 10,
+      "seed": 20261218,
+      "policy": {
+        "Name": "baseline",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 81,
+      "completed": 78,
+      "rejected": 0,
+      "throughputPerMin": 7.8,
+      "p50Seconds": 15.07599668,
+      "p95Seconds": 43.137606092,
+      "p99Seconds": 60.449012878,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 521,
+      "policyErrors": 0,
+      "queueMax": 3,
+      "utilization": 0.0010816274955774577,
+      "utilizationByClass": {
+        "hotspot": 0.004807407407407408,
+        "road": 0.000048429500484295005,
+        "station": 0.41375
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.41375,
+      "policyMsPerCall": {
+        "assignment": 0.002093167701863354,
+        "route": 0.027380710659898475,
+        "traffic": 0.0029060773480662984
+      },
+      "policyCalls": {
+        "assignment": 483,
+        "charging": 0,
+        "route": 591,
+        "traffic": 181
+      },
+      "fixture": {
+        "arrivalPerMin": 8,
+        "arrivalsPlanned": 86,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 10
+      },
+      "elapsedSeconds": 0.963073324
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 10,
+      "seed": 20261218,
+      "policy": {
+        "Name": "assignment-main",
+        "Assignment": "main",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 81,
+      "completed": 78,
+      "rejected": 0,
+      "throughputPerMin": 7.8,
+      "p50Seconds": 15.07599668,
+      "p95Seconds": 43.137606092,
+      "p99Seconds": 60.449012878,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 521,
+      "policyErrors": 0,
+      "queueMax": 3,
+      "utilization": 0.0010816274955774577,
+      "utilizationByClass": {
+        "hotspot": 0.004807407407407408,
+        "road": 0.000048429500484295005,
+        "station": 0.41375
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.41375,
+      "policyMsPerCall": {
+        "assignment": 0.009672877846790889,
+        "route": 0.030091370558375633,
+        "traffic": 0.0026243093922651934
+      },
+      "policyCalls": {
+        "assignment": 483,
+        "charging": 0,
+        "route": 591,
+        "traffic": 181
+      },
+      "fixture": {
+        "arrivalPerMin": 8,
+        "arrivalsPlanned": 86,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 10
+      },
+      "elapsedSeconds": 0.976045141
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 10,
+      "seed": 20261218,
+      "policy": {
+        "Name": "route-main",
+        "Assignment": "baseline",
+        "Route": "main",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 81,
+      "completed": 78,
+      "rejected": 0,
+      "throughputPerMin": 7.8,
+      "p50Seconds": 15.07599668,
+      "p95Seconds": 43.137606092,
+      "p99Seconds": 60.449012878,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 522,
+      "policyErrors": 0,
+      "queueMax": 3,
+      "utilization": 0.0010816274955774577,
+      "utilizationByClass": {
+        "hotspot": 0.004674074074074074,
+        "road": 0.000060882800608828,
+        "station": 0.41375
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.41375,
+      "policyMsPerCall": {
+        "assignment": 0.002124223602484472,
+        "route": 0.045702199661590524,
+        "traffic": 0.004010526315789474
+      },
+      "policyCalls": {
+        "assignment": 483,
+        "charging": 0,
+        "route": 591,
+        "traffic": 190
+      },
+      "fixture": {
+        "arrivalPerMin": 8,
+        "arrivalsPlanned": 86,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 10
+      },
+      "elapsedSeconds": 0.983128177
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 10,
+      "seed": 20261218,
+      "policy": {
+        "Name": "traffic-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "main",
+        "Charging": "baseline"
+      },
+      "arrivals": 81,
+      "completed": 78,
+      "rejected": 0,
+      "throughputPerMin": 7.8,
+      "p50Seconds": 15.07599668,
+      "p95Seconds": 43.137606092,
+      "p99Seconds": 60.449012878,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 521,
+      "policyErrors": 0,
+      "queueMax": 3,
+      "utilization": 0.0010816274955774577,
+      "utilizationByClass": {
+        "hotspot": 0.004807407407407408,
+        "road": 0.000048429500484295005,
+        "station": 0.41375
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.41375,
+      "policyMsPerCall": {
+        "assignment": 0.0019565217391304345,
+        "route": 0.027878172588832486,
+        "traffic": 0.0023867403314917126
+      },
+      "policyCalls": {
+        "assignment": 483,
+        "charging": 0,
+        "route": 591,
+        "traffic": 181
+      },
+      "fixture": {
+        "arrivalPerMin": 8,
+        "arrivalsPlanned": 86,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 10
+      },
+      "elapsedSeconds": 0.960152405
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 10,
+      "seed": 20261218,
+      "policy": {
+        "Name": "charging-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "main"
+      },
+      "arrivals": 81,
+      "completed": 78,
+      "rejected": 0,
+      "throughputPerMin": 7.8,
+      "p50Seconds": 15.07599668,
+      "p95Seconds": 43.137606092,
+      "p99Seconds": 60.449012878,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 521,
+      "policyErrors": 0,
+      "queueMax": 3,
+      "utilization": 0.0010816274955774577,
+      "utilizationByClass": {
+        "hotspot": 0.004807407407407408,
+        "road": 0.000048429500484295005,
+        "station": 0.41375
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.41375,
+      "policyMsPerCall": {
+        "assignment": 0.0016728778467908904,
+        "route": 0.027756345177664975,
+        "traffic": 0.002801104972375691
+      },
+      "policyCalls": {
+        "assignment": 483,
+        "charging": 0,
+        "route": 591,
+        "traffic": 181
+      },
+      "fixture": {
+        "arrivalPerMin": 8,
+        "arrivalsPlanned": 86,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 10
+      },
+      "elapsedSeconds": 0.920126543
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 10,
+      "seed": 20261218,
+      "policy": {
+        "Name": "all-main",
+        "Assignment": "main",
+        "Route": "main",
+        "Traffic": "main",
+        "Charging": "main"
+      },
+      "arrivals": 81,
+      "completed": 78,
+      "rejected": 0,
+      "throughputPerMin": 7.8,
+      "p50Seconds": 15.07599668,
+      "p95Seconds": 43.137606092,
+      "p99Seconds": 60.449012878,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 522,
+      "policyErrors": 0,
+      "queueMax": 3,
+      "utilization": 0.0010816274955774577,
+      "utilizationByClass": {
+        "hotspot": 0.004674074074074074,
+        "road": 0.000060882800608828,
+        "station": 0.41375
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.41375,
+      "policyMsPerCall": {
+        "assignment": 0.008283643892339545,
+        "route": 0.038306260575296104,
+        "traffic": 0.0015421052631578946
+      },
+      "policyCalls": {
+        "assignment": 483,
+        "charging": 0,
+        "route": 591,
+        "traffic": 190
+      },
+      "fixture": {
+        "arrivalPerMin": 8,
+        "arrivalsPlanned": 86,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 10
+      },
+      "elapsedSeconds": 0.930969546
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 20,
+      "seed": 20261218,
+      "policy": {
+        "Name": "baseline",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 168,
+      "completed": 146,
+      "rejected": 0,
+      "throughputPerMin": 14.6,
+      "p50Seconds": 37.573096436,
+      "p95Seconds": 117.106808383,
+      "p99Seconds": 287.604159774,
+      "waitTimeouts": 5,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 7737,
+      "policyErrors": 0,
+      "queueMax": 14,
+      "utilization": 0.006931071518827395,
+      "utilizationByClass": {
+        "hotspot": 0.061362962962962966,
+        "road": 0.0005624740556247405,
+        "station": 0.780625
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.780625,
+      "policyMsPerCall": {
+        "assignment": 0.005395585738539898,
+        "route": 0.07385549295774649,
+        "traffic": 0.0026947368421052632
+      },
+      "policyCalls": {
+        "assignment": 1178,
+        "charging": 0,
+        "route": 7100,
+        "traffic": 2185
+      },
+      "fixture": {
+        "arrivalPerMin": 16,
+        "arrivalsPlanned": 178,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 20
+      },
+      "elapsedSeconds": 1.951489839
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 20,
+      "seed": 20261218,
+      "policy": {
+        "Name": "assignment-main",
+        "Assignment": "main",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 168,
+      "completed": 149,
+      "rejected": 0,
+      "throughputPerMin": 14.9,
+      "p50Seconds": 31.429835299,
+      "p95Seconds": 117.268007623,
+      "p99Seconds": 435.277196751,
+      "waitTimeouts": 6,
+      "deadlockDetected": 3,
+      "deadlockResolved": 3,
+      "failures": 3,
+      "retries": 7877,
+      "policyErrors": 0,
+      "queueMax": 14,
+      "utilization": 0.00670489006823351,
+      "utilizationByClass": {
+        "hotspot": 0.05842962962962963,
+        "road": 0.0005666251556662516,
+        "station": 0.7939583333333333
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.7939583333333333,
+      "policyMsPerCall": {
+        "assignment": 0.027689830508474577,
+        "route": 0.06145391169635941,
+        "traffic": 0.0022950894905920147
+      },
+      "policyCalls": {
+        "assignment": 1180,
+        "charging": 0,
+        "route": 7746,
+        "traffic": 2179
+      },
+      "fixture": {
+        "arrivalPerMin": 16,
+        "arrivalsPlanned": 178,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 20
+      },
+      "elapsedSeconds": 1.863872437
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 20,
+      "seed": 20261218,
+      "policy": {
+        "Name": "route-main",
+        "Assignment": "baseline",
+        "Route": "main",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 168,
+      "completed": 149,
+      "rejected": 0,
+      "throughputPerMin": 14.9,
+      "p50Seconds": 33.106808383,
+      "p95Seconds": 105.268007623,
+      "p99Seconds": 322.620539379,
+      "waitTimeouts": 5,
+      "deadlockDetected": 1,
+      "deadlockResolved": 1,
+      "failures": 1,
+      "retries": 7783,
+      "policyErrors": 0,
+      "queueMax": 14,
+      "utilization": 0.006063937326257265,
+      "utilizationByClass": {
+        "hotspot": 0.05171111111111111,
+        "road": 0.0004822194548221946,
+        "station": 0.8
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.8,
+      "policyMsPerCall": {
+        "assignment": 0.005683937823834197,
+        "route": 0.10617009693267826,
+        "traffic": 0.0025791984732824427
+      },
+      "policyCalls": {
+        "assignment": 1158,
+        "charging": 0,
+        "route": 7531,
+        "traffic": 2096
+      },
+      "fixture": {
+        "arrivalPerMin": 16,
+        "arrivalsPlanned": 178,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 20
+      },
+      "elapsedSeconds": 2.178077629
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 20,
+      "seed": 20261218,
+      "policy": {
+        "Name": "traffic-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "main",
+        "Charging": "baseline"
+      },
+      "arrivals": 168,
+      "completed": 146,
+      "rejected": 0,
+      "throughputPerMin": 14.6,
+      "p50Seconds": 37.573096436,
+      "p95Seconds": 117.106808383,
+      "p99Seconds": 287.604159774,
+      "waitTimeouts": 5,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 7737,
+      "policyErrors": 0,
+      "queueMax": 14,
+      "utilization": 0.006931071518827395,
+      "utilizationByClass": {
+        "hotspot": 0.061362962962962966,
+        "road": 0.0005624740556247405,
+        "station": 0.780625
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.780625,
+      "policyMsPerCall": {
+        "assignment": 0.0053200339558573855,
+        "route": 0.07236408450704225,
+        "traffic": 0.0025130434782608692
+      },
+      "policyCalls": {
+        "assignment": 1178,
+        "charging": 0,
+        "route": 7100,
+        "traffic": 2185
+      },
+      "fixture": {
+        "arrivalPerMin": 16,
+        "arrivalsPlanned": 178,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 20
+      },
+      "elapsedSeconds": 1.936844383
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 20,
+      "seed": 20261218,
+      "policy": {
+        "Name": "charging-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "main"
+      },
+      "arrivals": 168,
+      "completed": 146,
+      "rejected": 0,
+      "throughputPerMin": 14.6,
+      "p50Seconds": 37.573096436,
+      "p95Seconds": 117.106808383,
+      "p99Seconds": 287.604159774,
+      "waitTimeouts": 5,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 7737,
+      "policyErrors": 0,
+      "queueMax": 14,
+      "utilization": 0.006931071518827395,
+      "utilizationByClass": {
+        "hotspot": 0.061362962962962966,
+        "road": 0.0005624740556247405,
+        "station": 0.780625
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.780625,
+      "policyMsPerCall": {
+        "assignment": 0.005808149405772496,
+        "route": 0.07312492957746479,
+        "traffic": 0.002622883295194508
+      },
+      "policyCalls": {
+        "assignment": 1178,
+        "charging": 0,
+        "route": 7100,
+        "traffic": 2185
+      },
+      "fixture": {
+        "arrivalPerMin": 16,
+        "arrivalsPlanned": 178,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 20
+      },
+      "elapsedSeconds": 1.952574495
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 20,
+      "seed": 20261218,
+      "policy": {
+        "Name": "all-main",
+        "Assignment": "main",
+        "Route": "main",
+        "Traffic": "main",
+        "Charging": "main"
+      },
+      "arrivals": 168,
+      "completed": 150,
+      "rejected": 0,
+      "throughputPerMin": 15,
+      "p50Seconds": 30.098716355,
+      "p95Seconds": 101.433229537,
+      "p99Seconds": 333.205477965,
+      "waitTimeouts": 6,
+      "deadlockDetected": 5,
+      "deadlockResolved": 5,
+      "failures": 5,
+      "retries": 6229,
+      "policyErrors": 0,
+      "queueMax": 12,
+      "utilization": 0.006676143543088198,
+      "utilizationByClass": {
+        "hotspot": 0.058637037037037036,
+        "road": 0.0004946727549467276,
+        "station": 0.8066666666666666
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.8066666666666666,
+      "policyMsPerCall": {
+        "assignment": 0.02668627450980392,
+        "route": 0.10327810556530059,
+        "traffic": 0.0028240321769733533
+      },
+      "policyCalls": {
+        "assignment": 1173,
+        "charging": 0,
+        "route": 6271,
+        "traffic": 1989
+      },
+      "fixture": {
+        "arrivalPerMin": 16,
+        "arrivalsPlanned": 178,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 20
+      },
+      "elapsedSeconds": 2.092388254
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 50,
+      "seed": 20261218,
+      "policy": {
+        "Name": "baseline",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 403,
+      "completed": 167,
+      "rejected": 0,
+      "throughputPerMin": 16.7,
+      "p50Seconds": 116.122175751,
+      "p95Seconds": 332.717197039,
+      "p99Seconds": 364.597007228,
+      "waitTimeouts": 79,
+      "deadlockDetected": 2,
+      "deadlockResolved": 2,
+      "failures": 2,
+      "retries": 25807,
+      "policyErrors": 0,
+      "queueMax": 212,
+      "utilization": 0.019636719737174627,
+      "utilizationByClass": {
+        "hotspot": 0.20066666666666666,
+        "road": 0.0012377196623771965,
+        "station": 0.9175
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.9175,
+      "policyMsPerCall": {
+        "assignment": 0.010496721311475408,
+        "route": 0.13082588445149143,
+        "traffic": 0.007944267515923567
+      },
+      "policyCalls": {
+        "assignment": 1220,
+        "charging": 0,
+        "route": 10091,
+        "traffic": 2512
+      },
+      "fixture": {
+        "arrivalPerMin": 40,
+        "arrivalsPlanned": 438,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 50
+      },
+      "elapsedSeconds": 3.088234131
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 50,
+      "seed": 20261218,
+      "policy": {
+        "Name": "assignment-main",
+        "Assignment": "main",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 403,
+      "completed": 178,
+      "rejected": 0,
+      "throughputPerMin": 17.8,
+      "p50Seconds": 112.95759769,
+      "p95Seconds": 307.693539679,
+      "p99Seconds": 365.517018827,
+      "waitTimeouts": 55,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 25719,
+      "policyErrors": 0,
+      "queueMax": 206,
+      "utilization": 0.02066369724538792,
+      "utilizationByClass": {
+        "hotspot": 0.21180740740740742,
+        "road": 0.0012377196623771965,
+        "station": 0.968125
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.968125,
+      "policyMsPerCall": {
+        "assignment": 0.04609344262295082,
+        "route": 0.11331079173617348,
+        "traffic": 0.00834030340303403
+      },
+      "policyCalls": {
+        "assignment": 1220,
+        "charging": 0,
+        "route": 7793,
+        "traffic": 2439
+      },
+      "fixture": {
+        "arrivalPerMin": 40,
+        "arrivalsPlanned": 438,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 50
+      },
+      "elapsedSeconds": 2.826883408
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 50,
+      "seed": 20261218,
+      "policy": {
+        "Name": "route-main",
+        "Assignment": "baseline",
+        "Route": "main",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 403,
+      "completed": 166,
+      "rejected": 0,
+      "throughputPerMin": 16.6,
+      "p50Seconds": 109.924447119,
+      "p95Seconds": 341.587046608,
+      "p99Seconds": 381.62427173,
+      "waitTimeouts": 80,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 25905,
+      "policyErrors": 0,
+      "queueMax": 217,
+      "utilization": 0.02531968663128633,
+      "utilizationByClass": {
+        "hotspot": 0.27094074074074076,
+        "road": 0.00089940500899405,
+        "station": 0.91625
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.91625,
+      "policyMsPerCall": {
+        "assignment": 0.012189054726368158,
+        "route": 0.2534335770328103,
+        "traffic": 0.0083976
+      },
+      "policyCalls": {
+        "assignment": 1206,
+        "charging": 0,
+        "route": 11216,
+        "traffic": 2500
+      },
+      "fixture": {
+        "arrivalPerMin": 40,
+        "arrivalsPlanned": 438,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 50
+      },
+      "elapsedSeconds": 4.796192836
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 50,
+      "seed": 20261218,
+      "policy": {
+        "Name": "traffic-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "main",
+        "Charging": "baseline"
+      },
+      "arrivals": 403,
+      "completed": 167,
+      "rejected": 0,
+      "throughputPerMin": 16.7,
+      "p50Seconds": 116.122175751,
+      "p95Seconds": 332.717197039,
+      "p99Seconds": 364.597007228,
+      "waitTimeouts": 79,
+      "deadlockDetected": 2,
+      "deadlockResolved": 2,
+      "failures": 2,
+      "retries": 25807,
+      "policyErrors": 0,
+      "queueMax": 212,
+      "utilization": 0.019636719737174627,
+      "utilizationByClass": {
+        "hotspot": 0.20066666666666666,
+        "road": 0.0012377196623771965,
+        "station": 0.9175
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.9175,
+      "policyMsPerCall": {
+        "assignment": 0.010750000000000001,
+        "route": 0.13406629670002973,
+        "traffic": 0.007969745222929937
+      },
+      "policyCalls": {
+        "assignment": 1220,
+        "charging": 0,
+        "route": 10091,
+        "traffic": 2512
+      },
+      "fixture": {
+        "arrivalPerMin": 40,
+        "arrivalsPlanned": 438,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 50
+      },
+      "elapsedSeconds": 3.167935596
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 50,
+      "seed": 20261218,
+      "policy": {
+        "Name": "charging-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "main"
+      },
+      "arrivals": 403,
+      "completed": 167,
+      "rejected": 0,
+      "throughputPerMin": 16.7,
+      "p50Seconds": 116.122175751,
+      "p95Seconds": 332.717197039,
+      "p99Seconds": 364.597007228,
+      "waitTimeouts": 79,
+      "deadlockDetected": 2,
+      "deadlockResolved": 2,
+      "failures": 2,
+      "retries": 25807,
+      "policyErrors": 0,
+      "queueMax": 212,
+      "utilization": 0.019636719737174627,
+      "utilizationByClass": {
+        "hotspot": 0.20066666666666666,
+        "road": 0.0012377196623771965,
+        "station": 0.9175
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.9175,
+      "policyMsPerCall": {
+        "assignment": 0.010955737704918032,
+        "route": 0.14165226439401446,
+        "traffic": 0.008636942675159236
+      },
+      "policyCalls": {
+        "assignment": 1220,
+        "charging": 0,
+        "route": 10091,
+        "traffic": 2512
+      },
+      "fixture": {
+        "arrivalPerMin": 40,
+        "arrivalsPlanned": 438,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 50
+      },
+      "elapsedSeconds": 3.352636577
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 50,
+      "seed": 20261218,
+      "policy": {
+        "Name": "all-main",
+        "Assignment": "main",
+        "Route": "main",
+        "Traffic": "main",
+        "Charging": "main"
+      },
+      "arrivals": 403,
+      "completed": 179,
+      "rejected": 0,
+      "throughputPerMin": 17.9,
+      "p50Seconds": 113.584341528,
+      "p95Seconds": 303.890647389,
+      "p99Seconds": 365.517018827,
+      "waitTimeouts": 54,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 25729,
+      "policyErrors": 0,
+      "queueMax": 204,
+      "utilization": 0.02684609552691433,
+      "utilizationByClass": {
+        "hotspot": 0.28780740740740746,
+        "road": 0.00089940500899405,
+        "station": 0.9741666666666666
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.9741666666666666,
+      "policyMsPerCall": {
+        "assignment": 0.057332504145936984,
+        "route": 0.2378102473498233,
+        "traffic": 0.008399671727533852
+      },
+      "policyCalls": {
+        "assignment": 1206,
+        "charging": 0,
+        "route": 8490,
+        "traffic": 2437
+      },
+      "fixture": {
+        "arrivalPerMin": 40,
+        "arrivalsPlanned": 438,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 50
+      },
+      "elapsedSeconds": 3.961110245
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "baseline",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 781,
+      "completed": 170,
+      "rejected": 0,
+      "throughputPerMin": 17,
+      "p50Seconds": 35.690739366,
+      "p95Seconds": 460.082723355,
+      "p99Seconds": 507.737782057,
+      "waitTimeouts": 298,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 27343,
+      "policyErrors": 0,
+      "queueMax": 581,
+      "utilization": 0.03269585544604499,
+      "utilizationByClass": {
+        "hotspot": 0.34285925925925925,
+        "road": 0.0022007748720077485,
+        "station": 0.9516666666666667
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.9516666666666667,
+      "policyMsPerCall": {
+        "assignment": 0.012431075697211157,
+        "route": 0.11766810309781284,
+        "traffic": 0.01572887323943662
+      },
+      "policyCalls": {
+        "assignment": 1255,
+        "charging": 0,
+        "route": 12299,
+        "traffic": 2556
+      },
+      "fixture": {
+        "arrivalPerMin": 80,
+        "arrivalsPlanned": 862,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 3.780026888
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "assignment-main",
+        "Assignment": "main",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 781,
+      "completed": 179,
+      "rejected": 0,
+      "throughputPerMin": 17.9,
+      "p50Seconds": 37.143794118,
+      "p95Seconds": 464.230586427,
+      "p99Seconds": 487.345762599,
+      "waitTimeouts": 291,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 27349,
+      "policyErrors": 0,
+      "queueMax": 574,
+      "utilization": 0.03564569118018701,
+      "utilizationByClass": {
+        "hotspot": 0.3765703703703704,
+        "road": 0.0022049259720492596,
+        "station": 0.9983333333333333
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.9983333333333333,
+      "policyMsPerCall": {
+        "assignment": 0.07212430278884463,
+        "route": 0.08108105436573311,
+        "traffic": 0.01715058926233086
+      },
+      "policyCalls": {
+        "assignment": 1255,
+        "charging": 0,
+        "route": 12140,
+        "traffic": 2291
+      },
+      "fixture": {
+        "arrivalPerMin": 80,
+        "arrivalsPlanned": 862,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 3.326938085
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "route-main",
+        "Assignment": "baseline",
+        "Route": "main",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 781,
+      "completed": 177,
+      "rejected": 0,
+      "throughputPerMin": 17.7,
+      "p50Seconds": 41.812106051,
+      "p95Seconds": 460.082723355,
+      "p99Seconds": 491.849304214,
+      "waitTimeouts": 290,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 27277,
+      "policyErrors": 0,
+      "queueMax": 575,
+      "utilization": 0.030230603992923932,
+      "utilizationByClass": {
+        "hotspot": 0.31878518518518517,
+        "road": 0.0016694340666943406,
+        "station": 1
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.013399203187250994,
+        "route": 0.22539359473211612,
+        "traffic": 0.018331893165750197
+      },
+      "policyCalls": {
+        "assignment": 1255,
+        "charging": 0,
+        "route": 13364,
+        "traffic": 2546
+      },
+      "fixture": {
+        "arrivalPerMin": 80,
+        "arrivalsPlanned": 862,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 5.5040833750000004
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "traffic-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "main",
+        "Charging": "baseline"
+      },
+      "arrivals": 781,
+      "completed": 170,
+      "rejected": 0,
+      "throughputPerMin": 17,
+      "p50Seconds": 35.690739366,
+      "p95Seconds": 460.082723355,
+      "p99Seconds": 507.737782057,
+      "waitTimeouts": 298,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 27343,
+      "policyErrors": 0,
+      "queueMax": 581,
+      "utilization": 0.03269585544604499,
+      "utilizationByClass": {
+        "hotspot": 0.34285925925925925,
+        "road": 0.0022007748720077485,
+        "station": 0.9516666666666667
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.9516666666666667,
+      "policyMsPerCall": {
+        "assignment": 0.012161752988047808,
+        "route": 0.11378209610537442,
+        "traffic": 0.015579029733959311
+      },
+      "policyCalls": {
+        "assignment": 1255,
+        "charging": 0,
+        "route": 12299,
+        "traffic": 2556
+      },
+      "fixture": {
+        "arrivalPerMin": 80,
+        "arrivalsPlanned": 862,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 3.607586966
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "charging-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "main"
+      },
+      "arrivals": 781,
+      "completed": 170,
+      "rejected": 0,
+      "throughputPerMin": 17,
+      "p50Seconds": 35.690739366,
+      "p95Seconds": 460.082723355,
+      "p99Seconds": 507.737782057,
+      "waitTimeouts": 298,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 27343,
+      "policyErrors": 0,
+      "queueMax": 581,
+      "utilization": 0.03269585544604499,
+      "utilizationByClass": {
+        "hotspot": 0.34285925925925925,
+        "road": 0.0022007748720077485,
+        "station": 0.9516666666666667
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.9516666666666667,
+      "policyMsPerCall": {
+        "assignment": 0.011114741035856574,
+        "route": 0.10779169038133182,
+        "traffic": 0.01403716744913928
+      },
+      "policyCalls": {
+        "assignment": 1255,
+        "charging": 0,
+        "route": 12299,
+        "traffic": 2556
+      },
+      "fixture": {
+        "arrivalPerMin": 80,
+        "arrivalsPlanned": 862,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 3.367554219
+    },
+    {
+      "scenario": "hotspot",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "all-main",
+        "Assignment": "main",
+        "Route": "main",
+        "Traffic": "main",
+        "Charging": "main"
+      },
+      "arrivals": 781,
+      "completed": 178,
+      "rejected": 0,
+      "throughputPerMin": 17.8,
+      "p50Seconds": 37.143794118,
+      "p95Seconds": 448.258481395,
+      "p99Seconds": 488.80723636,
+      "waitTimeouts": 288,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 27283,
+      "policyErrors": 0,
+      "queueMax": 574,
+      "utilization": 0.03215188273944908,
+      "utilizationByClass": {
+        "hotspot": 0.34126666666666666,
+        "road": 0.0016735851667358517,
+        "station": 1
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.05620159362549801,
+        "route": 0.1733447191011236,
+        "traffic": 0.01711792252022137
+      },
+      "policyCalls": {
+        "assignment": 1255,
+        "charging": 0,
+        "route": 8900,
+        "traffic": 2349
+      },
+      "fixture": {
+        "arrivalPerMin": 80,
+        "arrivalsPlanned": 862,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 588,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 160,
+        "quotaCapacity": 1,
+        "resources": 592,
+        "scenario": "hotspot",
+        "serviceTimeSec": 12,
+        "stations": 4,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 3.81955522
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 10,
+      "seed": 20261218,
+      "policy": {
+        "Name": "baseline",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 35,
+      "completed": 34,
+      "rejected": 0,
+      "throughputPerMin": 3.4,
+      "p50Seconds": 15.03454332,
+      "p95Seconds": 27.026740348,
+      "p99Seconds": 27.271330961,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 4,
+      "policyErrors": 0,
+      "queueMax": 0,
+      "utilization": 0.0005763104546770924,
+      "utilizationByClass": {
+        "lift": 0.065,
+        "road": 0.0001974067599067599,
+        "station": 0.06208333333333333
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 0.065,
+      "policyMsPerCall": {
+        "assignment": 0.003,
+        "route": 0.12525,
+        "traffic": 0.0026687116564417177
+      },
+      "policyCalls": {
+        "assignment": 40,
+        "charging": 0,
+        "route": 40,
+        "traffic": 163
+      },
+      "fixture": {
+        "arrivalPerMin": 3.5,
+        "arrivalsPlanned": 40,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 10
+      },
+      "elapsedSeconds": 0.529551116
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 10,
+      "seed": 20261218,
+      "policy": {
+        "Name": "assignment-main",
+        "Assignment": "main",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 35,
+      "completed": 34,
+      "rejected": 0,
+      "throughputPerMin": 3.4,
+      "p50Seconds": 15.03454332,
+      "p95Seconds": 27.026740348,
+      "p99Seconds": 27.271330961,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 4,
+      "policyErrors": 0,
+      "queueMax": 0,
+      "utilization": 0.0005763104546770924,
+      "utilizationByClass": {
+        "lift": 0.065,
+        "road": 0.0001974067599067599,
+        "station": 0.06208333333333333
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 0.065,
+      "policyMsPerCall": {
+        "assignment": 0.015975,
+        "route": 0.119475,
+        "traffic": 0.0020858895705521473
+      },
+      "policyCalls": {
+        "assignment": 40,
+        "charging": 0,
+        "route": 40,
+        "traffic": 163
+      },
+      "fixture": {
+        "arrivalPerMin": 3.5,
+        "arrivalsPlanned": 40,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 10
+      },
+      "elapsedSeconds": 0.528825063
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 10,
+      "seed": 20261218,
+      "policy": {
+        "Name": "route-main",
+        "Assignment": "baseline",
+        "Route": "main",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 35,
+      "completed": 34,
+      "rejected": 0,
+      "throughputPerMin": 3.4,
+      "p50Seconds": 15.03454332,
+      "p95Seconds": 27.026740348,
+      "p99Seconds": 27.271330961,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 4,
+      "policyErrors": 0,
+      "queueMax": 0,
+      "utilization": 0.0005763104546770924,
+      "utilizationByClass": {
+        "lift": 0.065,
+        "road": 0.0001974067599067599,
+        "station": 0.06208333333333333
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 0.065,
+      "policyMsPerCall": {
+        "assignment": 0.003275,
+        "route": 0.16585,
+        "traffic": 0.001950920245398773
+      },
+      "policyCalls": {
+        "assignment": 40,
+        "charging": 0,
+        "route": 40,
+        "traffic": 163
+      },
+      "fixture": {
+        "arrivalPerMin": 3.5,
+        "arrivalsPlanned": 40,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 10
+      },
+      "elapsedSeconds": 0.525762554
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 10,
+      "seed": 20261218,
+      "policy": {
+        "Name": "traffic-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "main",
+        "Charging": "baseline"
+      },
+      "arrivals": 35,
+      "completed": 34,
+      "rejected": 0,
+      "throughputPerMin": 3.4,
+      "p50Seconds": 15.03454332,
+      "p95Seconds": 27.026740348,
+      "p99Seconds": 27.271330961,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 4,
+      "policyErrors": 0,
+      "queueMax": 0,
+      "utilization": 0.0005763104546770924,
+      "utilizationByClass": {
+        "lift": 0.065,
+        "road": 0.0001974067599067599,
+        "station": 0.06208333333333333
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 0.065,
+      "policyMsPerCall": {
+        "assignment": 0.0025,
+        "route": 0.09135,
+        "traffic": 0.0023190184049079756
+      },
+      "policyCalls": {
+        "assignment": 40,
+        "charging": 0,
+        "route": 40,
+        "traffic": 163
+      },
+      "fixture": {
+        "arrivalPerMin": 3.5,
+        "arrivalsPlanned": 40,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 10
+      },
+      "elapsedSeconds": 0.504069256
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 10,
+      "seed": 20261218,
+      "policy": {
+        "Name": "charging-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "main"
+      },
+      "arrivals": 35,
+      "completed": 34,
+      "rejected": 0,
+      "throughputPerMin": 3.4,
+      "p50Seconds": 15.03454332,
+      "p95Seconds": 27.026740348,
+      "p99Seconds": 27.271330961,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 4,
+      "policyErrors": 0,
+      "queueMax": 0,
+      "utilization": 0.0005763104546770924,
+      "utilizationByClass": {
+        "lift": 0.065,
+        "road": 0.0001974067599067599,
+        "station": 0.06208333333333333
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 0.065,
+      "policyMsPerCall": {
+        "assignment": 0.0025,
+        "route": 0.113825,
+        "traffic": 0.0021349693251533743
+      },
+      "policyCalls": {
+        "assignment": 40,
+        "charging": 0,
+        "route": 40,
+        "traffic": 163
+      },
+      "fixture": {
+        "arrivalPerMin": 3.5,
+        "arrivalsPlanned": 40,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 10
+      },
+      "elapsedSeconds": 0.511049879
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 10,
+      "seed": 20261218,
+      "policy": {
+        "Name": "all-main",
+        "Assignment": "main",
+        "Route": "main",
+        "Traffic": "main",
+        "Charging": "main"
+      },
+      "arrivals": 35,
+      "completed": 34,
+      "rejected": 0,
+      "throughputPerMin": 3.4,
+      "p50Seconds": 15.03454332,
+      "p95Seconds": 27.026740348,
+      "p99Seconds": 27.271330961,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 4,
+      "policyErrors": 0,
+      "queueMax": 0,
+      "utilization": 0.0005763104546770924,
+      "utilizationByClass": {
+        "lift": 0.065,
+        "road": 0.0001974067599067599,
+        "station": 0.06208333333333333
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 0.065,
+      "policyMsPerCall": {
+        "assignment": 0.016575,
+        "route": 0.19715,
+        "traffic": 0.0017300613496932513
+      },
+      "policyCalls": {
+        "assignment": 40,
+        "charging": 0,
+        "route": 40,
+        "traffic": 163
+      },
+      "fixture": {
+        "arrivalPerMin": 3.5,
+        "arrivalsPlanned": 40,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 10
+      },
+      "elapsedSeconds": 0.495297884
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 20,
+      "seed": 20261218,
+      "policy": {
+        "Name": "baseline",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 84,
+      "completed": 82,
+      "rejected": 0,
+      "throughputPerMin": 8.2,
+      "p50Seconds": 15.000856325,
+      "p95Seconds": 24.754307677,
+      "p99Seconds": 84.767271663,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 44,
+      "policyErrors": 0,
+      "queueMax": 1,
+      "utilization": 0.0013097306689834926,
+      "utilizationByClass": {
+        "lift": 0.12833333333333333,
+        "road": 0.00045236013986013987,
+        "station": 0.1436111111111111
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.1436111111111111,
+      "policyMsPerCall": {
+        "assignment": 0.0022016806722689078,
+        "route": 0.06204132231404958,
+        "traffic": 0.001885375494071146
+      },
+      "policyCalls": {
+        "assignment": 119,
+        "charging": 0,
+        "route": 121,
+        "traffic": 253
+      },
+      "fixture": {
+        "arrivalPerMin": 7,
+        "arrivalsPlanned": 90,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 20
+      },
+      "elapsedSeconds": 0.564370412
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 20,
+      "seed": 20261218,
+      "policy": {
+        "Name": "assignment-main",
+        "Assignment": "main",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 84,
+      "completed": 82,
+      "rejected": 0,
+      "throughputPerMin": 8.2,
+      "p50Seconds": 15.000856325,
+      "p95Seconds": 24.754307677,
+      "p99Seconds": 84.767271663,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 44,
+      "policyErrors": 0,
+      "queueMax": 1,
+      "utilization": 0.0013097306689834926,
+      "utilizationByClass": {
+        "lift": 0.12833333333333333,
+        "road": 0.00045236013986013987,
+        "station": 0.1436111111111111
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.1436111111111111,
+      "policyMsPerCall": {
+        "assignment": 0.01584033613445378,
+        "route": 0.06772727272727273,
+        "traffic": 0.002007905138339921
+      },
+      "policyCalls": {
+        "assignment": 119,
+        "charging": 0,
+        "route": 121,
+        "traffic": 253
+      },
+      "fixture": {
+        "arrivalPerMin": 7,
+        "arrivalsPlanned": 90,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 20
+      },
+      "elapsedSeconds": 0.564399847
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 20,
+      "seed": 20261218,
+      "policy": {
+        "Name": "route-main",
+        "Assignment": "baseline",
+        "Route": "main",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 84,
+      "completed": 82,
+      "rejected": 0,
+      "throughputPerMin": 8.2,
+      "p50Seconds": 15.000856325,
+      "p95Seconds": 24.754307677,
+      "p99Seconds": 84.767271663,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 44,
+      "policyErrors": 0,
+      "queueMax": 1,
+      "utilization": 0.0013097306689834926,
+      "utilizationByClass": {
+        "lift": 0.12833333333333333,
+        "road": 0.00045236013986013987,
+        "station": 0.1436111111111111
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.1436111111111111,
+      "policyMsPerCall": {
+        "assignment": 0.0021260504201680674,
+        "route": 0.11293388429752066,
+        "traffic": 0.0017312252964426878
+      },
+      "policyCalls": {
+        "assignment": 119,
+        "charging": 0,
+        "route": 121,
+        "traffic": 253
+      },
+      "fixture": {
+        "arrivalPerMin": 7,
+        "arrivalsPlanned": 90,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 20
+      },
+      "elapsedSeconds": 0.577151987
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 20,
+      "seed": 20261218,
+      "policy": {
+        "Name": "traffic-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "main",
+        "Charging": "baseline"
+      },
+      "arrivals": 84,
+      "completed": 82,
+      "rejected": 0,
+      "throughputPerMin": 8.2,
+      "p50Seconds": 15.000856325,
+      "p95Seconds": 24.754307677,
+      "p99Seconds": 84.767271663,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 44,
+      "policyErrors": 0,
+      "queueMax": 1,
+      "utilization": 0.0013097306689834926,
+      "utilizationByClass": {
+        "lift": 0.12833333333333333,
+        "road": 0.00045236013986013987,
+        "station": 0.1436111111111111
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.1436111111111111,
+      "policyMsPerCall": {
+        "assignment": 0.002042016806722689,
+        "route": 0.05523966942148761,
+        "traffic": 0.002023715415019763
+      },
+      "policyCalls": {
+        "assignment": 119,
+        "charging": 0,
+        "route": 121,
+        "traffic": 253
+      },
+      "fixture": {
+        "arrivalPerMin": 7,
+        "arrivalsPlanned": 90,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 20
+      },
+      "elapsedSeconds": 0.548830503
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 20,
+      "seed": 20261218,
+      "policy": {
+        "Name": "charging-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "main"
+      },
+      "arrivals": 84,
+      "completed": 82,
+      "rejected": 0,
+      "throughputPerMin": 8.2,
+      "p50Seconds": 15.000856325,
+      "p95Seconds": 24.754307677,
+      "p99Seconds": 84.767271663,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 44,
+      "policyErrors": 0,
+      "queueMax": 1,
+      "utilization": 0.0013097306689834926,
+      "utilizationByClass": {
+        "lift": 0.12833333333333333,
+        "road": 0.00045236013986013987,
+        "station": 0.1436111111111111
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.1436111111111111,
+      "policyMsPerCall": {
+        "assignment": 0.0021596638655462185,
+        "route": 0.05014876033057851,
+        "traffic": 0.0017430830039525693
+      },
+      "policyCalls": {
+        "assignment": 119,
+        "charging": 0,
+        "route": 121,
+        "traffic": 253
+      },
+      "fixture": {
+        "arrivalPerMin": 7,
+        "arrivalsPlanned": 90,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 20
+      },
+      "elapsedSeconds": 0.536673149
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 20,
+      "seed": 20261218,
+      "policy": {
+        "Name": "all-main",
+        "Assignment": "main",
+        "Route": "main",
+        "Traffic": "main",
+        "Charging": "main"
+      },
+      "arrivals": 84,
+      "completed": 82,
+      "rejected": 0,
+      "throughputPerMin": 8.2,
+      "p50Seconds": 15.000856325,
+      "p95Seconds": 24.754307677,
+      "p99Seconds": 84.767271663,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 44,
+      "policyErrors": 0,
+      "queueMax": 1,
+      "utilization": 0.0013097306689834926,
+      "utilizationByClass": {
+        "lift": 0.12833333333333333,
+        "road": 0.00045236013986013987,
+        "station": 0.1436111111111111
+      },
+      "bottleneckClass": "station",
+      "bottleneckUtilization": 0.1436111111111111,
+      "policyMsPerCall": {
+        "assignment": 0.013848739495798318,
+        "route": 0.09945454545454546,
+        "traffic": 0.0015059288537549408
+      },
+      "policyCalls": {
+        "assignment": 119,
+        "charging": 0,
+        "route": 121,
+        "traffic": 253
+      },
+      "fixture": {
+        "arrivalPerMin": 7,
+        "arrivalsPlanned": 90,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 20
+      },
+      "elapsedSeconds": 0.538107217
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 50,
+      "seed": 20261218,
+      "policy": {
+        "Name": "baseline",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 183,
+      "completed": 180,
+      "rejected": 0,
+      "throughputPerMin": 18,
+      "p50Seconds": 15.291299195,
+      "p95Seconds": 278.44653545,
+      "p99Seconds": 347.197310623,
+      "waitTimeouts": 9,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 535,
+      "policyErrors": 0,
+      "queueMax": 3,
+      "utilization": 0.003825658847379091,
+      "utilizationByClass": {
+        "lift": 0.7266666666666667,
+        "road": 0.0015224358974358974,
+        "station": 0.3225
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 0.7266666666666667,
+      "policyMsPerCall": {
+        "assignment": 0.0016325088339222615,
+        "route": 0.02698102189781022,
+        "traffic": 0.0038621700879765395
+      },
+      "policyCalls": {
+        "assignment": 566,
+        "charging": 0,
+        "route": 685,
+        "traffic": 1023
+      },
+      "fixture": {
+        "arrivalPerMin": 17.5,
+        "arrivalsPlanned": 202,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 50
+      },
+      "elapsedSeconds": 0.775355
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 50,
+      "seed": 20261218,
+      "policy": {
+        "Name": "assignment-main",
+        "Assignment": "main",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 183,
+      "completed": 180,
+      "rejected": 0,
+      "throughputPerMin": 18,
+      "p50Seconds": 15.291299195,
+      "p95Seconds": 278.44653545,
+      "p99Seconds": 347.197310623,
+      "waitTimeouts": 9,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 535,
+      "policyErrors": 0,
+      "queueMax": 3,
+      "utilization": 0.003825658847379091,
+      "utilizationByClass": {
+        "lift": 0.7266666666666667,
+        "road": 0.0015224358974358974,
+        "station": 0.3225
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 0.7266666666666667,
+      "policyMsPerCall": {
+        "assignment": 0.008618374558303887,
+        "route": 0.0319007299270073,
+        "traffic": 0.0036588465298142718
+      },
+      "policyCalls": {
+        "assignment": 566,
+        "charging": 0,
+        "route": 685,
+        "traffic": 1023
+      },
+      "fixture": {
+        "arrivalPerMin": 17.5,
+        "arrivalsPlanned": 202,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 50
+      },
+      "elapsedSeconds": 0.74857865
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 50,
+      "seed": 20261218,
+      "policy": {
+        "Name": "route-main",
+        "Assignment": "baseline",
+        "Route": "main",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 183,
+      "completed": 180,
+      "rejected": 0,
+      "throughputPerMin": 18,
+      "p50Seconds": 15.291299195,
+      "p95Seconds": 278.44653545,
+      "p99Seconds": 347.197310623,
+      "waitTimeouts": 9,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 536,
+      "policyErrors": 0,
+      "queueMax": 3,
+      "utilization": 0.003826382855487982,
+      "utilizationByClass": {
+        "lift": 0.7266666666666667,
+        "road": 0.0015231643356643358,
+        "station": 0.3225
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 0.7266666666666667,
+      "policyMsPerCall": {
+        "assignment": 0.0015035335689045936,
+        "route": 0.03735036496350365,
+        "traffic": 0.0026392961876832845
+      },
+      "policyCalls": {
+        "assignment": 566,
+        "charging": 0,
+        "route": 685,
+        "traffic": 1023
+      },
+      "fixture": {
+        "arrivalPerMin": 17.5,
+        "arrivalsPlanned": 202,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 50
+      },
+      "elapsedSeconds": 0.705396048
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 50,
+      "seed": 20261218,
+      "policy": {
+        "Name": "traffic-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "main",
+        "Charging": "baseline"
+      },
+      "arrivals": 183,
+      "completed": 180,
+      "rejected": 0,
+      "throughputPerMin": 18,
+      "p50Seconds": 15.291299195,
+      "p95Seconds": 278.44653545,
+      "p99Seconds": 347.197310623,
+      "waitTimeouts": 9,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 535,
+      "policyErrors": 0,
+      "queueMax": 3,
+      "utilization": 0.003825658847379091,
+      "utilizationByClass": {
+        "lift": 0.7266666666666667,
+        "road": 0.0015224358974358974,
+        "station": 0.3225
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 0.7266666666666667,
+      "policyMsPerCall": {
+        "assignment": 0.0015512367491166078,
+        "route": 0.02117080291970803,
+        "traffic": 0.0023235581622678397
+      },
+      "policyCalls": {
+        "assignment": 566,
+        "charging": 0,
+        "route": 685,
+        "traffic": 1023
+      },
+      "fixture": {
+        "arrivalPerMin": 17.5,
+        "arrivalsPlanned": 202,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 50
+      },
+      "elapsedSeconds": 0.673872888
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 50,
+      "seed": 20261218,
+      "policy": {
+        "Name": "charging-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "main"
+      },
+      "arrivals": 183,
+      "completed": 180,
+      "rejected": 0,
+      "throughputPerMin": 18,
+      "p50Seconds": 15.291299195,
+      "p95Seconds": 278.44653545,
+      "p99Seconds": 347.197310623,
+      "waitTimeouts": 9,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 535,
+      "policyErrors": 0,
+      "queueMax": 3,
+      "utilization": 0.003825658847379091,
+      "utilizationByClass": {
+        "lift": 0.7266666666666667,
+        "road": 0.0015224358974358974,
+        "station": 0.3225
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 0.7266666666666667,
+      "policyMsPerCall": {
+        "assignment": 0.0016325088339222615,
+        "route": 0.02455036496350365,
+        "traffic": 0.0032883675464320623
+      },
+      "policyCalls": {
+        "assignment": 566,
+        "charging": 0,
+        "route": 685,
+        "traffic": 1023
+      },
+      "fixture": {
+        "arrivalPerMin": 17.5,
+        "arrivalsPlanned": 202,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 50
+      },
+      "elapsedSeconds": 0.76365612
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 50,
+      "seed": 20261218,
+      "policy": {
+        "Name": "all-main",
+        "Assignment": "main",
+        "Route": "main",
+        "Traffic": "main",
+        "Charging": "main"
+      },
+      "arrivals": 183,
+      "completed": 180,
+      "rejected": 0,
+      "throughputPerMin": 18,
+      "p50Seconds": 15.291299195,
+      "p95Seconds": 278.44653545,
+      "p99Seconds": 347.197310623,
+      "waitTimeouts": 9,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 536,
+      "policyErrors": 0,
+      "queueMax": 3,
+      "utilization": 0.003826382855487982,
+      "utilizationByClass": {
+        "lift": 0.7266666666666667,
+        "road": 0.0015231643356643358,
+        "station": 0.3225
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 0.7266666666666667,
+      "policyMsPerCall": {
+        "assignment": 0.009146643109540635,
+        "route": 0.04407737226277372,
+        "traffic": 0.004117302052785924
+      },
+      "policyCalls": {
+        "assignment": 566,
+        "charging": 0,
+        "route": 685,
+        "traffic": 1023
+      },
+      "fixture": {
+        "arrivalPerMin": 17.5,
+        "arrivalsPlanned": 202,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 50
+      },
+      "elapsedSeconds": 0.78713476
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "baseline",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 364,
+      "completed": 312,
+      "rejected": 0,
+      "throughputPerMin": 31.2,
+      "p50Seconds": 20.109625197,
+      "p95Seconds": 80.844622086,
+      "p99Seconds": 138.101435046,
+      "waitTimeouts": 34,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 1923,
+      "policyErrors": 0,
+      "queueMax": 6,
+      "utilization": 0.01093143643208804,
+      "utilizationByClass": {
+        "lift": 1,
+        "road": 0.0071335955710955705,
+        "station": 0.5702083333333333
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.0023773584905660374,
+        "route": 0.03217689015691869,
+        "traffic": 0.00995884520884521
+      },
+      "policyCalls": {
+        "assignment": 954,
+        "charging": 0,
+        "route": 2103,
+        "traffic": 1628
+      },
+      "fixture": {
+        "arrivalPerMin": 35,
+        "arrivalsPlanned": 400,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 1.020438579
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "assignment-main",
+        "Assignment": "main",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 364,
+      "completed": 311,
+      "rejected": 0,
+      "throughputPerMin": 31.1,
+      "p50Seconds": 19.970156535,
+      "p95Seconds": 64.584212349,
+      "p99Seconds": 170.070276269,
+      "waitTimeouts": 34,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 2123,
+      "policyErrors": 0,
+      "queueMax": 6,
+      "utilization": 0.011476252534028382,
+      "utilizationByClass": {
+        "lift": 1,
+        "road": 0.007693764568764569,
+        "station": 0.5679166666666666
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.013754697286012526,
+        "route": 0.036245258620689655,
+        "traffic": 0.011436602870813398
+      },
+      "policyCalls": {
+        "assignment": 958,
+        "charging": 0,
+        "route": 2320,
+        "traffic": 1672
+      },
+      "fixture": {
+        "arrivalPerMin": 35,
+        "arrivalsPlanned": 400,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 1.136191098
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "route-main",
+        "Assignment": "baseline",
+        "Route": "main",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 364,
+      "completed": 316,
+      "rejected": 0,
+      "throughputPerMin": 31.6,
+      "p50Seconds": 19.933163093,
+      "p95Seconds": 79.074805532,
+      "p99Seconds": 126.499053886,
+      "waitTimeouts": 34,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 1873,
+      "policyErrors": 0,
+      "queueMax": 7,
+      "utilization": 0.010908992180712423,
+      "utilizationByClass": {
+        "lift": 1,
+        "road": 0.007078962703962704,
+        "station": 0.5763194444444445
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.0023952738990332973,
+        "route": 0.04963808139534884,
+        "traffic": 0.010976115650534257
+      },
+      "policyCalls": {
+        "assignment": 931,
+        "charging": 0,
+        "route": 2064,
+        "traffic": 1591
+      },
+      "fixture": {
+        "arrivalPerMin": 35,
+        "arrivalsPlanned": 400,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 1.124482844
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "traffic-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "main",
+        "Charging": "baseline"
+      },
+      "arrivals": 364,
+      "completed": 312,
+      "rejected": 0,
+      "throughputPerMin": 31.2,
+      "p50Seconds": 20.109625197,
+      "p95Seconds": 80.844622086,
+      "p99Seconds": 138.101435046,
+      "waitTimeouts": 34,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 1923,
+      "policyErrors": 0,
+      "queueMax": 6,
+      "utilization": 0.01093143643208804,
+      "utilizationByClass": {
+        "lift": 1,
+        "road": 0.0071335955710955705,
+        "station": 0.5702083333333333
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.00230083857442348,
+        "route": 0.03198430813124108,
+        "traffic": 0.011433046683046682
+      },
+      "policyCalls": {
+        "assignment": 954,
+        "charging": 0,
+        "route": 2103,
+        "traffic": 1628
+      },
+      "fixture": {
+        "arrivalPerMin": 35,
+        "arrivalsPlanned": 400,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 1.082614803
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "charging-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "main"
+      },
+      "arrivals": 364,
+      "completed": 312,
+      "rejected": 0,
+      "throughputPerMin": 31.2,
+      "p50Seconds": 20.109625197,
+      "p95Seconds": 80.844622086,
+      "p99Seconds": 138.101435046,
+      "waitTimeouts": 34,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 1923,
+      "policyErrors": 0,
+      "queueMax": 6,
+      "utilization": 0.01093143643208804,
+      "utilizationByClass": {
+        "lift": 1,
+        "road": 0.0071335955710955705,
+        "station": 0.5702083333333333
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.002438155136268344,
+        "route": 0.03261245839277223,
+        "traffic": 0.011313267813267813
+      },
+      "policyCalls": {
+        "assignment": 954,
+        "charging": 0,
+        "route": 2103,
+        "traffic": 1628
+      },
+      "fixture": {
+        "arrivalPerMin": 35,
+        "arrivalsPlanned": 400,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 1.1055008100000001
+    },
+    {
+      "scenario": "elevator",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "all-main",
+        "Assignment": "main",
+        "Route": "main",
+        "Traffic": "main",
+        "Charging": "main"
+      },
+      "arrivals": 364,
+      "completed": 315,
+      "rejected": 0,
+      "throughputPerMin": 31.5,
+      "p50Seconds": 19.970156535,
+      "p95Seconds": 64.747675578,
+      "p99Seconds": 149.466353754,
+      "waitTimeouts": 34,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 2179,
+      "policyErrors": 0,
+      "queueMax": 7,
+      "utilization": 0.011154068925571966,
+      "utilizationByClass": {
+        "lift": 1,
+        "road": 0.007336101398601399,
+        "station": 0.5743055555555555
+      },
+      "bottleneckClass": "lift",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.01310082304526749,
+        "route": 0.043844993715961456,
+        "traffic": 0.010222712933753942
+      },
+      "policyCalls": {
+        "assignment": 972,
+        "charging": 0,
+        "route": 2387,
+        "traffic": 1585
+      },
+      "fixture": {
+        "arrivalPerMin": 35,
+        "arrivalsPlanned": 400,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {},
+        "chargers": 0,
+        "directedEdges": 418,
+        "initialSOC": [
+          75,
+          100
+        ],
+        "nodes": 120,
+        "quotaCapacity": 1,
+        "resources": 430,
+        "scenario": "elevator",
+        "serviceTimeSec": 12,
+        "stations": 12,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 1.106872626
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 10,
+      "seed": 20261218,
+      "policy": {
+        "Name": "baseline",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 63,
+      "completed": 32,
+      "rejected": 0,
+      "throughputPerMin": 3.2,
+      "p50Seconds": 51.061519174,
+      "p95Seconds": 256.197908672,
+      "p99Seconds": 281.213108967,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 12474,
+      "policyErrors": 0,
+      "queueMax": 31,
+      "utilization": 0.001519314312551368,
+      "utilizationByClass": {
+        "charger": 0.2425,
+        "quota": 0.97,
+        "road": 0.0005924479166666667,
+        "station": 0.03916666666666667
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 0.97,
+      "policyMsPerCall": {
+        "assignment": 0.003138888888888889,
+        "charging": 0.0047,
+        "route": 0.19052631578947368,
+        "traffic": 0.002323863636363636
+      },
+      "policyCalls": {
+        "assignment": 36,
+        "charging": 1320,
+        "route": 38,
+        "traffic": 176
+      },
+      "fixture": {
+        "arrivalPerMin": 6,
+        "arrivalsPlanned": 68,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 10
+      },
+      "elapsedSeconds": 1.102250301
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 10,
+      "seed": 20261218,
+      "policy": {
+        "Name": "assignment-main",
+        "Assignment": "main",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 63,
+      "completed": 34,
+      "rejected": 0,
+      "throughputPerMin": 3.4,
+      "p50Seconds": 47.506280625,
+      "p95Seconds": 332.806483019,
+      "p99Seconds": 412.009254875,
+      "waitTimeouts": 4,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 11610,
+      "policyErrors": 0,
+      "queueMax": 29,
+      "utilization": 0.0013872255489021958,
+      "utilizationByClass": {
+        "charger": 0.25,
+        "quota": 1,
+        "road": 0.00041844223484848483,
+        "station": 0.042222222222222223
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.05823684210526316,
+        "charging": 0.005741666666666667,
+        "route": 0.171925,
+        "traffic": 0.002953846153846154
+      },
+      "policyCalls": {
+        "assignment": 38,
+        "charging": 1320,
+        "route": 40,
+        "traffic": 130
+      },
+      "fixture": {
+        "arrivalPerMin": 6,
+        "arrivalsPlanned": 68,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 10
+      },
+      "elapsedSeconds": 1.152063333
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 10,
+      "seed": 20261218,
+      "policy": {
+        "Name": "route-main",
+        "Assignment": "baseline",
+        "Route": "main",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 63,
+      "completed": 32,
+      "rejected": 0,
+      "throughputPerMin": 3.2,
+      "p50Seconds": 51.061519174,
+      "p95Seconds": 256.197908672,
+      "p99Seconds": 281.213108967,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 12474,
+      "policyErrors": 0,
+      "queueMax": 31,
+      "utilization": 0.001519314312551368,
+      "utilizationByClass": {
+        "charger": 0.2425,
+        "quota": 0.97,
+        "road": 0.0005924479166666667,
+        "station": 0.03916666666666667
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 0.97,
+      "policyMsPerCall": {
+        "assignment": 0.0032222222222222222,
+        "charging": 0.005182575757575757,
+        "route": 0.2830263157894737,
+        "traffic": 0.0033068181818181816
+      },
+      "policyCalls": {
+        "assignment": 36,
+        "charging": 1320,
+        "route": 38,
+        "traffic": 176
+      },
+      "fixture": {
+        "arrivalPerMin": 6,
+        "arrivalsPlanned": 68,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 10
+      },
+      "elapsedSeconds": 1.135300649
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 10,
+      "seed": 20261218,
+      "policy": {
+        "Name": "traffic-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "main",
+        "Charging": "baseline"
+      },
+      "arrivals": 63,
+      "completed": 32,
+      "rejected": 0,
+      "throughputPerMin": 3.2,
+      "p50Seconds": 51.061519174,
+      "p95Seconds": 256.197908672,
+      "p99Seconds": 281.213108967,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 12474,
+      "policyErrors": 0,
+      "queueMax": 31,
+      "utilization": 0.001519314312551368,
+      "utilizationByClass": {
+        "charger": 0.2425,
+        "quota": 0.97,
+        "road": 0.0005924479166666667,
+        "station": 0.03916666666666667
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 0.97,
+      "policyMsPerCall": {
+        "assignment": 0.005194444444444444,
+        "charging": 0.006024242424242424,
+        "route": 0.17578947368421052,
+        "traffic": 0.003085227272727273
+      },
+      "policyCalls": {
+        "assignment": 36,
+        "charging": 1320,
+        "route": 38,
+        "traffic": 176
+      },
+      "fixture": {
+        "arrivalPerMin": 6,
+        "arrivalsPlanned": 68,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 10
+      },
+      "elapsedSeconds": 1.160470913
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 10,
+      "seed": 20261218,
+      "policy": {
+        "Name": "charging-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "main"
+      },
+      "arrivals": 63,
+      "completed": 34,
+      "rejected": 0,
+      "throughputPerMin": 3.4,
+      "p50Seconds": 51.061519174,
+      "p95Seconds": 238.197908672,
+      "p99Seconds": 251.213108967,
+      "waitTimeouts": 0,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 11772,
+      "policyErrors": 0,
+      "queueMax": 29,
+      "utilization": 0.0015897616531642597,
+      "utilizationByClass": {
+        "charger": 0.25,
+        "quota": 1,
+        "road": 0.0006279592803030303,
+        "station": 0.041388888888888885
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.003702702702702703,
+        "charging": 0.0060030303030303035,
+        "route": 0.220625,
+        "traffic": 0.005326315789473684
+      },
+      "policyCalls": {
+        "assignment": 37,
+        "charging": 1320,
+        "route": 40,
+        "traffic": 190
+      },
+      "fixture": {
+        "arrivalPerMin": 6,
+        "arrivalsPlanned": 68,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 10
+      },
+      "elapsedSeconds": 1.16704485
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 10,
+      "seed": 20261218,
+      "policy": {
+        "Name": "all-main",
+        "Assignment": "main",
+        "Route": "main",
+        "Traffic": "main",
+        "Charging": "main"
+      },
+      "arrivals": 63,
+      "completed": 35,
+      "rejected": 0,
+      "throughputPerMin": 3.5,
+      "p50Seconds": 46.158840609,
+      "p95Seconds": 231.601611601,
+      "p99Seconds": 251.213108967,
+      "waitTimeouts": 1,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 11129,
+      "policyErrors": 0,
+      "queueMax": 28,
+      "utilization": 0.001466478807091699,
+      "utilizationByClass": {
+        "charger": 0.25,
+        "quota": 1,
+        "road": 0.0004930160984848484,
+        "station": 0.043055555555555555
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.019871794871794874,
+        "charging": 0.006462121212121212,
+        "route": 0.32763414634146343,
+        "traffic": 0.0030065789473684213
+      },
+      "policyCalls": {
+        "assignment": 39,
+        "charging": 1320,
+        "route": 41,
+        "traffic": 152
+      },
+      "fixture": {
+        "arrivalPerMin": 6,
+        "arrivalsPlanned": 68,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 10
+      },
+      "elapsedSeconds": 1.174916691
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 20,
+      "seed": 20261218,
+      "policy": {
+        "Name": "baseline",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 122,
+      "completed": 61,
+      "rejected": 0,
+      "throughputPerMin": 6.1,
+      "p50Seconds": 36.440322762,
+      "p95Seconds": 90.92171712,
+      "p99Seconds": 325.430795238,
+      "waitTimeouts": 14,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 15812,
+      "policyErrors": 0,
+      "queueMax": 60,
+      "utilization": 0.002310085710931079,
+      "utilizationByClass": {
+        "charger": 0.24875,
+        "quota": 0.995,
+        "road": 0.001149976325757576,
+        "station": 0.07388888888888889
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 0.995,
+      "policyMsPerCall": {
+        "assignment": 0.003357142857142857,
+        "charging": 0.00931818181818182,
+        "route": 0.2233243243243243,
+        "traffic": 0.003138157894736842
+      },
+      "policyCalls": {
+        "assignment": 70,
+        "charging": 1320,
+        "route": 74,
+        "traffic": 304
+      },
+      "fixture": {
+        "arrivalPerMin": 12,
+        "arrivalsPlanned": 132,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 20
+      },
+      "elapsedSeconds": 1.254934466
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 20,
+      "seed": 20261218,
+      "policy": {
+        "Name": "assignment-main",
+        "Assignment": "main",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 122,
+      "completed": 64,
+      "rejected": 0,
+      "throughputPerMin": 6.4,
+      "p50Seconds": 30.440637287,
+      "p95Seconds": 141.131731631,
+      "p99Seconds": 288.458482294,
+      "waitTimeouts": 12,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 15857,
+      "policyErrors": 0,
+      "queueMax": 57,
+      "utilization": 0.0021838675589996477,
+      "utilizationByClass": {
+        "charger": 0.25,
+        "quota": 1,
+        "road": 0.00099609375,
+        "station": 0.0775
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.024056338028169012,
+        "charging": 0.009236363636363636,
+        "route": 0.18256756756756756,
+        "traffic": 0.002795366795366795
+      },
+      "policyCalls": {
+        "assignment": 71,
+        "charging": 1320,
+        "route": 74,
+        "traffic": 259
+      },
+      "fixture": {
+        "arrivalPerMin": 12,
+        "arrivalsPlanned": 132,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 20
+      },
+      "elapsedSeconds": 1.239653744
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 20,
+      "seed": 20261218,
+      "policy": {
+        "Name": "route-main",
+        "Assignment": "baseline",
+        "Route": "main",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 122,
+      "completed": 61,
+      "rejected": 0,
+      "throughputPerMin": 6.1,
+      "p50Seconds": 36.440322762,
+      "p95Seconds": 91.314228364,
+      "p99Seconds": 325.430795238,
+      "waitTimeouts": 14,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 15778,
+      "policyErrors": 0,
+      "queueMax": 60,
+      "utilization": 0.00232887166842785,
+      "utilizationByClass": {
+        "charger": 0.24875,
+        "quota": 0.995,
+        "road": 0.0011689157196969697,
+        "station": 0.07388888888888889
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 0.995,
+      "policyMsPerCall": {
+        "assignment": 0.003043478260869565,
+        "charging": 0.010142424242424243,
+        "route": 0.37324999999999997,
+        "traffic": 0.0028322368421052633
+      },
+      "policyCalls": {
+        "assignment": 69,
+        "charging": 1320,
+        "route": 72,
+        "traffic": 304
+      },
+      "fixture": {
+        "arrivalPerMin": 12,
+        "arrivalsPlanned": 132,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 20
+      },
+      "elapsedSeconds": 1.215988634
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 20,
+      "seed": 20261218,
+      "policy": {
+        "Name": "traffic-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "main",
+        "Charging": "baseline"
+      },
+      "arrivals": 122,
+      "completed": 61,
+      "rejected": 0,
+      "throughputPerMin": 6.1,
+      "p50Seconds": 36.440322762,
+      "p95Seconds": 90.92171712,
+      "p99Seconds": 325.430795238,
+      "waitTimeouts": 14,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 15812,
+      "policyErrors": 0,
+      "queueMax": 60,
+      "utilization": 0.002310085710931079,
+      "utilizationByClass": {
+        "charger": 0.24875,
+        "quota": 0.995,
+        "road": 0.001149976325757576,
+        "station": 0.07388888888888889
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 0.995,
+      "policyMsPerCall": {
+        "assignment": 0.0029857142857142856,
+        "charging": 0.0093,
+        "route": 0.22005405405405404,
+        "traffic": 0.0031875
+      },
+      "policyCalls": {
+        "assignment": 70,
+        "charging": 1320,
+        "route": 74,
+        "traffic": 304
+      },
+      "fixture": {
+        "arrivalPerMin": 12,
+        "arrivalsPlanned": 132,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 20
+      },
+      "elapsedSeconds": 1.234886964
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 20,
+      "seed": 20261218,
+      "policy": {
+        "Name": "charging-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "main"
+      },
+      "arrivals": 122,
+      "completed": 63,
+      "rejected": 0,
+      "throughputPerMin": 6.3,
+      "p50Seconds": 36.440322762,
+      "p95Seconds": 98.16807264,
+      "p99Seconds": 319.168770534,
+      "waitTimeouts": 13,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 15504,
+      "policyErrors": 0,
+      "queueMax": 58,
+      "utilization": 0.0023435481977222027,
+      "utilizationByClass": {
+        "charger": 0.25,
+        "quota": 1,
+        "road": 0.0011606297348484848,
+        "station": 0.07694444444444444
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.0029420289855072467,
+        "charging": 0.010472727272727272,
+        "route": 0.2250547945205479,
+        "traffic": 0.0030370370370370373
+      },
+      "policyCalls": {
+        "assignment": 69,
+        "charging": 1320,
+        "route": 73,
+        "traffic": 297
+      },
+      "fixture": {
+        "arrivalPerMin": 12,
+        "arrivalsPlanned": 132,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 20
+      },
+      "elapsedSeconds": 1.19013371
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 20,
+      "seed": 20261218,
+      "policy": {
+        "Name": "all-main",
+        "Assignment": "main",
+        "Route": "main",
+        "Traffic": "main",
+        "Charging": "main"
+      },
+      "arrivals": 122,
+      "completed": 65,
+      "rejected": 0,
+      "throughputPerMin": 6.5,
+      "p50Seconds": 34.206082242,
+      "p95Seconds": 128.409023424,
+      "p99Seconds": 264.385001835,
+      "waitTimeouts": 11,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 15422,
+      "policyErrors": 0,
+      "queueMax": 56,
+      "utilization": 0.0022760361629681814,
+      "utilizationByClass": {
+        "charger": 0.25,
+        "quota": 1,
+        "road": 0.0010801373106060607,
+        "station": 0.0788888888888889
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.0195,
+        "charging": 0.009457575757575758,
+        "route": 0.3122533333333333,
+        "traffic": 0.002772563176895307
+      },
+      "policyCalls": {
+        "assignment": 72,
+        "charging": 1320,
+        "route": 75,
+        "traffic": 277
+      },
+      "fixture": {
+        "arrivalPerMin": 12,
+        "arrivalsPlanned": 132,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 20
+      },
+      "elapsedSeconds": 1.224329186
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 50,
+      "seed": 20261218,
+      "policy": {
+        "Name": "baseline",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 294,
+      "completed": 115,
+      "rejected": 0,
+      "throughputPerMin": 11.5,
+      "p50Seconds": 38.475941093,
+      "p95Seconds": 99.867209557,
+      "p99Seconds": 112.732379908,
+      "waitTimeouts": 49,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 19793,
+      "policyErrors": 0,
+      "queueMax": 178,
+      "utilization": 0.004398555829517436,
+      "utilizationByClass": {
+        "charger": 0.24375,
+        "quota": 0.975,
+        "road": 0.0027769886363636365,
+        "station": 0.1509722222222222
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 0.975,
+      "policyMsPerCall": {
+        "assignment": 0.0035,
+        "charging": 0.017879545454545454,
+        "route": 0.20081379310344827,
+        "traffic": 0.0024621212121212124
+      },
+      "policyCalls": {
+        "assignment": 132,
+        "charging": 1320,
+        "route": 145,
+        "traffic": 528
+      },
+      "fixture": {
+        "arrivalPerMin": 30,
+        "arrivalsPlanned": 323,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 50
+      },
+      "elapsedSeconds": 1.323952775
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 50,
+      "seed": 20261218,
+      "policy": {
+        "Name": "assignment-main",
+        "Assignment": "main",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 294,
+      "completed": 116,
+      "rejected": 0,
+      "throughputPerMin": 11.6,
+      "p50Seconds": 26.067229073,
+      "p95Seconds": 81.352692679,
+      "p99Seconds": 112.603688982,
+      "waitTimeouts": 49,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 19822,
+      "policyErrors": 0,
+      "queueMax": 177,
+      "utilization": 0.004063343900434425,
+      "utilizationByClass": {
+        "charger": 0.25,
+        "quota": 1,
+        "road": 0.0024159564393939396,
+        "station": 0.15180555555555555
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.019402985074626865,
+        "charging": 0.018490151515151515,
+        "route": 0.19173972602739725,
+        "traffic": 0.002684959349593496
+      },
+      "policyCalls": {
+        "assignment": 134,
+        "charging": 1320,
+        "route": 146,
+        "traffic": 492
+      },
+      "fixture": {
+        "arrivalPerMin": 30,
+        "arrivalsPlanned": 323,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 50
+      },
+      "elapsedSeconds": 1.3763697320000001
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 50,
+      "seed": 20261218,
+      "policy": {
+        "Name": "route-main",
+        "Assignment": "baseline",
+        "Route": "main",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 294,
+      "completed": 115,
+      "rejected": 0,
+      "throughputPerMin": 11.5,
+      "p50Seconds": 38.475941093,
+      "p95Seconds": 99.867209557,
+      "p99Seconds": 112.732379908,
+      "waitTimeouts": 49,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 19794,
+      "policyErrors": 0,
+      "queueMax": 178,
+      "utilization": 0.004396207584830339,
+      "utilizationByClass": {
+        "charger": 0.24375,
+        "quota": 0.975,
+        "road": 0.002774621212121212,
+        "station": 0.1509722222222222
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 0.975,
+      "policyMsPerCall": {
+        "assignment": 0.003522727272727273,
+        "charging": 0.017549242424242422,
+        "route": 0.3528275862068965,
+        "traffic": 0.00270188679245283
+      },
+      "policyCalls": {
+        "assignment": 132,
+        "charging": 1320,
+        "route": 145,
+        "traffic": 530
+      },
+      "fixture": {
+        "arrivalPerMin": 30,
+        "arrivalsPlanned": 323,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 50
+      },
+      "elapsedSeconds": 1.2935866919999999
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 50,
+      "seed": 20261218,
+      "policy": {
+        "Name": "traffic-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "main",
+        "Charging": "baseline"
+      },
+      "arrivals": 294,
+      "completed": 115,
+      "rejected": 0,
+      "throughputPerMin": 11.5,
+      "p50Seconds": 38.475941093,
+      "p95Seconds": 99.867209557,
+      "p99Seconds": 112.732379908,
+      "waitTimeouts": 49,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 19793,
+      "policyErrors": 0,
+      "queueMax": 178,
+      "utilization": 0.004398555829517436,
+      "utilizationByClass": {
+        "charger": 0.24375,
+        "quota": 0.975,
+        "road": 0.0027769886363636365,
+        "station": 0.1509722222222222
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 0.975,
+      "policyMsPerCall": {
+        "assignment": 0.002484848484848485,
+        "charging": 0.013716666666666669,
+        "route": 0.1786344827586207,
+        "traffic": 0.001918560606060606
+      },
+      "policyCalls": {
+        "assignment": 132,
+        "charging": 1320,
+        "route": 145,
+        "traffic": 528
+      },
+      "fixture": {
+        "arrivalPerMin": 30,
+        "arrivalsPlanned": 323,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 50
+      },
+      "elapsedSeconds": 1.080890881
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 50,
+      "seed": 20261218,
+      "policy": {
+        "Name": "charging-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "main"
+      },
+      "arrivals": 294,
+      "completed": 117,
+      "rejected": 0,
+      "throughputPerMin": 11.7,
+      "p50Seconds": 35.053833719,
+      "p95Seconds": 92.428917111,
+      "p99Seconds": 107.732379908,
+      "waitTimeouts": 49,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 19747,
+      "policyErrors": 0,
+      "queueMax": 175,
+      "utilization": 0.004531818715510156,
+      "utilizationByClass": {
+        "charger": 0.25,
+        "quota": 1,
+        "road": 0.002881155303030303,
+        "station": 0.15291666666666667
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.0018525641025641025,
+        "charging": 0.01576590909090909,
+        "route": 0.13713529411764705,
+        "traffic": 0.0015952380952380953
+      },
+      "policyCalls": {
+        "assignment": 156,
+        "charging": 1320,
+        "route": 170,
+        "traffic": 546
+      },
+      "fixture": {
+        "arrivalPerMin": 30,
+        "arrivalsPlanned": 323,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 50
+      },
+      "elapsedSeconds": 1.029109433
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 50,
+      "seed": 20261218,
+      "policy": {
+        "Name": "all-main",
+        "Assignment": "main",
+        "Route": "main",
+        "Traffic": "main",
+        "Charging": "main"
+      },
+      "arrivals": 294,
+      "completed": 118,
+      "rejected": 0,
+      "throughputPerMin": 11.8,
+      "p50Seconds": 30.693323003,
+      "p95Seconds": 93.608170858,
+      "p99Seconds": 137.112455346,
+      "waitTimeouts": 45,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 19773,
+      "policyErrors": 0,
+      "queueMax": 175,
+      "utilization": 0.004052189738170718,
+      "utilizationByClass": {
+        "charger": 0.25,
+        "quota": 1,
+        "road": 0.002385179924242424,
+        "station": 0.15486111111111112
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.02054744525547445,
+        "charging": 0.02265757575757576,
+        "route": 0.3472364864864865,
+        "traffic": 0.0026135881104033974
+      },
+      "policyCalls": {
+        "assignment": 137,
+        "charging": 1320,
+        "route": 148,
+        "traffic": 471
+      },
+      "fixture": {
+        "arrivalPerMin": 30,
+        "arrivalsPlanned": 323,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 50
+      },
+      "elapsedSeconds": 1.395304846
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "baseline",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 577,
+      "completed": 204,
+      "rejected": 0,
+      "throughputPerMin": 20.4,
+      "p50Seconds": 37.404812677,
+      "p95Seconds": 122.737970591,
+      "p99Seconds": 210.254319083,
+      "waitTimeouts": 104,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 21118,
+      "policyErrors": 0,
+      "queueMax": 372,
+      "utilization": 0.00877245508982036,
+      "utilizationByClass": {
+        "charger": 0.2425,
+        "quota": 0.97,
+        "road": 0.0064021070075757575,
+        "station": 0.27425925925925926
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 0.97,
+      "policyMsPerCall": {
+        "assignment": 0.0034491803278688528,
+        "charging": 0.03443939393939394,
+        "route": 0.15061572052401748,
+        "traffic": 0.0033352033660589064
+      },
+      "policyCalls": {
+        "assignment": 305,
+        "charging": 1320,
+        "route": 458,
+        "traffic": 713
+      },
+      "fixture": {
+        "arrivalPerMin": 60,
+        "arrivalsPlanned": 637,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 1.70341718
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "assignment-main",
+        "Assignment": "main",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 577,
+      "completed": 205,
+      "rejected": 0,
+      "throughputPerMin": 20.5,
+      "p50Seconds": 30.921503082,
+      "p95Seconds": 121.067690245,
+      "p99Seconds": 223.331969176,
+      "waitTimeouts": 102,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 21242,
+      "policyErrors": 0,
+      "queueMax": 371,
+      "utilization": 0.008322179171069624,
+      "utilizationByClass": {
+        "charger": 0.25,
+        "quota": 1,
+        "road": 0.005921519886363636,
+        "station": 0.27509259259259256
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.01819230769230769,
+        "charging": 0.03503863636363636,
+        "route": 0.11620517560073937,
+        "traffic": 0.0034931972789115644
+      },
+      "policyCalls": {
+        "assignment": 338,
+        "charging": 1320,
+        "route": 541,
+        "traffic": 588
+      },
+      "fixture": {
+        "arrivalPerMin": 60,
+        "arrivalsPlanned": 637,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 1.78258576
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "route-main",
+        "Assignment": "baseline",
+        "Route": "main",
+        "Traffic": "baseline",
+        "Charging": "baseline"
+      },
+      "arrivals": 577,
+      "completed": 203,
+      "rejected": 0,
+      "throughputPerMin": 20.3,
+      "p50Seconds": 36.909648447,
+      "p95Seconds": 124.259486327,
+      "p99Seconds": 211.331969176,
+      "waitTimeouts": 103,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 20980,
+      "policyErrors": 0,
+      "queueMax": 373,
+      "utilization": 0.008662087589526827,
+      "utilizationByClass": {
+        "charger": 0.24375,
+        "quota": 0.975,
+        "road": 0.006292613636363637,
+        "station": 0.2734259259259259
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 0.975,
+      "policyMsPerCall": {
+        "assignment": 0.002852517985611511,
+        "charging": 0.033141666666666666,
+        "route": 0.27266133333333337,
+        "traffic": 0.003505479452054795
+      },
+      "policyCalls": {
+        "assignment": 278,
+        "charging": 1320,
+        "route": 375,
+        "traffic": 730
+      },
+      "fixture": {
+        "arrivalPerMin": 60,
+        "arrivalsPlanned": 637,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 1.706858744
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "traffic-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "main",
+        "Charging": "baseline"
+      },
+      "arrivals": 577,
+      "completed": 204,
+      "rejected": 0,
+      "throughputPerMin": 20.4,
+      "p50Seconds": 37.404812677,
+      "p95Seconds": 122.737970591,
+      "p99Seconds": 210.254319083,
+      "waitTimeouts": 104,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 21118,
+      "policyErrors": 0,
+      "queueMax": 372,
+      "utilization": 0.00877245508982036,
+      "utilizationByClass": {
+        "charger": 0.2425,
+        "quota": 0.97,
+        "road": 0.0064021070075757575,
+        "station": 0.27425925925925926
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 0.97,
+      "policyMsPerCall": {
+        "assignment": 0.0022721311475409835,
+        "charging": 0.029076515151515152,
+        "route": 0.11687117903930132,
+        "traffic": 0.002161290322580645
+      },
+      "policyCalls": {
+        "assignment": 305,
+        "charging": 1320,
+        "route": 458,
+        "traffic": 713
+      },
+      "fixture": {
+        "arrivalPerMin": 60,
+        "arrivalsPlanned": 637,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 1.495584453
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "charging-main",
+        "Assignment": "baseline",
+        "Route": "baseline",
+        "Traffic": "baseline",
+        "Charging": "main"
+      },
+      "arrivals": 577,
+      "completed": 205,
+      "rejected": 0,
+      "throughputPerMin": 20.5,
+      "p50Seconds": 34.7307721,
+      "p95Seconds": 134.935648088,
+      "p99Seconds": 217.331969176,
+      "waitTimeouts": 102,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 21172,
+      "policyErrors": 0,
+      "queueMax": 371,
+      "utilization": 0.008617470940471997,
+      "utilizationByClass": {
+        "charger": 0.25,
+        "quota": 1,
+        "road": 0.0062192234848484846,
+        "station": 0.27509259259259256
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.003155737704918033,
+        "charging": 0.041916666666666665,
+        "route": 0.11267557932263815,
+        "traffic": 0.002704285714285714
+      },
+      "policyCalls": {
+        "assignment": 366,
+        "charging": 1320,
+        "route": 561,
+        "traffic": 700
+      },
+      "fixture": {
+        "arrivalPerMin": 60,
+        "arrivalsPlanned": 637,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 1.645471497
+    },
+    {
+      "scenario": "charger",
+      "vehicles": 100,
+      "seed": 20261218,
+      "policy": {
+        "Name": "all-main",
+        "Assignment": "main",
+        "Route": "main",
+        "Traffic": "main",
+        "Charging": "main"
+      },
+      "arrivals": 577,
+      "completed": 205,
+      "rejected": 0,
+      "throughputPerMin": 20.5,
+      "p50Seconds": 28.467548194,
+      "p95Seconds": 100.909648447,
+      "p99Seconds": 132.678012577,
+      "waitTimeouts": 102,
+      "deadlockDetected": 0,
+      "deadlockResolved": 0,
+      "failures": 0,
+      "retries": 20552,
+      "policyErrors": 0,
+      "queueMax": 371,
+      "utilization": 0.008319243865210756,
+      "utilizationByClass": {
+        "charger": 0.25,
+        "quota": 1,
+        "road": 0.00591500946969697,
+        "station": 0.27564814814814814
+      },
+      "bottleneckClass": "quota",
+      "bottleneckUtilization": 1,
+      "policyMsPerCall": {
+        "assignment": 0.018464646464646465,
+        "charging": 0.04599090909090909,
+        "route": 0.23605596107055962,
+        "traffic": 0.0036065340909090912
+      },
+      "policyCalls": {
+        "assignment": 297,
+        "charging": 1320,
+        "route": 411,
+        "traffic": 704
+      },
+      "fixture": {
+        "arrivalPerMin": 60,
+        "arrivalsPlanned": 637,
+        "chargeDurationSec": 300,
+        "chargerCapacity": {
+          "C-1": 1,
+          "C-2": 1,
+          "C-3": 1,
+          "C-4": 1
+        },
+        "chargers": 4,
+        "directedEdges": 512,
+        "initialSOC": [
+          18,
+          45
+        ],
+        "nodes": 140,
+        "quotaCapacity": 1,
+        "resources": 535,
+        "scenario": "charger",
+        "serviceTimeSec": 12,
+        "stations": 18,
+        "vehicles": 100
+      },
+      "elapsedSeconds": 1.803055932
+    }
+  ]
+}
