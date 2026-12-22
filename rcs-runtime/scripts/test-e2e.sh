@@ -7,6 +7,16 @@ set -euo pipefail
 
 RUNTIME_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COMPOSE_FILE="$RUNTIME_ROOT/deploy/compose.dev.yaml"
+# PostgreSQL 版本口径断言：e2e 用库与集成共用开发编排，必须与部署基线 17.12 一致。
+# 镜像标签漂移时明确失败，避免在别的版本上跑出「通过」而掩盖版本差异。
+PG_IMAGE="$(sed -n 's/^[[:space:]]*image:[[:space:]]*\(postgres:[^[:space:]]*\).*/\1/p' "$COMPOSE_FILE" | head -1)"
+case "$PG_IMAGE" in
+  postgres:17.12*) echo "PostgreSQL 基线: $PG_IMAGE" ;;
+  *)
+    echo "开发编排 PostgreSQL 镜像为 ${PG_IMAGE:-未找到}，与部署基线 17.12 不一致" >&2
+    exit 1
+    ;;
+esac
 # 日志落固定路径并保留：CI 失败时上传 artifact，避免偶发问题无原始输出可查。
 TEST_LOG="$RUNTIME_ROOT/test-artifacts/e2e.log"
 mkdir -p "$(dirname "$TEST_LOG")"

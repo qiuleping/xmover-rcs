@@ -797,9 +797,9 @@ func (s *Store) resolveEpochFenceTx(ctx context.Context, tx store.Tx, siteID str
 	if !ok {
 		reason := fmt.Sprintf("EPOCH_STATE_UNAVAILABLE: 本进程站点代次尚未确认，拒绝%s", op)
 		return 0, &epochFenceDenial{
-				SiteID: siteID, Op: op, Code: "EPOCH_STATE_UNAVAILABLE", Reason: reason,
-			}, status.Error(codes.Unavailable,
-				"EPOCH_STATE_UNAVAILABLE: 本进程站点代次尚未确认，拒绝关键写入")
+			SiteID: siteID, Op: op, Code: "EPOCH_STATE_UNAVAILABLE", Reason: reason,
+		}, status.Error(codes.Unavailable,
+			"EPOCH_STATE_UNAVAILABLE: 本进程站点代次尚未确认，拒绝关键写入")
 	}
 	current, _, err := currentSiteEpochQ(ctx, tx, siteID)
 	if err != nil {
