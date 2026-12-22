@@ -506,11 +506,15 @@ func TestTelemetryStoreQuery(t *testing.T) {
 }
 
 func TestCapabilitiesByKind(t *testing.T) {
+	// elevator 为正式 kind；lift 是同一套电梯动作的兼容别名。
+	elevatorActions := []string{"elevator.call", "elevator.boarded", "elevator.close",
+		"elevator.move", "elevator.open", "elevator.exited", "elevator.clear",
+		"elevator.release", "elevator.reset", "lift.request_floor"}
 	for kind, want := range map[string][]string{
 		KindGate: {"gate.request_passage", "gate.open", "gate.close",
 			"gate.hold_open", "gate.hold_close", "gate.reset"},
-		KindLift:     {"lift.request_floor"},
-		KindElevator: {"lift.request_floor"},
+		KindElevator: elevatorActions,
+		KindLift:     elevatorActions,
 		KindConveyor: {"conveyor.request_transfer", "conveyor.enter", "conveyor.leave",
 			"conveyor.release", "conveyor.stop", "conveyor.reset"},
 		KindCharger: {"charger.start", "charger.stop", "charger.stop_only", "charger.release"},

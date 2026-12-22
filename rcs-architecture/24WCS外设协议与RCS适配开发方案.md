@@ -471,6 +471,22 @@ sequenceDiagram
 
 同一轿厢跨多地图、多层过程中始终保持同一 `handoffId` 与授权连续性。出口阻塞时车辆在有安全条件的轿厢/已授权等待位停留，核心保持轿厢持有，等待出口；故障或电梯失联时禁止推进地图切换和新车入梯。复位只在授权维护及轿厢安全条件满足时写全局复位字。所有手动呼梯控制也必须经过核心资源授权。
 
+**D12-P5 电梯动作、阶段证据与故障码。** 设施 `kind` 正式名为 `elevator`，`lift` 仅作兼容别名（同一套动作与守卫，永不承接 `cargoLift.*`）。
+
+| 动作 | 参数 | 物理写入 | 完成证据 |
+| --- | --- | --- | --- |
+| `elevator.call` | `vehicleId`、`handoffId`、`sourceFloorId`、`doorSide` | 跨层先写 B+4=源层（要求前后门在安全位）；到源层后写 B+3=1 或 4 | 当前层 B+1 等于源层且对应门开到位；轿厢持有给申请车辆 |
+| `elevator.boarded` | `vehicleId`、`handoffId` | 无 | 源侧门仍开到位，登记整车在轿厢内 |
+| `elevator.close` | `handoffId`、`doorSide`、`doorClear=true` | B+3=2 或 8，关到位后 B+3=0 | 对应门关到位、门命令读回 0；源侧关门后进入选层 |
+| `elevator.move` | `vehicleId`、`handoffId`、`targetFloorId`、`doorSide` | B+4=目标层 | 当前层 B+1 到达目标层且前后门仍在安全位；B+4 回显本身不构成到层 |
+| `elevator.open` | `handoffId`、`doorSide`、`exitClear=true`、`targetMapReady=true` | B+3=1 或 4 | 目标侧门开到位且当前层仍为目标层；出口堵塞/目标地图未准备时零写并停止下阶段授权 |
+| `elevator.exited` | `vehicleId`、`handoffId`、`tailClear=true` | 无 | 目标侧门开到位且车尾清空，进入关门阶段 |
+| `elevator.clear` | `handoffId`、`doorClear=true` | B+3=0、B+4=0 | 门命令与目标层都读回 0 且门在安全位 |
+| `elevator.release` | `vehicleId`、`handoffId` | 无 | 仅当前会话持有者可释放；旧 handoffId/非持有车辆一律拒绝 |
+| `elevator.reset` | `maintenanceAuthorizationId` | `0x0000=0x0100+n` | 仅核心维护授权且轿厢无占用时写，写后读回 |
+
+阶段按 `AVAILABLE → CALLING → BOARDING → SELECTING → MOVING → ARRIVED → OPENING → EXITING → CLOSING → RELEASED → AVAILABLE` 推进，全程同一 `handoffId` 持有轿厢；超时、故障位、门位矛盾（同侧开关同时到位或前后门同时开）、失联进入 `UNKNOWN` 并保持轿厢持有，禁止据旧信号生成可进入/可出梯证据。故障码：`ELEVATOR_FAULT_BIT`、`ELEVATOR_DOOR_CONTRADICTION`、`ELEVATOR_CALL_TIMEOUT`、`ELEVATOR_DOOR_OPEN_TIMEOUT`、`ELEVATOR_DOOR_CLOSE_TIMEOUT`、`ELEVATOR_MOVE_TIMEOUT`、`ELEVATOR_CLEAR_TIMEOUT`、`ELEVATOR_FEEDBACK_STALE`、`ELEVATOR_FEEDBACK_INVALID`、`ELEVATOR_FEEDBACK_LOST`、`ELEVATOR_ARRIVAL_UNCONFIRMED`、`ELEVATOR_EXIT_BLOCKED`、`ELEVATOR_QUEUE_EXPIRED`、`ELEVATOR_RESET_UNKNOWN`。生产动作只写 B+3/B+4 或维护复位字，B+1 当前层与 B+2 保留字只读（`modbus.Block.CheckCommandWrite` 兜底拒绝）。跨层呼梯与选层都要求前后门在关门安全位，门锁只以限位为代理证据；排队请求只在驱动内有界记录（默认 30s 过期），绝不抢占当前持有者、不代发写入，预约排他仍由核心资源账本负责。楼层标识必须经 profile 标定表映射为 PLC 楼层号，未标定楼层（含地下层）拒绝且零写。
+
 ## 7. 输送线（滚筒线）适配
 
 ### 7.1 PLC 接口与握手字
