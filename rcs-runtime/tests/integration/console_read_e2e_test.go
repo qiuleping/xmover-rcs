@@ -534,8 +534,8 @@ func TestConsoleReadFacilitiesResourcesWaitingGraph(t *testing.T) {
 			lift = facility
 		}
 	}
-	if lift == nil || jsonStr(lift, "kind") != "LIFT" {
-		t.Fatalf("RES-LIFT-1 类型应由设施动作推导为 LIFT: %s", string(raw))
+	if lift == nil || jsonStr(lift, "kind") != "ELEVATOR" {
+		t.Fatalf("RES-LIFT-1 类型应由设施动作推导为 ELEVATOR: %s", string(raw))
 	}
 	if len(jsonList(lift, "pendingActions")) != 1 {
 		t.Fatalf("电梯应有 1 条未决动作: %s", string(raw))
@@ -579,6 +579,93 @@ func TestConsoleReadFacilitiesResourcesWaitingGraph(t *testing.T) {
 	}
 	if len(jsonList(body, "cycleRiskEdgeIds")) != 2 {
 		t.Fatalf("双向等待应标记 2 条 2 环风险边: %s", string(raw))
+	}
+}
+
+// TestConsoleReadFacilityKindsAndCargoHold 覆盖设施 kind 的新前缀口径与平台持货：
+// lift./elevator. 都归 ELEVATOR，cargoLift. 归 CARGO_LIFT，未知前缀回落 RESOURCE；
+// CARGO_HELD 且无车持有必须在设施视图带出，不能显示为空闲。
+func TestConsoleReadFacilityKindsAndCargoHold(t *testing.T) {
+	h := newConsoleE2E(t, false)
+	h.seedGrant(t, consoleE2EPrincipal, "fleet.read")
+	ctx := context.Background()
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := h.conn.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("SQL 失败: %v\n%s", err, sql)
+		}
+	}
+	for _, taskID := range []string{"task-lift", "task-elev", "task-cargo", "task-unk"} {
+		seedConsoleTaskFull(t, h.url, taskID, 5, time.Now().UTC().Add(-time.Minute), `{}`)
+	}
+	exec(`INSERT INTO rcs_core.resource_authorizations
+	      (site_id, physical_resource_id, authorization_version, state, capacity_unit)
+	      VALUES ($1,'RES-LIFT',1,'RESERVED',1), ($1,'RES-ELEV',1,'RESERVED',1),
+	             ($1,'RES-CARGO',1,'OCCUPIED',1), ($1,'RES-UNK',1,'RESERVED',1)`, consoleSite)
+	// RES-UNK 通过实际占用进入清单，其唯一动作是未知前缀，kind 必须回落 RESOURCE。
+	exec(`INSERT INTO rcs_core.device_occupancy
+	      (site_id, physical_resource_id, device_id, occupancy, authorization_version, observed_at)
+	      VALUES ($1,'RES-UNK','PLC-1','clear',1,now())`, consoleSite)
+	exec(`INSERT INTO rcs_core.command_intents
+	      (intent_id, site_id, task_id, step_key, iteration, action_type, target_resource_id,
+	       parameters, state, command_id, device_id, session_generation, result_state, committed_at)
+	      VALUES ('intent-lift',$1,'task-lift','STEP-01',1,'lift.request_floor','RES-LIFT',
+	              '{}','committed','CMD-LIFT','LIFT-1',1,NULL,now()),
+	             ('intent-elev',$1,'task-elev','STEP-01',1,'elevator.request_floor','RES-ELEV',
+	              '{}','committed','CMD-ELEV','ELEV-1',1,NULL,now()),
+	             ('intent-cargo',$1,'task-cargo','STEP-01',1,'cargoLift.request_dropoff','RES-CARGO',
+	              '{}','committed','CMD-CARGO','CLIFT-1',1,NULL,now()),
+	             ('intent-unk',$1,'task-unk','STEP-01',1,'vendor.custom','RES-UNK',
+	              '{}','committed','CMD-UNK','PLC-1',1,NULL,now())`, consoleSite)
+	// P-32：源车退出后平台持货，vehicle_id 为空但 hold_state/cargo_transfer_id 非空。
+	exec(`INSERT INTO rcs_core.resource_reservations
+	      (reservation_id, site_id, domain_id, physical_resource_id, conflict_group_id,
+	       task_id, vehicle_id, handoff_id, cargo_transfer_id, hold_state, capacity_unit,
+	       window_start, window_end, state, authorization_version)
+	      VALUES ('resv-cargo',$1,'dom-1','RES-CARGO','cg-cargo','task-cargo',NULL,NULL,'CT-1',
+	              'CARGO_HELD',1,now()-interval '1 minute',now()+interval '5 minutes',
+	              'OCCUPIED',1)`, consoleSite)
+
+	status, _, raw := h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/facilities", "console-ok", "", nil)
+	body := readJSON(t, status, raw)
+	byID := map[string]map[string]any{}
+	for _, item := range jsonList(body, "items") {
+		facility := item.(map[string]any)
+		byID[jsonStr(facility, "resourceId")] = facility
+	}
+	wantKind := map[string]string{
+		"RES-LIFT": "ELEVATOR", "RES-ELEV": "ELEVATOR",
+		"RES-CARGO": "CARGO_LIFT", "RES-UNK": "RESOURCE",
+	}
+	for resourceID, want := range wantKind {
+		facility := byID[resourceID]
+		if facility == nil {
+			t.Fatalf("%s 应出现在设施清单: %s", resourceID, string(raw))
+		}
+		if got := jsonStr(facility, "kind"); got != want {
+			t.Fatalf("%s kind=%q，期望 %q: %s", resourceID, got, want, string(raw))
+		}
+	}
+	cargo := byID["RES-CARGO"]
+	if jsonStr(cargo, "holdState") != "CARGO_HELD" ||
+		jsonStr(cargo, "holdVehicleId") != "" ||
+		jsonStr(cargo, "holdCargoTransferId") != "CT-1" {
+		t.Fatalf("平台持货应带出 CARGO_HELD/无车/运输单: %s", string(raw))
+	}
+	// 旧筛选别名 LIFT 归一为 ELEVATOR，不产生第二个电梯类。
+	status, _, raw = h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/facilities?kind=LIFT", "console-ok", "", nil)
+	body = readJSON(t, status, raw)
+	if len(jsonList(body, "items")) != 2 {
+		t.Fatalf("kind=LIFT 应等价 ELEVATOR 返回 2 条: %s", string(raw))
+	}
+	status, _, raw = h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/facilities?kind=CARGO_LIFT", "console-ok", "", nil)
+	body = readJSON(t, status, raw)
+	if len(jsonList(body, "items")) != 1 ||
+		jsonStr(jsonList(body, "items")[0].(map[string]any), "resourceId") != "RES-CARGO" {
+		t.Fatalf("kind=CARGO_LIFT 应只返回 RES-CARGO: %s", string(raw))
 	}
 }
 

@@ -226,8 +226,12 @@ func (s *Service) ListFacilities(ctx context.Context, req *rcsv1.ListFacilitiesR
 		return nil, err
 	}
 	kind := strings.ToUpper(strings.TrimSpace(req.GetKind()))
+	// LIFT 是 ELEVATOR 的兼容筛选别名：输出不出现两个电梯类。
+	if kind == "LIFT" {
+		kind = "ELEVATOR"
+	}
 	switch kind {
-	case "", "CHARGER", "RESOURCE", "UNKNOWN", "GATE", "LIFT", "CONVEYOR":
+	case "", "CHARGER", "RESOURCE", "UNKNOWN", "GATE", "ELEVATOR", "CARGO_LIFT", "CONVEYOR":
 	default:
 		return nil, consoleQueryError("kind 非法: " + req.GetKind())
 	}

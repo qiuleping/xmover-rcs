@@ -24,6 +24,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/periph"
 	"rcs.local/runtime/internal/store"
 )
 
@@ -704,6 +705,7 @@ const consoleFacilityCTE = ` WITH facility_resources AS (
    SELECT target_resource_id FROM rcs_core.command_intents
     WHERE site_id=$1 AND committed_at > now() - interval '24 hours'
       AND (action_type LIKE 'gate.%' OR action_type LIKE 'lift.%'
+           OR action_type LIKE 'elevator.%' OR action_type LIKE 'cargoLift.%'
            OR action_type LIKE 'conveyor.%' OR action_type LIKE 'charger.%')
  )
  SELECT q.* FROM (
@@ -717,12 +719,10 @@ const consoleFacilityCTE = ` WITH facility_resources AS (
           COALESCE(ch.charger_id,'') AS charger_id,
           COALESCE(ch.machine_types,'{}'::text[]) AS machine_types,
           COALESCE(ch.power_quota_id,'') AS power_quota_id,
-          CASE WHEN COALESCE(ch.charger_id,'') <> '' THEN 'CHARGER'
-               WHEN la.action_type LIKE 'gate.%' THEN 'GATE'
-               WHEN la.action_type LIKE 'lift.%' THEN 'LIFT'
-               WHEN la.action_type LIKE 'conveyor.%' THEN 'CONVEYOR'
-               WHEN la.action_type LIKE 'charger.%' THEN 'CHARGER'
-               ELSE 'RESOURCE' END AS kind
+          COALESCE(la.action_type,'') AS last_action_type,
+          COALESCE(h.hold_state,'') AS hold_state,
+          COALESCE(h.vehicle_id,'') AS hold_vehicle_id,
+          COALESCE(h.cargo_transfer_id,'') AS hold_cargo_transfer_id
    FROM facility_resources f
    JOIN rcs_core.resource_authorizations ra
      ON ra.site_id=$1 AND ra.physical_resource_id=f.rid
@@ -734,10 +734,49 @@ const consoleFacilityCTE = ` WITH facility_resources AS (
      SELECT ci.action_type FROM rcs_core.command_intents ci
      WHERE ci.site_id=ra.site_id AND ci.target_resource_id=ra.physical_resource_id
        AND (ci.action_type LIKE 'gate.%' OR ci.action_type LIKE 'lift.%'
+            OR ci.action_type LIKE 'elevator.%' OR ci.action_type LIKE 'cargoLift.%'
             OR ci.action_type LIKE 'conveyor.%' OR ci.action_type LIKE 'charger.%')
      ORDER BY ci.committed_at DESC LIMIT 1
    ) la ON true
+   LEFT JOIN LATERAL (
+     SELECT rr.hold_state, COALESCE(rr.vehicle_id,'') AS vehicle_id,
+            COALESCE(rr.cargo_transfer_id,'') AS cargo_transfer_id
+     FROM rcs_core.resource_reservations rr
+     WHERE rr.site_id=ra.site_id AND rr.physical_resource_id=ra.physical_resource_id
+       AND rr.released_at IS NULL
+       AND (rr.state IN ('ENTER_GRANTED','OCCUPIED','UNKNOWN')
+            OR (rr.state='RESERVED' AND rr.window_end > now()))
+     ORDER BY (rr.hold_state='CARGO_HELD') DESC,
+              (COALESCE(rr.vehicle_id,'')='') DESC, rr.window_start DESC
+     LIMIT 1
+   ) h ON true
  ) q`
+
+// facilityKindOf 按 periph canonicalKind 口径把设施动作前缀映射为运营台 kind：
+// 充电桩主数据优先；未知前缀一律回落 RESOURCE，不猜测类别。只读推导，无写路径。
+func facilityKindOf(chargerID, actionType string) string {
+	if chargerID != "" {
+		return "CHARGER"
+	}
+	if kind, ok := periph.FacilityKindFromAction(actionType); ok {
+		return kind
+	}
+	return "RESOURCE"
+}
+
+// facilityActionPrefixPredicate 按 periph 的设施动作前缀口径生成只读筛选谓词；
+// 前缀全部来自代码常量，不含用户输入，可直接拼接进 SQL。
+func facilityActionPrefixPredicate(kind string) string {
+	prefixes, ok := periph.FacilityKindPrefixes(kind)
+	if !ok {
+		return "false"
+	}
+	parts := make([]string, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		parts = append(parts, "q.last_action_type LIKE '"+prefix+".%'")
+	}
+	return "(" + strings.Join(parts, " OR ") + ")"
+}
 
 // listConsoleFacilities 返回设施清单与未决动作。
 func (s *Store) listConsoleFacilities(ctx context.Context, siteID string,
@@ -761,13 +800,22 @@ func (s *Store) listConsoleFacilities(ctx context.Context, siteID string,
 		args = append(args, query)
 		where += " AND starts_with(q.physical_resource_id, $" + itoa(len(args)) + ")"
 	}
-	if kind != "" && kind != "UNKNOWN" && kind != "RESOURCE" {
-		args = append(args, kind)
-		where += " AND q.kind=$" + itoa(len(args))
-	} else if kind == "RESOURCE" {
-		where += " AND q.kind IN ('RESOURCE','GATE','LIFT','CONVEYOR')"
-	} else if kind == "UNKNOWN" {
-		where += " AND q.kind='UNKNOWN'"
+	if kind != "" {
+		// kind 输出由 facilityKindOf 按 periph canonicalKind 口径推导；筛选下推到
+		// 动作前缀（同一口径），避免 SQL 与 Go 各写一份类别映射。
+		switch kind {
+		case "UNKNOWN":
+			// 推导结果不会出现 UNKNOWN（未知前缀一律回落 RESOURCE）。
+			where += " AND false"
+		case "RESOURCE":
+			// 非充电桩的非充电动作资源（含无设施动作的普通资源）。
+			where += " AND q.charger_id='' AND q.last_action_type NOT LIKE 'charger.%'"
+		case "CHARGER":
+			// 充电桩主数据优先；无主数据但动作前缀为 charger. 也归充电桩。
+			where += " AND (q.charger_id <> '' OR q.last_action_type LIKE 'charger.%')"
+		default:
+			where += " AND q.charger_id='' AND " + facilityActionPrefixPredicate(kind)
+		}
 	}
 
 	var total int64
@@ -804,15 +852,18 @@ func (s *Store) listConsoleFacilities(ctx context.Context, siteID string,
 		}
 		var item rcsv1.FacilityView
 		var authState, domainID, conflictGroup, occupancy, occupancyDevice, occupancySensor, chargerID, powerQuota string
+		var lastActionType, holdState, holdVehicleID, holdCargoTransferID string
 		var capacity int64
 		var observedAt *time.Time
 		var machineTypes []string
 		if err := rows.Scan(&item.FacilityId, &authState, &item.AuthorizationVersion,
 			&capacity, &domainID, &conflictGroup, &occupancy, &occupancyDevice,
-			&occupancySensor, &observedAt, &chargerID, &machineTypes, &powerQuota, &item.Kind); err != nil {
+			&occupancySensor, &observedAt, &chargerID, &machineTypes, &powerQuota,
+			&lastActionType, &holdState, &holdVehicleID, &holdCargoTransferID); err != nil {
 			return nil, err
 		}
 		item.ResourceId = item.FacilityId
+		item.Kind = facilityKindOf(chargerID, lastActionType)
 		item.AuthState = authState
 		item.Capacity = uint64(capacity)
 		item.DomainId = domainID
@@ -822,6 +873,9 @@ func (s *Store) listConsoleFacilities(ctx context.Context, siteID string,
 		item.ObservedAt = tsOrNilPtr(observedAt)
 		item.MachineTypes = machineTypes
 		item.PowerQuotaId = powerQuota
+		item.HoldState = holdState
+		item.HoldVehicleId = holdVehicleID
+		item.HoldCargoTransferId = holdCargoTransferID
 		item.Frozen = facilityFrozen(authState, occupancy)
 		reply.Items = append(reply.Items, &item)
 		ids = append(ids, item.FacilityId)
@@ -862,6 +916,7 @@ func (s *Store) consoleFacilityPending(ctx context.Context, siteID string,
 		 WHERE site_id=$1 AND target_resource_id = ANY($2)
 		   AND committed_at > now() - interval '24 hours'
 		   AND (action_type LIKE 'gate.%' OR action_type LIKE 'lift.%'
+		        OR action_type LIKE 'elevator.%' OR action_type LIKE 'cargoLift.%'
 		        OR action_type LIKE 'conveyor.%' OR action_type LIKE 'charger.%')
 		   AND (result_state IS NULL OR result_state IN ('committed','attempted','unknown'))
 		 ORDER BY committed_at LIMIT 500`, siteID, ids)

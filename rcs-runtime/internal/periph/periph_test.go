@@ -131,6 +131,33 @@ func TestParseDevice(t *testing.T) {
 	}
 }
 
+// TestFacilityKindFromAction 校验运营台设施 kind 由动作前缀按 canonicalKind 推导：
+// lift/elevator 同为 ELEVATOR，cargoLift 为 CARGO_LIFT，未知前缀不误判。
+func TestFacilityKindFromAction(t *testing.T) {
+	cases := []struct {
+		action string
+		kind   string
+		ok     bool
+	}{
+		{action: "gate.open", kind: "GATE", ok: true},
+		{action: "lift.request_floor", kind: "ELEVATOR", ok: true},
+		{action: "elevator.request_floor", kind: "ELEVATOR", ok: true},
+		{action: "cargoLift.request_dropoff", kind: "CARGO_LIFT", ok: true},
+		{action: "conveyor.forward", kind: "CONVEYOR", ok: true},
+		{action: "charger.start", kind: "CHARGER", ok: true},
+		{action: "unknown.open", ok: false},
+		{action: "cargo_lift.move", ok: false},
+		{action: "noPrefix", ok: false},
+		{action: "", ok: false},
+	}
+	for _, c := range cases {
+		kind, ok := FacilityKindFromAction(c.action)
+		if ok != c.ok || kind != c.kind {
+			t.Fatalf("FacilityKindFromAction(%q)=%q,%v，期望 %q,%v", c.action, kind, ok, c.kind, c.ok)
+		}
+	}
+}
+
 func TestLoadConfigProfiles(t *testing.T) {
 	base := map[string]string{
 		"RCS_PERIPH_SITE_ID":   "site-a",

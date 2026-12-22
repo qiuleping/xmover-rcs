@@ -735,6 +735,7 @@ type EvaluateNextStepReply struct {
 	Step                      *StepKey         `protobuf:"bytes,4,opt,name=step,proto3" json:"step,omitempty"`
 	NextCheckpoint            *structpb.Struct `protobuf:"bytes,5,opt,name=nextCheckpoint,proto3" json:"nextCheckpoint,omitempty"`
 	// Types that are assignable to Intent:
+	//
 	//	*EvaluateNextStepReply_Action
 	//	*EvaluateNextStepReply_Reserve
 	//	*EvaluateNextStepReply_Wait

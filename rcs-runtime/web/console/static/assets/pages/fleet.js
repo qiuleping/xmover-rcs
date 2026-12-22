@@ -226,14 +226,24 @@ function openDeviceDetail(deviceId) {
 }
 
 // ---------- 设施 ----------
+// FACILITY_KIND_TONE 按设施 kind 分配徽标色调；ELEVATOR/CARGO_LIFT 与后端
+// canonicalKind 口径一致（lift.* 归 ELEVATOR，不出现两个电梯类）。
+const FACILITY_KIND_TONE = { CHARGER: 'violet', CARGO_LIFT: 'warn', ELEVATOR: 'info' };
+
+// facilityHoldLabel 把只读持有态投影转成可读文案：CARGO_HELD 且无车即平台持有。
+function facilityHoldLabel(f) {
+  if (f.holdState !== 'CARGO_HELD') return '';
+  return f.holdVehicleId ? `持货 · 车辆 ${f.holdVehicleId}` : '平台持有（无车）';
+}
+
 function facilityRows(items) {
   return items.map((f) => `<tr class="clickable" data-facility="${esc(f.facilityId)}">
     <td><span class="mono">${esc(f.facilityId)}</span><div class="tiny muted-2 mono">${esc(f.resourceId || '')}</div></td>
-    <td>${badge(f.kind || 'UNKNOWN', f.kind === 'CHARGER' ? 'violet' : 'info')}</td>
+    <td>${badge(f.kind || 'UNKNOWN', FACILITY_KIND_TONE[f.kind] || 'info')}</td>
     <td><span class="mono tiny">${esc(f.domainId || '—')}</span></td>
     <td class="tiny">${esc(f.authState || '—')}</td>
     <td class="num mono">${esc(strNum(f.capacity))}</td>
-    <td class="tiny">${esc(f.occupancy || '无观测')}${f.occupancyDeviceId ? `<div class="tiny muted-2 mono">${esc(f.occupancyDeviceId)}</div>` : ''}</td>
+    <td class="tiny">${esc(f.occupancy || '无观测')}${f.occupancyDeviceId ? `<div class="tiny muted-2 mono">${esc(f.occupancyDeviceId)}</div>` : ''}${facilityHoldLabel(f) ? `<div class="tiny">${badge(facilityHoldLabel(f), 'warn')}</div>` : ''}</td>
     <td>${boolOf(f.frozen) ? badge('冻结', 'warn') : '<span class="muted-2">—</span>'}</td>
     <td class="tiny">${(f.machineTypes || []).join('、') || '—'}${f.powerQuotaId ? `<div class="tiny muted-2 mono">${esc(f.powerQuotaId)}</div>` : ''}</td>
     <td class="num">${(f.pendingActions || []).length}</td>
@@ -270,7 +280,7 @@ async function loadFacilities(root) {
         <div class="mt10">${table({
           columns: [
             { label: '设施 / 资源' }, { label: 'kind' }, { label: '调度域' }, { label: '授权态' },
-            { label: '容量' }, { label: '占用' }, { label: '冻结' }, { label: '充电桩' },
+            { label: '容量' }, { label: '占用 / 持有' }, { label: '冻结' }, { label: '充电桩' },
             { label: '未决动作' }, { label: '观测时间' },
           ],
           rows: items,
@@ -314,10 +324,13 @@ function openFacilityDetail(facilityId) {
     title: `设施详情 · ${facilityId}`,
     body: `${kv([
       ['facilityId / resourceId', `<span class="mono">${esc(f.facilityId)}</span> / ${esc(f.resourceId || '—')}`],
-      ['kind（推导）', badge(f.kind || 'UNKNOWN', 'info')],
+      ['kind（推导）', badge(f.kind || 'UNKNOWN', FACILITY_KIND_TONE[f.kind] || 'info')],
       ['域 / 授权态', `<span class="mono">${esc(f.domainId || '—')}</span> / ${esc(f.authState || '未登记授权')}`],
       ['capacity / authVersion', `${esc(strNum(f.capacity))} / ${esc(strNum(f.authorizationVersion))}`],
       ['占用 / 传感器', `${esc(f.occupancy || '无观测')} · ${esc(f.occupancyDeviceId || '—')} / ${esc(f.occupancySensorId || '—')}`],
+      ['持有态（只读推导）', facilityHoldLabel(f)
+        ? `${badge(facilityHoldLabel(f), 'warn')}${f.holdCargoTransferId ? ` <span class="mono tiny">${esc(f.holdCargoTransferId)}</span>` : ''}`
+        : '<span class="muted-2">无活跃持有</span>'],
       ['冻结', boolOf(f.frozen) ? '是（未知占用/授权导致）' : '否'],
       ['充电桩车型', (f.machineTypes || []).join('、') || '—'],
       ['powerQuotaId', `<span class="mono">${esc(f.powerQuotaId || '—')}</span>`],
@@ -336,7 +349,7 @@ function openFacilityDetail(facilityId) {
       ],
       rows: f.pendingActions || [],
       empty: '无未决动作',
-      emptyDesc: '近 24h 内 gate./lift./conveyor./charger. 且结果为空/committed/attempted/unknown 的动作会列在这里；每页最多 500 条且无截断标记，空表不代表一定没有更多动作。',
+      emptyDesc: '近 24h 内 gate./lift./elevator./cargoLift./conveyor./charger. 且结果为空/committed/attempted/unknown 的动作会列在这里；每页最多 500 条且无截断标记，空表不代表一定没有更多动作。',
     })}</div>
     <div class="tiny muted-2 mt10">截断说明：未决动作单次最多返回 500 条（按提交时间排序后截断，无截断标记），表内条数不是全量。</div>`,
   });
@@ -598,7 +611,7 @@ export function render(ctx) {
       <div class="mt14">${card({
         title: '设施筛选',
         body: filterBar([
-          { id: 'fcKind', label: 'kind', options: [['', '全部'], ['CHARGER', 'CHARGER'], ['GATE', 'GATE'], ['LIFT', 'LIFT'], ['CONVEYOR', 'CONVEYOR'], ['RESOURCE', 'RESOURCE'], ['UNKNOWN', 'UNKNOWN']] },
+          { id: 'fcKind', label: 'kind', options: [['', '全部'], ['CHARGER', 'CHARGER'], ['GATE', 'GATE'], ['ELEVATOR', 'ELEVATOR'], ['CARGO_LIFT', 'CARGO_LIFT'], ['CONVEYOR', 'CONVEYOR'], ['RESOURCE', 'RESOURCE'], ['UNKNOWN', 'UNKNOWN']] },
           { id: 'fcState', label: '授权态', placeholder: 'RESERVED…', width: 130 },
           { id: 'fcDomain', label: '调度域', placeholder: 'domainId', width: 140 },
           { id: 'fcQ', label: '设施号', placeholder: '前缀匹配', width: 170 },
