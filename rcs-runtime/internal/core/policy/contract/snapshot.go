@@ -61,10 +61,19 @@ type GraphEdge struct {
 }
 
 // Holder 是资源活跃预约的持有者（等待图阻塞者来源）。
+// 无车持有（货物提升机平台等由 cargoTransfer 持有、源车已退出）没有车辆身份，
+// 必须由 ReservationID/HandoffID 表达，否则交通层只能看到"容量已满、无阻塞者"。
 type Holder struct {
 	TaskID    string
 	VehicleID string
+	// ReservationID 是预约主键（无车持有时唯一可追溯的持有身份）。
+	ReservationID string
+	// HandoffID 是交接/运输单标识（货物提升机跨层持有）。
+	HandoffID string
 }
+
+// VehicleLess 判断是否为无车持有（cargoTransfer 等）。
+func (h Holder) VehicleLess() bool { return h.VehicleID == "" }
 
 // ResourceView 是资源在快照中的容量视图。
 // 容量水位 = 有效预约 + 已授权进入 + 实占 + 未知（同一授权只计一次，03 §2）。
@@ -77,6 +86,15 @@ type ResourceView struct {
 	State                string // 当前授权状态（最高保护级别）
 	Used                 int32
 	Holders              []Holder
+}
+
+// Blocker 返回资源首个活跃预约持有者（交通拒绝与等待图的阻塞者来源）。
+// 无持有者返回 nil：容量水位还可能来自实占/未知，不得凭空造阻塞者。
+func (rv *ResourceView) Blocker() *Holder {
+	if rv == nil || len(rv.Holders) == 0 {
+		return nil
+	}
+	return &rv.Holders[0]
 }
 
 // WaitPointView 是段末等待点的容量视图（放行需段末合法等待点）。
@@ -135,6 +153,9 @@ type TrafficError struct {
 	WaitPointID      string
 	BlockerTaskID    string
 	BlockerVehicleID string
+	// BlockerReservationID/BlockerHandoffID 是无车持有（cargoTransfer）的阻塞者身份。
+	BlockerReservationID string
+	BlockerHandoffID     string
 }
 
 func (e *TrafficError) Error() string {

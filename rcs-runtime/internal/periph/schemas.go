@@ -1,7 +1,8 @@
 package periph
 
-// 设施动作 Schema（08服务间接口契约.md §4）：外设动作按已发布能力矩阵校验
-// 类型及参数 Schema，未注册动作或参数缺失由适配器明确拒绝。
+// 设施动作 Schema（08服务间接口契约.md §4、24 §2.3）：外设动作按已发布能力
+// 矩阵校验类型及参数 Schema，未注册动作或参数缺失由适配器明确拒绝。
+// Schema ID 统一为 `rcs.` + 动作名 + `.v1`，与动作类型命名同源。
 
 import (
 	"fmt"
@@ -23,6 +24,8 @@ type actionSchema struct {
 }
 
 // schemas 是已登记的动作 Schema（现场新增动作由项目联调冻结后登记）。
+// cargoLift.* 是货物提升机动作，与机器人电梯的 lift.request_floor 语义独立
+// （24 §1：禁止用 lift 表达货物提升，也禁止 cargoLift 接受 lift.request_floor）。
 var schemas = []actionSchema{
 	{actionType: gate.ActionRequestPassage, parameterSchema: gate.SchemaID(gate.ActionRequestPassage),
 		required: []string{"vehicleId", "passageResourceId"}},
@@ -36,6 +39,7 @@ var schemas = []actionSchema{
 		required: []string{"passageResourceId"}},
 	{actionType: gate.ActionReset, parameterSchema: gate.SchemaID(gate.ActionReset),
 		required: []string{"maintenanceAuthorizationId"}},
+	// lift.request_floor 是机器人电梯的既有客户端契约（兼容动作名）。
 	{actionType: "lift.request_floor", parameterSchema: "rcs.lift.request_floor.v1",
 		required: []string{"targetFloorId", "handoffId"}},
 	{actionType: "conveyor.request_transfer", parameterSchema: "rcs.conveyor.request_transfer.v1",
@@ -45,18 +49,40 @@ var schemas = []actionSchema{
 		required: []string{"vehicleId", "sessionId"}},
 	{actionType: "charger.stop", parameterSchema: "rcs.charger.stop.v1",
 		required: []string{"vehicleId", "sessionId"}},
-	// 货物提升机（24 §2.3/§8）：两端可由不同车辆执行，统一归属同一 cargoTransferId；
-	// move 允许省略 vehicleId（无随货机器人时按运输单授权）。
-	{actionType: "cargoLift.request_dropoff", parameterSchema: "rcs.cargoLift.request_dropoff.v1",
-		required: []string{"cargoTransferId", "handoverId", "loadId", "vehicleId", "sourceFloorId", "targetFloorId"}},
+	// 拆分停充与桩位释放：停充成功后才允许释放，释放由核心按证据授权。
+	{actionType: "charger.stop_only", parameterSchema: "rcs.charger.stop_only.v1",
+		required: []string{"vehicleId", "sessionId"}},
+	{actionType: "charger.release", parameterSchema: "rcs.charger.release.v1",
+		required: []string{"vehicleId", "sessionId"}},
+	// 货物提升机（24 §2.3/§8）：源放/目标取用不同 handoverId 跟踪，同属一个
+	// cargoTransferId；两端可由不同车辆执行，故进入/退出也要求层与交接单。
 	{actionType: "cargoLift.request_pickup", parameterSchema: "rcs.cargoLift.request_pickup.v1",
-		required: []string{"cargoTransferId", "handoverId", "loadId", "vehicleId", "sourceFloorId", "targetFloorId"}},
+		required: []string{"cargoTransferId", "handoverId", "loadId", "vehicleId",
+			"sourceFloorId", "targetFloorId"}},
+	{actionType: "cargoLift.request_dropoff", parameterSchema: "rcs.cargoLift.request_dropoff.v1",
+		required: []string{"cargoTransferId", "handoverId", "loadId", "vehicleId",
+			"sourceFloorId", "targetFloorId"}},
 	{actionType: "cargoLift.entering", parameterSchema: "rcs.cargoLift.entering.v1",
-		required: []string{"cargoTransferId", "loadId", "vehicleId"}},
+		required: []string{"cargoTransferId", "handoverId", "loadId", "vehicleId",
+			"sourceFloorId", "targetFloorId"}},
 	{actionType: "cargoLift.leaving", parameterSchema: "rcs.cargoLift.leaving.v1",
-		required: []string{"cargoTransferId", "loadId", "vehicleId"}},
+		required: []string{"cargoTransferId", "handoverId", "loadId", "vehicleId",
+			"sourceFloorId", "targetFloorId"}},
+	// cargoLift.move 是无随货车辆的平台移动：vehicleId 允许省略（24 §2.3）。
 	{actionType: "cargoLift.move", parameterSchema: "rcs.cargoLift.move.v1",
 		required: []string{"cargoTransferId", "loadId", "sourceFloorId", "targetFloorId"}},
+}
+
+// capabilityActions 是设施类型支持的动作矩阵（顺序即能力查询返回顺序）。
+// 键为规范化后的设施类型（lift→elevator）；门动作矩阵取自 gate 包常量，
+// 避免与 P4 门驱动的能力列表漂移。
+var capabilityActions = map[string][]string{
+	KindGate:     gate.ActionTypes(),
+	KindElevator: {"lift.request_floor"},
+	KindConveyor: {"conveyor.request_transfer"},
+	KindCharger:  {"charger.start", "charger.stop", "charger.stop_only", "charger.release"},
+	KindCargoLift: {"cargoLift.request_dropoff", "cargoLift.request_pickup",
+		"cargoLift.entering", "cargoLift.leaving", "cargoLift.move"},
 }
 
 // schemaByType 按动作类型查找 Schema。
@@ -87,8 +113,7 @@ func validateAction(action *rcsv1.DeviceAction) error {
 	}
 	params := action.GetParameters()
 	for _, key := range sc.required {
-		if params == nil || params.GetFields()[key] == nil ||
-			params.GetFields()[key].GetStringValue() == "" {
+		if paramsString(params, key) == "" {
 			return status.Error(codes.InvalidArgument,
 				fmt.Sprintf("INVALID_REQUEST: 动作 %s 缺少必填参数 %s", action.GetActionType(), key))
 		}
@@ -104,21 +129,23 @@ func validateAction(action *rcsv1.DeviceAction) error {
 	return nil
 }
 
-// capabilitiesFor 返回设施类型支持的动作能力矩阵。
+// capabilitiesFor 返回设施类型支持的动作能力矩阵（lift 按 elevator 兼容别名处理）。
 func capabilitiesFor(kind string) []*rcsv1.SupportedAction {
-	actionTypes := map[string][]string{
-		KindGate:     gate.ActionTypes(),
-		KindLift:     {"lift.request_floor"},
-		KindConveyor: {"conveyor.request_transfer"},
-		KindCharger:  {"charger.start", "charger.stop"},
-		KindCargoLift: {
-			"cargoLift.request_dropoff", "cargoLift.request_pickup",
-			"cargoLift.entering", "cargoLift.leaving", "cargoLift.move",
-		},
+	canonical, ok := canonicalKind(kind)
+	if !ok {
+		return nil
 	}
+	return supportedFromTypes(capabilityActions[canonical])
+}
+
+// supportedFromTypes 按动作类型列表构造能力矩阵（驱动自报动作时复用）。
+func supportedFromTypes(actionTypes []string) []*rcsv1.SupportedAction {
 	var out []*rcsv1.SupportedAction
-	for _, t := range actionTypes[kind] {
+	for _, t := range actionTypes {
 		sc := schemaByType(t)
+		if sc == nil {
+			continue
+		}
 		out = append(out, &rcsv1.SupportedAction{
 			ActionType: t, ParameterSchemaId: sc.parameterSchema,
 			CanQueryResult: true, CanDeduplicate: true,

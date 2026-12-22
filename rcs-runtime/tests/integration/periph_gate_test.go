@@ -57,7 +57,11 @@ func startGateHarness(t *testing.T, deviceID string, channel int, mutate func(*g
 		SiteID: "site-a", TelemetryCapacity: 128, StaleAfter: 5,
 		Devices: []periph.DeviceConfig{{ID: deviceID, Kind: periph.KindGate}},
 	}
-	svc := periph.NewService(cfg)
+	svc, err := periph.NewService(cfg)
+	if err != nil {
+		t.Fatalf("构造外设服务失败: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
 	if !svc.RegisterDriver(deviceID, periph.NewGateDriver(driver)) {
 		t.Fatalf("注入门驱动失败: %s", deviceID)
 	}

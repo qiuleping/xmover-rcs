@@ -16,13 +16,32 @@ func NewGateDriver(driver *gate.Driver) Driver {
 	return gateDriver{Driver: driver}
 }
 
-// Observe 返回归一化观测：门包额外携带阶段/模式/故障码，适配器按基础字段投影。
+// Observe 返回归一化观测：门包携带阶段/模式/多故障码/通行持有者，这里投影成
+// 统一观测（健康与业务阶段正交）。故障位（含 FAULTED 模式、阶段 UNKNOWN 的
+// 矛盾/超时）一律不伪造在线，交由适配器置 FAULTED/UNKNOWN。
 func (d gateDriver) Observe() Observation {
 	obs := d.Driver.Observe()
-	return Observation{
-		State:        obs.State,
-		Fault:        obs.Fault,
+	faults := obs.Faults
+	if len(faults) == 0 && obs.Fault != "" {
+		faults = []string{obs.Fault}
+	}
+	out := Observation{
+		Health:       HealthOnline,
+		Phase:        string(obs.Phase),
+		Faults:       faults,
 		Completed:    obs.Completed,
 		LastActivity: obs.LastActivity,
 	}
+	switch {
+	case len(faults) > 0 || obs.State == "FAULTED":
+		out.Health = HealthFaulted
+	case obs.Phase == gate.PhaseUnknown:
+		out.Health = HealthUnknown
+	}
+	// 通行持有者是车（门不产生无车持有）；门的资源标识不在 gate 驱动内，
+	// 只投影持有车辆，资源侧仍由核心按通行资源记账。
+	if obs.Holder != "" {
+		out.Holds = []Holder{{VehicleID: obs.Holder, Source: "gate"}}
+	}
+	return out
 }

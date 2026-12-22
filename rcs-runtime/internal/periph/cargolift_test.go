@@ -74,7 +74,7 @@ func TestCargoLiftProfileAddressing(t *testing.T) {
 }
 
 // TestCargoLiftConfigParsing 校验设施清单解析：cargoLift 支持通道/moveTrigger，
-// 其它类型不接受额外字段，非法值直接拒绝启用。
+// 通道按设施类型校验（P4 门 0–10），非法值直接拒绝启用。
 func TestCargoLiftConfigParsing(t *testing.T) {
 	cases := []struct {
 		raw         string
@@ -87,7 +87,9 @@ func TestCargoLiftConfigParsing(t *testing.T) {
 		{"clift-01:cargoLift:5:ON_EXIT", false, 0, ""},
 		{"clift-01:cargoLift:1:AUTO", false, 0, ""},
 		{"clift-01:cargoLift:x:ON_EXIT", false, 0, ""},
-		{"door-01:gate:1", false, 0, ""},
+		{"door-01:gate:1", true, 1, ""},
+		{"door-01:gate:11", false, 0, ""},
+		{"door-01:gate:1:ON_EXIT", false, 0, ""},
 		{"door-01:unknown", false, 0, ""},
 	}
 	for _, c := range cases {
@@ -448,13 +450,16 @@ func TestCargoLiftPartialWriteUnknown(t *testing.T) {
 // TestCargoLiftFaultAndServiceState 校验 stuck 故障拒绝新动作，以及适配器
 // Service 暴露提升机快照（非提升机设备返回 false）。
 func TestCargoLiftFaultAndServiceState(t *testing.T) {
-	svc := NewService(Config{
+	svc, err := NewService(Config{
 		SiteID: "site-1", StaleAfter: 30,
 		Devices: []DeviceConfig{
 			{ID: "clift-01", Kind: KindCargoLift, Channel: 1, MoveTrigger: MoveTriggerOnExit},
 			{ID: "door-01", Kind: KindGate},
 		},
 	})
+	if err != nil {
+		t.Fatalf("构造适配器失败: %v", err)
+	}
 	state, ok := svc.CargoLiftState("clift-01")
 	if !ok {
 		t.Fatal("应返回提升机快照")
@@ -465,22 +470,21 @@ func TestCargoLiftFaultAndServiceState(t *testing.T) {
 	if _, ok := svc.CargoLiftState("door-01"); ok {
 		t.Fatal("门设备不应返回提升机快照")
 	}
-	driver := svc.devices["clift-01"].driver
+	driver := svc.devices["clift-01"].driver.(*cargoLiftDriver)
 	driver.SetFault("stuck")
-	err := driver.Send("S1", &rcsv1.DeviceAction{
+	if err := driver.Send("S1", &rcsv1.DeviceAction{
 		ActionType: actionCargoLiftDropoff,
 		Parameters: cargoParamsOf(t, map[string]any{
 			"cargoTransferId": "CT-600", "handoverId": "HO-1", "loadId": "L600",
 			"vehicleId": "AGV-A", "sourceFloorId": "F1", "targetFloorId": "F2",
 		}),
-	})
-	if err == nil {
+	}); err == nil {
 		t.Fatal("stuck 故障应拒绝新动作")
 	}
 	// 清除故障后可恢复受理（配置与阶段未被故障污染）。
 	driver.SetFault("")
-	if obs := driver.Observe(); obs.State == "FAULTED" {
-		t.Fatalf("清除故障后仍为 FAULTED: %+v", obs)
+	if obs := driver.Observe(); obs.Health != HealthOnline || len(obs.Faults) != 0 {
+		t.Fatalf("清除故障后仍为故障态: %+v", obs)
 	}
 	if err := driver.Send("S2", &rcsv1.DeviceAction{
 		ActionType: actionCargoLiftDropoff,

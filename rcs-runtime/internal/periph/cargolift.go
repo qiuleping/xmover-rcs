@@ -563,16 +563,32 @@ func (d *cargoLiftDriver) CommandStates() map[string]rcsv1.ExecutionState {
 	return out
 }
 
-// Observe 返回通用现场观测：有未决动作 BUSY，故障 FAULTED。
+// Observe 返回统一观测投影：9 阶段状态进 Phase（诊断/业务判据用，不写
+// BusinessPhase），故障位进 Faults 并置 FAULTED，完成计数与最近活动时间照旧。
+// 平台货物在位期间由运输单持有：源车退出后 VehicleID 为空即无车持有，
+// 持有身份由 CargoTransferID 表达，交通层不得因"没有车"丢弃该持有者。
 func (d *cargoLiftDriver) Observe() Observation {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	obs := Observation{State: "IDLE", Fault: d.fault, Completed: d.completed, LastActivity: d.lastActivity}
-	if d.inflight != "" {
-		obs.State = "BUSY"
+	obs := Observation{
+		Health:       HealthOnline,
+		Phase:        d.stage,
+		Completed:    d.completed,
+		LastActivity: d.lastActivity,
 	}
 	if d.fault != "" {
-		obs.State = "FAULTED"
+		obs.Health = HealthFaulted
+		obs.Faults = []string{d.fault}
+	}
+	if d.cargoPresent && d.transferID != "" {
+		obs.Holds = []Holder{{
+			ResourceID: d.id, VehicleID: d.vehicleInside,
+			CargoTransferID: d.transferID, Source: d.id,
+		}}
+		obs.Resources = []ResourceObservation{{
+			ResourceID: d.id, Occupancy: OccupancyOccupied,
+			SourceID: d.id, ObservedAt: d.lastActivity,
+		}}
 	}
 	return obs
 }
@@ -633,12 +649,4 @@ func plcFloorCode(floorID string) (int, error) {
 		return 0, fmt.Errorf("楼层 ID %q 的数值编码非法", floorID)
 	}
 	return code, nil
-}
-
-// profileRevisionFor 返回设施类型对应的 profile 修订号（证据口径统一）。
-func profileRevisionFor(kind string) string {
-	if kind == KindCargoLift {
-		return profileCargoLift
-	}
-	return "periph.sim.v1"
 }
