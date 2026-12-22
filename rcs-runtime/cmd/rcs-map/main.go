@@ -65,6 +65,8 @@ func main() {
 		}
 	}()
 	logger.Info("rcs-map http listening", "address", httpListener.Addr().String())
+	// e2e 以 RCS_PRINT_ADDRS=1 读回内核实际分配的入站端口（RCS_MAP_HTTP_ADDR=127.0.0.1:0）。
+	platform.PrintListenAddr("map-http", httpListener.Addr().String())
 
 	// 服务端 mTLS 与客户端 mTLS：配置错误启动报错；未配置明文兼容。
 	serverTLS, err := platform.ServerTLSOption(os.Getenv)
@@ -120,6 +122,8 @@ func main() {
 		}
 	}()
 	logger.Info("rcs-map grpc listening", "address", grpcListener.Addr().String())
+	// e2e 以 RCS_PRINT_ADDRS=1 读回内核实际分配的入站端口（RCS_MAP_GRPC_ADDR=127.0.0.1:0）。
+	platform.PrintListenAddr("map-grpc", grpcListener.Addr().String())
 
 	<-ctx.Done()
 	logger.Info("rcs-map stopping")

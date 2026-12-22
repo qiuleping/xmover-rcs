@@ -56,6 +56,9 @@ func main() {
 		logger.Error("listen", "addr", cfg.GRPCAddr, "error", err)
 		os.Exit(1)
 	}
+	// e2e 以 RCS_PRINT_ADDRS=1 读回内核实际分配的入站端口（RCS_VDA_GRPC_ADDR=127.0.0.1:0）。
+	platform.PrintListenAddr("vda5050-grpc", listener.Addr().String())
+
 	// 核心设备闭环（Q01/R15）：配置 RCS_CORE_ADDR 时建立 DeviceEvents 客户端；
 	// 同一客户端用于会话登记、状态上报与发令许可。未配置时许可客户端为空，
 	// 适配器按 fail-closed 拒绝一切 MQTT 发布并记录告警（R15）。

@@ -50,6 +50,8 @@ func main() {
 	grpcServer := grpc.NewServer(serverOpts...)
 	rcsv1.RegisterLuaRuntimeServer(grpcServer, lua.NewService(rt, cfg.AllowedSites))
 	logger.Info("rcs-lua listening", "address", listener.Addr().String())
+	// e2e 以 RCS_PRINT_ADDRS=1 读回内核实际分配的入站端口（RCS_GRPC_ADDR=127.0.0.1:0）。
+	platform.PrintListenAddr("lua-grpc", listener.Addr().String())
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)

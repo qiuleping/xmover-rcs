@@ -113,6 +113,8 @@ func main() {
 	// 22 契约：控制台处置服务（Q9 重投、Q11 证据与导出、Q12 派发复核）。
 	rcsv1.RegisterConsoleOpsServer(grpcServer, svc)
 	logger.Info("rcs-core listening", "address", listener.Addr().String())
+	// e2e 以 RCS_PRINT_ADDRS=1 读回内核实际分配的入站端口（RCS_GRPC_ADDR=127.0.0.1:0）。
+	platform.PrintListenAddr("core-grpc", listener.Addr().String())
 
 	// 生产调度与命令工作者：配置 rcs-lua 地址后启动；机器人/外设地址可选，
 	// 未配置对应适配器时该类型动作会因许可/适配器不可用保持等待或失败。

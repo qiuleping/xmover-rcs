@@ -543,64 +543,76 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
 
 	broker := startE2EBroker(t)
 	orderCapture := q1e2eCaptureOrders(t, broker)
-	luaAddr := freePort(t)
-	periphAddr := freePort(t)
-	vdaAddr := freePort(t)
-	coreAddr := freePort(t)
-	mapAddr := freePort(t)
-	mapHTTPAddr := freePort(t)
-	apiAddr := freePort(t)
 
-	startBinary(t, "rcs-lua", []string{
+	// 七进程入站端口一律由内核在 bind 瞬间分配（127.0.0.1:0）并打印回读，消除
+	// freePort 预分配的 TOCTOU；启动次序按“谁需要谁的真实地址”排列：
+	// lua / periph → vda5050（需要 core 地址，core 尚未启动 → 测试持有的转发端口）
+	// → core（需要 lua/vda5050/periph 地址）→ map（需要 core）→ simulator（需要
+	// api 地址 → 另一个转发端口）→ api（需要 core 与仿真器真实回调地址）。
+	coreRelay := newTCPRelay(t, "vda5050→core")
+	apiRelay := newTCPRelay(t, "simulator→api")
+
+	luaAddrs, luaProc := startServicePrinted(t, "rcs-lua", []string{
 		"RCS_SITE_ID=" + siteID,
-		"RCS_GRPC_ADDR=" + luaAddr,
+		"RCS_GRPC_ADDR=127.0.0.1:0",
 		"RCS_LUA_ALLOWED_SITES=" + siteID,
-	})
-	startBinary(t, "rcs-periph", []string{
+	}, "lua-grpc")
+	periphAddrs, periphProc := startServicePrinted(t, "rcs-periph", []string{
 		"RCS_PERIPH_SITE_ID=" + siteID,
-		"RCS_PERIPH_GRPC_ADDR=" + periphAddr,
+		"RCS_PERIPH_GRPC_ADDR=127.0.0.1:0",
 		"RCS_PERIPH_DEVICES=door-01:gate",
-	})
-	startBinary(t, "rcs-core", []string{
-		"RCS_SITE_ID=" + siteID,
-		"RCS_GRPC_ADDR=" + coreAddr,
-		"RCS_PG_URL=" + testURL,
-		"RCS_LUA_ADDR=" + luaAddr,
-		"RCS_ROBOT_ADDR=" + vdaAddr,
-		"RCS_PERIPH_ADDR=" + periphAddr,
-		"RCS_WORKER_INTERVAL_MS=200",
-	})
-	// rcs-map 必须真实启动：地图发布与激活由它提交 core，几何经激活投影落执行域。
-	startBinary(t, "rcs-map", []string{
-		"RCS_SITE_ID=" + siteID,
-		"RCS_PG_URL=" + testURL,
-		"RCS_MAP_GRPC_ADDR=" + mapAddr,
-		"RCS_MAP_HTTP_ADDR=" + mapHTTPAddr,
-		"RCS_CORE_ADDR=" + coreAddr,
-	})
-	startBinary(t, "rcs-vda5050", []string{
+	}, "periph-grpc")
+	vdaAddrs, vdaProc := startServicePrinted(t, "rcs-vda5050", []string{
 		"RCS_VDA_SITE_ID=" + siteID,
-		"RCS_VDA_GRPC_ADDR=" + vdaAddr,
+		"RCS_VDA_GRPC_ADDR=127.0.0.1:0",
 		"RCS_VDA_MQTT_ADDR=" + broker,
 		"RCS_VDA_NS=rcs/sim",
 		// 显式声明车型/模型：SIM-01 是 Q1 主闭环夹具/能力矩阵名，模型声明 2.1.0；
 		// 未命中车型会落到 fallbackVehicleProfile（能力位 false/NONE）。
 		"RCS_VDA_VEHICLES=" + vehicleID + ":2.1.0:SIM-01",
 		"RCS_VDA_VEHICLE_TYPES=" + vehicleID + "=SIM-01",
+		"RCS_CORE_ADDR=" + coreRelay.Addr(),
+	}, "vda5050-grpc")
+	coreAddrs, coreProc := startServicePrinted(t, "rcs-core", []string{
+		"RCS_SITE_ID=" + siteID,
+		"RCS_GRPC_ADDR=127.0.0.1:0",
+		"RCS_PG_URL=" + testURL,
+		"RCS_LUA_ADDR=" + luaAddrs["lua-grpc"],
+		"RCS_ROBOT_ADDR=" + vdaAddrs["vda5050-grpc"],
+		"RCS_PERIPH_ADDR=" + periphAddrs["periph-grpc"],
+		"RCS_WORKER_INTERVAL_MS=200",
+	}, "core-grpc")
+	coreAddr := coreAddrs["core-grpc"]
+	coreRelay.SetTarget(coreAddr)
+	// rcs-map 必须真实启动：地图发布与激活由它提交 core，几何经激活投影落执行域。
+	mapAddrs, mapProc := startServicePrinted(t, "rcs-map", []string{
+		"RCS_SITE_ID=" + siteID,
+		"RCS_PG_URL=" + testURL,
+		"RCS_MAP_GRPC_ADDR=127.0.0.1:0",
+		"RCS_MAP_HTTP_ADDR=127.0.0.1:0",
 		"RCS_CORE_ADDR=" + coreAddr,
-	})
-	for _, probe := range []struct{ addr, what string }{
-		{luaAddr, "rcs-lua"}, {periphAddr, "rcs-periph"}, {coreAddr, "rcs-core"},
-		{mapAddr, "rcs-map gRPC"}, {mapHTTPAddr, "rcs-map HTTP"},
-		{vdaAddr, "rcs-vda5050"},
+	}, "map-grpc", "map-http")
+	mapAddr := mapAddrs["map-grpc"]
+	mapHTTPAddr := mapAddrs["map-http"]
+	// 就绪等待带子进程句柄：进程退出立即失败，不再干等超时。
+	for _, probe := range []struct {
+		addr, what string
+		proc       *e2eProcess
+	}{
+		{luaAddrs["lua-grpc"], "rcs-lua", luaProc},
+		{periphAddrs["periph-grpc"], "rcs-periph", periphProc},
+		{vdaAddrs["vda5050-grpc"], "rcs-vda5050", vdaProc},
+		{coreAddr, "rcs-core", coreProc},
+		{mapAddr, "rcs-map gRPC", mapProc},
+		{mapHTTPAddr, "rcs-map HTTP", mapProc},
 	} {
-		waitTCP(t, probe.addr, probe.what)
+		waitTCP(t, probe.addr, probe.what, probe.proc)
 	}
-	waitReady(t, "http://"+mapHTTPAddr+"/readyz", "rcs-map 就绪")
+	waitReady(t, "http://"+mapHTTPAddr+"/readyz", "rcs-map 就绪", mapProc)
 
 	// 车型 profile 必须命中显式配置（SIM-01），不能落到 fallback：否则能力位
 	// 为 false/NONE，订单 revision 门禁会整单拒绝。
-	q1e2eAssertVehicleProfile(t, vdaAddr, siteID, vehicleID)
+	q1e2eAssertVehicleProfile(t, vdaAddrs["vda5050-grpc"], siteID, vehicleID)
 
 	// 地图：草稿 → 发布 → 核心激活 → 执行域投影（禁止测试直插几何）。
 	release := q1e2eActivateMap(t, mapAddr, siteID)
@@ -609,28 +621,29 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
 
 	// 仿真车必须声明本次发布的真实地图版本（R02）：订单的 mapRevision 来自激活
 	// 清单，车端 maps[] 缺版本或版本不符时订单完成判定回退 UNKNOWN，续段不会推进。
-	// 控制/回调端口由内核在子进程 bind 瞬间分配（127.0.0.1:0 + 打印实际地址）：
-	// 预分配端口与本进程实际绑定之间存在 TOCTOU，仿真器又是最晚启动的进程。
+	// 仿真器控制/回调端口同样由内核在子进程 bind 瞬间分配（127.0.0.1:0 + 打印实际
+	// 地址），api 的回传地址必须指向仿真器真实回调端口，所以 api 在仿真器之后启动。
 	simCtrlAddr, simCBAddr, simProc := startSimulatorPrinted(t, []string{
 		"RCS_SIM_SITE_ID=" + siteID,
 		"RCS_SIM_WMS_CLIENT_ID=sim-wms-01",
-		"RCS_SIM_API_ADDR=http://" + apiAddr,
+		"RCS_SIM_API_ADDR=http://" + apiRelay.Addr(),
 		"RCS_SIM_MQTT_ADDR=" + broker,
 		"RCS_SIM_NS=rcs/sim",
 		"RCS_SIM_VEHICLES=" + vehicleID + ":2.1.0",
 		"RCS_SIM_MAP_VERSION=" + mapRevision,
 	})
-	// api 的回传地址必须指向仿真器真实回调端口，所以 api 在仿真器之后启动。
-	startBinary(t, "rcs-api", []string{
+	apiAddrs, apiProc := startServicePrinted(t, "rcs-api", []string{
 		"RCS_SITE_ID=" + siteID,
 		"RCS_WMS_CLIENT_ID=sim-wms-01",
 		"RCS_CORE_ADDR=" + coreAddr,
-		"RCS_HTTP_ADDR=" + apiAddr,
+		"RCS_HTTP_ADDR=127.0.0.1:0",
 		"RCS_WMS_CALLBACK_STATUS_URL=http://" + simCBAddr + "/external/v2.0/task/status",
 		"RCS_WMS_CALLBACK_CLIENT_ID=RCS-01",
-	})
-	waitTCP(t, apiAddr, "rcs-api")
-	waitReady(t, "http://"+apiAddr+"/readyz", "rcs-api 就绪")
+	}, "api-http")
+	apiAddr := apiAddrs["api-http"]
+	apiRelay.SetTarget(apiAddr)
+	waitTCP(t, apiAddr, "rcs-api", apiProc)
+	waitReady(t, "http://"+apiAddr+"/readyz", "rcs-api 就绪", apiProc)
 	waitTCP(t, simCtrlAddr, "rcs-simulator 控制", simProc)
 	waitReady(t, "http://"+simCtrlAddr+"/readyz", "rcs-simulator 就绪", simProc)
 
