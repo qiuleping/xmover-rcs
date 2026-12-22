@@ -58,6 +58,8 @@ func main() {
 	grpcServer := grpc.NewServer(serverOpts...)
 	rcsv1.RegisterPeripheralAdapterServer(grpcServer, svc)
 	logger.Info("rcs-periph listening", "address", listener.Addr().String())
+	// e2e 以 RCS_PRINT_ADDRS=1 读回内核实际分配的入站端口（RCS_PERIPH_GRPC_ADDR=127.0.0.1:0）。
+	platform.PrintListenAddr("periph-grpc", listener.Addr().String())
 
 	// 核心设备闭环（Q01）：配置 RCS_CORE_ADDR 时登记设备会话并上报状态/证据，
 	// 并把核心权威会话代次同步给适配器发送与查询校验。

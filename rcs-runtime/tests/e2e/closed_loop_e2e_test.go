@@ -93,15 +93,9 @@ func (p *e2eProcess) detail() string {
 	return out
 }
 
-// startBinary 构建并启动 cmd/<target> 二进制（环境变量透传 + 覆盖），测试结束 SIGTERM。
-// 进程日志写回 /tmp/rcs-e2e-logs（失败定位用，CI 作为工件上传）。
-func startBinary(t *testing.T, target string, env []string) *e2eProcess {
-	t.Helper()
-	return startBinaryWithLines(t, target, env, nil)
-}
-
-// startBinaryWithLines 启动子进程；onLine 非空时逐行旁路读取 stdout（仿真器据此打印
-// 实际监听地址），stdout 同时照常写入日志文件。
+// startBinaryWithLines 构建并启动 cmd/<target> 二进制（环境变量透传 + 覆盖），测试结束
+// SIGTERM；onLine 非空时逐行旁路读取 stdout（服务据此打印实际监听地址），stdout 同时
+// 照常写入日志文件。进程日志写回 /tmp/rcs-e2e-logs（失败定位用，CI 作为工件上传）。
 //
 // 同名环境变量以先出现者为准（Go 在 Linux 上取 environ 首个匹配），调用方不要重复设置。
 func startBinaryWithLines(t *testing.T, target string, env []string, onLine func(string)) *e2eProcess {
@@ -191,18 +185,123 @@ func stopE2EProcess(p *e2eProcess) {
 	}
 }
 
-// freePort 预分配一个可用监听地址（host:port，供进程固定监听）。
-// 注意：返回端口在子进程真正 bind 前仍可能被本机其它监听或出向连接占用
-// （listen→close 只是探测，不构成保留），晚启动的进程应改用 :0 + 打印实际地址。
-func freePort(t *testing.T) string {
+// startServicePrinted 以 RCS_PRINT_ADDRS=1 启动 cmd/<target> 二进制，并从它的
+// 地址打印行读回内核实际分配的监听地址（addrNames 是打印行名，如 "api-http"）。
+//
+// 服务端口一律用 127.0.0.1:0 交给内核在子进程 bind 瞬间分配：freePort 式预分配
+// （listen→取地址→close）不构成端口保留，到子进程真正 bind 之间仍可能被本机其它
+// 监听或出向连接占用，晚启动的进程 bind 失败即退出（#38 仿真器同款根因）。
+func startServicePrinted(t *testing.T, target string, env []string,
+	addrNames ...string) (map[string]string, *e2eProcess) {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("分配端口失败: %v", err)
+	chans := make(map[string]chan string, len(addrNames))
+	for _, name := range addrNames {
+		chans[name] = make(chan string, 1)
 	}
-	addr := l.Addr().String()
-	_ = l.Close()
-	return addr
+	full := append(append([]string(nil), env...), "RCS_PRINT_ADDRS=1")
+	p := startBinaryWithLines(t, target, full, func(line string) {
+		for name, ch := range chans {
+			if v, ok := strings.CutPrefix(line, name+"-addr="); ok {
+				select {
+				case ch <- v:
+				default:
+				}
+			}
+		}
+	})
+	addrs := make(map[string]string, len(addrNames))
+	for _, name := range addrNames {
+		addrs[name] = waitPrintedAddr(t, chans[name], target+" "+name+" 监听地址", p)
+	}
+	return addrs, p
+}
+
+// tcpRelay 是测试进程持有的 TCP 转发端口，用来打断“服务互相需要对方动态地址”的
+// 启动环：core 要 vda5050 地址、vda5050 要 core 地址；simulator 要 api 地址、
+// api 又要仿真器真实回调地址。转发端口在 bind 时就确定且到测试结束都不关闭，
+// 所以把“尚未启动的对端地址”先指向它是安全的（没有 freePort 的 listen→close
+// 窗口），对端打印出真实地址后再用 SetTarget 接上真实目标。
+type tcpRelay struct {
+	name    string
+	ln      net.Listener
+	mu      sync.Mutex
+	target  string
+	lastErr error
+	ready   chan struct{}
+	once    sync.Once
+}
+
+// newTCPRelay 在 127.0.0.1:0 上监听并后台转发，返回可安全引用的地址。
+func newTCPRelay(t *testing.T, name string) *tcpRelay {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("分配 %s 转发端口失败: %v", name, err)
+	}
+	r := &tcpRelay{name: name, ln: ln, ready: make(chan struct{})}
+	go r.serve()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.lastErr != nil {
+			t.Logf("%s 转发最后一次错误：%v", name, r.lastErr)
+		}
+	})
+	return r
+}
+
+// Addr 返回转发端口地址（host:port）。
+func (r *tcpRelay) Addr() string { return r.ln.Addr().String() }
+
+// SetTarget 设置真实目标地址；目标出现前的连接会在就绪后自动接通（客户端按需重试）。
+func (r *tcpRelay) SetTarget(addr string) {
+	r.mu.Lock()
+	r.target = addr
+	r.mu.Unlock()
+	r.once.Do(func() { close(r.ready) })
+}
+
+// noteErr 记录最后一次转发错误，由 Cleanup 在主协程回显（避免测试结束后打日志）。
+func (r *tcpRelay) noteErr(err error) {
+	r.mu.Lock()
+	r.lastErr = err
+	r.mu.Unlock()
+}
+
+// serve 接受连接，每条连接单独转发。
+func (r *tcpRelay) serve() {
+	for {
+		conn, err := r.ln.Accept()
+		if err != nil {
+			return
+		}
+		go r.forward(conn)
+	}
+}
+
+// forward 在目标地址就绪后建立上行连接并双向拷贝。
+func (r *tcpRelay) forward(conn net.Conn) {
+	defer conn.Close()
+	select {
+	case <-r.ready:
+	case <-time.After(30 * time.Second):
+		r.noteErr(fmt.Errorf("等待目标地址超时"))
+		return
+	}
+	r.mu.Lock()
+	target := r.target
+	r.mu.Unlock()
+	upstream, err := net.DialTimeout("tcp", target, 5*time.Second)
+	if err != nil {
+		r.noteErr(fmt.Errorf("连接 %s 失败: %w", target, err))
+		return
+	}
+	defer upstream.Close()
+	done := make(chan struct{}, 2)
+	go func() { _, _ = io.Copy(upstream, conn); done <- struct{}{} }()
+	go func() { _, _ = io.Copy(conn, upstream); done <- struct{}{} }()
+	<-done
 }
 
 // startSimulatorPrinted 以 127.0.0.1:0 启动仿真器，返回其打印的实际控制/回调地址。
@@ -242,9 +341,11 @@ func startSimulatorPrinted(t *testing.T, env []string) (controlAddr, callbackAdd
 }
 
 // waitPrintedAddr 等待子进程打印的监听地址行；子进程退出或超时立即失败并带出证据。
+// 超时预算与 waitTCP 一致（30s）：core/map 在打印前要先连库，慢机器上留出余量，
+// 但进程已退出时仍然立即失败，不会静默等满。
 func waitPrintedAddr(t *testing.T, ch <-chan string, what string, p *e2eProcess) string {
 	t.Helper()
-	timeout := time.After(15 * time.Second)
+	timeout := time.After(30 * time.Second)
 	for {
 		select {
 		case v := <-ch:
@@ -474,83 +575,98 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 	// 嵌入式 MQTT broker（车辆/适配器共用）。
 	broker := startE2EBroker(t)
 
-	// 预分配固定监听端口（进程固定监听，避免日志解析依赖）；仿真器的控制/回调端口
-	// 改由内核在子进程 bind 瞬间分配（见 startSimulatorPrinted）。
-	luaAddr := freePort(t)
-	periphAddr := freePort(t)
-	vdaAddr := freePort(t)
-	coreAddr := freePort(t)
-	apiAddr := freePort(t)
+	// 七进程的入站端口一律交给内核在 bind 瞬间分配（127.0.0.1:0），再从各自
+	// RCS_PRINT_ADDRS 打印行读回真实地址：预分配端口不构成保留，晚启动的进程
+	// 仍可能被本机其它监听或出向连接抢走（#38 仿真器同款 TOCTOU）。
+	//
+	// 启动次序按“谁需要谁的真实地址”排列，并用测试持有的转发端口打断两处互为
+	// 依赖的地址环（端口 bind 后全程不关闭，无 listen→close 窗口）：
+	//   lua / periph 无依赖 → vda5050（需要 core 地址，core 尚未启动 → 转发端口）
+	//   → core（需要 lua/vda5050/periph 已打印地址）→ map（需要 core）→ simulator
+	//   （需要 api 地址，api 尚未启动 → 转发端口）→ api（需要 core 与仿真器真实
+	//   回调地址）。
+	coreRelay := newTCPRelay(t, "vda5050→core")
+	apiRelay := newTCPRelay(t, "simulator→api")
 
-	// 六进程启动：lua → periph → core → vda5050 → simulator → api。
-	// core 需要 lua/机器人/外设地址；vda5050 与 periph 通过 RCS_CORE_ADDR 上报；
-	// api 需要 core 地址与仿真器回调接收端地址；仿真器 WMS 驱动指向 api。
-	startBinary(t, "rcs-lua", []string{
+	luaAddrs, luaProc := startServicePrinted(t, "rcs-lua", []string{
 		"RCS_SITE_ID=" + siteID,
-		"RCS_GRPC_ADDR=" + luaAddr,
+		"RCS_GRPC_ADDR=127.0.0.1:0",
 		"RCS_LUA_ALLOWED_SITES=" + siteID,
-	})
-	// 7 进程（23P0 v4.1）：api/core/map/lua/vda5050/periph + simulator；map 是独立
-	// 服务，不能由仿真器顶替（地图编辑/发布/投影链必须真实存在）。
-	startBinary(t, "rcs-map", []string{
-		"RCS_SITE_ID=" + siteID,
-		"RCS_PG_URL=" + testURL,
-		"RCS_MAP_HTTP_ADDR=127.0.0.1:" + freePort(t),
-		"RCS_MAP_GRPC_ADDR=127.0.0.1:" + freePort(t),
-	})
-	startBinary(t, "rcs-periph", []string{
+	}, "lua-grpc")
+	periphAddrs, periphProc := startServicePrinted(t, "rcs-periph", []string{
 		"RCS_PERIPH_SITE_ID=" + siteID,
-		"RCS_PERIPH_GRPC_ADDR=" + periphAddr,
+		"RCS_PERIPH_GRPC_ADDR=127.0.0.1:0",
 		"RCS_PERIPH_DEVICES=door-01:gate",
-	})
-	startBinary(t, "rcs-core", []string{
-		"RCS_SITE_ID=" + siteID,
-		"RCS_GRPC_ADDR=" + coreAddr,
-		"RCS_PG_URL=" + testURL,
-		"RCS_LUA_ADDR=" + luaAddr,
-		"RCS_ROBOT_ADDR=" + vdaAddr,
-		"RCS_PERIPH_ADDR=" + periphAddr,
-		"RCS_WORKER_INTERVAL_MS=200",
-	})
-	startBinary(t, "rcs-vda5050", []string{
+	}, "periph-grpc")
+	vdaAddrs, vdaProc := startServicePrinted(t, "rcs-vda5050", []string{
 		"RCS_VDA_SITE_ID=" + siteID,
-		"RCS_VDA_GRPC_ADDR=" + vdaAddr,
+		"RCS_VDA_GRPC_ADDR=127.0.0.1:0",
 		"RCS_VDA_MQTT_ADDR=" + broker,
 		"RCS_VDA_NS=rcs/sim",
 		"RCS_VDA_VEHICLES=sim-agv-21:2.1.0",
 		// 显式声明夹具车型 SIM-01：地图版本能力来自 profile，未声明会落到
 		// fallback（能力 NONE），带 revision 的类型化订单被能力门禁拒绝。
 		"RCS_VDA_VEHICLE_TYPES=sim-agv-21=SIM-01",
-		"RCS_CORE_ADDR=" + coreAddr,
-	})
+		"RCS_CORE_ADDR=" + coreRelay.Addr(),
+	}, "vda5050-grpc")
+	coreAddrs, coreProc := startServicePrinted(t, "rcs-core", []string{
+		"RCS_SITE_ID=" + siteID,
+		"RCS_GRPC_ADDR=127.0.0.1:0",
+		"RCS_PG_URL=" + testURL,
+		"RCS_LUA_ADDR=" + luaAddrs["lua-grpc"],
+		"RCS_ROBOT_ADDR=" + vdaAddrs["vda5050-grpc"],
+		"RCS_PERIPH_ADDR=" + periphAddrs["periph-grpc"],
+		"RCS_WORKER_INTERVAL_MS=200",
+	}, "core-grpc")
+	coreAddr := coreAddrs["core-grpc"]
+	coreRelay.SetTarget(coreAddr)
+	// 7 进程（23P0 v4.1）：api/core/map/lua/vda5050/periph + simulator；map 是独立
+	// 服务，不能由仿真器顶替（地图编辑/发布/投影链必须真实存在）。
+	mapAddrs, mapProc := startServicePrinted(t, "rcs-map", []string{
+		"RCS_SITE_ID=" + siteID,
+		"RCS_PG_URL=" + testURL,
+		"RCS_MAP_HTTP_ADDR=127.0.0.1:0",
+		"RCS_MAP_GRPC_ADDR=127.0.0.1:0",
+	}, "map-http", "map-grpc")
 	simCtrlAddr, simCBAddr, simProc := startSimulatorPrinted(t, []string{
 		"RCS_SIM_SITE_ID=" + siteID,
 		"RCS_SIM_WMS_CLIENT_ID=sim-wms-01",
-		"RCS_SIM_API_ADDR=http://" + apiAddr,
+		"RCS_SIM_API_ADDR=http://" + apiRelay.Addr(),
 		"RCS_SIM_MQTT_ADDR=" + broker,
 		"RCS_SIM_NS=rcs/sim",
 		"RCS_SIM_VEHICLES=sim-agv-21:2.1.0",
 		// R02：仿真车显式声明已装载地图版本（与激活清单 mapRevision 一致）。
 		"RCS_SIM_MAP_VERSION=" + mapRevision,
 	})
-	startBinary(t, "rcs-api", []string{
+	apiAddrs, apiProc := startServicePrinted(t, "rcs-api", []string{
 		"RCS_SITE_ID=" + siteID,
 		"RCS_WMS_CLIENT_ID=sim-wms-01",
 		"RCS_CORE_ADDR=" + coreAddr,
-		"RCS_HTTP_ADDR=" + apiAddr,
+		"RCS_HTTP_ADDR=127.0.0.1:0",
 		"RCS_WMS_CALLBACK_STATUS_URL=http://" + simCBAddr + "/external/v2.0/task/status",
 		"RCS_WMS_CALLBACK_CLIENT_ID=RCS-01",
-	})
+	}, "api-http")
+	apiAddr := apiAddrs["api-http"]
+	apiRelay.SetTarget(apiAddr)
 
-	// 就绪等待：全部监听端口可连；api 与仿真器探针返回 200（监视仿真器提前退出）。
-	for _, probe := range []struct{ addr, what string }{
-		{luaAddr, "rcs-lua"}, {periphAddr, "rcs-periph"}, {coreAddr, "rcs-core"},
-		{vdaAddr, "rcs-vda5050"}, {apiAddr, "rcs-api"},
+	// 就绪等待：全部监听端口可连，且每个探针都带上对应子进程句柄——进程一旦退出
+	// 立即失败并回显日志路径与 stderr 尾部，不再静默等满超时。
+	for _, probe := range []struct {
+		addr, what string
+		proc       *e2eProcess
+	}{
+		{luaAddrs["lua-grpc"], "rcs-lua", luaProc},
+		{periphAddrs["periph-grpc"], "rcs-periph", periphProc},
+		{vdaAddrs["vda5050-grpc"], "rcs-vda5050", vdaProc},
+		{coreAddr, "rcs-core", coreProc},
+		{mapAddrs["map-grpc"], "rcs-map gRPC", mapProc},
+		{mapAddrs["map-http"], "rcs-map HTTP", mapProc},
 	} {
-		waitTCP(t, probe.addr, probe.what)
+		waitTCP(t, probe.addr, probe.what, probe.proc)
 	}
+	waitTCP(t, apiAddr, "rcs-api", apiProc)
 	waitTCP(t, simCtrlAddr, "rcs-simulator 控制", simProc)
-	waitReady(t, "http://"+apiAddr+"/readyz", "rcs-api 就绪")
+	waitReady(t, "http://"+apiAddr+"/readyz", "rcs-api 就绪", apiProc)
 	waitReady(t, "http://"+simCtrlAddr+"/readyz", "rcs-simulator 就绪", simProc)
 
 	// 核心闭环前置：仿真车上线并把位置图节点 N1 上报到核心 device_states，

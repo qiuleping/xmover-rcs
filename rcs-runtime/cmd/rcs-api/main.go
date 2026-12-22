@@ -114,6 +114,8 @@ func main() {
 		os.Exit(1)
 	}
 	logger.Info("rcs-api listening", "address", listener.Addr().String())
+	// e2e 以 RCS_PRINT_ADDRS=1 读回内核实际分配的入站端口（RCS_HTTP_ADDR=127.0.0.1:0）。
+	platform.PrintListenAddr("api-http", listener.Addr().String())
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
