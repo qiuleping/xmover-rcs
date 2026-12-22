@@ -367,8 +367,13 @@ func (s *Service) GetProductionState(ctx context.Context, req *rcsv1.GetProducti
 	}
 
 	// 视图 3：三重门禁——本地 ingress/dispatch 门禁文件读取快照（判定逻辑仍在核心）。
-	if s.ha != nil {
+	// 未启用 HA 时不下发门禁（契约 22-1 §9：haEnabled=false 时 gates 为空）。
+	// 门禁读取失败同时保留两种表现：gates[].error 给逐项细节，blockErrors[block=gates]
+	// 供写入态派生判 UNKNOWN（契约 22-1 §9.2）；门禁按单一子块登记，两条同时失败只记一次，
+	// 且不写 unavailableBlocks（门禁仍完整下发，只是逐项降级）。
+	if s.ha.Enabled() {
 		readings := s.ha.gates.Status()
+		gateFailed := false
 		for _, name := range []string{ha.GateIngress, ha.GateDispatch} {
 			reading := readings[name]
 			gate := &rcsv1.LocalGateView{
@@ -384,6 +389,14 @@ func (s *Service) GetProductionState(ctx context.Context, req *rcsv1.GetProducti
 			}
 			if reading.Err != nil {
 				gate.Error = reading.Err.Error()
+				if !gateFailed {
+					// 门禁条目仍完整下发、只是逐项带 error，故不列入 unavailableBlocks，
+					// 避免前端误判整块未取到而隐藏门禁行；只在 blockErrors 标注该块读失败，
+					// 供写入态派生判 UNKNOWN（契约 22-1 §9/§9.2）。
+					view.BlockErrors = append(view.BlockErrors, blockError("gates", "BLOCK_UNAVAILABLE",
+						"门禁 "+reading.Name+" 读取失败"))
+					gateFailed = true
+				}
 			}
 			view.Gates = append(view.Gates, gate)
 		}
@@ -469,6 +482,9 @@ func (s *Service) redactProductionState(view *rcsv1.ProductionStateView, sensiti
 				redactedEpochPromotedBy, redactedEpochReason)
 		}
 	}
+	// 门禁敏感字段始终按 fail-closed 清零；但只有门禁实际下发且整块未被判读失败时
+	// 才登记打码路径（契约 22-1 §9.1 读失败优先）：haEnabled=false 或任一门禁读失败时，
+	// 前端应按“暂不可用”处理，不能显示成“无权限”灰锁。
 	for _, gate := range view.Gates {
 		gate.Approvers = nil
 		gate.Scope = ""
@@ -476,9 +492,11 @@ func (s *Service) redactProductionState(view *rcsv1.ProductionStateView, sensiti
 		gate.Actor = ""
 		gate.BootId = ""
 	}
-	view.RedactedFields = append(view.RedactedFields,
-		redactedGateApprovers, redactedGateScope, redactedGateTicket,
-		redactedGateActor, redactedGateBootID)
+	if len(view.Gates) > 0 && !productionBlockErrored(view, "gates") {
+		view.RedactedFields = append(view.RedactedFields,
+			redactedGateApprovers, redactedGateScope, redactedGateTicket,
+			redactedGateActor, redactedGateBootID)
+	}
 	if view.Lease != nil && view.Lease.Found {
 		view.Lease.HolderNode = ""
 		view.Lease.HolderInstance = ""
@@ -510,13 +528,25 @@ func productionBlocked(view *rcsv1.ProductionStateView, block string) bool {
 	return false
 }
 
+// productionBlockErrored 判断子块是否已因读失败进入 blockErrors。
+// 门禁读失败只进 blockErrors（不写 unavailableBlocks），故单独用它判断读失败优先。
+func productionBlockErrored(view *rcsv1.ProductionStateView, block string) bool {
+	for _, item := range view.BlockErrors {
+		if item.GetBlock() == block {
+			return true
+		}
+	}
+	return false
+}
+
 // readIsolationEvidence 读取 HA 门禁目录下的隔离证据文件；缺失不算错误。
+// 隔离证据是 HA 专属视图：守卫存在但未启用 HA 时视为不适用，不下发路径与错误。
 func (s *Service) readIsolationEvidence() *rcsv1.IsolationEvidenceView {
 	out := &rcsv1.IsolationEvidenceView{ReadAt: tsOrNil(time.Now().UTC())}
-	dir := ""
-	if s.ha != nil {
-		dir = strings.TrimSpace(s.ha.cfg.GateDir)
+	if !s.ha.Enabled() {
+		return out
 	}
+	dir := strings.TrimSpace(s.ha.cfg.GateDir)
 	if dir == "" {
 		out.Error = "未配置 HA 门禁目录（RCS_HA_GATE_DIR）"
 		return out

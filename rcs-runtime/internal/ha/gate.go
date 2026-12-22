@@ -86,6 +86,8 @@ func (c *Checker) SetBootIDFunc(fn func() (string, error)) {
 func (c *Checker) Dir() string { return c.dir }
 
 // Read 读取指定门禁文件并解析；文件不存在视为未批准（Err 为空，Approved=false）。
+// 读取成功但内容为空或不是合法 JSON 时返回 Err，且 Approved 恒为 false：
+// 解析失败不能同时报“已批准 + error”，否则只读状态查询会泄漏成可用门禁。
 func (c *Checker) Read(name string) GateReading {
 	reading := GateReading{Name: name}
 	path := filepath.Join(c.dir, name+".approved")
@@ -97,7 +99,6 @@ func (c *Checker) Read(name string) GateReading {
 		reading.Err = fmt.Errorf("读取门禁 %s 失败: %w", path, err)
 		return reading
 	}
-	reading.Approved = true
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
 		reading.Err = fmt.Errorf("门禁 %s 内容为空", path)
@@ -105,6 +106,7 @@ func (c *Checker) Read(name string) GateReading {
 	}
 	// 兼容纯文本写法：首行即当前 boot_id（部署脚本最简单的写法）。
 	if !strings.HasPrefix(trimmed, "{") {
+		reading.Approved = true
 		reading.BootID = strings.TrimSpace(strings.SplitN(trimmed, "\n", 2)[0])
 		return reading
 	}
@@ -113,6 +115,7 @@ func (c *Checker) Read(name string) GateReading {
 		reading.Err = fmt.Errorf("门禁 %s 不是合法 JSON: %w", path, err)
 		return reading
 	}
+	reading.Approved = true
 	if doc.Approved != nil && !*doc.Approved {
 		reading.Approved = false
 	}

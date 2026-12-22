@@ -106,6 +106,33 @@ func TestGatePlainTextAndMissing(t *testing.T) {
 	}
 }
 
+// TestGateReadErrorNotApproved D18-HA-04：空文件与非法 JSON 读失败时不得同时报告已批准。
+// 架构探针复现过“已批准 + error”组合，会让只读状态查询把坏门禁显示成可用门禁。
+func TestGateReadErrorNotApproved(t *testing.T) {
+	dir := t.TempDir()
+	checker := NewChecker(dir)
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"空文件", "  \n"},
+		{"非法 JSON", `{"siteId":"site-a",`},
+	}
+	for _, tc := range cases {
+		writeGate(t, dir, GateIngress, tc.content)
+		reading := checker.Read(GateIngress)
+		if reading.Err == nil {
+			t.Fatalf("%s 应返回读取错误: %+v", tc.name, reading)
+		}
+		if reading.Approved {
+			t.Fatalf("%s 读取失败时 Approved 必须为 false: %+v", tc.name, reading)
+		}
+		if reading.Name != GateIngress {
+			t.Fatalf("%s 应保留门禁名 %s: %+v", tc.name, GateIngress, reading)
+		}
+	}
+}
+
 // TestCurrentBootIDEnv D18-HA-03：环境变量优先于内核 boot_id。
 func TestCurrentBootIDEnv(t *testing.T) {
 	t.Setenv(BootIDEnv, "boot-env")
