@@ -15,6 +15,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"rcs.local/runtime/internal/core"
+	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 )
 
 // readJSON 解析只读响应并断言成功状态码。
@@ -296,6 +299,9 @@ func TestConsoleReadEmptyData(t *testing.T) {
 	}
 	if jsonBool(body, "haEnabled") {
 		t.Fatalf("未启用 HA 时 haEnabled 应为 false")
+	}
+	if gates := jsonList(body, "gates"); len(gates) != 0 {
+		t.Fatalf("未启用 HA 时 gates 必须为空，实际 %d 条: %s", len(gates), string(raw))
 	}
 	// 租约不存在：leaseTokenPresent 必须为 false（省略即 false），且不出现 leaseToken 原文。
 	if jsonBool(jsonMap(body, "mode"), "leaseTokenPresent") {
@@ -960,6 +966,116 @@ func TestConsoleReadProductionStateBlockErrorNotRedacted(t *testing.T) {
 	for _, path := range []string{"epoch.timelineId", "lease.holderNode"} {
 		if !containsString(fields, path) {
 			t.Fatalf("读取成功的子块仍应打码 %s，实际 %v: %s", path, fields, string(raw))
+		}
+	}
+}
+
+// TestConsoleReadProductionStateGateBlockError 覆盖门禁读失败的双表现（契约 22-1 §9.2）：
+// gates[].error 保留逐项细节，blockErrors[block=gates] 供写入态派生判 UNKNOWN；
+// 门禁仍完整下发、不列入 unavailableBlocks；读失败优先，不登记 gates[] 打码字段。
+func TestConsoleReadProductionStateGateBlockError(t *testing.T) {
+	h := newConsoleE2E(t, true)
+	h.seedGrant(t, consoleE2EPrincipal, "system.read")
+	// 门禁文件换成目录：ReadFile 返回 EISDIR，Checker 记为读取失败（Err 非空）。
+	for _, name := range []string{"ingress", "dispatch"} {
+		path := filepath.Join(h.gateDir, name+".approved")
+		if err := os.Remove(path); err != nil {
+			t.Fatalf("移除门禁文件 %s 失败: %v", name, err)
+		}
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatalf("构造不可读门禁 %s 失败: %v", name, err)
+		}
+	}
+
+	status, _, raw := h.request(http.MethodGet,
+		"/api/v1/sites/"+consoleSite+"/console/production-state", "console-ok", "", nil)
+	body := readJSON(t, status, raw)
+	gates := jsonList(body, "gates")
+	if len(gates) != 2 {
+		t.Fatalf("门禁读取失败仍应返回 ingress/dispatch 两条: %s", string(raw))
+	}
+	for _, item := range gates {
+		gate := item.(map[string]any)
+		if jsonStr(gate, "error") == "" {
+			t.Fatalf("读取失败的门禁应带 error 细节: %s", string(raw))
+		}
+		if jsonBool(gate, "approved") {
+			t.Fatalf("不可读门禁不得判为已批准: %s", string(raw))
+		}
+	}
+	blocks := jsonList(body, "blockErrors")
+	if len(blocks) != 1 {
+		t.Fatalf("两条门禁同时失败只登记一个 gates 子块: %s", string(raw))
+	}
+	block := blocks[0].(map[string]any)
+	if jsonStr(block, "block") != "gates" || jsonStr(block, "code") != "BLOCK_UNAVAILABLE" {
+		t.Fatalf("门禁读失败应登记 blockErrors[gates/BLOCK_UNAVAILABLE]，实际 %v: %s", block, string(raw))
+	}
+	if msg := jsonStr(block, "message"); !strings.Contains(msg, "ingress") {
+		t.Fatalf("块级错误应带门禁名便于定位，实际 %q: %s", msg, string(raw))
+	}
+	// 门禁仍完整下发，不得列入 unavailableBlocks，否则前端会隐藏两条门禁行。
+	if containsString(jsonStrings(body, "unavailableBlocks"), "gates") {
+		t.Fatalf("门禁读失败不得列入 unavailableBlocks: %s", string(raw))
+	}
+	// 读失败优先：门禁读失败时不得登记 gates[] 打码字段。
+	fields := jsonStrings(body, "redactedFields")
+	for _, path := range fields {
+		if strings.HasPrefix(path, "gates[].") {
+			t.Fatalf("门禁读失败时不得登记 gates 打码字段，实际 %v: %s", fields, string(raw))
+		}
+	}
+}
+
+// TestConsoleReadProductionStateHAEnabledFalseOmitsGates 覆盖门禁下发收口（契约 22-1 §9）：
+// HA 守卫存在但未启用时 haEnabled=false 且 gates 为空，即使门禁目录里有已批准文件。
+func TestConsoleReadProductionStateHAEnabledFalseOmitsGates(t *testing.T) {
+	url := newTestDB(t, testPGURL(t))
+	conn := pgxMustConn(t, url)
+	applyRealMigrations(t, conn)
+	store, err := core.NewStore(context.Background(), consoleStoreURL(url))
+	if err != nil {
+		t.Fatalf("创建存储失败: %v", err)
+	}
+	t.Cleanup(store.Close)
+	gateDir := t.TempDir()
+	writeConsoleGates(t, gateDir, 1, "boot-ha-off")
+	guard := core.NewHAGuard(store, core.HAConfig{
+		Enabled: false, SiteID: consoleSite, GateDir: gateDir,
+		BootID: "boot-ha-off", NodeID: "node-ha-off", LeaseTTL: time.Minute,
+		Heartbeat: time.Second, Allocator: core.EpochAllocatorCore,
+	}, nil)
+	svc := core.NewServiceWithHA(store, consoleSite, nil, guard)
+	if _, err := conn.Exec(context.Background(),
+		`INSERT INTO rcs_core.console_grants
+		 (grant_id, site_id, principal_id, action, granted_by)
+		 VALUES ('grant-ha-off', $1, $2, 'system.read', 'test')`,
+		consoleSite, consoleE2EPrincipal); err != nil {
+		t.Fatalf("授权失败: %v", err)
+	}
+
+	view, err := svc.GetProductionState(context.Background(), &rcsv1.GetProductionStateRequest{
+		Context: consoleContext(1), Actor: consoleActor(consoleE2EPrincipal),
+	})
+	if err != nil {
+		t.Fatalf("未启用 HA 时生产控制面应成功返回: %v", err)
+	}
+	if view.GetHaEnabled() {
+		t.Fatal("未启用 HA 时 haEnabled 应为 false")
+	}
+	if got := view.GetGates(); len(got) != 0 {
+		t.Fatalf("未启用 HA 时 gates 必须为空，实际 %d 条", len(got))
+	}
+	// 隔离证据是 HA 专属视图：未启用时不下发路径，也不报“未配置门禁目录”。
+	if evidence := view.GetIsolationEvidence(); evidence.GetPath() != "" || evidence.GetError() != "" {
+		t.Fatalf("未启用 HA 时隔离证据不应下发路径或错误: %+v", evidence)
+	}
+	// 空子视图不登记打码路径（契约 22-1 §9.1）：无门禁行、无租约、无降级授权。
+	for _, path := range view.GetRedactedFields() {
+		for _, prefix := range []string{"gates[].", "lease.", "degradedGrant."} {
+			if strings.HasPrefix(path, prefix) {
+				t.Fatalf("空子视图不得登记打码路径 %s，实际 %v", path, view.GetRedactedFields())
+			}
 		}
 	}
 }
