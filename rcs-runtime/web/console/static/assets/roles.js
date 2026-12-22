@@ -1,8 +1,9 @@
 // 角色、权限码与导航配置（对应设计说明 §5；Q10 口径：站点级 + 动作级，
 // 区域级数据过滤本版不做，但保留 scopeType/scopeId 字段供后续契约使用）。
 //
-// 重要：这里的权限收敛只作用于前端展示，服务端当前只校验「Bearer 令牌 → 站点」，
-// 没有任何人员权限码映射（设计说明 §5）。界面在角色切换处常驻该说明，避免误判。
+// 重要：这里的权限收敛只作用于前端展示（按钮/导航），服务端按 console_grants 判定，
+// 界面在角色切换处常驻该说明，避免误判。页面闸以服务端结果为准的页面（如 D18 六视图）
+// 直接看 401/403/200，不因本地角色预设而拦截（见 pages/system.js 的 permFor）。
 
 export const PERMISSIONS = [
   { code: 'dashboard.read', label: '总览查看' },
@@ -47,8 +48,11 @@ export const ROLES = [
     desc: '当班调度：查看态势、控制任务、发起接管',
     scopeType: 'site',
     scopeId: '',
+    // system.read 是 22-1 §9.1 的页面闸：授予调度员，服务端返回 200 并对敏感字段打码
+    // （system.read.sensitive 仍只授予运维），本地预设不得把调度员排除在六视图之外。
     perms: ['dashboard.read', 'task.read', 'task.control', 'fleet.read', 'map.read',
       'alarm.read', 'alarm.ack', 'takeover.request', 'report.read', 'ops.read',
+      'system.read',
       'callback.read', 'evidence.read', 'dispatch.reevaluate', 'dispatch.reevaluation.read'],
   },
   {

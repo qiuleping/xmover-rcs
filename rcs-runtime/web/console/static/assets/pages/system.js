@@ -9,7 +9,7 @@ import { ROLES, PERMISSIONS, can } from '../roles.js';
 import { role } from '../state.js';
 import {
   pageHead, card, table, kv, notice, apiPanel, sourceBanner, loadingState, errorState,
-  bindRetry, esc, badge, emptyState, jsonBlock, fmtAt, strNum, intNum, boolOf,
+  bindRetry, esc, badge, emptyState, jsonBlock, fmtAt, strNum, intNum, boolOf, lockedValue,
 } from '../ui.js';
 
 export const meta = {
@@ -26,6 +26,16 @@ const SUBS = {
   audit: { label: '审计日志', perm: 'audit.read' },
   retention: { label: '数据留存', perm: 'system.read' },
 };
+
+// permFor 返回该页签参与本地收敛的动作码；空串表示不做本地闸，只看服务端结果。
+// D18 六视图（takeover）按 22-1 §9.1 由服务端判定：持 system.read 返回 200（敏感字段
+// 在 redactedFields 打码），缺 system.read 才 403 ACTION_ACCESS_DENIED。
+// 本地角色预设仅用于按钮收敛，不能把调度员等角色挡在页面外（B1a F1）。
+export function permFor(ctx) {
+  const sub = (ctx && ctx.sub) || 'services';
+  if (sub === 'takeover') return '';
+  return (SUBS[sub] || SUBS.services).perm;
+}
 
 function subNav(active) {
   return Object.entries(SUBS).map(([k, v]) =>
@@ -82,6 +92,39 @@ const PROD_BLOCKS = {
   degradedGrant: '降级授权', isolationEvidence: '隔离证据', reconciliation: '对账',
 };
 
+// 三态口径（22-1 §9.1）：
+//   灰锁 = 字段/子块在 redactedFields/redactedBlocks（无 system.read.sensitive，HTTP 200）；
+//   黄   = 子块读失败（blockErrors/unavailableBlocks，可重试，其余子块照常）；
+//   红   = 整页不可用（401/403/404/500/503，页面级错误）。
+const LOCK_TIP = '无权限读取：服务端按 redactedFields 打码（需要动作码 system.read.sensitive），不是空数据';
+
+function isRedacted(d, path) {
+  return (d.redactedFields || []).includes(path);
+}
+
+function isBlockRedacted(d, block) {
+  return (d.redactedBlocks || []).includes(block);
+}
+
+// val 按响应字段路径渲染值：命中打码登记显示灰锁，否则渲染调用方给的 HTML。
+function val(d, path, html) {
+  return isRedacted(d, path) ? lockedValue(path, LOCK_TIP) : html;
+}
+
+// redactedBadge 汇总卡片内被打码的字段数（title 逐项列明稳定路径），无打码不显示。
+function redactedBadge(d, paths) {
+  const hit = paths.filter((p) => isRedacted(d, p));
+  if (!hit.length) return '';
+  return badge(`已打码 ${hit.length}`, 'lock', `redactedFields：${hit.join('、')}（需要 system.read.sensitive）`);
+}
+
+// redactedFootnote 在卡片底部列出本卡被打码的字段路径，便于截图与审计逐项核对。
+function redactedFootnote(d, paths) {
+  const hit = paths.filter((p) => isRedacted(d, p));
+  if (!hit.length) return '';
+  return `<div class="tiny muted-2 mt6">打码字段（<span class="mono">redactedFields</span>，需 <span class="mono">system.read.sensitive</span>）：<span class="mono">${hit.map(esc).join('、')}</span></div>`;
+}
+
 // prodBlockNotice 子块降级提示（契约 §9：单块失败不影响其余视图）。
 function prodBlockNotice(block, d) {
   const err = (d.blockErrors || []).find((e) => e.block === block);
@@ -90,7 +133,8 @@ function prodBlockNotice(block, d) {
   const detail = err
     ? `${err.code || 'BLOCK_UNAVAILABLE'}：${err.message || '子块读取失败'}`
     : '本次未取到该子块（unavailableBlocks）';
-  return notice('warn', `${PROD_BLOCKS[block] || block}暂不可用`, `${detail}；其余子块正常展示，不整页报错。`);
+  return notice('warn', `${PROD_BLOCKS[block] || block}暂不可用（可重试）`,
+    `${detail}；其余子块正常展示，不整页报错，也不计入打码字段。`);
 }
 
 function modeCard(d) {
@@ -106,17 +150,27 @@ function modeCard(d) {
   return card({
     title: '生产模式',
     hint: 'ProductionModeView',
-    right: badge(m.mode || '—', tone),
-    body: kv([
+    right: `${redactedBadge(d, ['mode.updatedBy'])}${badge(m.mode || '—', tone)}`,
+    body: `${kv([
       ['mode / protectionLevel', `${esc(m.mode || '—')} / ${esc(m.protectionLevel || '—')}`],
       ['reconcilePhase', esc(m.reconcilePhase || '—（非 RECONCILING）')],
       ['siteEpoch', `<span class="mono">${esc(strNum(m.siteEpoch))}</span>`],
       ['degradedGrantId', `<span class="mono">${esc(m.degradedGrantId || '—')}</span>`],
       ['leaseTokenPresent', boolOf(m.leaseTokenPresent) ? '是（不返回令牌原文）' : '否'],
       ['reason', esc(m.reason || '—')],
-      ['updatedBy / updatedAt', `${esc(m.updatedBy || '—')} / ${esc(fmtAt(m.updatedAt, true))}`],
-    ]),
+      ['updatedBy / updatedAt', `${val(d, 'mode.updatedBy', esc(m.updatedBy || '—'))} / ${esc(fmtAt(m.updatedAt, true))}`],
+    ])}${redactedFootnote(d, ['mode.updatedBy'])}`,
   });
+}
+
+// gateActors 渲染门禁审批信息：actor/ticket 与 approvers/scope/bootId 同属
+// redactedFields 的 gates[] 路径，整格统一打码为灰锁；字段清单见卡片脚注。
+function gateActors(d, g) {
+  const paths = ['gates[].actor', 'gates[].ticket', 'gates[].approvers', 'gates[].scope', 'gates[].bootId'];
+  if (paths.some((p) => isRedacted(d, p))) {
+    return lockedValue('', '无权限读取：gates[].actor/ticket/approvers/scope/bootId 由服务端按 redactedFields 打码（需要 system.read.sensitive）');
+  }
+  return `${esc(g.actor || '—')}<div class="muted-2 mono">${esc(g.ticket || '')}</div>`;
 }
 
 function gatesCard(d) {
@@ -132,20 +186,21 @@ function gatesCard(d) {
   return card({
     title: '三重门禁',
     hint: 'ingress / write / dispatch',
-    body: table({
+    right: redactedBadge(d, ['gates[].actor', 'gates[].ticket', 'gates[].approvers', 'gates[].scope', 'gates[].bootId']),
+    body: `${table({
       compact: true,
       columns: [
         { label: 'gate', cls: 'mono', render: (g) => esc(g.gate || '—') },
         { label: 'approved', render: (g) => (boolOf(g.approved) ? badge('已放行', 'ok') : badge('未放行', 'danger')) },
         { label: 'epoch', cls: 'num mono', render: (g) => (g.epoch === undefined ? '—' : esc(g.epoch)) },
-        { label: 'actor / ticket', cls: 'tiny', render: (g) => `${esc(g.actor || '—')}<div class="muted-2 mono">${esc(g.ticket || '')}</div>` },
+        { label: 'actor / ticket', cls: 'tiny', render: (g) => gateActors(d, g) },
         { label: 'approvedAt / expiresAt', cls: 'tiny mono', render: (g) => `${esc(fmtAt(g.approvedAt, true))}<div class="muted-2">${esc(fmtAt(g.expiresAt, true))}</div>` },
         { label: 'reason / error', cls: 'tiny', render: (g) => `${esc(g.reason || '—')}${g.error ? `<div style="color:var(--danger)">${esc(g.error)}</div>` : ''}` },
       ],
       rows: d.gates || [],
       empty: '门禁列表为空',
       emptyDesc: 'HA 启用时门禁应逐项返回；空列表表示服务端未返回，不代表已放行。',
-    }),
+    })}${redactedFootnote(d, ['gates[].actor', 'gates[].ticket', 'gates[].approvers', 'gates[].scope', 'gates[].bootId'])}`,
   });
 }
 
@@ -165,14 +220,14 @@ function epochCard(d) {
   return card({
     title: '派发代次',
     hint: 'EpochView',
-    right: badge(e.enforcement || '—', e.enforcement === 'enforce' ? 'ok' : 'warn'),
+    right: `${redactedBadge(d, ['epoch.timelineId', 'epoch.promotedBy', 'epoch.reason'])}${badge(e.enforcement || '—', e.enforcement === 'enforce' ? 'ok' : 'warn')}`,
     body: `${detailNote}${kv([
-      ['epoch / timelineId', `<span class="mono">${esc(strNum(e.epoch))} / ${esc(strNum(e.timelineId))}</span>`],
+      ['epoch / timelineId', `<span class="mono">${esc(strNum(e.epoch))} / ${val(d, 'epoch.timelineId', esc(strNum(e.timelineId)))}</span>`],
       ['enforcement', esc(e.enforcement || '—')],
       ['promotedAt', `<span class="mono tiny">${esc(fmtAt(e.promotedAt, true))}</span>`],
-      ['promotedBy', esc(e.promotedBy || '—')],
-      ['reason', esc(e.reason || '—')],
-    ])}`,
+      ['promotedBy', val(d, 'epoch.promotedBy', esc(e.promotedBy || '—'))],
+      ['reason', val(d, 'epoch.reason', esc(e.reason || '—'))],
+    ])}${redactedFootnote(d, ['epoch.timelineId', 'epoch.promotedBy', 'epoch.reason'])}`,
   });
 }
 
@@ -186,13 +241,13 @@ function leaseCard(d) {
   return card({
     title: '生产租约',
     hint: 'LeaseView（不返回令牌原文）',
-    right: boolOf(l.active) ? badge('持有中', 'ok') : badge('未激活', 'warn'),
-    body: kv([
-      ['holderNode / instance', `<span class="mono">${esc(l.holderNode || '—')}</span> / <span class="mono">${esc(l.holderInstance || '—')}</span>`],
+    right: `${redactedBadge(d, ['lease.holderNode', 'lease.holderInstance', 'lease.grantId'])}${boolOf(l.active) ? badge('持有中', 'ok') : badge('未激活', 'warn')}`,
+    body: `${kv([
+      ['holderNode / instance', `${val(d, 'lease.holderNode', `<span class="mono">${esc(l.holderNode || '—')}</span>`)} / ${val(d, 'lease.holderInstance', `<span class="mono">${esc(l.holderInstance || '—')}</span>`)}`],
       ['mode / protectionTier', `${esc(l.mode || '—')} / ${esc(l.protectionTier || '—')}`],
-      ['epoch / grantId', `<span class="mono">${esc(strNum(l.epoch))} / ${esc(l.grantId || '—')}</span>`],
+      ['epoch / grantId', `<span class="mono">${esc(strNum(l.epoch))}</span> / ${val(d, 'lease.grantId', `<span class="mono">${esc(l.grantId || '—')}</span>`)}`],
       ['heartbeatAt / expiresAt', `<span class="mono tiny">${esc(fmtAt(l.heartbeatAt, true))} / ${esc(fmtAt(l.expiresAt, true))}</span>`],
-    ]),
+    ])}${redactedFootnote(d, ['lease.holderNode', 'lease.holderInstance', 'lease.grantId'])}`,
   });
 }
 
@@ -203,24 +258,42 @@ function grantCard(d) {
   if (!boolOf(g.found)) {
     return card({ title: '降级授权', hint: 'found=false', body: emptyState('无降级授权', '当前没有降级授权记录（found=false）。') });
   }
+  const scopeHtml = isRedacted(d, 'degradedGrant.scopeJson')
+    ? `${lockedValue('degradedGrant.scopeJson', LOCK_TIP)}<div class="tiny muted-2 mt6">授权范围被服务端打码（不是「未配置」）；需要动作码 system.read.sensitive。</div>`
+    : g.scopeJson
+      ? jsonBlock(safeJSON(g.scopeJson), { label: '授权范围（scopeJson，不含凭据）' })
+      : '<div class="tiny muted-2">scopeJson 为空。</div>';
   return card({
     title: '降级授权',
     hint: 'DegradedGrantView',
-    right: boolOf(g.validNow) ? badge('当前有效', 'ok') : badge('不可用', 'warn'),
+    right: `${redactedBadge(d, ['degradedGrant.scopeJson', 'degradedGrant.approvedBy', 'degradedGrant.ticket'])}${boolOf(g.validNow) ? badge('当前有效', 'ok') : badge('不可用', 'warn')}`,
     body: `${kv([
       ['grantId / state', `<span class="mono">${esc(g.grantId || '—')}</span> / ${esc(g.state || '—')}`],
       ['protectionLevel', esc(g.protectionLevel || '—')],
-      ['requestedBy / approvedBy', `${esc(g.requestedBy || '—')} / ${(g.approvedBy || []).map((v) => esc(v)).join('、') || '—'}`],
-      ['ticket', `<span class="mono tiny">${esc(g.ticket || '—')}</span>`],
+      ['requestedBy / approvedBy', `${esc(g.requestedBy || '—')} / ${val(d, 'degradedGrant.approvedBy', (g.approvedBy || []).map((v) => esc(v)).join('、') || '—')}`],
+      ['ticket', val(d, 'degradedGrant.ticket', `<span class="mono tiny">${esc(g.ticket || '—')}</span>`)],
       ['grantedAt / expiresAt', `<span class="mono tiny">${esc(fmtAt(g.grantedAt, true))} / ${esc(fmtAt(g.expiresAt, true))}</span>`],
       ['revokedAt', `<span class="mono tiny">${esc(fmtAt(g.revokedAt, true))}</span>`],
       ['invalidReason', esc(g.invalidReason || '—')],
     ])}
-    <div class="mt10">${g.scopeJson ? jsonBlock(safeJSON(g.scopeJson), { label: '授权范围（scopeJson，不含凭据）' }) : '<div class="tiny muted-2">scopeJson 为空。</div>'}</div>`,
+    <div class="mt10">${scopeHtml}</div>${redactedFootnote(d, ['degradedGrant.scopeJson', 'degradedGrant.approvedBy', 'degradedGrant.ticket'])}`,
   });
 }
 
 function isolationCard(d) {
+  // 整块打码必须先判：redactedBlocks 表示「无权限」（服务端整块不下发），
+  // 与 present=false 的「未提供隔离证据」语义完全不同，混用会误导为未隔离。
+  if (isBlockRedacted(d, 'isolationEvidence')) {
+    return card({
+      title: '隔离证据',
+      hint: 'redactedBlocks: isolationEvidence',
+      right: badge('无权限', 'lock'),
+      body: `${notice('', '无权限查看隔离证据',
+        '服务端按 <span class="mono">redactedBlocks</span> 整块隐藏该视图（契约 §9.1），与 <span class="mono">present=false</span> 的「无证据」语义不同：'
+        + '该块未下发，不能据此判断隔离是否完成。查看需要动作码 <span class="mono">system.read.sensitive</span>。')}
+        <div class="tiny muted-2 mt6">若需核对隔离结论，请用具备敏感授权的运维主体重新读取本页。</div>`,
+    });
+  }
   const degraded = prodBlockNotice('isolationEvidence', d);
   if (degraded) return card({ title: '隔离证据', hint: 'isolationEvidence', body: degraded });
   const e = d.isolationEvidence || {};
@@ -270,11 +343,33 @@ function safeJSON(text) {
 
 // renderProduction 组装 D18 六视图；子块失败逐块降级。
 function renderProduction(d) {
-  const blocks = (d.blockErrors || []).map((e) => `${PROD_BLOCKS[e.block] || e.block}(${e.code || 'BLOCK_UNAVAILABLE'})`)
-    .concat((d.unavailableBlocks || []).map((b) => `${PROD_BLOCKS[b] || b}(未取到)`));
+  // 同一子块可能同时出现在 blockErrors 与 unavailableBlocks：按子块名去重后只提示一次。
+  const badBlocks = [...new Set([
+    ...(d.blockErrors || []).map((e) => e.block),
+    ...(d.unavailableBlocks || []),
+  ])];
+  const blocks = badBlocks.map((b) => {
+    const err = (d.blockErrors || []).find((e) => e.block === b);
+    return `${PROD_BLOCKS[b] || b}(${err ? err.code || 'BLOCK_UNAVAILABLE' : '未取到'})`;
+  });
+  const redFields = d.redactedFields || [];
+  const redBlocks = d.redactedBlocks || [];
+  // 打码摘要：把「无权限」与「读失败」「未提供」在页面顶部就区分开。
+  const redSummary = (redFields.length || redBlocks.length)
+    ? notice('', '字段级打码：无敏感授权（HTTP 200）',
+      `本次响应有 <b>${redFields.length}</b> 项字段按 <span class="mono">redactedFields</span> 打码`
+      + `${redBlocks.length
+        ? `，<b>${redBlocks.length}</b> 个子块整块隐藏（<span class="mono">redactedBlocks：${esc(redBlocks.join('、'))}</span>）`
+        : '，无整块隐藏'}。`
+      + '灰锁位置表示<strong>无权限读取</strong>（需要 <span class="mono">system.read.sensitive</span>），'
+      + '与「—」（未发生/未知）和「暂不可用」（读失败可重试）语义不同；字段清单见各卡片右上角与悬停提示。')
+    : '';
   return `
     ${boolOf(d.haEnabled) ? '' : notice('warn', 'HA 未启用', 'haEnabled=false：门禁/租约等视图可能为空，不代表控制面已就绪。')}
-    ${blocks.length ? notice('warn', '部分子块降级展示', `本次异常子块：<span class="mono">${esc([...new Set(blocks)].join('、'))}</span>；各卡片内已标注原因。`) : ''}
+    ${redSummary}
+    ${blocks.length ? notice('warn', '部分子块降级展示（可重试）',
+      `本次异常子块：<span class="mono">${esc([...new Set(blocks)].join('、'))}</span>；各卡片内已标注原因。`
+      + '<div class="mt10"><button class="btn sm" data-prod-retry>重试读取</button></div>') : ''}
     <div class="grid two mt14">
       ${modeCard(d)}
       ${epochCard(d)}
@@ -292,6 +387,12 @@ function renderProduction(d) {
 function productionBody() {
   return `${sourceBanner('live', '生产控制面来自 GET /console/production-state（D22 只读）；子块失败按 blockErrors / unavailableBlocks 降级。')}
     <div class="mt14" data-prod-slot>${loadingState('正在读取生产控制面…')}</div>`;
+}
+
+// bindProdRetry 绑定子块降级提示里的「重试读取」（黄态可重试，不自动轮询）。
+function bindProdRetry(scope, reload) {
+  const btn = scope.querySelector('[data-prod-retry]');
+  if (btn) btn.addEventListener('click', () => reload());
 }
 
 // ---------- RBAC ----------
@@ -376,10 +477,11 @@ function auditBody() {
 export function render(ctx) {
   const sub = ctx.sub || 'services';
   const conf = SUBS[sub] || SUBS.services;
-  const perm = conf.perm;
+  // perm 为空表示该页签只看服务端结果（六视图），不做本地角色闸。
+  const perm = permFor(ctx);
   const r = role();
 
-  if (!can(r, perm)) {
+  if (perm && !can(r, perm)) {
     return `${pageHead(`系统与权限 · ${conf.label}`, meta.subtitle, subNav(sub))}
       <div class="card"><div class="card-body">${notice('warn', `权限不足：需要 ${esc(perm)}`, '当前角色在控制台侧被收敛；服务端尚未执行人员权限码。')}</div></div>`;
   }
@@ -433,21 +535,30 @@ export async function mount(root, ctx) {
     const load = async () => {
       slot.innerHTML = loadingState('正在读取生产控制面…');
       try {
+        // 页面闸只认服务端结果：200（可能带打码）/401/403 都由这里分流。
         slot.innerHTML = renderProduction(await consoleReadApi.productionState());
+        bindProdRetry(slot, load);
       } catch (err) {
-        // 默认角色「调度员」没有 system.read：403 时明确说明所需动作码与可切换的角色，
-        // 不把权限问题伪装成接口故障（服务端仍是最终判定）。
-        // role() 返回角色对象（不是 id 字符串），这里直接取 name，避免 [object Object]。
-        const current = role();
-        const currentName = current && current.name ? current.name : '未知角色';
-        const permHint = err.status === 403
-          ? notice('warn', '当前角色无 system.read',
-            '六视图需要动作码 <span class="mono">system.read</span>（运营只读角色：只读访客 / 运维）。'
-            + `当前角色 <span class="mono">${esc(currentName)}</span> 未授权。`
-            + '可在左侧「角色」切换后重试；服务端返回 '
-            + `<span class="mono">${esc(err.code || 'PermissionDenied')}</span>${err.reason ? ` / <span class="mono">${esc(err.reason)}</span>` : ''}。`)
-          : '';
-        slot.innerHTML = `${permHint}${errorState(err, '生产控制面读取失败（system.read）')}`;
+        // 红整页：401 未登录、403 无 system.read、其余为不可用；403 按契约回显动作码与拒绝原因。
+        let head = '';
+        if (err.status === 403) {
+          head = notice('danger', `无权限：缺少动作码 system.read（HTTP 403 ${err.code || 'PermissionDenied'}）`,
+            `服务端拒因 <span class="mono">${esc(err.reason || 'ACTION_ACCESS_DENIED')}</span>；`
+            + '令牌主体需在 <span class="mono">rcs_core.console_grants</span> 获得 SITE 级 '
+            + '<span class="mono">system.read</span> 授权行。前端角色预设不参与判定，切换页面角色不会放宽服务端授权。'
+            + (err.requestId ? `请求 <span class="mono">${esc(err.requestId)}</span> 已落拒绝审计。` : ''));
+        } else if (err.status === 401) {
+          head = notice('danger', `未登录（HTTP 401 ${err.code || 'Unauthenticated'}）`,
+            '控制台令牌缺失或未在 <span class="mono">RCS_API_CONSOLE_TOKENS</span> 登记；请在右上「连接」中填写站点与令牌后重试。');
+        } else if (!err.status) {
+          // status=0 表示客户端就没发出请求（未配置站点/令牌），不是服务端故障。
+          head = notice('warn', '未配置站点或访问令牌（未发出请求）',
+            '控制台只读接口使用 <span class="mono">Authorization: Bearer</span>；请在右上「连接」中填写站点与令牌后重试，页面不会展示推测值。');
+        } else {
+          head = notice('warn', '生产控制面暂不可用（可重试）',
+            `本次未取到任何子块（${esc(err.status ? `HTTP ${err.status}` : '未发出请求')}）；页面不展示推测值，请按 requestId 追查后重试。`);
+        }
+        slot.innerHTML = `${head}<div class="card"><div class="card-body">${errorState(err, '生产控制面读取失败（system.read）')}</div></div>`;
         bindRetry(slot, load);
       }
     };
