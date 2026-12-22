@@ -2255,6 +2255,7 @@ type DraftDocument struct {
 
 	DocumentId string `protobuf:"bytes,1,opt,name=documentId,proto3" json:"documentId,omitempty"`
 	// Types that are assignable to Content:
+	//
 	//	*DraftDocument_MapDocument
 	//	*DraftDocument_DeviceProfile
 	//	*DraftDocument_Workflow
@@ -2596,6 +2597,7 @@ type UpdateDraftDocumentRequest struct {
 	DraftId               string          `protobuf:"bytes,4,opt,name=draftId,proto3" json:"draftId,omitempty"`
 	ExpectedDraftRevision uint64          `protobuf:"varint,5,opt,name=expectedDraftRevision,proto3" json:"expectedDraftRevision,omitempty"`
 	// Types that are assignable to Change:
+	//
 	//	*UpdateDraftDocumentRequest_PutDocument
 	//	*UpdateDraftDocumentRequest_RemoveDocumentId
 	Change              isUpdateDraftDocumentRequest_Change `protobuf_oneof:"change"`
@@ -3016,6 +3018,7 @@ type RequestReleaseRequest struct {
 	// An empty value explicitly expects no active activation.
 	ExpectedActiveActivationId *string `protobuf:"bytes,4,opt,name=expectedActiveActivationId,proto3,oneof" json:"expectedActiveActivationId,omitempty"`
 	// Types that are assignable to Target:
+	//
 	//	*RequestReleaseRequest_Draft
 	//	*RequestReleaseRequest_RollbackReleaseId
 	Target isRequestReleaseRequest_Target `protobuf_oneof:"target"`
@@ -3739,6 +3742,7 @@ type DraftDocumentChange struct {
 
 	DocumentId string `protobuf:"bytes,1,opt,name=documentId,proto3" json:"documentId,omitempty"` // 权威值；putDocument.documentId 必须为空或相同
 	// Types that are assignable to Change:
+	//
 	//	*DraftDocumentChange_PutDocument
 	//	*DraftDocumentChange_Remove
 	Change isDraftDocumentChange_Change `protobuf_oneof:"change"`
@@ -4460,6 +4464,7 @@ type ImportUploadChunk struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Types that are assignable to Content:
+	//
 	//	*ImportUploadChunk_Header
 	//	*ImportUploadChunk_Data
 	Content isImportUploadChunk_Content `protobuf_oneof:"content"`
@@ -5284,6 +5289,7 @@ type DraftExportChunk struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Types that are assignable to Content:
+	//
 	//	*DraftExportChunk_Manifest
 	//	*DraftExportChunk_Data
 	Content isDraftExportChunk_Content `protobuf_oneof:"content"`
