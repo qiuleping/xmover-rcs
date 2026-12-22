@@ -54,12 +54,15 @@ jobs:
 
       # 格式检查放在最前：不依赖前端产物与生成工具，失败时最快给出反馈。
       - name: gofmt 检查
-        # gofmt -l 只列出未格式化文件；非空即失败并把清单打进日志。
+        # gofmt -l 只列出未格式化文件；非空即失败并把清单与差异打进日志，
+        # 便于直接复制 gofmt -w 的目标文件，无需本地复现环境。
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then
             echo "以下文件未经过 gofmt：" >&2
             echo "$unformatted" >&2
+            echo "--- gofmt -d 差异 ---" >&2
+            echo "$unformatted" | xargs gofmt -d >&2
             exit 1
           fi
 
@@ -142,6 +145,8 @@ jobs:
           if [ -n "$unformatted" ]; then
             echo "以下文件未经过 gofmt：" >&2
             echo "$unformatted" >&2
+            echo "--- gofmt -d 差异 ---" >&2
+            echo "$unformatted" | xargs gofmt -d >&2
             exit 1
           fi
 
