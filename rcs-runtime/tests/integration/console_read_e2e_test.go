@@ -756,6 +756,57 @@ func TestConsoleReadProductionStateAndPermissions(t *testing.T) {
 	}
 }
 
+// TestConsoleReadProductionStateFrozenIntentCount 覆盖许可冻结意图的只读计数：
+// 用真实解冻/冻结存储入口造出 result_state='frozen' 后
+// GET /console/production-state 的 reconciliation.frozenIntents 为 1，解冻后归零。
+// 计数只读，不改变任务状态与调度/解冻逻辑。
+func TestConsoleReadProductionStateFrozenIntentCount(t *testing.T) {
+	h := newConsoleE2E(t, false)
+	h.seedGrant(t, consoleE2EPrincipal, "system.read")
+	ctx := context.Background()
+	taskID, intentID := "task-frozen-count", "intent-frozen-count"
+	seedConsoleTaskFull(t, h.url, taskID, 5, time.Now().UTC().Add(-time.Minute), `{}`)
+	// 命令意图初始为未决（result_state=NULL），与许可失败前的正常派发态一致。
+	if _, err := h.conn.Exec(ctx,
+		`INSERT INTO rcs_core.command_intents
+		 (intent_id, site_id, task_id, step_key, iteration, action_type, target_resource_id,
+		  parameters, state, command_id, device_id, session_generation, result_state, committed_at)
+		 VALUES ($1,$2,$3,'STEP-01',1,'load','RACK-1','{}','committed','CMD-FROZEN-1',
+		         'V-9',1,NULL,now())`, intentID, consoleSite, taskID); err != nil {
+		t.Fatalf("写命令意图失败: %v", err)
+	}
+	path := "/api/v1/sites/" + consoleSite + "/console/production-state"
+	frozenIntents := func() float64 {
+		t.Helper()
+		status, _, raw := h.request(http.MethodGet, path, "console-ok", "", nil)
+		body := readJSON(t, status, raw)
+		return jsonNumber(jsonMap(body, "reconciliation"), "frozenIntents")
+	}
+
+	// 冻结前：没有 frozen 意图，计数为 0（protojson 零值省略，读取按 0 处理）。
+	if got := frozenIntents(); got != 0 {
+		t.Fatalf("冻结前 frozenIntents 期望 0，实际 %v", got)
+	}
+	// 走真实冻结入口（工作者预算用尽时调用的同一方法）造出 frozen 意图。
+	if changed, err := h.store.FreezePermitIntent(ctx, consoleSite, taskID, intentID); err != nil {
+		t.Fatalf("冻结命令意图失败: %v", err)
+	} else if !changed {
+		t.Fatalf("前置不成立：命令意图未由未决迁移为 frozen")
+	}
+	if got := frozenIntents(); got != 1 {
+		t.Fatalf("存在 frozen 意图时 frozenIntents 期望 1，实际 %v", got)
+	}
+	// 解冻（工作者复核时点调用的同一方法）后计数必须归零。
+	if changed, err := h.store.UnfreezeIntentResult(ctx, consoleSite, taskID, intentID); err != nil {
+		t.Fatalf("解冻命令意图失败: %v", err)
+	} else if !changed {
+		t.Fatalf("前置不成立：命令意图未由 frozen 解冻")
+	}
+	if got := frozenIntents(); got != 0 {
+		t.Fatalf("解冻后 frozenIntents 期望 0，实际 %v", got)
+	}
+}
+
 // jsonStrings 把数组字段转为字符串切片（缺省为空）。
 func jsonStrings(value map[string]any, key string) []string {
 	var out []string
