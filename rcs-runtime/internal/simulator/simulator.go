@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,6 +27,7 @@ type Simulator struct {
 
 	vehicles   []*VehicleSim
 	facilities []*FacilitySim
+	cargoLifts []*CargoLiftSim
 	ready      atomic.Bool
 
 	cbListener   net.Listener
@@ -52,20 +55,36 @@ func New(cfg SimConfig, logger *slog.Logger) *Simulator {
 		s.vehicles = append(s.vehicles, NewVehicleWithSpec(spec, cfg.Namespace, cfg.MQTTAddr, rec, logger))
 	}
 	for _, item := range cfg.Facilities {
-		parts := splitFacility(item)
+		parts := strings.Split(item, ":")
+		if len(parts) >= 2 && parts[1] == KindCargoLift {
+			if lift := newCargoLiftFromSpec(parts, rec, logger); lift != nil {
+				s.cargoLifts = append(s.cargoLifts, lift)
+			}
+			continue
+		}
 		s.facilities = append(s.facilities, NewFacility(parts[0], parts[1], rec))
 	}
 	return s
 }
 
-// splitFacility 拆分 "id:kind"。
-func splitFacility(item string) []string {
-	for i := 0; i < len(item); i++ {
-		if item[i] == ':' {
-			return []string{item[:i], item[i+1:]}
+// newCargoLiftFromSpec 按 "id:cargoLift[:channel[:moveTrigger]]" 构造提升机模拟；
+// 配置已在 parseFacilities 校验，异常配置在此记录并跳过，不登记半成品设施。
+func newCargoLiftFromSpec(parts []string, rec *Recorder, logger *slog.Logger) *CargoLiftSim {
+	channel, moveTrigger := 1, MoveTriggerOnExit
+	if len(parts) >= 3 && parts[2] != "" {
+		if n, err := strconv.Atoi(parts[2]); err == nil {
+			channel = n
 		}
 	}
-	return []string{item, ""}
+	if len(parts) == 4 && parts[3] != "" {
+		moveTrigger = parts[3]
+	}
+	lift, err := NewCargoLiftSim(parts[0], channel, moveTrigger, rec)
+	if err != nil {
+		logger.Warn("cargoLift 配置非法，跳过登记", "facility", parts, "reason", err.Error())
+		return nil
+	}
+	return lift
 }
 
 // Start 启动回调接收端与控制 API，并连接仿真车辆（MQTT）。
@@ -141,6 +160,16 @@ func (s *Simulator) Facility(id string) (*FacilitySim, bool) {
 	return nil, false
 }
 
+// CargoLift 按 ID 返回货物提升机模拟设施。
+func (s *Simulator) CargoLift(id string) (*CargoLiftSim, bool) {
+	for _, c := range s.cargoLifts {
+		if c.id == id {
+			return c, true
+		}
+	}
+	return nil, false
+}
+
 // listenCallback 启动回调接收端 HTTP 服务。
 func (s *Simulator) listenCallback() error {
 	ln, err := net.Listen("tcp", s.cfg.CallbackAddr)
@@ -211,9 +240,12 @@ func (s *Simulator) Stats() map[string]any {
 	for _, v := range s.vehicles {
 		vehicles = append(vehicles, v.Status())
 	}
-	facilities := make([]map[string]any, 0, len(s.facilities))
+	facilities := make([]map[string]any, 0, len(s.facilities)+len(s.cargoLifts))
 	for _, f := range s.facilities {
 		facilities = append(facilities, f.Status())
+	}
+	for _, c := range s.cargoLifts {
+		facilities = append(facilities, c.Status())
 	}
 	return map[string]any{
 		"siteId":            s.cfg.SiteID,
@@ -307,14 +339,9 @@ func (s *Simulator) vehicleFault(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"vehicle": id, "fault": req.Fault})
 }
 
-// facilityFault 注入/清除设施故障。
+// facilityFault 注入/清除设施故障（含货物提升机）。
 func (s *Simulator) facilityFault(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	f, ok := s.Facility(id)
-	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "设施不存在"})
-		return
-	}
 	var req struct {
 		Fault string `json:"fault"`
 	}
@@ -322,23 +349,43 @@ func (s *Simulator) facilityFault(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "报文解析失败"})
 		return
 	}
-	f.SetFault(req.Fault)
-	writeJSON(w, http.StatusOK, map[string]any{"facility": id, "fault": req.Fault})
-}
-
-// facilityCommand 驱动设施动作。
-func (s *Simulator) facilityCommand(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+	if lift, ok := s.CargoLift(id); ok {
+		lift.SetFault(req.Fault)
+		writeJSON(w, http.StatusOK, map[string]any{"facility": id, "kind": KindCargoLift, "fault": req.Fault})
+		return
+	}
 	f, ok := s.Facility(id)
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "设施不存在"})
 		return
 	}
+	f.SetFault(req.Fault)
+	writeJSON(w, http.StatusOK, map[string]any{"facility": id, "fault": req.Fault})
+}
+
+// facilityCommand 驱动设施动作：货物提升机使用 cargoLift.* 动作名与业务参数，
+// 其余设施沿用单动作名（兼容既有门/电梯/滚筒线/充电桩调用）。
+func (s *Simulator) facilityCommand(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
 	var req struct {
-		Action string `json:"action"`
+		Action     string         `json:"action"`
+		Parameters map[string]any `json:"parameters"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "报文解析失败"})
+		return
+	}
+	if lift, ok := s.CargoLift(id); ok {
+		if err := lift.Command(req.Action, req.Parameters); err != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "status": lift.Status()})
+			return
+		}
+		writeJSON(w, http.StatusOK, lift.Status())
+		return
+	}
+	f, ok := s.Facility(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "设施不存在"})
 		return
 	}
 	if err := f.Command(req.Action); err != nil {

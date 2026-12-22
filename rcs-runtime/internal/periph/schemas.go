@@ -34,6 +34,18 @@ var schemas = []actionSchema{
 		required: []string{"vehicleId", "sessionId"}},
 	{actionType: "charger.stop", parameterSchema: "rcs.charger.stop.v1",
 		required: []string{"vehicleId", "sessionId"}},
+	// 货物提升机（24 §2.3/§8）：两端可由不同车辆执行，统一归属同一 cargoTransferId；
+	// move 允许省略 vehicleId（无随货机器人时按运输单授权）。
+	{actionType: "cargoLift.request_dropoff", parameterSchema: "rcs.cargoLift.request_dropoff.v1",
+		required: []string{"cargoTransferId", "handoverId", "loadId", "vehicleId", "sourceFloorId", "targetFloorId"}},
+	{actionType: "cargoLift.request_pickup", parameterSchema: "rcs.cargoLift.request_pickup.v1",
+		required: []string{"cargoTransferId", "handoverId", "loadId", "vehicleId", "sourceFloorId", "targetFloorId"}},
+	{actionType: "cargoLift.entering", parameterSchema: "rcs.cargoLift.entering.v1",
+		required: []string{"cargoTransferId", "loadId", "vehicleId"}},
+	{actionType: "cargoLift.leaving", parameterSchema: "rcs.cargoLift.leaving.v1",
+		required: []string{"cargoTransferId", "loadId", "vehicleId"}},
+	{actionType: "cargoLift.move", parameterSchema: "rcs.cargoLift.move.v1",
+		required: []string{"cargoTransferId", "loadId", "sourceFloorId", "targetFloorId"}},
 }
 
 // schemaByType 按动作类型查找 Schema。
@@ -88,6 +100,10 @@ func capabilitiesFor(kind string) []*rcsv1.SupportedAction {
 		KindLift:     {"lift.request_floor"},
 		KindConveyor: {"conveyor.request_transfer"},
 		KindCharger:  {"charger.start", "charger.stop"},
+		KindCargoLift: {
+			"cargoLift.request_dropoff", "cargoLift.request_pickup",
+			"cargoLift.entering", "cargoLift.leaving", "cargoLift.move",
+		},
 	}
 	var out []*rcsv1.SupportedAction
 	for _, t := range actionTypes[kind] {

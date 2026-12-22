@@ -56,8 +56,11 @@ type pendingCmd struct {
 	state      rcsv1.ExecutionState
 }
 
-// newDriver 构造指定设施类型的模拟驱动。
+// newDriver 构造指定设施类型的模拟驱动；货物提升机走独立 9 阶段驱动。
 func newDriver(cfg *DeviceConfig) Driver {
+	if cfg.Kind == KindCargoLift {
+		return newCargoLiftDriver(cfg)
+	}
 	return &simDriver{
 		id: cfg.ID, kind: cfg.Kind,
 		pending: make(map[string]*pendingCmd),

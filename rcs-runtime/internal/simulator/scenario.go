@@ -14,15 +14,18 @@ import (
 // 可重放场景清单（对应 D07 完成条件：重复消息/乱序/执行后丢回执/断网/电梯卡住/桩故障，
 // 以及业务回调失败与去重）。
 var scenarios = map[string]string{
-	"repeat_order":   "重复消息：同订单报文发布两次，车辆去重后只执行一次",
-	"out_of_order":   "乱序：终态后补发旧更新号迟到状态",
-	"drop_receipt":   "执行后丢回执：动作执行但不回执终态",
-	"disconnect":     "断网：执行后主动断开再重连",
-	"elevator_stuck": "电梯卡住：故障注入后动作被拒，解除后恢复",
-	"charger_fault":  "桩故障：故障注入后充电被拒，解除后恢复",
-	"callback_fail":  "业务回调失败：前 N 次拒绝后成功（配合 rcs-api 重试）",
-	"callback_dedup": "业务回调去重（Q11）：同流水（ClientId+ReqId）重投一次入账，同状态不同流水分别入账",
-	"wms_loop":       "WMS 正常闭环：驱动发布任务，回调接收端收到状态回传",
+	"repeat_order":               "重复消息：同订单报文发布两次，车辆去重后只执行一次",
+	"out_of_order":               "乱序：终态后补发旧更新号迟到状态",
+	"drop_receipt":               "执行后丢回执：动作执行但不回执终态",
+	"disconnect":                 "断网：执行后主动断开再重连",
+	"elevator_stuck":             "电梯卡住：故障注入后动作被拒，解除后恢复",
+	"charger_fault":              "桩故障：故障注入后充电被拒，解除后恢复",
+	"callback_fail":              "业务回调失败：前 N 次拒绝后成功（配合 rcs-api 重试）",
+	"callback_dedup":             "业务回调去重（Q11）：同流水（ClientId+ReqId）重投一次入账，同状态不同流水分别入账",
+	"wms_loop":                   "WMS 正常闭环：驱动发布任务，回调接收端收到状态回传",
+	"cargo_lift_cross_floor":     "货物提升机跨层（P-32）：源车放货 8→2→4、平台 F1→F3 持货、目标车取货 1→2→4",
+	"cargo_lift_exit_preauth":    "货物提升机出口预授权（P-44 候选）：未到位只登记授权、零寄存器写，到位后才写 1",
+	"cargo_lift_hold_no_vehicle": "货物提升机无车持有（P-45 候选）：平台持货等待目标车，第二张运输单零写拒绝",
 }
 
 // RunScenario 按固定种子重放指定场景，返回本次产生的全部事件记录。
@@ -43,15 +46,18 @@ func (s *Simulator) RunScenario(ctx context.Context, name string) ([]Record, err
 
 // scenarioFuncs 场景实现映射。
 var scenarioFuncs = map[string]func(context.Context, *Simulator) error{
-	"repeat_order":   scenarioRepeatOrder,
-	"out_of_order":   scenarioOutOfOrder,
-	"drop_receipt":   scenarioDropReceipt,
-	"disconnect":     scenarioDisconnect,
-	"elevator_stuck": scenarioElevatorStuck,
-	"charger_fault":  scenarioChargerFault,
-	"callback_fail":  scenarioCallbackFail,
-	"callback_dedup": scenarioCallbackDedup,
-	"wms_loop":       scenarioWMSLoop,
+	"repeat_order":               scenarioRepeatOrder,
+	"out_of_order":               scenarioOutOfOrder,
+	"drop_receipt":               scenarioDropReceipt,
+	"disconnect":                 scenarioDisconnect,
+	"elevator_stuck":             scenarioElevatorStuck,
+	"charger_fault":              scenarioChargerFault,
+	"callback_fail":              scenarioCallbackFail,
+	"callback_dedup":             scenarioCallbackDedup,
+	"wms_loop":                   scenarioWMSLoop,
+	"cargo_lift_cross_floor":     scenarioCargoLiftCrossFloor,
+	"cargo_lift_exit_preauth":    scenarioCargoLiftExitPreauth,
+	"cargo_lift_hold_no_vehicle": scenarioCargoLiftHoldNoVehicle,
 }
 
 // scenarioNames 返回场景名排序列表。
@@ -370,4 +376,369 @@ func hasRecord(s *Simulator, kind, subject, detailPrefix string) bool {
 		}
 	}
 	return false
+}
+
+// scenarioCargoLift 按 moveTrigger 选取已配置的提升机设施。场景不新建设施，
+// 避免控制面并发写入设施清单；未配置时明确报错并给出配置写法。
+func scenarioCargoLift(s *Simulator, moveTrigger string) (*CargoLiftSim, error) {
+	for _, c := range s.cargoLifts {
+		if c.moveTrigger == moveTrigger {
+			return c, nil
+		}
+	}
+	return nil, fmt.Errorf("未配置 moveTrigger=%s 的货物提升机（RCS_SIM_FACILITIES 增加 id:cargoLift:<1-4>:%s）",
+		moveTrigger, moveTrigger)
+}
+
+// cargoCommand 驱动提升机动作，失败时带出当前阶段便于定位。
+func cargoCommand(lift *CargoLiftSim, action string, params map[string]any) error {
+	if err := lift.Command(action, params); err != nil {
+		return fmt.Errorf("提升机动作 %s 失败（阶段 %s）: %w", action, lift.Stage(), err)
+	}
+	return nil
+}
+
+// cargoParams 构造放货/取货动作参数（两端可由不同车辆执行，同一运输单关联）。
+func cargoParams(transferID, loadID, vehicleID, sourceFloor, targetFloor string) map[string]any {
+	return map[string]any{
+		"cargoTransferId": transferID, "handoverId": "HO-" + transferID,
+		"loadId": loadID, "vehicleId": vehicleID,
+		"sourceFloorId": sourceFloor, "targetFloorId": targetFloor,
+	}
+}
+
+// cargoMoveParams 构造独立移动参数（无随货机器人时省略 vehicleId）。
+func cargoMoveParams(transferID, loadID, sourceFloor, targetFloor string) map[string]any {
+	return map[string]any{
+		"cargoTransferId": transferID, "loadId": loadID,
+		"sourceFloorId": sourceFloor, "targetFloorId": targetFloor,
+	}
+}
+
+// assertCargoLift 记录并校验一条提升机断言：通过记 pass，失败记 fail 并中止场景。
+func assertCargoLift(s *Simulator, name string, ok bool, detail string) error {
+	result := "pass"
+	if !ok {
+		result = "fail"
+	}
+	s.rec.Record("assert", name, result+":"+detail)
+	if !ok {
+		return fmt.Errorf("断言失败 %s: %s", name, detail)
+	}
+	return nil
+}
+
+// cargoWrites 返回提升机寄存器写入证据副本。
+func cargoWrites(lift *CargoLiftSim) []CargoLiftWrite {
+	writes, _ := lift.Status()["writes"].([]CargoLiftWrite)
+	return writes
+}
+
+// cargoHandshakes 提取 B+2 握手字写入序列（P-32 要求 8→2→4 与 1→2→4）。
+func cargoHandshakes(lift *CargoLiftSim) []int {
+	var seq []int
+	for _, w := range cargoWrites(lift) {
+		if w.Offset == cargoRegHandshake {
+			seq = append(seq, w.Value)
+		}
+	}
+	return seq
+}
+
+// cargoWaitEdges 返回当前等待图边。
+func cargoWaitEdges(lift *CargoLiftSim) []CargoWaitEdge {
+	edges, _ := lift.Status()["waitGraph"].([]CargoWaitEdge)
+	return edges
+}
+
+// cargoTransfers 返回已完成运输单。
+func cargoTransfers(lift *CargoLiftSim) []CargoLiftTransfer {
+	done, _ := lift.Status()["completedTransfers"].([]CargoLiftTransfer)
+	return done
+}
+
+// scenarioCargoLiftCrossFloor P-32：源车 A 在 F1 放货、平台持货跨层到 F3、
+// 目标车 B 在 F3 取货；货物位 0→1→0，握手 8→2→4 与 1→2→4，同一 loadId 只交接一次。
+func scenarioCargoLiftCrossFloor(_ context.Context, s *Simulator) error {
+	lift, err := scenarioCargoLift(s, MoveTriggerOnExit)
+	if err != nil {
+		return err
+	}
+	const (
+		transfer = "CT-P32"
+		load     = "L-P32-1"
+		srcCar   = "AGV-A"
+		dstCar   = "AGV-B"
+	)
+	if lift.CargoPresent() || !cargoLiftIdle(lift) {
+		return fmt.Errorf("P-32 前置不满足：阶段 %s 货物在位=%v", lift.Stage(), lift.CargoPresent())
+	}
+	if err := assertCargoLift(s, "P32-CARGO-EMPTY", !lift.CargoPresent(), "初始货物位 0"); err != nil {
+		return err
+	}
+	// 源层放货：B+2=8、B+4=F1、B+3=F3。
+	if err := cargoCommand(lift, CargoLiftActionDropoff, cargoParams(transfer, load, srcCar, "F1", "F3")); err != nil {
+		return err
+	}
+	if err := assertCargoLift(s, "P32-STAGE-PUT-REQUESTED", lift.Stage() == CargoStagePutRequested, "阶段="+lift.Stage()); err != nil {
+		return err
+	}
+	// 源车进入并放货退出：握手 2→4，货物位转 1，ON_EXIT 自动移动到 F3。
+	if err := cargoCommand(lift, CargoLiftActionEnter, cargoParams(transfer, load, srcCar, "F1", "F3")); err != nil {
+		return err
+	}
+	if err := cargoCommand(lift, CargoLiftActionLeave, cargoParams(transfer, load, srcCar, "F1", "F3")); err != nil {
+		return err
+	}
+	status := lift.Status()
+	if err := assertCargoLift(s, "P32-CARGO-LOADED", lift.CargoPresent(), "源车退出后货物位 1"); err != nil {
+		return err
+	}
+	if err := assertCargoLift(s, "P32-AT-TARGET", lift.Stage() == CargoStageAtTarget,
+		fmt.Sprintf("阶段=%s 当前层=%v", lift.Stage(), status["currentFloorId"])); err != nil {
+		return err
+	}
+	if err := assertCargoLift(s, "P32-FLOOR-F1-TO-F3", status["currentFloorId"] == "F3",
+		fmt.Sprintf("当前层=%v", status["currentFloorId"])); err != nil {
+		return err
+	}
+	if err := assertCargoLift(s, "P32-HOLD-NO-VEHICLE", status["vehicleInside"] == "",
+		fmt.Sprintf("平台无车持有 vehicleInside=%v", status["vehicleInside"])); err != nil {
+		return err
+	}
+	// 目标层取货：B+2=1、B+4=F3；进入 2；退出 4 后释放。
+	if err := cargoCommand(lift, CargoLiftActionPickup, cargoParams(transfer, load, dstCar, "F1", "F3")); err != nil {
+		return err
+	}
+	if err := assertCargoLift(s, "P32-STAGE-GET-REQUESTED", lift.Stage() == CargoStageGetRequested, "阶段="+lift.Stage()); err != nil {
+		return err
+	}
+	if err := cargoCommand(lift, CargoLiftActionEnter, cargoParams(transfer, load, dstCar, "F1", "F3")); err != nil {
+		return err
+	}
+	if err := cargoCommand(lift, CargoLiftActionLeave, cargoParams(transfer, load, dstCar, "F1", "F3")); err != nil {
+		return err
+	}
+	if err := assertCargoLift(s, "P32-CARGO-EMPTY-AFTER-GET", !lift.CargoPresent(), "目标车退出后货物位 0"); err != nil {
+		return err
+	}
+	if err := assertCargoLift(s, "P32-RELEASED", lift.Stage() == CargoStageReleased, "阶段="+lift.Stage()); err != nil {
+		return err
+	}
+	// 握手序列必须是放货 8→2→4、取货 1→2→4。
+	wantHandshakes := []int{8, 2, 4, 1, 2, 4}
+	gotHandshakes := cargoHandshakes(lift)
+	if err := assertCargoLift(s, "P32-HANDSHAKE-SEQUENCE",
+		len(gotHandshakes) == len(wantHandshakes) && equalInts(gotHandshakes, wantHandshakes),
+		fmt.Sprintf("实际=%v 期望=%v", gotHandshakes, wantHandshakes)); err != nil {
+		return err
+	}
+	// B+1 当前层只读，生产动作不得写入；地址必须落在本通道块内。
+	base := lift.BaseAddress()
+	readOnlyOK, inBlockOK := true, true
+	for _, w := range cargoWrites(lift) {
+		if w.Offset == cargoRegCurrentFloor || w.Offset == cargoRegStatus {
+			readOnlyOK = false
+		}
+		if w.Address < base || w.Address > base+CargoLiftBlockSize-1 {
+			inBlockOK = false
+		}
+	}
+	if err := assertCargoLift(s, "P32-B1-READ-ONLY", readOnlyOK, fmt.Sprintf("写入=%v", cargoWrites(lift))); err != nil {
+		return err
+	}
+	if err := assertCargoLift(s, "P32-ADDRESS-IN-BLOCK", inBlockOK,
+		fmt.Sprintf("块起点=0x%04X", base)); err != nil {
+		return err
+	}
+	// 同一 loadId 跨层只交接一次。
+	done := cargoTransfers(lift)
+	if err := assertCargoLift(s, "P32-SINGLE-TRANSFER",
+		len(done) == 1 && done[0].LoadID == load && done[0].CargoTransferID == transfer &&
+			done[0].SourceVehicleID == srcCar && done[0].TargetVehicleID == dstCar,
+		fmt.Sprintf("完成=%v", done)); err != nil {
+		return err
+	}
+	if err := assertCargoLift(s, "P32-WAITGRAPH-CLEAR", len(cargoWaitEdges(lift)) == 0,
+		fmt.Sprintf("等待边=%v", cargoWaitEdges(lift))); err != nil {
+		return err
+	}
+	return nil
+}
+
+// scenarioCargoLiftExitPreauth P-44 候选：目标侧出口预授权。货物未到目标层时
+// 只登记授权、零寄存器写；到位后才写 B+2=1 与 B+4，取货退出后释放。
+func scenarioCargoLiftExitPreauth(_ context.Context, s *Simulator) error {
+	lift, err := scenarioCargoLift(s, MoveTriggerTargetWrite)
+	if err != nil {
+		return err
+	}
+	const (
+		transfer = "CT-P44"
+		load     = "L-P44-1"
+		srcCar   = "AGV-A"
+		dstCar   = "AGV-B"
+	)
+	if !cargoLiftIdle(lift) {
+		return fmt.Errorf("P-44 前置不满足：阶段 %s", lift.Stage())
+	}
+	if err := cargoCommand(lift, CargoLiftActionDropoff, cargoParams(transfer, load, srcCar, "F1", "F3")); err != nil {
+		return err
+	}
+	if err := cargoCommand(lift, CargoLiftActionEnter, cargoParams(transfer, load, srcCar, "F1", "F3")); err != nil {
+		return err
+	}
+	if err := cargoCommand(lift, CargoLiftActionLeave, cargoParams(transfer, load, srcCar, "F1", "F3")); err != nil {
+		return err
+	}
+	if err := assertCargoLift(s, "P44-AWAITING-MOVE", lift.Stage() == CargoStageCargoMoving,
+		"阶段="+lift.Stage()); err != nil {
+		return err
+	}
+	// 出口预授权：未到位，只登记目标车，不得产生寄存器写。
+	before := len(cargoWrites(lift))
+	if err := cargoCommand(lift, CargoLiftActionPickup, cargoParams(transfer, load, dstCar, "F1", "F3")); err != nil {
+		return err
+	}
+	after := cargoWrites(lift)
+	if err := assertCargoLift(s, "P44-PREAUTH-ZERO-WRITE", len(after) == before,
+		fmt.Sprintf("预授权前=%d 预授权后=%d", before, len(after))); err != nil {
+		return err
+	}
+	status := lift.Status()
+	if err := assertCargoLift(s, "P44-PREAUTH-FLAG", status["exitPreauthorized"] == true,
+		fmt.Sprintf("exitPreauthorized=%v 阶段=%v", status["exitPreauthorized"], status["stage"])); err != nil {
+		return err
+	}
+	edges := cargoWaitEdges(lift)
+	if err := assertCargoLift(s, "P44-WAIT-ARRIVAL",
+		len(edges) == 1 && edges[0].WaitingFor == cargoWaitArrival && edges[0].ExitPreauthorized,
+		fmt.Sprintf("等待边=%v", edges)); err != nil {
+		return err
+	}
+	// 到位后预授权才落 PLC：move 写 B+3，授权再写 B+2=1 与 B+4=F3。
+	beforeMove := len(cargoWrites(lift))
+	if err := cargoCommand(lift, CargoLiftActionMove, cargoMoveParams(transfer, load, "F1", "F3")); err != nil {
+		return err
+	}
+	if err := assertCargoLift(s, "P44-GET-REQUESTED", lift.Stage() == CargoStageGetRequested,
+		"阶段="+lift.Stage()); err != nil {
+		return err
+	}
+	writes := cargoWrites(lift)
+	last := writes[len(writes)-2:]
+	if err := assertCargoLift(s, "P44-WRITE-AFTER-ARRIVAL",
+		len(writes) == beforeMove+3 && last[0].Offset == cargoRegHandshake && last[0].Value == 1 &&
+			last[1].Offset == cargoRegEntryFloor && last[1].Value == 3,
+		fmt.Sprintf("到位后写入=%v", last)); err != nil {
+		return err
+	}
+	if err := cargoCommand(lift, CargoLiftActionEnter, cargoParams(transfer, load, dstCar, "F1", "F3")); err != nil {
+		return err
+	}
+	if err := cargoCommand(lift, CargoLiftActionLeave, cargoParams(transfer, load, dstCar, "F1", "F3")); err != nil {
+		return err
+	}
+	if err := assertCargoLift(s, "P44-RELEASED", lift.Stage() == CargoStageReleased && !lift.CargoPresent(),
+		fmt.Sprintf("阶段=%s 货物在位=%v", lift.Stage(), lift.CargoPresent())); err != nil {
+		return err
+	}
+	return nil
+}
+
+// scenarioCargoLiftHoldNoVehicle P-45 候选：平台持货、无车持有期间的等待图。
+// 断言等待边存在、跨层等待不释放、第二张运输单零写拒绝，目标车取货后边清空。
+func scenarioCargoLiftHoldNoVehicle(_ context.Context, s *Simulator) error {
+	lift, err := scenarioCargoLift(s, MoveTriggerTargetWrite)
+	if err != nil {
+		return err
+	}
+	if !cargoLiftIdle(lift) {
+		return fmt.Errorf("P-45 前置不满足：阶段 %s", lift.Stage())
+	}
+	const (
+		transfer = "CT-P45"
+		load     = "L-P45-1"
+		srcCar   = "AGV-A"
+		dstCar   = "AGV-B"
+	)
+	if err := cargoCommand(lift, CargoLiftActionDropoff, cargoParams(transfer, load, srcCar, "F1", "F2")); err != nil {
+		return err
+	}
+	if err := cargoCommand(lift, CargoLiftActionEnter, cargoParams(transfer, load, srcCar, "F1", "F2")); err != nil {
+		return err
+	}
+	if err := cargoCommand(lift, CargoLiftActionLeave, cargoParams(transfer, load, srcCar, "F1", "F2")); err != nil {
+		return err
+	}
+	edges := cargoWaitEdges(lift)
+	if err := assertCargoLift(s, "P45-HOLD-NO-VEHICLE",
+		len(edges) == 1 && edges[0].Reason == cargoWaitReasonNoCar &&
+			edges[0].WaitingFor == cargoWaitArrival && edges[0].CargoTransferID == transfer,
+		fmt.Sprintf("等待边=%v", edges)); err != nil {
+		return err
+	}
+	if err := assertCargoLift(s, "P45-CARGO-HELD-ACROSS-FLOOR",
+		lift.CargoPresent() && lift.Stage() == CargoStageCargoMoving,
+		fmt.Sprintf("阶段=%s 货物在位=%v", lift.Stage(), lift.CargoPresent())); err != nil {
+		return err
+	}
+	// 平台持货期间，另一张运输单放货必须零写拒绝。
+	before := len(cargoWrites(lift))
+	err = lift.Command(CargoLiftActionDropoff, cargoParams("CT-P45-X", "L-P45-X", "AGV-C", "F1", "F3"))
+	if err == nil {
+		return fmt.Errorf("平台持货期间第二张运输单放货未被拒绝")
+	}
+	if err := assertCargoLift(s, "P45-SECOND-TRANSFER-REJECTED",
+		len(cargoWrites(lift)) == before && lift.CargoPresent(),
+		fmt.Sprintf("写入前=%d 写入后=%d 错误=%v", before, len(cargoWrites(lift)), err)); err != nil {
+		return err
+	}
+	// 到位后等待边切换为目标车进入。
+	if err := cargoCommand(lift, CargoLiftActionMove, cargoMoveParams(transfer, load, "F1", "F2")); err != nil {
+		return err
+	}
+	edges = cargoWaitEdges(lift)
+	if err := assertCargoLift(s, "P45-WAIT-TARGET-ENTER",
+		len(edges) == 1 && edges[0].WaitingFor == cargoWaitTargetEnter,
+		fmt.Sprintf("等待边=%v", edges)); err != nil {
+		return err
+	}
+	if err := cargoCommand(lift, CargoLiftActionPickup, cargoParams(transfer, load, dstCar, "F1", "F2")); err != nil {
+		return err
+	}
+	if err := cargoCommand(lift, CargoLiftActionEnter, cargoParams(transfer, load, dstCar, "F1", "F2")); err != nil {
+		return err
+	}
+	if err := cargoCommand(lift, CargoLiftActionLeave, cargoParams(transfer, load, dstCar, "F1", "F2")); err != nil {
+		return err
+	}
+	if err := assertCargoLift(s, "P45-WAITGRAPH-CLEAR", len(cargoWaitEdges(lift)) == 0,
+		fmt.Sprintf("等待边=%v", cargoWaitEdges(lift))); err != nil {
+		return err
+	}
+	if err := assertCargoLift(s, "P45-RELEASED", lift.Stage() == CargoStageReleased && !lift.CargoPresent(),
+		fmt.Sprintf("阶段=%s 货物在位=%v", lift.Stage(), lift.CargoPresent())); err != nil {
+		return err
+	}
+	return nil
+}
+
+// cargoLiftIdle 判断提升机是否可开始新运输单（RESERVED 或上一单已 RELEASED）。
+func cargoLiftIdle(lift *CargoLiftSim) bool {
+	stage := lift.Stage()
+	return stage == CargoStageReserved || stage == CargoStageReleased
+}
+
+// equalInts 比较两个整型序列。
+func equalInts(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
