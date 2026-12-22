@@ -8,6 +8,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -37,6 +38,11 @@ type Store struct {
 	// 数据库中的站点策略优先于这里的缺省值。
 	epochPolicyMode   string
 	epochEnforceSites map[string]bool
+	// capacityMutexMode 是 D14 设施容量互斥灰度（RCS_CAPACITY_MUTEX_MODE，
+	// 零值即 observe）；auditAt 按 (站点/资源) 限频 observe 审计。
+	capacityMutexMode    CapacityMutexMode
+	capacityMutexAuditMu sync.Mutex
+	capacityMutexAuditAt map[string]time.Time
 }
 
 // NewStore 建立 PostgreSQL 连接池并返回存储（兼容既有调用，D03-1 前行为不变）。
