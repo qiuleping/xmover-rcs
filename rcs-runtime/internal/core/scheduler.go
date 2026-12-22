@@ -374,7 +374,7 @@ func loadResourceAuths(ctx context.Context, db store.Querier, siteID string, sna
 // 水位、最高保护状态与持有者；按等待点聚合容量；实占冻结未登记资源容量。
 func applyReservationOccupancy(ctx context.Context, db store.Querier, siteID string, snap *Snapshot) error {
 	ares, err := db.Query(ctx,
-		`SELECT reservation_id, physical_resource_id, task_id, vehicle_id, capacity_unit,
+		`SELECT reservation_id, physical_resource_id, task_id, vehicle_id, handoff_id, capacity_unit,
 		         window_start, window_end, wait_point_id, state
 		 FROM rcs_core.resource_reservations WHERE site_id=$1`, siteID)
 	if err != nil {
@@ -383,11 +383,12 @@ func applyReservationOccupancy(ctx context.Context, db store.Querier, siteID str
 	defer ares.Close()
 	for ares.Next() {
 		var rid, resourceID, state string
-		var taskID, vehicleID *string
+		var taskID, vehicleID, handoffID *string
 		var wpID *string
 		var capUnit int64
 		var wStart, wEnd time.Time
-		if err := ares.Scan(&rid, &resourceID, &taskID, &vehicleID, &capUnit, &wStart, &wEnd, &wpID, &state); err != nil {
+		if err := ares.Scan(&rid, &resourceID, &taskID, &vehicleID, &handoffID, &capUnit,
+			&wStart, &wEnd, &wpID, &state); err != nil {
 			ares.Close()
 			return err
 		}
@@ -403,8 +404,17 @@ func applyReservationOccupancy(ctx context.Context, db store.Querier, siteID str
 		}
 		rv.Used += int32(capUnit)
 		rv.State = strongestState(rv.State, state)
-		if taskID != nil && *taskID != "" {
-			rv.Holders = append(rv.Holders, Holder{TaskID: *taskID, VehicleID: derefOrEmpty(vehicleID)})
+		// 持有者身份：无车持有（货物提升机平台等由 cargoTransfer 持有、源车已退出）
+		// 没有 task/vehicle，只有 reservation/handoff；这类活跃预约同样要登记持有者，
+		// 否则交通层只看到容量被占却找不到阻塞者。
+		holder := Holder{
+			TaskID:        derefOrEmpty(taskID),
+			VehicleID:     derefOrEmpty(vehicleID),
+			ReservationID: rid,
+			HandoffID:     derefOrEmpty(handoffID),
+		}
+		if holder.TaskID != "" || holder.VehicleID != "" || holder.HandoffID != "" {
+			rv.Holders = append(rv.Holders, holder)
 		}
 		if wpID != nil && *wpID != "" {
 			wp := snap.WaitPoints[*wpID]

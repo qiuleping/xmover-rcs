@@ -63,9 +63,11 @@ func firstSegmentGrant(snap *Snapshot, route []*GraphEdge, t *TaskState, v *Vehi
 	// 容量水位：预约+授权+实占+未知（各计一次）。
 	if rv.Used+1 > rv.Capacity {
 		te := &TrafficError{Code: trafficErrCapacity, ResourceID: first.ResourceID}
-		if len(rv.Holders) > 0 {
-			te.BlockerTaskID = rv.Holders[0].TaskID
-			te.BlockerVehicleID = rv.Holders[0].VehicleID
+		if b := rv.Blocker(); b != nil {
+			te.BlockerTaskID = b.TaskID
+			te.BlockerVehicleID = b.VehicleID
+			te.BlockerReservationID = b.ReservationID
+			te.BlockerHandoffID = b.HandoffID
 		}
 		return nil, te
 	}
