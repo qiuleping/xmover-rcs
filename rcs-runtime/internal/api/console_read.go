@@ -23,6 +23,9 @@ import (
 func (h *AdminHandler) registerConsoleReadRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/console/tasks", h.consoleListTasks)
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/console/tasks/{taskId}", h.consoleGetTaskDetail)
+	// D23/D24：按任务查接管工单（N04 第一、二段现状；只读，沿用 task.read）。
+	mux.HandleFunc("GET /api/v1/sites/{siteId}/console/tasks/{taskId}/takeovers",
+		h.consoleTaskTakeovers)
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/console/devices", h.consoleListDevices)
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/console/facilities", h.consoleListFacilities)
 	mux.HandleFunc("GET /api/v1/sites/{siteId}/console/resources", h.consoleGetResourceLedger)

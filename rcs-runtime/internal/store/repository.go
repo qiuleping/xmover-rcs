@@ -79,6 +79,31 @@ type OutboxEventInput struct {
 	Payload           []byte
 }
 
+// TakeoverRow 是接管工单的只读行投影（0034 manual_takeovers + 创建时消费的确认令牌）。
+//
+// 签发人/有效期不是工单本身的列：强制接管在创建时消费第二操作者签发的
+// `takeover.create` 令牌，读模型按「站点 + TASK 目标 + 已消费」取最近一次回填；
+// 常规协助接管（ASSIST）不需要双人确认，这两个字段为空/nil。
+type TakeoverRow struct {
+	TakeoverID   string
+	TaskID       string
+	Kind         string
+	State        string
+	Forced       bool
+	Reason       string
+	CreatedBy    string
+	IssuedBy     string
+	IssuedAt     *time.Time
+	ExpiresAt    *time.Time
+	ConfirmedBy  string
+	ConfirmedAt  *time.Time
+	ConfirmNote  string
+	CargoID      string
+	PositionNode string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
 // Repository 是执行域领域仓储：受理幂等锁查、回传积压、资源容量与制品激活查询，
 // 以及受理/回传写路径（Q10 第二步：方言写收口适配器，与业务同事务）。
 type Repository interface {

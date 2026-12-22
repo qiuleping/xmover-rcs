@@ -41,7 +41,9 @@ type AdminHandler struct {
 	periphClient  rcsv1.PeripheralAdapterClient
 	policyClient  rcsv1.PolicyAdminClient
 	consoleClient rcsv1.ConsoleOpsClient
-	logger        *slog.Logger
+	// takeoverReader 是按任务查接管工单的只读端口（未配置时该路由 503）。
+	takeoverReader TakeoverReader
+	logger         *slog.Logger
 	// epoch 从 ingress 门禁读站点代次（发布激活等写操作携带，D18）。
 	epoch ha.EpochSource
 }
@@ -60,9 +62,19 @@ func NewAdminHandlerWithConsole(cfg Config, mapClient rcsv1.MapReleaseClient,
 	opsClient rcsv1.OpsStatusClient, periphClient rcsv1.PeripheralAdapterClient,
 	policyClient rcsv1.PolicyAdminClient, consoleClient rcsv1.ConsoleOpsClient,
 	logger *slog.Logger) http.Handler {
+	return NewAdminHandlerWithConsoleAndTakeoverRead(cfg, mapClient, opsClient, periphClient,
+		policyClient, consoleClient, nil, logger)
+}
+
+// NewAdminHandlerWithConsoleAndTakeoverRead 在控制台路由基础上挂载接管工单只读查询。
+// takeoverReader 为 nil 时该路由返回 503 CONSOLE_TAKEOVER_READ_DISABLED，其余路由不变。
+func NewAdminHandlerWithConsoleAndTakeoverRead(cfg Config, mapClient rcsv1.MapReleaseClient,
+	opsClient rcsv1.OpsStatusClient, periphClient rcsv1.PeripheralAdapterClient,
+	policyClient rcsv1.PolicyAdminClient, consoleClient rcsv1.ConsoleOpsClient,
+	takeoverReader TakeoverReader, logger *slog.Logger) http.Handler {
 	h := &AdminHandler{cfg: cfg, mapClient: mapClient, opsClient: opsClient,
 		periphClient: periphClient, policyClient: policyClient,
-		consoleClient: consoleClient, logger: logger}
+		consoleClient: consoleClient, takeoverReader: takeoverReader, logger: logger}
 	if cfg.HAGateDir != "" {
 		h.epoch = ha.NewGateEpochSource(cfg.HAGateDir, ha.GateIngress)
 	}

@@ -12,14 +12,17 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"google.golang.org/grpc"
 
 	"rcs.local/runtime/internal/api"
+	rcscore "rcs.local/runtime/internal/core"
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 	"rcs.local/runtime/internal/platform"
+	"rcs.local/runtime/internal/store/postgres"
 )
 
 func main() {
@@ -52,6 +55,21 @@ func main() {
 	// 22 契约：控制台处置客户端（Q9–Q12，独立令牌集，不复用运维/策略令牌）。
 	consoleOps := rcsv1.NewConsoleOpsClient(coreConn)
 
+	// D23/D24：接管工单只读查询端口。配置 RCS_CONSOLE_TAKEOVER_DSN 时建立只读
+	// 连接（只执行 SELECT，不迁移、不写库）；未配置时该路由返回
+	// 503 CONSOLE_TAKEOVER_READ_DISABLED，既有路由与启动行为不变。
+	var takeoverReader api.TakeoverReader
+	if dsn := strings.TrimSpace(os.Getenv("RCS_CONSOLE_TAKEOVER_DSN")); dsn != "" {
+		adapter, err := postgres.Open(context.Background(), dsn)
+		if err != nil {
+			logger.Error("connect console takeover read", "error", err)
+			os.Exit(1)
+		}
+		defer adapter.Close()
+		takeoverReader = rcscore.NewTakeoverReader(adapter)
+		logger.Info("console takeover read enabled")
+	}
+
 	// D16/D17 管理路由：配置 rcs-map 地址时连接并挂载授权管理路由与地图编辑器界面；
 	// 配置 rcs-periph 地址时挂载运维诊断路由。
 	root := http.NewServeMux()
@@ -79,8 +97,8 @@ func main() {
 		periphClient = rcsv1.NewPeripheralAdapterClient(periphConn)
 		logger.Info("ops diagnostics routes enabled", "periphAddr", cfg.PeriphAddr)
 	}
-	admin := api.NewAdminHandlerWithConsole(cfg, mapClient, ops, periphClient, policyAdmin,
-		consoleOps, logger)
+	admin := api.NewAdminHandlerWithConsoleAndTakeoverRead(cfg, mapClient, ops, periphClient,
+		policyAdmin, consoleOps, takeoverReader, logger)
 	root.Handle("/api/", admin)
 	root.Handle("/ui/", admin)
 	// 调度运营工作台（控制台骨架）静态外壳，页面数据由浏览器经 /api/ 只读路由读取。
