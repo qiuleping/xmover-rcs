@@ -153,6 +153,8 @@ button { font-family: inherit; }
 .grid.kpi { grid-template-columns: repeat(auto-fit, minmax(158px, 1fr)); }
 .grid.two { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
 .grid.three { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+/* span-2 让宽表卡片（如三重门禁 8 列）通栏，避免在双/三列网格里被横向截断。 */
+.grid .span-2 { grid-column: 1 / -1; }
 .card { background: var(--panel); border: 1px solid var(--line-soft); border-radius: var(--radius); overflow: hidden; }
 .card-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line-soft); }
 .card-head h2 { font-size: 13.5px; margin: 0; font-weight: 650; }
