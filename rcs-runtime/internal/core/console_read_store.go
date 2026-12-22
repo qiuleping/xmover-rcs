@@ -1420,9 +1420,11 @@ func formatFloat(v float64) string {
 // ---------- 在途对账 ----------
 
 // consoleReconciliation 返回生产控制面的在途对账计数（单条聚合查询）。
+// frozenIntents 统计 result_state='frozen' 的命令意图：许可失败预算用尽后的受控对账态，
+// 任务仍为 RUNNING，运维据此发现长期冻结（只读投影，不参与解冻判定）。
 func (s *Store) consoleReconciliation(ctx context.Context, siteID string) (*rcsv1.ReconciliationView, error) {
 	out := &rcsv1.ReconciliationView{CheckedAt: timestamppb.New(time.Now().UTC())}
-	var active, unknownCmd, unknownOcc, handoffs, pending, review, frozen int64
+	var active, unknownCmd, unknownOcc, handoffs, pending, review, frozen, frozenIntents int64
 	err := s.db.QueryRow(ctx,
 		`SELECT
 		   (SELECT count(*) FROM rcs_core.tasks WHERE site_id=$1 AND state NOT IN `+
@@ -1437,8 +1439,11 @@ func (s *Store) consoleReconciliation(ctx context.Context, siteID string) (*rcsv
 		   (SELECT count(*) FROM rcs_core.outbox WHERE site_id=$1 AND status='pending'),
 		   (SELECT count(*) FROM rcs_core.outbox WHERE site_id=$1 AND status='review'),
 		   (SELECT count(*) FROM rcs_core.resource_authorizations
-		     WHERE site_id=$1 AND state IN ('frozen','protected','occupied','unknown'))`,
-		siteID).Scan(&active, &unknownCmd, &unknownOcc, &handoffs, &pending, &review, &frozen)
+		     WHERE site_id=$1 AND state IN ('frozen','protected','occupied','unknown')),
+		   (SELECT count(*) FROM rcs_core.command_intents
+		     WHERE site_id=$1 AND result_state='frozen')`,
+		siteID).Scan(&active, &unknownCmd, &unknownOcc, &handoffs, &pending, &review, &frozen,
+		&frozenIntents)
 	if err != nil {
 		return nil, err
 	}
@@ -1449,5 +1454,6 @@ func (s *Store) consoleReconciliation(ctx context.Context, siteID string) (*rcsv
 	out.OutboxPending = uint32(pending)
 	out.OutboxReview = uint32(review)
 	out.FrozenResources = uint32(frozen)
+	out.FrozenIntents = uint32(frozenIntents)
 	return out, nil
 }
