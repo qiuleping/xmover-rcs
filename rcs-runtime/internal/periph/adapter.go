@@ -17,6 +17,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/periph/conveyor"
 	"rcs.local/runtime/internal/periph/gate"
 	"rcs.local/runtime/internal/platform"
 )
@@ -365,8 +366,8 @@ func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest
 	if err := checkSession(d, req.GetTarget()); err != nil {
 		return nil, err
 	}
-	// 维护复位只接受核心经维护授权送出的动作；非核心角色在物理写前拒绝（P-21）。
-	if action.GetActionType() == gate.ActionReset {
+	// 维护复位只接受核心经维护授权送出的动作；非核心角色在物理写前拒绝（P-21/P-27）。
+	if action.GetActionType() == gate.ActionReset || action.GetActionType() == conveyor.ActionReset {
 		if err := platform.CheckPeerRole(ctx, "core"); err != nil {
 			return nil, err
 		}

@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/periph/conveyor"
 	"rcs.local/runtime/internal/periph/gate"
 )
 
@@ -42,9 +43,22 @@ var schemas = []actionSchema{
 	// lift.request_floor 是机器人电梯的既有客户端契约（兼容动作名）。
 	{actionType: "lift.request_floor", parameterSchema: "rcs.lift.request_floor.v1",
 		required: []string{"targetFloorId", "handoffId"}},
-	{actionType: "conveyor.request_transfer", parameterSchema: "rcs.conveyor.request_transfer.v1",
-		required: []string{"handoverId", "loadId", "stationPointId", "direction"},
+	// 输送线（24 §7.1/§7.2 与 D12-P6）：申请按方向写 1/8，驶入写 2，退出写 4，
+	// 释放按 profile 清零；vehicleId 用于工位占用归属，tailClear/transferSucceeded
+	// 由驱动在写入前强制校验（布尔参数不进必填字符串表）。
+	{actionType: conveyor.ActionRequestTransfer, parameterSchema: conveyor.SchemaID(conveyor.ActionRequestTransfer),
+		required: []string{"handoverId", "loadId", "stationPointId", "direction", "vehicleId"},
 		enum:     map[string]bool{"LOAD": true, "UNLOAD": true}},
+	{actionType: conveyor.ActionEnter, parameterSchema: conveyor.SchemaID(conveyor.ActionEnter),
+		required: []string{"handoverId", "stationPointId", "vehicleId"}},
+	{actionType: conveyor.ActionLeave, parameterSchema: conveyor.SchemaID(conveyor.ActionLeave),
+		required: []string{"handoverId", "stationPointId", "vehicleId", "loadId"}},
+	{actionType: conveyor.ActionRelease, parameterSchema: conveyor.SchemaID(conveyor.ActionRelease),
+		required: []string{"handoverId", "stationPointId", "vehicleId"}},
+	{actionType: conveyor.ActionStop, parameterSchema: conveyor.SchemaID(conveyor.ActionStop),
+		required: []string{"stationPointId", "vehicleId"}},
+	{actionType: conveyor.ActionReset, parameterSchema: conveyor.SchemaID(conveyor.ActionReset),
+		required: []string{"maintenanceAuthorizationId"}},
 	{actionType: "charger.start", parameterSchema: "rcs.charger.start.v1",
 		required: []string{"vehicleId", "sessionId"}},
 	{actionType: "charger.stop", parameterSchema: "rcs.charger.stop.v1",
@@ -74,12 +88,12 @@ var schemas = []actionSchema{
 }
 
 // capabilityActions 是设施类型支持的动作矩阵（顺序即能力查询返回顺序）。
-// 键为规范化后的设施类型（lift→elevator）；门动作矩阵取自 gate 包常量，
-// 避免与 P4 门驱动的能力列表漂移。
+// 键为规范化后的设施类型（lift→elevator）；门与输送线动作矩阵分别取自
+// gate/conveyor 包常量，避免与 P4/P6 驱动的能力列表漂移。
 var capabilityActions = map[string][]string{
 	KindGate:     gate.ActionTypes(),
 	KindElevator: {"lift.request_floor"},
-	KindConveyor: {"conveyor.request_transfer"},
+	KindConveyor: conveyor.ActionTypes(),
 	KindCharger:  {"charger.start", "charger.stop", "charger.stop_only", "charger.release"},
 	KindCargoLift: {"cargoLift.request_dropoff", "cargoLift.request_pickup",
 		"cargoLift.entering", "cargoLift.leaving", "cargoLift.move"},

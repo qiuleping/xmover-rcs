@@ -523,6 +523,26 @@ flowchart TD
 
 旧网关控制中某些 get/put/release 在写入前修改 `User/Action`，部分低层动作允许不检查 owner；RCS 所有有副作用动作必须绑定持有者和对应交接步骤。等待许可是可恢复状态，不能在每次轮询重复重新写申请。重启或 PLC 阶段丢失时按同一 `handoverId` 查真实载荷并对账。
 
+**D12-P6 输送线动作、阶段证据与故障码。**
+
+输送线通道 1–15，块 `0x3B+2*(n-1)`（3B–57）两字：`B` 状态、`B+1` 握手命令；单通道复位 `0x0000=0x0400+n`（通道 1 → `0x0401`、通道 15 → `0x040F`）。"启停/正反转"在本协议里不是独立寄存器：**启动**是写申请/驶入握手，**停止**是清零握手（仅驶入前允许），**方向**由取货 `0x01` 与放货 `0x08` 表达（`LOAD`=AGV 取货=正转，`UNLOAD`=AGV 放货=反转）。
+
+| 动作 | 参数 | 物理写入 | 完成证据 |
+| --- | --- | --- | --- |
+| `conveyor.request_transfer` | `handoverId`、`loadId`、`stationPointId`、`direction`（`LOAD`/`UNLOAD`）、`vehicleId` | `B+1=0x01`（取货）或 `0x08`（放货） | 新鲜 `allowedEnter=true`（旧高电平必须先观察到低电平）且无故障/堵塞；工位持有给该 `vehicleId` |
+| `conveyor.enter` | `handoverId`、`stationPointId`、`vehicleId` | `B+1=0x02` | 握手回显 `0x02` 确认进入；超时进 `UNKNOWN` |
+| `conveyor.leave` | 同上 + `loadId`、`transferSucceeded=true`、`tailClear=true` | `B+1=0x04` | 车端交接成功、货物身份一致、车尾清空；扩展 profile 另有到位位；回显 `0x04` 连续两次新鲜样本才算停稳 |
+| `conveyor.release` | `handoverId`、`stationPointId`、`vehicleId`、`tailClear=true` | 按 profile：`ClearOnRelease=true` 写 `B+1=0x00` 并读回；`false` 只读回 | 停稳后清零读回 `0x00`（`false` profile 要求设备自清或维护复位后再释放） |
+| `conveyor.stop` | `stationPointId`、`vehicleId` | `B+1=0x00` | 仅 `REQUESTED`（未驶入）且由持有者发起；已驶入或第三方一律零写 |
+| `conveyor.reset` | `maintenanceAuthorizationId` | `0x0000=0x0400+n`，随后 `B+1=0x00` | 仅核心角色 + 维护授权 + 工位清空；写后读回状态，读回失败报 `CONVEYOR_RESET_UNKNOWN` |
+
+阶段按 `AVAILABLE → REQUESTED → STARTING → RUNNING → ARRIVED → SETTLED → RELEASED` 推进：`REQUESTED` 是申请已写等许可，`STARTING` 是驶入已写等回显，`RUNNING` 是取放进行中，`ARRIVED` 是车端交接成功且货物身份一致（扩展 profile 另需到位位），`SETTLED` 是退出回显连续新鲜稳定且无堵塞，`RELEASED` 是清零读回成功。超时、故障位、堵塞、回显矛盾、货物身份/货位状态矛盾与失联进入 `UNKNOWN`，工位持有与货物状态一律保留，禁止据旧信号推进，也不自动释放。
+
+- **扩展位默认不可观测**：§7.1 的基础协议只冻结 `fault`、`allowedEnter` 与四个握手回显位。到位（`B bit2`）、堵塞（`B bit3`）、货位有货（`B bit4`）属于"按现场配置联合物料传感器或设备侧补充能力"，只有 `conveyor.extendedPlc.v1` 这类现场签收 profile 才参与判定；基础 profile 下对应能力标记不可观测，不得据回显虚构货物状态（P-42 现场签收）。
+- **回显不是独立证据**：`entering/leaved` 是 RCS 自己写入的回显。未下发 `0x02/0x04` 却读到该回显、或回显与本次方向/阶段不一致，一律按 `CONVEYOR_ECHO_CONTRADICTION` 隔离；`0x10`（WCS 底层停止位）不在普通 profile 白名单内，只做只读识别。
+- **停止边界**：驶入后直接写 `0x00` 会中断设备动作，必须走 `leave → release`；第三方的 `stop/leave` 与无车尾清空证据的退出均为零写。
+- 故障码：`CONVEYOR_FAULT_BIT`、`CONVEYOR_JAM`、`CONVEYOR_ECHO_CONTRADICTION`、`CONVEYOR_CARGO_CONTRADICTION`、`CONVEYOR_PERMISSION_TIMEOUT`、`CONVEYOR_ENTER_TIMEOUT`、`CONVEYOR_TRANSFER_TIMEOUT`、`CONVEYOR_ARRIVE_TIMEOUT`、`CONVEYOR_CLEAR_TIMEOUT`、`CONVEYOR_FEEDBACK_STALE`、`CONVEYOR_FEEDBACK_INVALID`、`CONVEYOR_RESET_UNKNOWN`。默认读取口径只合并同类别且无缝相邻的块（`modbus.PlanReads`）。
+
 ### 7.3 项目专用 HTTP 接口扩展
 
 同目录存在通用 `drumline.get_api_for_ctrl/put_api_for_ctrl/release_api_for_ctrl`，会向配置 URL 发送旧资源控制 JSON，根据 HTTP 200 与 `IsSuccess` 判断返回。例如 `get` 使用 `{"Operator":"AGV-001","ResType":"location","ResId":"LINE-01","Params":{"Action":"get","TaskId":"T100"}}`。另有厂商/项目函数，默认 PLC 函数链没有普遍启用这些函数。云端先实现已确定的 PLC 驱动，以下 HTTP 协议以独立 `profileId` 扩展，按项目确认其是否属于实际外设控制，明确状态来源后启用。
