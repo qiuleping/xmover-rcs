@@ -3,8 +3,17 @@
 #
 # 用法：
 #   RCS_SITE_ID=site-prod ./scripts/seed-console-grants.sh ops-console
+#   RCS_SITE_ID=site-prod ./scripts/seed-console-grants.sh ops-console \
+#       system.read.sensitive
 #   RCS_SITE_ID=site-prod ./scripts/seed-console-grants.sh dispatch-console \
-#       dispatch.reevaluate dispatch.reevaluation.read
+#       --replace dispatch.reevaluate dispatch.reevaluation.read
+#   RCS_SITE_ID=site-prod ./scripts/seed-console-grants.sh ops-console \
+#       --print-actions system.read.sensitive
+#
+# 动作码语义：位置参数是**追加**，最终集合 = 默认集合 ∪ 显式追加，不覆盖默认集合
+# （避免现场只追加 system.read.sensitive 时把 system.read 等默认权限削掉）。
+# 仅当显式传 --replace 时才用给定动作码覆盖默认集合（最小权限账号用）。
+# --print-actions 只打印解析后的动作码（不连库），供部署前核对。
 #
 # 缺省授予 Q9–Q12 六类动作码 + D22 只读四类动作码；D-06 的
 # system.read.sensitive 只允许显式追加（敏感字段仅运维），不进入默认集合。
@@ -15,9 +24,27 @@ set -euo pipefail
 RUNTIME_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PG_URL="${RCS_PG_URL:-postgres://rcs:rcs-dev-secret@127.0.0.1:15432/rcs}"
 SITE_ID="${RCS_SITE_ID:-}"
-PRINCIPAL="${1:-${RCS_CONSOLE_PRINCIPAL:-}}"
-shift || true
 GRANTED_BY="${RCS_CONSOLE_GRANTED_BY:-console-bootstrap}"
+
+# 解析开关：--replace 覆盖默认集合，--print-actions 仅打印解析结果。
+MODE="append"
+PRINT_ONLY=0
+POSITIONAL=()
+for arg in "$@"; do
+  case "$arg" in
+    --replace) MODE="replace" ;;
+    --print-actions) PRINT_ONLY=1 ;;
+    *)
+      if [[ "$arg" == --* ]]; then
+        echo "未知选项: $arg（支持 --replace / --print-actions）" >&2
+        exit 2
+      fi
+      POSITIONAL+=("$arg")
+      ;;
+  esac
+done
+PRINCIPAL="${POSITIONAL[0]:-${RCS_CONSOLE_PRINCIPAL:-}}"
+EXTRA_ACTIONS=("${POSITIONAL[@]:1}")
 
 DEFAULT_ACTIONS=(
   callback.read
@@ -48,9 +75,21 @@ if [[ -z "$PRINCIPAL" ]]; then
   exit 2
 fi
 
-ACTIONS=("$@")
-if [[ ${#ACTIONS[@]} -eq 0 ]]; then
+if [[ "$MODE" == "replace" ]]; then
+  if [[ ${#EXTRA_ACTIONS[@]} -eq 0 ]]; then
+    echo "--replace 必须显式给出至少一个动作码" >&2
+    exit 2
+  fi
+  ACTIONS=("${EXTRA_ACTIONS[@]}")
+else
+  # 追加语义：默认集合在前，显式追加去重后追加，绝不覆盖默认集合。
   ACTIONS=("${DEFAULT_ACTIONS[@]}")
+  for action in "${EXTRA_ACTIONS[@]}"; do
+    case " ${ACTIONS[*]} " in
+      *" $action "*) ;;
+      *) ACTIONS+=("$action") ;;
+    esac
+  done
 fi
 for action in "${ACTIONS[@]}"; do
   case " $ALLOWED_ACTIONS " in
@@ -63,6 +102,12 @@ for action in "${ACTIONS[@]}"; do
 done
 
 ACTIONS_CSV="$(IFS=,; echo "${ACTIONS[*]}")"
+
+# 仅打印解析结果（部署前核对合并语义，不连接数据库）。
+if [[ "$PRINT_ONLY" -eq 1 ]]; then
+  echo "$ACTIONS_CSV"
+  exit 0
+fi
 
 run_psql() {
   if command -v psql >/dev/null 2>&1; then
