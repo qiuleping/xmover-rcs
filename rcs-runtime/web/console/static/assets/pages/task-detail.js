@@ -32,8 +32,8 @@ const TABS = [
 
 const BLOCK_LABEL = {
   summary: '任务概要', versions: 'VersionSet', steps: '步骤',
-  payload: '载荷', handovers: '交接', mode: '生产模式', epoch: '派发代次',
-  lease: '租约', degradedGrant: '降级授权', reconciliation: '对账',
+  payload: '载荷', handovers: '交接', mode: '生产模式', epoch: '站点代次',
+  lease: '租约', degradedGrant: '降级授权', reconciliation: '在途对账',
 };
 
 // blockNotice 渲染子块降级提示：契约 §2.4，只有概要失败才整页报错。
