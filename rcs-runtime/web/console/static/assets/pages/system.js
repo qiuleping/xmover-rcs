@@ -1,8 +1,9 @@
 // 系统与权限：服务健康、D18 生产控制面、RBAC、审计、留存。
 //
 // 真实只读接口：GET /ops/status、GET /ops/audit、GET /console/production-state（D22）。
-// 生产控制面六视图（模式/三重门禁/代次/租约/隔离证据/降级授权/对账）来自 D22 只读契约，
-// 子块失败按 blockErrors / unavailableBlocks 降级；Q12 复核申请仍属写操作，本版不提供。
+// 生产控制面六视图（生产模式/三重门禁/站点代次/隔离证据/降级授权/在途对账，生产租约单列为附加视图）
+// 契约见 doc/22-1D22运营态势只读接口契约.md §9（子块失败按 blockErrors / unavailableBlocks 降级）；
+// Q12 复核申请仍属写操作，本版不提供。
 
 import { api, consoleReadApi } from '../api.js';
 import { ROLES, PERMISSIONS, can } from '../roles.js';
@@ -21,14 +22,14 @@ export const meta = {
 
 const SUBS = {
   services: { label: '服务健康', perm: 'ops.read' },
-  takeover: { label: '站点接管（D18）', perm: 'ops.read' },
+  takeover: { label: '站点接管', perm: 'ops.read' },
   rbac: { label: '权限与角色', perm: 'system.read' },
   audit: { label: '审计日志', perm: 'audit.read' },
   retention: { label: '数据留存', perm: 'system.read' },
 };
 
 // permFor 返回该页签参与本地收敛的动作码；空串表示不做本地闸，只看服务端结果。
-// D18 六视图（takeover）按 22-1 §9.1 由服务端判定：持 system.read 返回 200（敏感字段
+// D18 六视图（takeover）按 doc/22-1D22运营态势只读接口契约.md §9.1 由服务端判定：持 system.read 返回 200（敏感字段
 // 在 redactedFields 打码），缺 system.read 才 403 ACTION_ACCESS_DENIED。
 // 本地角色预设仅用于按钮收敛，不能把调度员等角色挡在页面外（B1a F1）。
 export function permFor(ctx) {
@@ -86,13 +87,20 @@ function renderHealth(status) {
     })}</div>`;
 }
 
-// ---------- D18 站点接管：D22 生产控制面只读视图 ----------
-const PROD_BLOCKS = {
-  mode: '生产模式', epoch: '派发代次', epochDetail: '代次明细', gates: '三重门禁', lease: '租约',
-  degradedGrant: '降级授权', isolationEvidence: '隔离证据', reconciliation: '对账',
+// ---------- 站点接管：D22 生产控制面只读视图 ----------
+// 卡片 id（PV_IDS）是截图与 e2e 的稳定锚点：页面改文案不影响定位，
+// 也可用 #/system/takeover?view=gates 直接聚焦某张视图（G-02）。
+const PV_IDS = {
+  mode: 'pv-mode', gates: 'pv-gates', epoch: 'pv-epoch', isolationEvidence: 'pv-isolation',
+  degradedGrant: 'pv-grant', reconciliation: 'pv-reconciliation', lease: 'pv-lease',
 };
 
-// 三态口径（22-1 §9.1）：
+const PROD_BLOCKS = {
+  mode: '生产模式', epoch: '站点代次', epochDetail: '代次明细', gates: '三重门禁', lease: '租约',
+  degradedGrant: '降级授权', isolationEvidence: '隔离证据', reconciliation: '在途对账',
+};
+
+// 三态口径（doc/22-1D22运营态势只读接口契约.md §9.1）：
 //   灰锁 = 字段/子块在 redactedFields/redactedBlocks（无 system.read.sensitive，HTTP 200）；
 //   黄   = 子块读失败（blockErrors/unavailableBlocks，可重试，其余子块照常）；
 //   红   = 整页不可用（401/403/404/500/503，页面级错误）。
@@ -125,7 +133,13 @@ function redactedFootnote(d, paths) {
   return `<div class="tiny muted-2 mt6">打码字段（<span class="mono">redactedFields</span>，需 <span class="mono">system.read.sensitive</span>）：<span class="mono">${hit.map(esc).join('、')}</span></div>`;
 }
 
-// prodBlockNotice 子块降级提示（契约 §9：单块失败不影响其余视图）。
+// prodBlockFailed 判断子块是否读失败：blockErrors 与 unavailableBlocks 任一命中即算失败。
+function prodBlockFailed(d, block) {
+  return (d.blockErrors || []).some((e) => e.block === block)
+    || (d.unavailableBlocks || []).includes(block);
+}
+
+// prodBlockNotice 子块降级提示（doc/22-1D22运营态势只读接口契约.md §9：单块失败不影响其余视图）。
 function prodBlockNotice(block, d) {
   const err = (d.blockErrors || []).find((e) => e.block === block);
   const missing = (d.unavailableBlocks || []).includes(block);
@@ -138,9 +152,21 @@ function prodBlockNotice(block, d) {
 }
 
 function modeCard(d) {
+  // 子块读失败必须先判：mode 读失败时 mode 整体缺省，若直接落到 exists=false 分支，
+  // 会把「读失败」显示成「无生产状态行」，误导为 mode.exists=false（G-03）。
+  const degraded = prodBlockNotice('mode', d);
+  if (degraded) {
+    return card({
+      id: PV_IDS.mode,
+      title: '生产模式',
+      hint: 'mode 读取失败',
+      body: `${degraded}<div class="tiny muted-2 mt6">读失败不等于 <span class="mono">mode.exists=false</span>：本次未取到生产状态行，不能据此判断站点是否启用生产或是否可写。</div>`,
+    });
+  }
   const m = d.mode;
   if (!m || !m.exists) {
     return card({
+      id: PV_IDS.mode,
       title: '生产模式',
       hint: 'mode.exists=false',
       body: emptyState('无生产状态行', 'mode.exists=false：未启用生产状态或部署未接入；不能据此推断可写。'),
@@ -148,6 +174,7 @@ function modeCard(d) {
   }
   const tone = m.mode === 'ACTIVE_SYNC' ? 'ok' : m.mode === 'WRITE_PAUSED' ? 'warn' : 'info';
   return card({
+    id: PV_IDS.mode,
     title: '生产模式',
     hint: 'ProductionModeView',
     right: `${redactedBadge(d, ['mode.updatedBy'])}${badge(m.mode || '—', tone)}`,
@@ -163,62 +190,221 @@ function modeCard(d) {
   });
 }
 
-// gateActors 渲染门禁审批信息：actor/ticket 与 approvers/scope/bootId 同属
-// redactedFields 的 gates[] 路径，整格统一打码为灰锁；字段清单见卡片脚注。
-function gateActors(d, g) {
-  const paths = ['gates[].actor', 'gates[].ticket', 'gates[].approvers', 'gates[].scope', 'gates[].bootId'];
-  if (paths.some((p) => isRedacted(d, p))) {
-    return lockedValue('', '无权限读取：gates[].actor/ticket/approvers/scope/bootId 由服务端按 redactedFields 打码（需要 system.read.sensitive）');
+// gateMissingHtml 渲染 gates 子块降级时「字段未下发」的占位：
+// doc/22-1D22运营态势只读接口契约.md 把 gates 列入 blockErrors[].block / unavailableBlocks[]，此时门禁表仍按
+// 已下发内容渲染，缺失字段用本占位标注，既不读成空值（—），也不读成打码灰锁（无权限）。
+function gateMissingHtml() {
+  return '<span class="locked" title="gates 子块降级（blockErrors / unavailableBlocks 含 gates），该字段本次未下发，不是空值，也不是无权限">未下发</span>';
+}
+
+// gateActorCell 渲染操作者与工单：两个字段逐一按 redactedFields 打码，不再整格吞掉（G-05）。
+// missing 为 true 表示 gates 子块降级、该字段本次未下发。
+function gateActorCell(d, g, missing) {
+  const actor = val(d, 'gates[].actor', g.actor ? esc(g.actor) : (missing ? gateMissingHtml() : esc('—')));
+  const ticket = val(d, 'gates[].ticket', g.ticket ? esc(g.ticket) : (missing ? gateMissingHtml() : esc('—')));
+  return `${actor}<div class="muted-2 mono tiny">${ticket}</div>`;
+}
+
+// gateApprovalCell 给审批人/范围/bootId 留固定展示位（G-05）：运维看到原值，
+// 调度员逐项落到灰锁；gates 子块降级时未下发的字段落到「未下发」占位。
+function gateApprovalCell(d, g, missing) {
+  const approvers = (g.approvers || []).map((v) => esc(v)).join('、');
+  return `<div class="tiny">审批人 ${val(d, 'gates[].approvers', approvers || (missing ? gateMissingHtml() : esc('—')))}</div>
+    <div class="tiny">范围 ${val(d, 'gates[].scope', g.scope ? esc(g.scope) : (missing ? gateMissingHtml() : esc('—')))}</div>
+    <div class="tiny mono">bootId ${val(d, 'gates[].bootId', g.bootId ? esc(g.bootId) : (missing ? gateMissingHtml() : esc('—')))}</div>`;
+}
+
+// FILE_GATES 是契约固定的两条文件门禁及其顺序：write 是派生态，不是第三个门禁文件。
+const FILE_GATES = ['ingress', 'dispatch'];
+
+// orderedGates 按 ingress → dispatch 固定顺序展示；未知门禁名保持服务端顺序排在后面。
+function orderedGates(d) {
+  const rank = (g) => {
+    const i = FILE_GATES.indexOf(g.gate);
+    return i < 0 ? FILE_GATES.length : i;
+  };
+  return [...(d.gates || [])].sort((a, b) => rank(a) - rank(b));
+}
+
+// scopeActions 读取降级授权 scopeJson 的 allowedActions：
+// 返回数组表示可见且已解析；null 表示对该角色不可见或不可解析（不能据此判可写）。
+function scopeActions(d) {
+  if (isRedacted(d, 'degradedGrant.scopeJson')) return null;
+  const g = d.degradedGrant || {};
+  if (!boolOf(g.found) || !g.scopeJson) return null;
+  const parsed = safeJSON(g.scopeJson);
+  if (!parsed || typeof parsed !== 'object') return null;
+  return Array.isArray(parsed.allowedActions) ? parsed.allowedActions.map(String) : [];
+}
+
+// writeState 派生写入态（doc/22-1D22运营态势只读接口契约.md §9.2 / D18 处置方案）：
+//   停写以 dispatch 失效为准——OPEN 必须 ingress 与 dispatch 同时批准，不再「只看 ingress」。
+//   UNKNOWN：mode/lease/degradedGrant 读失败，或 gates 子块报读失败（blockErrors 含 gates）；
+//            或降级态下 scopeJson 对当前角色不可见。
+//   OPEN：mode.exists 且 mode ∈ {ACTIVE_SYNC, ACTIVE_DEGRADED}、租约 found+active、
+//         ingress.approved=true 且 dispatch.approved=true；
+//         降级态另需 degradedGrant.validNow=true 且 allowedActions 含 ingress.accept。
+//   CLOSED：其余可读情况。
+// 注：unavailableBlocks 含 gates 不算整块降级（后端确认该块完整下发，逐项错误见 gates[].error）。
+function writeState(d) {
+  const mode = d.mode || {};
+  const lease = d.lease || {};
+  const grant = d.degradedGrant || {};
+  const modeName = String(mode.mode || '');
+  const degraded = modeName === 'ACTIVE_DEGRADED';
+  const ingress = (d.gates || []).find((g) => g.gate === 'ingress') || null;
+  const dispatchGate = (d.gates || []).find((g) => g.gate === 'dispatch') || null;
+  // gates 只有真正报读失败（blockErrors）才让写入态失效；仅出现在 unavailableBlocks 时按完整下发处理。
+  const gatesErr = (d.blockErrors || []).some((e) => e.block === 'gates');
+  const failed = ['mode', 'lease', 'degradedGrant'].filter((b) => prodBlockFailed(d, b));
+  const actions = scopeActions(d);
+  const scopeHidden = isRedacted(d, 'degradedGrant.scopeJson');
+
+  const modeOK = boolOf(mode.exists) && (modeName === 'ACTIVE_SYNC' || degraded);
+  const leaseOK = boolOf(lease.found) && boolOf(lease.active);
+  const ingressOK = boolOf(ingress && ingress.approved);
+  const dispatchOK = boolOf(dispatchGate && dispatchGate.approved);
+  const grantOK = boolOf(grant.validNow);
+  const scopeOK = !!actions && actions.includes('ingress.accept');
+
+  // 读失败的块在判定依据里显示「读取失败」，不复用 exists=false / 未发现 等空态措辞。
+  const modeVal = prodBlockFailed(d, 'mode') ? '读取失败'
+    : (boolOf(mode.exists) ? (modeName || '—') : 'mode.exists=false');
+  const leaseVal = prodBlockFailed(d, 'lease') ? '读取失败'
+    : (boolOf(lease.found) ? (boolOf(lease.active) ? '持有中' : '未激活') : '未发现');
+  const ingressVal = gatesErr
+    ? (ingress ? `${boolOf(ingress.approved) ? '已放行' : '未放行'}（降级读取，不计入判定）` : '读取失败')
+    : (ingress ? (boolOf(ingress.approved) ? '已放行' : '未放行') : '未返回');
+  const dispatchVal = gatesErr
+    ? (dispatchGate ? `${boolOf(dispatchGate.approved) ? '已批准' : '未批准'}（降级读取，不计入判定）` : '读取失败')
+    : (dispatchGate ? (boolOf(dispatchGate.approved) ? '已批准' : '未批准') : '未返回');
+  const grantVal = prodBlockFailed(d, 'degradedGrant') ? '读取失败'
+    : (boolOf(grant.found) ? (grantOK ? '当前有效' : (grant.invalidReason || '不可用')) : '未发现');
+
+  const items = [
+    { k: '生产模式', v: modeVal, ok: modeOK },
+    { k: '生产租约', v: leaseVal, ok: leaseOK },
+    { k: 'ingress 门禁', v: ingressVal, ok: ingressOK && !gatesErr },
+    { k: 'dispatch 门禁', v: dispatchVal, ok: dispatchOK && !gatesErr },
+  ];
+  if (degraded) {
+    items.push({ k: '降级授权', v: grantVal, ok: grantOK });
+    items.push({
+      k: '写入范围',
+      v: scopeHidden ? '无权限' : (actions ? (scopeOK ? '含 ingress.accept' : `不含 ingress.accept（${actions.join('、') || '空'}）`) : 'scopeJson 不可解析'),
+      ok: scopeOK,
+    });
   }
-  return `${esc(g.actor || '—')}<div class="muted-2 mono">${esc(g.ticket || '')}</div>`;
+
+  if (gatesErr || failed.length) {
+    const reason = [...(gatesErr ? ['三重门禁'] : []), ...failed.map((b) => PROD_BLOCKS[b] || b)].join('、');
+    return { state: 'UNKNOWN', tone: 'warn', items, reason: `${reason}读取失败` };
+  }
+  if (degraded && scopeHidden) {
+    // 打码时不给 OPEN/CLOSED：写入范围对当前角色不可见，结论无法成立。
+    return { state: 'UNKNOWN', tone: 'lock', items, reason: '降级授权生效、写入范围待运维确认' };
+  }
+  if (modeOK && leaseOK && ingressOK && dispatchOK && (!degraded || (grantOK && scopeOK))) {
+    return { state: 'OPEN', tone: 'ok', items, reason: '模式/租约/两条门禁同时成立' };
+  }
+  return { state: 'CLOSED', tone: '', items, reason: '存在未满足的写入条件（停写以 dispatch 失效为准）' };
+}
+
+const WRITE_LABEL = { OPEN: '写入放行（OPEN）', CLOSED: '写入受限（CLOSED）', UNKNOWN: '写入态未知（UNKNOWN）' };
+
+// writeStateBlock 渲染派生写入态：状态徽标 + 判定依据逐项打勾，便于截图逐条核对。
+function writeStateBlock(d) {
+  const w = writeState(d);
+  const detail = w.items.map((it) => `<span class="badge ${it.ok ? 'ok' : 'warn'}">${it.ok ? '✓' : '✗'}</span>`
+    + `<span class="mono">${esc(it.k)}</span> ${esc(it.v)}`).join(' · ');
+  return `<div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
+      <span class="tiny muted-2">派生写入态 write</span>
+      ${badge(WRITE_LABEL[w.state], w.tone, `判定依据：${w.reason}；需 ingress 与 dispatch 同时批准，停写以 dispatch 失效为准`)}
+      <span class="tiny muted-2">${esc(w.reason)}</span>
+    </div>
+    <div class="tiny mt6" style="line-height:1.9">${detail}</div>`;
 }
 
 function gatesCard(d) {
-  const degraded = prodBlockNotice('gates', d);
-  if (degraded) return card({ title: '三重门禁', hint: 'gates', body: degraded });
-  if (!boolOf(d.haEnabled)) {
+  const gatePaths = ['gates[].actor', 'gates[].ticket', 'gates[].approvers', 'gates[].scope', 'gates[].bootId'];
+  // 契约 doc/22-1D22运营态势只读接口契约.md：gates 可能出现在 blockErrors[].block 与 unavailableBlocks[]。
+  //   - blockErrors 含 gates：确实读失败 → 降级提示 + 派生写入态 UNKNOWN，表格仍渲染已下发条目。
+  //   - 仅 unavailableBlocks 含 gates：后端确认该块完整下发、只是逐项带 error →
+  //     不做整块降级（不弹降级提示、不强制 UNKNOWN），门禁行照常渲染，逐项错误见 error 列。
+  const gatesErr = (d.blockErrors || []).some((e) => e.block === 'gates');
+  const gatesListed = gatesErr || (d.unavailableBlocks || []).includes('gates');
+  const rows = orderedGates(d);
+  const write = writeStateBlock(d);
+  const degraded = gatesErr
+    ? `${prodBlockNotice('gates', d)}<div class="tiny muted-2 mt6">门禁表按本次已下发的 <b>${rows.length}</b> 条照常渲染，缺失字段显示「未下发」占位（不是空值，也不是无权限）；派生写入态因门禁子块读失败<strong>一律为 UNKNOWN</strong>。</div>`
+    : (gatesListed
+      ? '<div class="tiny muted-2 mt6">服务端把 <span class="mono">gates</span> 列入 <span class="mono">unavailableBlocks</span>，但该块已完整下发：门禁行照常展示、逐项错误见 <span class="mono">error</span> 列，不按整块降级处理。</div>'
+      : '');
+  const note = `<div class="tiny muted-2 mt6">本卡是<strong>两条文件门禁</strong>（<span class="mono">ingress</span>、<span class="mono">dispatch</span>）加<strong>一个派生写入态</strong>，不是三个门禁文件。
+    派生 <span class="mono">write</span> 要求 <span class="mono">ingress</span> 与 <span class="mono">dispatch</span> <strong>同时批准</strong>：D18 处置方案规定<strong>停写以 dispatch 失效为准</strong>，任一未批准即不判 OPEN。
+    降级态（<span class="mono">ACTIVE_DEGRADED</span>）还需降级授权当前有效且 <span class="mono">scopeJson.allowedActions</span> 含 <span class="mono">ingress.accept</span>。</div>`;
+
+  // 既无门禁也无降级（HA 未启用）：保留空态，不渲染空表。
+  if (!gatesListed && !boolOf(d.haEnabled) && !rows.length) {
     return card({
+      id: PV_IDS.gates,
+      cls: 'span-2',
       title: '三重门禁',
       hint: 'haEnabled=false',
-      body: emptyState('HA 未启用，门禁为空', 'haEnabled=false 时契约不返回门禁；空门禁不代表 ingress/write/dispatch 已放行。'),
+      body: `${emptyState('HA 未启用，门禁文件为空', 'haEnabled=false 时契约不返回门禁文件；两条文件门禁缺失不等于写入放行，派生写入态按下表条件判定。')}
+        <div class="mt10">${write}</div>`,
     });
   }
   return card({
+    id: PV_IDS.gates,
+    cls: 'span-2',
     title: '三重门禁',
-    hint: 'ingress / write / dispatch',
-    right: redactedBadge(d, ['gates[].actor', 'gates[].ticket', 'gates[].approvers', 'gates[].scope', 'gates[].bootId']),
-    body: `${table({
+    hint: gatesErr ? '门禁子块读失败（可重试）' : 'ingress / dispatch（write 由租约+代次+门禁派生）',
+    right: redactedBadge(d, gatePaths),
+    body: `${degraded}<div class="mb10">${write}</div>${table({
       compact: true,
       columns: [
         { label: 'gate', cls: 'mono', render: (g) => esc(g.gate || '—') },
+        // siteId 按 doc/22-1D22运营态势只读接口契约.md §9.1 对调度员同样可见，单独成列便于与门禁文件逐项比对（G-04）。
+        { label: 'siteId', cls: 'mono tiny', render: (g) => (g.siteId ? esc(g.siteId) : (gatesListed ? gateMissingHtml() : '—')) },
         { label: 'approved', render: (g) => (boolOf(g.approved) ? badge('已放行', 'ok') : badge('未放行', 'danger')) },
         { label: 'epoch', cls: 'num mono', render: (g) => (g.epoch === undefined ? '—' : esc(g.epoch)) },
-        { label: 'actor / ticket', cls: 'tiny', render: (g) => gateActors(d, g) },
+        { label: 'actor / ticket', cls: 'tiny', render: (g) => gateActorCell(d, g, gatesListed) },
+        { label: '审批人 / 范围 / bootId', cls: 'tiny', render: (g) => gateApprovalCell(d, g, gatesListed) },
         { label: 'approvedAt / expiresAt', cls: 'tiny mono', render: (g) => `${esc(fmtAt(g.approvedAt, true))}<div class="muted-2">${esc(fmtAt(g.expiresAt, true))}</div>` },
-        { label: 'reason / error', cls: 'tiny', render: (g) => `${esc(g.reason || '—')}${g.error ? `<div style="color:var(--danger)">${esc(g.error)}</div>` : ''}` },
+        // gates[].error 与门禁块读失败同源时不再重复一遍错误文本，只指向同一条降级提示。
+        { label: 'reason / error', cls: 'tiny', render: (g) => `${esc(g.reason || '—')}${g.error
+          ? (gatesErr
+            ? '<div class="tiny muted-2">门禁自身错误：见上方降级提示（同一原因，不重复展开）</div>'
+            : `<div style="color:var(--danger)">${esc(g.error)}</div>`)
+          : ''}` },
       ],
-      rows: d.gates || [],
-      empty: '门禁列表为空',
-      emptyDesc: 'HA 启用时门禁应逐项返回；空列表表示服务端未返回，不代表已放行。',
-    })}${redactedFootnote(d, ['gates[].actor', 'gates[].ticket', 'gates[].approvers', 'gates[].scope', 'gates[].bootId'])}`,
+      rows,
+      empty: gatesListed ? '本次未下发门禁条目' : '门禁列表为空',
+      emptyDesc: gatesListed
+        ? '门禁子块本次未下发条目；空表不代表已放行。'
+        : 'HA 启用时两条文件门禁应逐项返回；空列表表示服务端未返回，不代表已放行。',
+    })}${redactedFootnote(d, gatePaths)}${note}`,
   });
 }
 
 function epochCard(d) {
   const degraded = prodBlockNotice('epoch', d);
-  if (degraded) return card({ title: '派发代次', hint: 'epoch', body: degraded });
+  if (degraded) return card({ id: PV_IDS.epoch, title: '站点代次', hint: 'epoch', body: degraded });
   const e = d.epoch || {};
   if (!boolOf(e.hasEpoch)) {
     return card({
-      title: '派发代次',
+      id: PV_IDS.epoch,
+      title: '站点代次',
       hint: 'hasEpoch=false',
-      body: emptyState('无代次记录', '核心未产生派发代次（hasEpoch=false）；写动作需携带代次，由核心校验。'),
+      body: emptyState('无代次记录', '核心未产生站点代次（hasEpoch=false）；写动作需携带代次，由核心校验。'),
     });
   }
   // epochDetail（晋升人/时间/原因）失败时基础代次仍返回，只在卡片内降级。
   const detailNote = prodBlockNotice('epochDetail', d);
   return card({
-    title: '派发代次',
+    id: PV_IDS.epoch,
+    title: '站点代次',
     hint: 'EpochView',
     right: `${redactedBadge(d, ['epoch.timelineId', 'epoch.promotedBy', 'epoch.reason'])}${badge(e.enforcement || '—', e.enforcement === 'enforce' ? 'ok' : 'warn')}`,
     body: `${detailNote}${kv([
@@ -233,12 +419,13 @@ function epochCard(d) {
 
 function leaseCard(d) {
   const degraded = prodBlockNotice('lease', d);
-  if (degraded) return card({ title: '生产租约', hint: 'lease', body: degraded });
+  if (degraded) return card({ id: PV_IDS.lease, title: '生产租约', hint: 'lease', body: degraded });
   const l = d.lease || {};
   if (!boolOf(l.found)) {
-    return card({ title: '生产租约', hint: 'lease.found=false', body: emptyState('未发现租约', '本实例未读到生产租约（found=false）；待激活实例属常态。') });
+    return card({ id: PV_IDS.lease, title: '生产租约', hint: 'lease.found=false', body: emptyState('未发现租约', '本实例未读到生产租约（found=false）；待激活实例属常态。') });
   }
   return card({
+    id: PV_IDS.lease,
     title: '生产租约',
     hint: 'LeaseView（不返回令牌原文）',
     right: `${redactedBadge(d, ['lease.holderNode', 'lease.holderInstance', 'lease.grantId'])}${boolOf(l.active) ? badge('持有中', 'ok') : badge('未激活', 'warn')}`,
@@ -253,10 +440,10 @@ function leaseCard(d) {
 
 function grantCard(d) {
   const degraded = prodBlockNotice('degradedGrant', d);
-  if (degraded) return card({ title: '降级授权', hint: 'degradedGrant', body: degraded });
+  if (degraded) return card({ id: PV_IDS.degradedGrant, title: '降级授权', hint: 'degradedGrant', body: degraded });
   const g = d.degradedGrant || {};
   if (!boolOf(g.found)) {
-    return card({ title: '降级授权', hint: 'found=false', body: emptyState('无降级授权', '当前没有降级授权记录（found=false）。') });
+    return card({ id: PV_IDS.degradedGrant, title: '降级授权', hint: 'found=false', body: emptyState('无降级授权', '当前没有降级授权记录（found=false）。') });
   }
   const scopeHtml = isRedacted(d, 'degradedGrant.scopeJson')
     ? `${lockedValue('degradedGrant.scopeJson', LOCK_TIP)}<div class="tiny muted-2 mt6">授权范围被服务端打码（不是「未配置」）；需要动作码 system.read.sensitive。</div>`
@@ -264,6 +451,7 @@ function grantCard(d) {
       ? jsonBlock(safeJSON(g.scopeJson), { label: '授权范围（scopeJson，不含凭据）' })
       : '<div class="tiny muted-2">scopeJson 为空。</div>';
   return card({
+    id: PV_IDS.degradedGrant,
     title: '降级授权',
     hint: 'DegradedGrantView',
     right: `${redactedBadge(d, ['degradedGrant.scopeJson', 'degradedGrant.approvedBy', 'degradedGrant.ticket'])}${boolOf(g.validNow) ? badge('当前有效', 'ok') : badge('不可用', 'warn')}`,
@@ -285,6 +473,7 @@ function isolationCard(d) {
   // 与 present=false 的「未提供隔离证据」语义完全不同，混用会误导为未隔离。
   if (isBlockRedacted(d, 'isolationEvidence')) {
     return card({
+      id: PV_IDS.isolationEvidence,
       title: '隔离证据',
       hint: 'redactedBlocks: isolationEvidence',
       right: badge('无权限', 'lock'),
@@ -295,12 +484,36 @@ function isolationCard(d) {
     });
   }
   const degraded = prodBlockNotice('isolationEvidence', d);
-  if (degraded) return card({ title: '隔离证据', hint: 'isolationEvidence', body: degraded });
+  if (degraded) return card({ id: PV_IDS.isolationEvidence, title: '隔离证据', hint: 'isolationEvidence', body: degraded });
   const e = d.isolationEvidence || {};
+  // present=false 且 error 非空是「读取失败」（目录未配置/文件读不出），
+  // 必须与「未提供证据」分开显示，否则会把读失败吞成「没有隔离证据」（G-06）。
+  if (!boolOf(e.present) && e.error) {
+    return card({
+      id: PV_IDS.isolationEvidence,
+      title: '隔离证据',
+      hint: '读取失败',
+      right: badge('读取失败', 'danger'),
+      body: `${notice('danger', '隔离证据读取失败（不是「未提供证据」）',
+        `服务端返回 <span class="mono">present=false</span> 并带 <span class="mono">error</span>：${esc(e.error)}。`
+        + '该状态表示证据文件读取失败或门禁目录未配置，<strong>不能</strong>据此认为隔离未完成，也不能当作「无证据」。')}
+      ${kv([
+        ['path', `<span class="mono tiny">${esc(e.path || '—')}</span>`],
+        ['readAt', `<span class="mono tiny">${esc(fmtAt(e.readAt, true))}</span>`],
+        ['error', `<span style="color:var(--danger)">${esc(e.error)}</span>`],
+      ])}`,
+    });
+  }
   if (!boolOf(e.present)) {
-    return card({ title: '隔离证据', hint: 'present=false', body: emptyState('未提供隔离证据', '核心未返回隔离证据文件（present=false）；不能据此认为隔离已完成。') });
+    return card({
+      id: PV_IDS.isolationEvidence,
+      title: '隔离证据',
+      hint: 'present=false',
+      body: emptyState('未提供隔离证据', '核心未返回隔离证据文件（present=false，且无读取错误）；不能据此认为隔离已完成。'),
+    });
   }
   return card({
+    id: PV_IDS.isolationEvidence,
     title: '隔离证据',
     hint: 'IsolationEvidenceView',
     right: e.error ? badge('读取异常', 'danger') : badge('已读取', 'ok'),
@@ -315,14 +528,15 @@ function isolationCard(d) {
 
 function reconcileCard(d) {
   const degraded = prodBlockNotice('reconciliation', d);
-  if (degraded) return card({ title: '对账', hint: 'reconciliation', body: degraded });
+  if (degraded) return card({ id: PV_IDS.reconciliation, title: '在途对账', hint: 'reconciliation', body: degraded });
   const r = d.reconciliation || {};
   const has = Object.keys(r).length > 0;
   if (!has) {
-    return card({ title: '对账', hint: '未返回', body: emptyState('无对账视图', '核心未返回 reconciliation 子块；不代表对账通过。') });
+    return card({ id: PV_IDS.reconciliation, title: '在途对账', hint: '未返回', body: emptyState('无在途对账视图', '核心未返回 reconciliation 子块；不代表在途对账通过。') });
   }
   return card({
-    title: '对账',
+    id: PV_IDS.reconciliation,
+    title: '在途对账',
     hint: 'ReconciliationView',
     body: kv([
       ['activeTasks', esc(intNum(r.activeTasks))],
@@ -341,12 +555,26 @@ function safeJSON(text) {
   try { return JSON.parse(text); } catch { return text; }
 }
 
-// renderProduction 组装 D18 六视图；子块失败逐块降级。
-function renderProduction(d) {
+// prodReadMeta 显示本次读取的本地时点与 requestId（G-07）：取证时截图与库内快照、
+// 访问日志靠同一 requestId 对齐，才能证明「页面值与库内状态同一刻」。
+function prodReadMeta(meta = {}) {
+  const at = meta.receivedAt ? fmtAt(meta.receivedAt, true) : '—';
+  const rid = meta.requestId || '';
+  return `<div class="row tiny muted-2" id="pv-read-meta" style="gap:14px;flex-wrap:wrap;padding:2px 2px 0">
+    <span>读取时间（本地）：<span class="mono">${esc(at)}</span></span>
+    <span>requestId：<span class="mono">${rid ? esc(rid) : '—（响应未带 X-Request-Id）'}</span></span>
+  </div>`;
+}
+
+// renderProduction 组装六视图（生产租约单列为附加视图）；子块失败逐块降级。
+function renderProduction(d, meta = {}) {
   // 同一子块可能同时出现在 blockErrors 与 unavailableBlocks：按子块名去重后只提示一次。
+  // gates 只出现在 unavailableBlocks 时不算降级（后端确认该块完整下发、逐项带 error），
+  // 因此不进页面级「异常子块」汇总；真读失败（blockErrors）仍照常列出。
+  const gateBlockErr = (d.blockErrors || []).some((e) => e.block === 'gates');
   const badBlocks = [...new Set([
     ...(d.blockErrors || []).map((e) => e.block),
-    ...(d.unavailableBlocks || []),
+    ...(d.unavailableBlocks || []).filter((b) => b !== 'gates' || gateBlockErr),
   ])];
   const blocks = badBlocks.map((b) => {
     const err = (d.blockErrors || []).find((e) => e.block === b);
@@ -365,6 +593,7 @@ function renderProduction(d) {
       + '与「—」（未发生/未知）和「暂不可用」（读失败可重试）语义不同；字段清单见各卡片右上角与悬停提示。')
     : '';
   return `
+    ${prodReadMeta(meta)}
     ${boolOf(d.haEnabled) ? '' : notice('warn', 'HA 未启用', 'haEnabled=false：门禁/租约等视图可能为空，不代表控制面已就绪。')}
     ${redSummary}
     ${blocks.length ? notice('warn', '部分子块降级展示（可重试）',
@@ -379,7 +608,7 @@ function renderProduction(d) {
       ${isolationCard(d)}
     </div>
     <div class="mt14">${reconcileCard(d)}</div>
-    <div class="mt14">${notice('', 'Q12 入口位置（契约 §6.10）',
+    <div class="mt14">${notice('', 'Q12 入口位置（契约见 rcs-architecture/08服务间接口契约.md 控制台处置小节）',
       '「申请重新评估」只在<strong>任务详情 · 派发门禁</strong>页签展示；V1.1 只读版不开放该写入口。'
       + '本页不提供站点级门禁开关，避免让人以为可以绕过证据校验。')}</div>`;
 }
@@ -393,6 +622,16 @@ function productionBody() {
 function bindProdRetry(scope, reload) {
   const btn = scope.querySelector('[data-prod-retry]');
   if (btn) btn.addEventListener('click', () => reload());
+}
+
+// focusProdView 支持 #/system/takeover?view=gates 深链到某张视图（G-02 锚点的可分享形式）。
+// view 取子块名（mode/gates/epoch/lease/degradedGrant/isolationEvidence/reconciliation）。
+// 用瞬时定位而不是平滑滚动：深链/截图取证需要一次到位，避免动画未结束就截屏。
+function focusProdView(scope, view) {
+  if (!view) return;
+  const id = PV_IDS[view] || `pv-${String(view).replace(/[^A-Za-z0-9_-]/g, '')}`;
+  const el = scope.querySelector(`#${id}`);
+  if (el && el.scrollIntoView) el.scrollIntoView({ block: 'start' });
 }
 
 // ---------- RBAC ----------
@@ -532,12 +771,16 @@ export async function mount(root, ctx) {
 
   if (sub === 'takeover') {
     const slot = root.querySelector('[data-prod-slot]');
+    const view = ctx && ctx.query ? ctx.query.view : '';
     const load = async () => {
       slot.innerHTML = loadingState('正在读取生产控制面…');
       try {
         // 页面闸只认服务端结果：200（可能带打码）/401/403 都由这里分流。
-        slot.innerHTML = renderProduction(await consoleReadApi.productionState());
+        // meta 由 api.js 回填成功响应的 requestId 与本地接收时点，用于页面取证标注（G-07）。
+        const meta = {};
+        slot.innerHTML = renderProduction(await consoleReadApi.productionState(meta), meta);
         bindProdRetry(slot, load);
+        focusProdView(slot, view);
       } catch (err) {
         // 红整页：401 未登录、403 无 system.read、其余为不可用；403 按契约回显动作码与拒绝原因。
         let head = '';

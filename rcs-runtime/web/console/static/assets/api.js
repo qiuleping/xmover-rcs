@@ -75,7 +75,9 @@ function sanitizeMsg(status, msg, reason) {
 
 // request 统一请求：GET/POST、Bearer、错误信封、requestId 透传。
 // token 未显式传入时使用控制台令牌；既有运维只读路由改用运维只读令牌。
-export async function request(path, { method = 'GET', query, body, token } = {}) {
+// meta 由调用方传入对象，成功时回填 { status, requestId, receivedAt }：
+// 只读页需要把「读取时点 + requestId」显示在页面上，才能与库内快照/访问日志对齐（G-07）。
+export async function request(path, { method = 'GET', query, body, token, meta } = {}) {
   const bearer = token || state.token;
   if (!state.siteId || !bearer) {
     throw new ApiError({ status: 0, code: 'NOT_CONFIGURED', msg: '未配置站点或访问令牌' });
@@ -116,6 +118,11 @@ export async function request(path, { method = 'GET', query, body, token } = {})
   if (payload === null) {
     throw new ApiError({ status: resp.status, code: 'BAD_BODY', msg: '响应不是合法 JSON', path: url, requestId });
   }
+  if (meta) {
+    meta.status = resp.status;
+    meta.requestId = requestId;
+    meta.receivedAt = new Date().toISOString();
+  }
   return payload;
 }
 
@@ -155,7 +162,7 @@ export const consoleReadApi = {
   facilities: (query) => request('/console/facilities', { query }),
   resources: (query) => request('/console/resources', { query }),
   waitingGraph: (query) => request('/console/waiting-graph', { query }),
-  productionState: () => request('/console/production-state'),
+  productionState: (meta) => request('/console/production-state', { meta }),
 };
 
 // downloadExport 以 Bearer 拉取已就绪制品并触发浏览器保存。
