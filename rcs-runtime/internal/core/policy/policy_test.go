@@ -450,5 +450,59 @@ func TestChargingRollingQuota(t *testing.T) {
 	}
 }
 
+// TestChargingQuotaCapacity 配额容量取自快照：容量 2 时两台车可并行补电、第三台因
+// 配额落选；容量缺省或非法（<=0）回落到 1，保持既有单配额串行语义（AL21-04、N09）。
+func TestChargingQuotaCapacity(t *testing.T) {
+	policies := []struct {
+		name string
+		p    contract.ChargingPolicy
+	}{
+		{name: "fixed", p: NewFixedThresholdCharging()},
+		{name: "rolling", p: NewRollingCharging()},
+	}
+	cases := []struct {
+		name     string
+		capacity int32
+		want     int // 预期本轮可补电台数
+	}{
+		{name: "容量2", capacity: 2, want: 2},
+		{name: "容量1", capacity: 1, want: 1},
+		{name: "缺省回落到1", capacity: 0, want: 1},
+		{name: "非法负值回落到1", capacity: -3, want: 1},
+	}
+	for _, pol := range policies {
+		for _, c := range cases {
+			now := time.Now()
+			chargers := []*contract.ChargerView{
+				{ChargerID: "C1", ResourceID: "res-c1", MachineTypes: []string{"agv"},
+					Capacity: 1, PowerQuotaID: "quota-1", PowerQuotaCapacity: c.capacity},
+				{ChargerID: "C2", ResourceID: "res-c2", MachineTypes: []string{"agv"},
+					Capacity: 1, PowerQuotaID: "quota-1", PowerQuotaCapacity: c.capacity},
+				{ChargerID: "C3", ResourceID: "res-c3", MachineTypes: []string{"agv"},
+					Capacity: 1, PowerQuotaID: "quota-1", PowerQuotaCapacity: c.capacity},
+			}
+			in := contract.ChargingInput{
+				SiteID: "site-a", DomainID: "dom-a", Now: now, Chargers: chargers,
+				Params: contract.ChargingParams{ReserveThreshold: 15, IdleThreshold: 60, EnergyPerTask: 5, PredictionError: 1},
+				Vehicles: []*contract.VehicleState{
+					{VehicleID: "V1", MachineType: "agv", SocPercent: ptrFloat(20), ObservedAt: now},
+					{VehicleID: "V2", MachineType: "agv", SocPercent: ptrFloat(21), ObservedAt: now},
+					{VehicleID: "V3", MachineType: "agv", SocPercent: ptrFloat(22), ObservedAt: now},
+				},
+			}
+			res, err := pol.p.Recommend(context.Background(), in)
+			if err != nil {
+				t.Fatalf("%s/%s: 充电策略失败: %v", pol.name, c.name, err)
+			}
+			if len(res.Decisions) != c.want {
+				t.Fatalf("%s/%s: 应有 %d 台车补电，实际 %d: %+v", pol.name, c.name, c.want, len(res.Decisions), res.Decisions)
+			}
+			if want := 3 - c.want; len(res.Rejected) != want {
+				t.Fatalf("%s/%s: 应有 %d 台车落选，实际 %d: %+v", pol.name, c.name, want, len(res.Rejected), res.Rejected)
+			}
+		}
+	}
+}
+
 // ptrFloat 构造 float64 指针。
 func ptrFloat(v float64) *float64 { return &v }

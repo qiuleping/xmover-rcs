@@ -468,6 +468,10 @@ func applyReservationOccupancy(ctx context.Context, db store.Querier, siteID str
 		cv := &contract.ChargerView{ChargerID: cid, ResourceID: rid, MachineTypes: machineTypes}
 		if quota != nil {
 			cv.PowerQuotaID = *quota
+			// 供电配额容量取自资源快照；未登记时留 0，由策略按缺省 1 处理（05 §1.3）。
+			if qr := snap.Resources[*quota]; qr != nil {
+				cv.PowerQuotaCapacity = qr.Capacity
+			}
 		}
 		if rv := snap.Resources[rid]; rv != nil {
 			cv.Capacity = rv.Capacity

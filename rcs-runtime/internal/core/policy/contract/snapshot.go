@@ -91,9 +91,12 @@ type ChargerView struct {
 	ResourceID   string
 	MachineTypes []string
 	PowerQuotaID string // 共享供电配额资源（空表示独立供电）
-	Capacity     int32
-	Used         int32
-	State        string
+	// PowerQuotaCapacity 是共享供电配额的有效容量（取自资源快照或站点配置）。
+	// 0 表示调用方未提供，策略按缺省容量 1 处理，保证既有调用方零改动。
+	PowerQuotaCapacity int32
+	Capacity           int32
+	Used               int32
+	State              string
 }
 
 // Snapshot 是一轮调度的只读输入：同一轮搜索复用同一份输入（15 §2.3）。

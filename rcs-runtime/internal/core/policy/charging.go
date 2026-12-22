@@ -34,8 +34,17 @@ func vehicleFresh(v *contract.VehicleState, now time.Time) bool {
 	return !v.ObservedAt.IsZero() && now.Sub(v.ObservedAt) <= vehicleStateFreshness
 }
 
+// powerQuotaCapacity 返回共享供电配额的有效容量：容量取自快照/配置，缺省或
+// 非法值（<=0）回落到 1，保持既有“单配额串行补电”语义（03 §4、05 §1.3）。
+func powerQuotaCapacity(ch *contract.ChargerView) int32 {
+	if ch.PowerQuotaCapacity > 0 {
+		return ch.PowerQuotaCapacity
+	}
+	return 1
+}
+
 // chargerCompatible 判断车桩兼容且桩位/供电配额有容量（逐项扣减候选容量；
-// 失联桩维持占用保护，不参与候选，05 §1.3）。
+// 配额容量按快照值比较，失联桩维持占用保护，不参与候选，05 §1.3）。
 func chargerCompatible(ch *contract.ChargerView, v *contract.VehicleState, used map[string]int32) bool {
 	if ch.State == "OCCUPIED" || ch.State == "UNKNOWN" {
 		return false // 桩失联/实占：维持占用保护
@@ -54,7 +63,7 @@ func chargerCompatible(ch *contract.ChargerView, v *contract.VehicleState, used 
 		return false
 	}
 	// 供电配额资源（共享时同一配额对所有桩计数，03 §4 同一容量）。
-	if ch.PowerQuotaID != "" && used[ch.PowerQuotaID] >= 1 {
+	if ch.PowerQuotaID != "" && used[ch.PowerQuotaID] >= powerQuotaCapacity(ch) {
 		return false
 	}
 	return true
@@ -115,7 +124,7 @@ func (f *FixedThresholdCharging) Recommend(ctx context.Context, in contract.Char
 		}
 		used[ch.ChargerID]++
 		if ch.PowerQuotaID != "" {
-			used[ch.PowerQuotaID]++
+			used[ch.PowerQuotaID]++ // 按容量单位累计配额占用，供后续车辆比较剩余容量
 		}
 		res.Decisions = append(res.Decisions, &contract.ChargingDecision{
 			VehicleID: v.VehicleID, ChargerID: ch.ChargerID, Reason: reason, Forced: forced,
@@ -180,7 +189,7 @@ func (r *RollingCharging) Recommend(ctx context.Context, in contract.ChargingInp
 		}
 		used[ch.ChargerID]++
 		if ch.PowerQuotaID != "" {
-			used[ch.PowerQuotaID]++
+			used[ch.PowerQuotaID]++ // 按容量单位累计配额占用，供后续车辆比较剩余容量
 		}
 		res.Decisions = append(res.Decisions, &contract.ChargingDecision{
 			VehicleID: v.VehicleID, ChargerID: ch.ChargerID, Reason: reason, Forced: forced,
