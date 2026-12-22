@@ -311,7 +311,7 @@ func (s *Store) CompleteTaskExecution(ctx context.Context, siteID, taskID string
 func (s *Store) settleOccupancy(ctx context.Context, tx store.Tx, siteID, taskID string) (map[string]bool, error) {
 	rows, err := tx.Query(ctx,
 		`SELECT reservation_id, physical_resource_id, state, authorization_version, vehicle_id,
-		        entered_at
+		        entered_at, COALESCE(hold_state,''), cargo_transfer_id
 		 FROM rcs_core.resource_reservations
 		 WHERE site_id=$1 AND task_id=$2
 		   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')
@@ -321,6 +321,8 @@ func (s *Store) settleOccupancy(ctx context.Context, tx store.Tx, siteID, taskID
 	}
 	type row struct {
 		id, resourceID, state, vehicleID string
+		holdState                        string
+		cargoTransferID                  *string
 		authVersion                      int64
 		enteredAt                        *time.Time
 	}
@@ -328,7 +330,7 @@ func (s *Store) settleOccupancy(ctx context.Context, tx store.Tx, siteID, taskID
 	for rows.Next() {
 		var r row
 		if err := rows.Scan(&r.id, &r.resourceID, &r.state, &r.authVersion, &r.vehicleID,
-			&r.enteredAt); err != nil {
+			&r.enteredAt, &r.holdState, &r.cargoTransferID); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -348,6 +350,18 @@ func (s *Store) settleOccupancy(ctx context.Context, tx store.Tx, siteID, taskID
 	}
 	released := make(map[string]bool)
 	for _, r := range pending {
+		// 持货保护：持货预约以货物为准，任何“离开证据/终态/取消”都不得释放
+		// （0032 的 resource_reservations_cargo_held_chk 同一约束的判定侧表达）。
+		if r.holdState == "CARGO_HELD" || r.cargoTransferID != nil {
+			if _, err := tx.Exec(ctx,
+				`UPDATE rcs_core.resource_reservations
+				 SET protection_reason='CARGO_HELD',
+				     protected_since=COALESCE(protected_since, now()), updated_at=now()
+				 WHERE reservation_id=$1 AND site_id=$2`, r.id, siteID); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if r.state == "RESERVED" {
 			// 从未放行：不构成物理占用，直接释放。
 			if err := releaseReservation(ctx, tx, siteID, r.id, "never-entered"); err != nil {

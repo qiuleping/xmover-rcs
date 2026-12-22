@@ -62,6 +62,23 @@ func main() {
 	defer adapter.Close()
 	st := core.NewStoreWithDB(adapter)
 	defer st.Close()
+	// D23 在途控制与“落货后改派”站点开关：缺省 off（既有等待态语义，零行为差异）。
+	controlMode, err := core.ParseControlMode(os.Getenv("RCS_D23_CONTROL_MODE"))
+	if err != nil {
+		logger.Error("control mode configuration", "error", err)
+		os.Exit(1)
+	}
+	st.SetControlMode(controlMode)
+	if on := strings.TrimSpace(os.Getenv("RCS_D23_REASSIGN_WITH_CARGO")); on != "" {
+		allow, perr := strconv.ParseBool(on)
+		if perr != nil {
+			logger.Error("reassign-with-cargo configuration", "value", on, "error", perr)
+			os.Exit(1)
+		}
+		st.SetAllowReassignWithCargo(allow)
+	}
+	logger.Info("task control mode", "mode", string(controlMode),
+		"reassignWithCargo", st.AllowReassignWithCargo())
 
 	// D14 设施容量互斥灰度：本版只支持 off/observe（enforce 需要边级共享资源
 	// 绑定，解析即拒绝，避免运维误判强制互斥已生效）；缺省 observe。

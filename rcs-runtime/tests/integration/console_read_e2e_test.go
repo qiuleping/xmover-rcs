@@ -534,6 +534,7 @@ func TestConsoleReadFacilitiesResourcesWaitingGraph(t *testing.T) {
 			lift = facility
 		}
 	}
+	// V1.2：设施种类统一大写，电梯对外为 ELEVATOR（LIFT 仅作入参别名）。
 	if lift == nil || jsonStr(lift, "kind") != "ELEVATOR" {
 		t.Fatalf("RES-LIFT-1 类型应由设施动作推导为 ELEVATOR: %s", string(raw))
 	}
