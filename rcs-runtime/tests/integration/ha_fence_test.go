@@ -352,7 +352,12 @@ func TestHACommitNotProducer(t *testing.T) {
 }
 
 // TestHACommitFenceNoPoolSelfLock R6 回归：连接池只给 4 条连接时，4 路并发栅栏
-// 拒绝必须在 100ms 内全部返回（台账写入在回滚之后且限频），且至少落一条台账。
+// 拒绝必须全部完成（台账写入在回滚之后且限频），且至少落一条台账。
+//
+// 判据与代次分配连接池回归一致：自锁的签名是提交阻塞到上下文取消，故用独立
+// 存活上限（epochAllocRoundTimeout）判定，不再用固定墙钟毫秒数。本用例不测
+// 串行基线：拒绝台账按 (site, dispatch.commit, STALE_EPOCH) 在进程内 30s 去重，
+// 先跑基线会让并发轮的台账写入被抑制，破坏下面的去重断言。
 func TestHACommitFenceNoPoolSelfLock(t *testing.T) {
 	ctx := context.Background()
 	const site = "site-hard-8"
@@ -411,8 +416,8 @@ func TestHACommitFenceNoPoolSelfLock(t *testing.T) {
 	}
 
 	// 4 路并发（恰好占满 4 条连接）提交：修法前会在台账写入处申请第 5 条连接自锁。
-	// 提交用独立 5s 预算（模拟生产无超时的 workerCtx，但避免回归时用例永久挂起）。
-	submitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	// 提交用独立存活上限（模拟生产无超时的 workerCtx，但避免回归时用例永久挂起）。
+	submitCtx, cancel := context.WithTimeout(ctx, epochAllocRoundTimeout)
 	defer cancel()
 	start := time.Now()
 	errs := make([]error, n)
@@ -426,10 +431,11 @@ func TestHACommitFenceNoPoolSelfLock(t *testing.T) {
 	}
 	wg.Wait()
 	elapsed := time.Since(start)
-	if elapsed > 100*time.Millisecond {
-		t.Fatalf("4 路并发栅栏拒绝耗时 %v，超过 100ms（疑似连接池自锁）", elapsed)
-	}
 	for i, err := range errs {
+		if epochRoundDeadlineError(err) {
+			t.Fatalf("第 %d 路在 %v 内未返回（%v）：疑似连接池自锁"+
+				"（事务持连接后再次向池申请连接）", i, epochAllocRoundTimeout, err)
+		}
 		if err == nil || !strings.Contains(err.Error(), "STALE_EPOCH") {
 			t.Fatalf("第 %d 路应 STALE_EPOCH，实际 %v", i, err)
 		}
