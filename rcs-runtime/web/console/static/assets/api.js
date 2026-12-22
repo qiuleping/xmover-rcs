@@ -153,7 +153,7 @@ export const consoleApi = {
   reevaluation: (reevaluationId) => request(`/dispatch-reevaluations/${encodeURIComponent(reevaluationId)}`),
 };
 
-// D22 运营态势只读端点（V1.1，契约见 doc/22-1D22运营态势只读接口契约.md）。
+// D22 运营态势只读端点（V1.1，契约见 rcs-runtime/doc/22-1D22运营态势只读接口契约.md）。
 // 全部为 GET；路由清单不含 /console/alarms（V1.2 预留），本版不接入。
 export const consoleReadApi = {
   tasks: (query) => request('/console/tasks', { query }),
