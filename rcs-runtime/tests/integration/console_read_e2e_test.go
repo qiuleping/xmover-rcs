@@ -1080,6 +1080,62 @@ func TestConsoleReadProductionStateHAEnabledFalseOmitsGates(t *testing.T) {
 	}
 }
 
+// TestConsoleReadDeniedWritesAuditRow 覆盖 G-03：控制台只读路由越权 403 必须落
+// 拒绝审计行，且读取成功不落审计（22-1 §9.1「读路径不写库…403 拒绝另由控制台
+// 接入层写审计事件 result=denied:<reason>」）。
+func TestConsoleReadDeniedWritesAuditRow(t *testing.T) {
+	h := newConsoleE2E(t, false)
+	path := "/api/v1/sites/" + consoleSite + "/console/production-state"
+
+	// 403：主体 bob 未授予 system.read，服务端按 fail-closed 拒绝并登记审计。
+	const denyRequestID = "REQ-G03-DENY-1"
+	status, header, raw := h.request(http.MethodGet, path, "console-nogrant", denyRequestID, nil)
+	if status != http.StatusForbidden {
+		t.Fatalf("缺 system.read 期望 403，实际 %d: %s", status, string(raw))
+	}
+	if got := header.Get("X-Request-Id"); got != denyRequestID {
+		t.Fatalf("403 响应应回显请求流水 %s，实际 %q", denyRequestID, got)
+	}
+	var principalID, action, result, objectKey string
+	var detail []byte
+	if err := h.conn.QueryRow(context.Background(),
+		`SELECT principal_id, action, result, object_key, detail
+		   FROM rcs_core.audit_log
+		  WHERE site_id=$1 AND request_id=$2
+		  ORDER BY audit_id DESC LIMIT 1`,
+		consoleSite, denyRequestID).Scan(&principalID, &action, &result, &objectKey, &detail); err != nil {
+		t.Fatalf("403 未落拒绝审计行（requestId=%s）: %v", denyRequestID, err)
+	}
+	if principalID != "bob" {
+		t.Fatalf("拒绝审计主体应为 bob，实际 %q（detail=%s）", principalID, string(detail))
+	}
+	if action != "system.read" {
+		t.Fatalf("拒绝审计动作码应为 system.read，实际 %q", action)
+	}
+	if result != "denied:ACTION_ACCESS_DENIED" {
+		t.Fatalf("拒绝审计结果应为 denied:ACTION_ACCESS_DENIED，实际 %q", result)
+	}
+	if strings.TrimSpace(objectKey) == "" {
+		t.Fatalf("拒绝审计缺少 objectKey，detail=%s", string(detail))
+	}
+
+	// 成功读取：同一路径同一主体补授权后必须 200，且不写任何审计行。
+	h.seedGrant(t, consoleE2EPrincipal, "system.read")
+	const okRequestID = "REQ-G03-OK-1"
+	if status, _, raw := h.request(http.MethodGet, path, "console-ok", okRequestID, nil); status != http.StatusOK {
+		t.Fatalf("补授权后期望 200，实际 %d: %s", status, string(raw))
+	}
+	var count int
+	if err := h.conn.QueryRow(context.Background(),
+		`SELECT count(*) FROM rcs_core.audit_log WHERE site_id=$1 AND request_id=$2`,
+		consoleSite, okRequestID).Scan(&count); err != nil {
+		t.Fatalf("查询成功读取审计行失败: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("只读成功路径不应落审计，实际 %d 行（requestId=%s）", count, okRequestID)
+	}
+}
+
 // TestConsoleWmsRawState 覆盖 WMS 状态原值透传与大小写不敏感解析：
 // 未知值不再静默降级为 STATE_UNSPECIFIED 且能拿到原串；空值不下发 rawState。
 func TestConsoleWmsRawState(t *testing.T) {
