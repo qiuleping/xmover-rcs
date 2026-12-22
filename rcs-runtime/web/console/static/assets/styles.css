@@ -270,6 +270,24 @@ details.api-panel > summary { cursor: pointer; padding: 9px 13px; font-size: 12p
 details.api-panel > summary .muted-2 { color: var(--muted-2); }
 details.api-panel table { border-top: 1px solid var(--line-soft); }
 
+/* ---------- 设施分组（资产监控 · 设施监控） ----------
+   分组用原生 details 折叠，不引额外 JS/图标库；空组保留组头与计数 0，
+   隐藏空组会被误读成「没有这类设备」。 */
+details.facility-group {
+  border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+  margin-bottom: 8px; background: var(--panel);
+}
+details.facility-group > summary {
+  display: flex; align-items: center; gap: 8px; padding: 7px 11px;
+  cursor: pointer; font-size: 12.5px; color: var(--text-2);
+  background: var(--panel-2); border-radius: var(--radius-sm);
+}
+details.facility-group[open] > summary { border-bottom: 1px solid var(--line-soft); border-radius: var(--radius-sm) var(--radius-sm) 0 0; }
+details.facility-group > summary .fg-icon { color: var(--accent-2); font-family: var(--mono); flex: none; }
+details.facility-group > summary .fg-name { font-weight: 600; }
+details.facility-group > summary .fg-count { color: var(--muted); font-size: 11.5px; }
+details.facility-group > summary .fg-sev { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted-2); }
+
 /* ---------- 代码块 ---------- */
 pre.code {
   margin: 6px 0 0; padding: 10px 12px; border-radius: var(--radius-sm); overflow-x: auto;

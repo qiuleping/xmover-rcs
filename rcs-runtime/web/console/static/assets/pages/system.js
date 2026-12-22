@@ -549,15 +549,18 @@ function reconcileCard(d) {
     id: PV_IDS.reconciliation,
     title: '在途对账',
     hint: 'ReconciliationView',
-    body: kv([
+    body: `${kv([
       ['activeTasks', esc(intNum(r.activeTasks))],
       ['unknownCommandResults', esc(intNum(r.unknownCommandResults))],
       ['unknownOccupancy', esc(intNum(r.unknownOccupancy))],
       ['inFlightHandoffs', esc(intNum(r.inFlightHandoffs))],
       ['outboxPending / outboxReview', `${esc(intNum(r.outboxPending))} / ${esc(intNum(r.outboxReview))}`],
       ['frozenResources', esc(intNum(r.frozenResources))],
+      ['frozenIntents', esc(intNum(r.frozenIntents))],
       ['checkedAt', `<span class="mono tiny">${esc(fmtAt(r.checkedAt, true))}</span>`],
-    ]),
+    ])}
+    <div class="tiny muted-2 mt6">frozenIntents 口径：许可失败预算用尽、<span class="mono">result_state=frozen</span> 的命令意图数。
+      冻结是受控对账态而非任务终态：任务保持 <span class="mono">RUNNING</span>，由工作者在复核时点解冻重派；该计数只说明「存在长期冻结」，不代表调度已停。</div>`,
   });
 }
 
