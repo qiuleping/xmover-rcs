@@ -226,29 +226,180 @@ function openDeviceDetail(deviceId) {
 }
 
 // ---------- 设施 ----------
-// FACILITY_KIND_TONE 按设施 kind 分配徽标色调；ELEVATOR/CARGO_LIFT 与后端
-// canonicalKind 口径一致（lift.* 归 ELEVATOR，不出现两个电梯类）。
-const FACILITY_KIND_TONE = { CHARGER: 'violet', CARGO_LIFT: 'warn', ELEVATOR: 'info' };
 
-// facilityHoldLabel 把只读持有态投影转成可读文案：CARGO_HELD 且无车即平台持有。
-function facilityHoldLabel(f) {
-  if (f.holdState !== 'CARGO_HELD') return '';
-  return f.holdVehicleId ? `持货 · 车辆 ${f.holdVehicleId}` : '平台持有（无车）';
+// FACILITY_KINDS 是设施 kind 的展示元数据：图标一律用文字符号（控制台无构建、
+// 不引图标库与字体文件），label 是中文名，tone 决定徽标配色，key 同时是过滤入参。
+// 口径（25 号 V12-D1）：LIFT 只作机器人电梯的兼容别名，永不指向货物提升机；
+// 货物提升机是独立 kind CARGO_LIFT。后端 facilityKindOf 已按 periph canonicalKind
+// 派生 ELEVATOR/CARGO_LIFT（console_read_store.go），筛选前缀 ELEVATOR 同时含
+// lift./elevator.，因此这里按 ELEVATOR 传参。
+const FACILITY_KINDS = [
+  { key: 'ELEVATOR', label: '机器人电梯', icon: '▲', tone: 'info' },
+  { key: 'CARGO_LIFT', label: '货物提升机', icon: '■', tone: 'warn' },
+  { key: 'CONVEYOR', label: '输送线', icon: '→', tone: 'info' },
+  { key: 'GATE', label: '门', icon: '◫', tone: 'info' },
+  { key: 'CHARGER', label: '充电桩', icon: '⚡', tone: 'violet' },
+];
+
+// 未归类/未分类是后端已知取值（RESOURCE 由「无设施动作证据」兜底派生），
+// 与「未映射」区分：已知取值只给中文名，不挂「未映射」角标。
+const FACILITY_OTHER_KINDS = {
+  RESOURCE: { label: '未归类资源', icon: '▢' },
+  UNKNOWN: { label: '未分类', icon: '▢' },
+};
+
+// KIND_ALIASES 是 kind 双向映射表的归一化入口：大写 + 去分隔符后落到规范键。
+// 兼容外设侧 camelCase（elevator/cargoLift）与控制台大写（ELEVATOR/CARGO_LIFT），
+// 避免两套拼写导致「筛不到、认不出」。
+const KIND_ALIASES = {
+  GATE: 'GATE',
+  ELEVATOR: 'ELEVATOR',
+  LIFT: 'ELEVATOR',
+  CARGO_LIFT: 'CARGO_LIFT',
+  CARGOLIFT: 'CARGO_LIFT',
+  CONVEYOR: 'CONVEYOR',
+  CHARGER: 'CHARGER',
+  RESOURCE: 'RESOURCE',
+  UNKNOWN: 'UNKNOWN',
+};
+
+// normalizeKind 归一化 kind；未识别时保留原码（不静默丢弃、不改写）。
+function normalizeKind(raw) {
+  const code = String(raw || '').trim();
+  if (!code) return '';
+  return KIND_ALIASES[code.toUpperCase().replace(/[\s-]+/g, '_')] || code;
 }
+
+// kindView 把一行 kind 归到分组键与展示元数据；五类固定 kind 之外的
+// （RESOURCE/UNKNOWN/未识别）统一归到 OTHER 组，组内仍按原码展示。
+function kindView(raw) {
+  const key = normalizeKind(raw);
+  const known = FACILITY_KINDS.find((k) => k.key === key);
+  if (known) return { key: known.key, label: known.label, icon: known.icon, tone: known.tone, mapped: true, code: key };
+  const other = FACILITY_OTHER_KINDS[key];
+  const code = String(raw || '').trim();
+  if (other) return { key: 'OTHER', label: other.label, icon: other.icon, tone: '', mapped: true, code: key };
+  return { key: 'OTHER', label: code || '未提供', icon: '▢', tone: '', mapped: false, code };
+}
+
+// kindBadge 渲染 kind 徽标：已知类型给「图标 + 中文名」；未识别保留原码并标注
+// 「未映射」（沿用 BLOCK_REASONS 的约定），不能静默丢弃或猜测类型。
+function kindBadge(raw) {
+  const k = kindView(raw);
+  if (!k.code) return '<span class="muted-2">未提供</span>';
+  const label = badge(`${k.icon} ${k.label}`, k.tone);
+  if (k.mapped) return label;
+  return `${label} <span class="badge warn" title="${esc(k.code)}：控制台尚未映射该 kind，保留原码便于对齐后端">未映射</span>`;
+}
+
+// SEVERITY_RANK 用于组头「最严重」角标跨行取级别（danger > warn > info）。
+const SEVERITY_RANK = { danger: 3, warn: 2, info: 1, '': 0 };
+
+// facilitySeverity 取单行最严重的可观察事实：冻结 > 未知授权/未知占用 > 有未决动作。
+// 组头据此给角标，值班不必逐行扫；判据只来自响应里已有字段。
+function facilitySeverity(f) {
+  const authState = String(f.authState || '').toUpperCase();
+  if (boolOf(f.frozen) || authState === 'FROZEN') return { label: '冻结', tone: 'warn' };
+  if (authState === 'UNKNOWN' || String(f.occupancy || '').toLowerCase() === 'unknown') return { label: '未知授权/占用', tone: 'danger' };
+  if ((f.pendingActions || []).length) return { label: '有未决动作', tone: 'info' };
+  return null;
+}
+
+// groupFacilities 按 kind 归组：五类固定顺序 + 末尾「其他」（未归类资源 /
+// 未分类 / 未识别 kind），组内保持接口返回顺序（服务端按 resourceId 排序）。
+function groupFacilities(items) {
+  const buckets = new Map(FACILITY_KINDS.map((k) => [k.key, []]));
+  const other = [];
+  items.forEach((f) => {
+    const k = kindView(f.kind);
+    if (buckets.has(k.key)) buckets.get(k.key).push(f);
+    else other.push(f);
+  });
+  return [
+    ...FACILITY_KINDS.map((k) => ({ key: k.key, label: k.label, icon: k.icon, items: buckets.get(k.key) })),
+    { key: 'OTHER', label: '其他（未归类/未映射）', icon: '▢', items: other },
+  ];
+}
+
+// 持有态（授权持有）与物理占用观测是两件事，必须分列：提升机平台持货的典型形态
+// 就是「无车持有 + occupied」，合并会得出「车走了就该释放」的错误结论。
+// 数据来自 FacilityView 的只读投影（console.proto holdState=16 / holdVehicleId=17 /
+// holdCargoTransferId=18，来自活跃预约）：空 = 无活跃持有，CARGO_HELD = 货物在位。
+// 缺失时只显示占位，绝不按 occupancy 反推持有人。
+function holdStateOf(f) {
+  return {
+    state: String(f.holdState || '').trim().toUpperCase(),
+    vehicleId: String(f.holdVehicleId || '').trim(),
+    cargoTransferId: String(f.holdCargoTransferId || '').trim(),
+  };
+}
+
+// holdStateCell 是行内持有态渲染分支：CARGO_HELD 且无车即「无车持有」（平台持货），
+// 同时给「下一步」出口，避免只报现象。未知取值保留原码 +「未映射」，不猜语义。
+function holdStateCell(f) {
+  const hold = holdStateOf(f);
+  if (!hold.state) {
+    return '<span class="muted-2" title="holdState 为空 = 无活跃预约持有（FacilityView 只读投影）；本页不按占用观测推测持有人">无活跃持有</span>';
+  }
+  if (hold.state === 'CARGO_HELD') {
+    const vehicleHeld = Boolean(hold.vehicleId);
+    return `${badge(vehicleHeld ? '车持有' : '无车持有', vehicleHeld ? 'violet' : 'warn')}
+      <div class="tiny muted-2 mono">${esc(hold.cargoTransferId || '—')}${vehicleHeld ? ` · ${esc(hold.vehicleId)}` : ''}</div>
+      ${vehicleHeld ? '' : '<div class="tiny"><a href="#/takeover">↳ 去接管页</a></div>'}`;
+  }
+  return `${badge(hold.state, 'warn')} <span class="tiny muted-2">未映射</span>`;
+}
+
+// FACILITY_COLUMNS 是设施表的列定义（分组表与空表共用，保证列宽一致）。
+const FACILITY_COLUMNS = [
+  { label: '设施 / 资源' }, { label: '类型' }, { label: '调度域' }, { label: '授权态' },
+  { label: '容量' }, { label: '持有态' }, { label: '占用观测' }, { label: '冻结' },
+  { label: '充电桩' }, { label: '未决动作' }, { label: '观测时间' },
+];
 
 function facilityRows(items) {
   return items.map((f) => `<tr class="clickable" data-facility="${esc(f.facilityId)}">
     <td><span class="mono">${esc(f.facilityId)}</span><div class="tiny muted-2 mono">${esc(f.resourceId || '')}</div></td>
-    <td>${badge(f.kind || 'UNKNOWN', FACILITY_KIND_TONE[f.kind] || 'info')}</td>
+    <td>${kindBadge(f.kind)}</td>
     <td><span class="mono tiny">${esc(f.domainId || '—')}</span></td>
     <td class="tiny">${esc(f.authState || '—')}</td>
     <td class="num mono">${esc(strNum(f.capacity))}</td>
-    <td class="tiny">${esc(f.occupancy || '无观测')}${f.occupancyDeviceId ? `<div class="tiny muted-2 mono">${esc(f.occupancyDeviceId)}</div>` : ''}${facilityHoldLabel(f) ? `<div class="tiny">${badge(facilityHoldLabel(f), 'warn')}</div>` : ''}</td>
+    <td class="tiny">${holdStateCell(f)}</td>
+    <td class="tiny">${esc(f.occupancy || '无观测')}${f.occupancyDeviceId ? `<div class="tiny muted-2 mono">${esc(f.occupancyDeviceId)}</div>` : ''}</td>
     <td>${boolOf(f.frozen) ? badge('冻结', 'warn') : '<span class="muted-2">—</span>'}</td>
     <td class="tiny">${(f.machineTypes || []).join('、') || '—'}${f.powerQuotaId ? `<div class="tiny muted-2 mono">${esc(f.powerQuotaId)}</div>` : ''}</td>
     <td class="num">${(f.pendingActions || []).length}</td>
     <td class="tiny mono">${esc(fmtAt(f.observedAt, true))}</td>
   </tr>`).join('');
+}
+
+// facilityGroupsHtml 渲染按 kind 分组的分组表（原生 details 折叠，无额外 JS）：
+// 组头给「图标 + 中文名 + 计数 + 最严重状态」，空组保留组头与计数 0 且默认折叠，
+// 隐藏空组会被误读成「没有这类设备」。
+function facilityGroupsHtml(items, activeKind) {
+  return groupFacilities(items)
+    .filter((g) => !activeKind || g.key === activeKind)
+    .map((g) => {
+      const worst = g.items.reduce((acc, f) => {
+        const s = facilitySeverity(f);
+        return s && (!acc || SEVERITY_RANK[s.tone] > SEVERITY_RANK[acc.tone]) ? s : acc;
+      }, null);
+      return `<details class="facility-group" ${g.items.length ? 'open' : ''}>
+        <summary>
+          <span class="fg-icon" aria-hidden="true">${esc(g.icon)}</span>
+          <span class="fg-name">${esc(g.label)}</span>
+          <span class="fg-count mono" title="当前页内该 kind 的设施数（分页后计数，不是全站总数）">${g.items.length}</span>
+          ${worst ? `<span class="fg-sev">最严重：${badge(worst.label, worst.tone)}</span>` : ''}
+        </summary>
+        ${table({
+          columns: FACILITY_COLUMNS,
+          rows: g.items,
+          empty: '本组没有设施',
+          emptyDesc: '当前筛选/分页内该 kind 无设施；清单由资源授权 ∩ 充电桩 ∪ 实际占用 ∪ 近 24h 设施动作推导，空组不等于现场没有此类设备。',
+          bodyHtml: g.items.length ? facilityRows(g.items) : null,
+        })}
+      </details>`;
+    }).join('');
 }
 
 async function loadFacilities(root) {
@@ -274,19 +425,18 @@ async function loadFacilities(root) {
       const items = reply.items || [];
       const page = reply.page || {};
       const gaps = reply.gaps || [];
+      // 选中某个 kind 时只渲染该组（含 OTHER）；否则六组全给（空组保留组头）。
+      const activeKind = els.kind.value ? kindView(els.kind.value).key : '';
       rememberFacilities(items);
       slot.innerHTML = `${notice('warn', '清单口径：推导清单 ≠ 主数据',
         `<span class="mono">inventoryBasis</span>：${esc(reply.inventoryBasis || '服务端未返回')}；缺口：${gaps.map((g) => `<span class="mono">${esc(g)}</span>（${esc(kindLabel(g))}）`).join('；') || '无'}`)}
-        <div class="mt10">${table({
-          columns: [
-            { label: '设施 / 资源' }, { label: 'kind' }, { label: '调度域' }, { label: '授权态' },
-            { label: '容量' }, { label: '占用 / 持有' }, { label: '冻结' }, { label: '充电桩' },
-            { label: '未决动作' }, { label: '观测时间' },
-          ],
+        <div class="mt10">${items.length
+        ? facilityGroupsHtml(items, activeKind)
+        : table({
+          columns: FACILITY_COLUMNS,
           rows: items,
           empty: '没有符合条件的设施',
           emptyDesc: '清单由资源授权 ∩ 充电桩 ∪ 实际占用 ∪ 近 24h 设施动作推导，空列表不代表现场没有设施。',
-          bodyHtml: items.length ? facilityRows(items) : null,
         })}</div>
         ${pagerHtml(pager, page, items.length, '个')}`;
       bindPager(slot, pager, page, load);
@@ -320,22 +470,31 @@ function rememberFacilities(items) {
 function openFacilityDetail(facilityId) {
   const f = facilityCache.get(facilityId);
   if (!f) return;
+  const hold = holdStateOf(f);
   openDrawer({
     title: `设施详情 · ${facilityId}`,
     body: `${kv([
       ['facilityId / resourceId', `<span class="mono">${esc(f.facilityId)}</span> / ${esc(f.resourceId || '—')}`],
-      ['kind（推导）', badge(f.kind || 'UNKNOWN', FACILITY_KIND_TONE[f.kind] || 'info')],
+      ['kind（推导）', kindBadge(f.kind)],
       ['域 / 授权态', `<span class="mono">${esc(f.domainId || '—')}</span> / ${esc(f.authState || '未登记授权')}`],
       ['capacity / authVersion', `${esc(strNum(f.capacity))} / ${esc(strNum(f.authorizationVersion))}`],
+      ['持有态（授权持有）', holdStateCell(f)],
+      ...(hold.state
+        ? [
+          ['holdState / holdVehicleId', `<span class="mono">${esc(hold.state)}</span> / <span class="mono">${esc(hold.vehicleId || '—')}</span>`],
+          ['holdCargoTransferId', `<span class="mono">${esc(hold.cargoTransferId || '—')}</span>`],
+        ]
+        : []),
       ['占用 / 传感器', `${esc(f.occupancy || '无观测')} · ${esc(f.occupancyDeviceId || '—')} / ${esc(f.occupancySensorId || '—')}`],
-      ['持有态（只读推导）', facilityHoldLabel(f)
-        ? `${badge(facilityHoldLabel(f), 'warn')}${f.holdCargoTransferId ? ` <span class="mono tiny">${esc(f.holdCargoTransferId)}</span>` : ''}`
-        : '<span class="muted-2">无活跃持有</span>'],
       ['冻结', boolOf(f.frozen) ? '是（未知占用/授权导致）' : '否'],
       ['充电桩车型', (f.machineTypes || []).join('、') || '—'],
       ['powerQuotaId', `<span class="mono">${esc(f.powerQuotaId || '—')}</span>`],
       ['观测时间', `<span class="mono tiny">${esc(fmtAt(f.observedAt, true))}</span>`],
     ])}
+    <div class="mt10">${notice('', '持有态与占用观测口径',
+      '持有态是<strong>授权持有</strong>（谁被许可动这台设施），占用观测是<strong>物理观测</strong>（传感器看到什么），两者可以同时是「无车持有 + occupied」。'
+      + ' <span class="mono">CARGO_HELD</span> 且无 <span class="mono">holdVehicleId</span> 即「无车持有」，此时由 <span class="mono">holdCargoTransferId</span> 持有货，不能据占用观测判定已释放。'
+      + ' <span class="mono">holdState</span> 为空只表示无活跃预约持有，不代表设施空闲。')}</div>
     <div class="mt14">${table({
       compact: true,
       columns: [
@@ -610,12 +769,15 @@ export function render(ctx) {
       <div class="mt14">${card({ title: '诊断查询', hint: '真实接口', body: diagnosticsShell() })}</div>
       <div class="mt14">${card({
         title: '设施筛选',
-        body: filterBar([
-          { id: 'fcKind', label: 'kind', options: [['', '全部'], ['CHARGER', 'CHARGER'], ['GATE', 'GATE'], ['ELEVATOR', 'ELEVATOR'], ['CARGO_LIFT', 'CARGO_LIFT'], ['CONVEYOR', 'CONVEYOR'], ['RESOURCE', 'RESOURCE'], ['UNKNOWN', 'UNKNOWN']] },
+        body: `${filterBar([
+          { id: 'fcKind', label: 'kind', options: [['', '全部'], ...FACILITY_KINDS.map((k) => [k.key, `${k.icon} ${k.label}`]), ['RESOURCE', '▢ 未归类资源'], ['UNKNOWN', '▢ 未分类']] },
           { id: 'fcState', label: '授权态', placeholder: 'RESERVED…', width: 130 },
           { id: 'fcDomain', label: '调度域', placeholder: 'domainId', width: 140 },
           { id: 'fcQ', label: '设施号', placeholder: '前缀匹配', width: 170 },
-        ]),
+        ])}
+        <div class="tiny muted-2 mt6">清单按 kind 分组（组头可折叠）：机器人电梯 ▲ / 货物提升机 ■ / 输送线 → / 门 ◫ / 充电桩 ⚡ / 其他。
+          清单按 kind 分组（组头可折叠）：机器人电梯 ▲ / 货物提升机 ■ / 输送线 → / 门 ◫ / 充电桩 ⚡ / 其他。
+          <span class="mono">lift.*</span> 与 <span class="mono">elevator.*</span> 都归机器人电梯，<span class="mono">LIFT</span> 仅是兼容别名，永不指向货物提升机（25 号 V12-D1）；未识别 kind 归入「其他」并保留原码，不静默丢弃。</div>`,
       })}</div>
       <div class="mt14">${card({ title: '设施清单与未决动作', hint: 'GET /console/facilities', body: '<div data-facility-slot>' + loadingState('正在读取设施清单…') + '</div>' })}</div>`;
   } else {
