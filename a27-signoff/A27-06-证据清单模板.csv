@@ -1,0 +1,2 @@
+证据编号,站点,设备类,deviceId,锚点,profileId,profileRevision,证据类型,相对路径,字节数,SHA256,采集开始,采集结束,采集人,设备型号,固件PLC版本,基线commit,地图revision,原始或派生,关联证据编号,备注
+A27-SITE01-CHG-01-P39-01,SITE01,charger,CHG-01,P-39,charger.legacyUdp.v1,1,pcap,evidence/SITE01/charger/CHG-01/P39/A27-SITE01-CHG-01-P39-01_20261222-1430_start_frame.pcap,0,,2026-12-22T14:30:05+08:00,2026-12-22T14:30:40+08:00,,（铭牌型号）,（固件版本）,（commit）,（revision）,原始,,示例行-填写时删除本行
