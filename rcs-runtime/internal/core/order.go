@@ -165,20 +165,17 @@ type graphHop struct {
 	WaitCapacity int32
 }
 
-// robotOrderForIntent 为机器人命令意图构造类型化订单：起点来自车辆可信位姿，
-// 目的地取下一段可执行有向段（D+A：到段末再申请下一段），动作只在最后一段
-// 真正到达任务站点时挂到终点节点。
+// robotOrderForIntent 为机器人命令意图构造类型化订单：起点取调用方传入的车辆可信
+// 位姿快照（与段末判定同一快照），目的地取下一段可执行有向段（D+A：到段末再申请
+// 下一段），动作只在最后一段真正到达任务站点时挂到终点节点。
 // 返回订单、计划尾序号与续段计划；授权/几何/定位证据缺失一律拒绝下发。
 func (w *Worker) robotOrderForIntent(ctx context.Context, taskID, vehicleID string,
-	it *workerIntent, deviceAction string, params map[string]any) (*robotOrderPlan, error) {
+	it *workerIntent, deviceAction string, params map[string]any,
+	startNode string, startPose *rcsv1.Pose) (*robotOrderPlan, error) {
 	station, _ := intentStation(params)
 	if station == "" {
 		return nil, status.Errorf(codes.InvalidArgument,
 			"INVALID_REQUEST: %s 机器人动作缺少目标站点", orderErrStationMissing)
-	}
-	startNode, startPose, err := w.vehiclePosition(ctx, vehicleID)
-	if err != nil {
-		return nil, err
 	}
 	if startNode == "" || !poseUsable(startPose) {
 		// R04：起点定位未知不得退化为站点，否则订单会把车辆“凭空”放到目标站点。

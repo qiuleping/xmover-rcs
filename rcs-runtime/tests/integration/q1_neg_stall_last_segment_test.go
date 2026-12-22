@@ -8,8 +8,8 @@ package integration
 // SEGMENT_AUTHORIZATION_IMMUTABLE 不可变护栏，只能不重发、等证据或恢复）。
 //
 // 正例（partial 段恢复并新键重派）见 TestQ1StalledSegmentRecoveredAndRedispatched；
-// 本文件补它没有覆盖的最后一环：末段不误判重派（绿）与末段不重编译同键（当前红，
-// 见 TestQ1NegStallNoRecompileAtSegmentEnd 的说明）。
+// 本文件补它没有覆盖的最后一环：末段不误判重派、末段不重编译同键（含位姿更新
+// 跨在“段末判定”与“订单编译”之间的交错窗口，见 PoseJitter 用例）。
 
 import (
 	"strings"
@@ -128,15 +128,17 @@ func TestQ1NegStallRecoverySkipsLastSegment(t *testing.T) {
 // TestQ1NegStallNoRecompileAtSegmentEnd 车辆到段末后不得再用同一订单键重编译：
 // 段末已无“移动”可做，重编译只会撞 SEGMENT_AUTHORIZATION_IMMUTABLE 不可变护栏，
 // 每个调度周期刷一条 drive task failed 告警（订单内容与车端执行证据不一致的风险
-// 由护栏兜住，但“不再重编译同键”的要求没有实现）。
+// 由护栏兜住，但“不再重编译同键”的要求必须由闸门自己保证）。
 //
-// 当前红灯（真实产品缺陷，非用例问题）：
-//   - internal/core/worker.go:820 的段末闸门依赖 segmentEndReached；
-//   - internal/core/worker.go:1585 只挑 `stepPartial=true` 的段行，末段（目标站点即
-//     段末、stepPartial=false）不命中，于是每 tick 重新编译同键订单；
-//   - 重编译被 internal/core/order.go（RecordOrderAuthorization 的
-//     SEGMENT_AUTHORIZATION_IMMUTABLE）拒绝，仅由 internal/core/worker.go:674 打成
-//     WARN，任务保持 RUNNING 但每 20ms 一条告警。
+// 根因与现状（本地真 PG 复现结论）：
+//   - worker 的段末闸门 segmentEndReached 按段行 to_node 判定，**不区分** partial 与
+//     末段，末段（目标站点即段末、stepPartial=false）同样命中，闸门本身没有漏末段；
+//   - 真正漏的是“判定与编单各自读一次车辆位置”：闸门读到起点 A、随后编单读到段末 B
+//     时，同键订单被编译成不同内容，被 order_authorization 的不可变护栏拒绝一次。
+//     该交错窗口亚毫秒级，CI 全量套件负载下会自然命中，单跑几乎命中不到；
+//   - 修复后 driveIntent 每轮只取一次位置快照并同时供闸门与编单使用，
+//     TestQ1NegStallNoRecompileUnderPoseJitter 用高频位姿更新把该窗口放大成确定性
+//     用例（修复前稳定红，拒绝 1~3 次）。
 //
 // 最小复现：
 //
@@ -160,8 +162,8 @@ func TestQ1NegStallNoRecompileAtSegmentEnd(t *testing.T) {
 	if n := strings.Count(logs.String(), "SEGMENT_AUTHORIZATION_IMMUTABLE"); n != 0 {
 		t.Errorf("车辆到段末后仍在重编译同一订单键 %s：不可变护栏拒绝 %d 次"+
 			"（每个调度周期一条 drive task failed 告警）；"+
-			"根因 internal/core/worker.go:1585 的段末判定只覆盖 stepPartial=true，"+
-			"末段未纳入（见 internal/core/worker.go:820、:674）", segKey, n)
+			"段末判定与订单编译必须共用同一位置快照（见 internal/core/worker.go 的 "+
+			"driveIntent / segmentEndReached）", segKey, n)
 	}
 	// 安全底线仍必须成立：零新增外发。
 	robot.mu.Lock()
@@ -169,5 +171,58 @@ func TestQ1NegStallNoRecompileAtSegmentEnd(t *testing.T) {
 	robot.mu.Unlock()
 	if sends != baseSends {
 		t.Errorf("到段末后不得外发新订单：外发次数应保持 %d，实际 %d", baseSends, sends)
+	}
+}
+
+// TestQ1NegStallNoRecompileUnderPoseJitter 锁定“段末判定与订单编译必须使用同一位置
+// 快照”：车辆在非段末 A 与段末 B 之间连续上报位姿（5ms 一次抖动）时，同一订单键的
+// 已下发授权不得被重编译覆盖。
+//
+// 真实缺陷形态不是“段末判定漏了末段”，而是判定与编单**各自读一次**车辆位置：
+// worker 先读位置判段末、再读位置编单，两次读之间落一次位姿更新（车辆正好走到
+// 段末）时，判定读到 A（非段末）而编单读到 B（起点变 B），同键订单内容改变，被
+// SEGMENT_AUTHORIZATION_IMMUTABLE 拒绝一次。CI 全量套件负载下这个亚毫秒窗口会
+// 自然命中，单跑则几乎命中不到；本用例用高频位姿更新把窗口放大成确定性回归：
+// 修复前稳定红（拒绝 1~3 次），修复后必须为 0。
+func TestQ1NegStallNoRecompileUnderPoseJitter(t *testing.T) {
+	const siteID = "site-a"
+	store, testURL, robot, taskID, segKey, logs := q1negSeedLastSegment(t,
+		"EXT-Q1-NEG-STALL-JITTER", "act-stall-jitter", 300*time.Millisecond)
+	if row := loadSegment(t, testURL, siteID, segKey); row.StepPartial {
+		t.Fatalf("目标站点即段末，末段 stepPartial 应为 false，实际 %+v（用例前提不成立）", row)
+	}
+	robot.mu.Lock()
+	baseSends := robot.sendCalls
+	robot.mu.Unlock()
+
+	deadline := time.Now().Add(1200 * time.Millisecond)
+	for i := 0; time.Now().Before(deadline); i++ {
+		if i%2 == 0 {
+			reportVehiclePose(t, store, siteID, "V-1", robot.generation, "A", "map-lab", 11, 22)
+		} else {
+			reportVehiclePose(t, store, siteID, "V-1", robot.generation, "B", "map-lab", 33, 44)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// 收尾停在段末，并给跨在最后一次位姿更新上的 tick 一个排空窗口再断言。
+	reportVehiclePose(t, store, siteID, "V-1", robot.generation, "B", "map-lab", 33, 44)
+	time.Sleep(300 * time.Millisecond)
+
+	if n := strings.Count(logs.String(), "SEGMENT_AUTHORIZATION_IMMUTABLE"); n != 0 {
+		t.Errorf("位姿更新期间仍在重编译同一订单键 %s：不可变护栏拒绝 %d 次"+
+			"（段末判定与订单编译各读一次车辆位置，两次读之间位姿更新即撞护栏）；"+
+			"根因见 internal/core/worker.go 的 segmentEndReached 与 "+
+			"internal/core/order.go 的 robotOrderForIntent", segKey, n)
+	}
+	robot.mu.Lock()
+	sends := robot.sendCalls
+	robot.mu.Unlock()
+	if sends != baseSends {
+		t.Errorf("位姿更新期间不得外发新订单：外发次数应保持 %d，实际 %d", baseSends, sends)
+	}
+	if n := queryCount(t, testURL,
+		`SELECT count(*) FROM rcs_core.order_authorization WHERE site_id=$1 AND task_id=$2`,
+		siteID, taskID); n != 1 {
+		t.Errorf("同一段只应有一条授权行，实际 %d 条", n)
 	}
 }

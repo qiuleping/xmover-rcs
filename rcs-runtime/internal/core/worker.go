@@ -933,6 +933,18 @@ func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *
 	if deviceID == "" {
 		return w.st.setIntentResultLocal(ctx, w.cfg.SiteID, taskID, it.intentID, cmdRejected)
 	}
+	// 机器人意图在本轮只取一次车辆位置快照，段末判定与订单编译共用它：
+	// 两处各自读一次时，车辆恰好在本轮走到段末会让判定读到起点、编单读到段末，
+	// 同一订单键被编译成不同内容，撞 SEGMENT_AUTHORIZATION_IMMUTABLE。
+	var startNode string
+	var startPose *rcsv1.Pose
+	if isRobot {
+		var perr error
+		startNode, startPose, perr = w.vehiclePosition(ctx, deviceID)
+		if perr != nil {
+			return perr
+		}
+	}
 	// 任务进入执行态并投影当前 WMS 动作（load/unload），仅在状态变化时写事件。
 	wmsState := wmsStateForStep(it.stepKey, it.actionType)
 	if err := w.st.MarkTaskRunning(ctx, w.cfg.SiteID, taskID, wmsState); err != nil {
@@ -950,7 +962,7 @@ func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *
 		}
 	}
 	if isRobot && it.commandID != "" {
-		atEnd, eer := w.segmentEndReached(ctx, taskID, deviceID, it)
+		atEnd, eer := w.segmentEndReached(ctx, taskID, it, startNode, startPose)
 		if eer != nil {
 			return eer
 		}
@@ -969,7 +981,7 @@ func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *
 			return err
 		}
 		orderPlan, err = w.robotOrderForIntent(ctx, taskID, vehicleID, it,
-			deviceAction, params.AsMap())
+			deviceAction, params.AsMap(), startNode, startPose)
 		if err != nil {
 			// D+A：下一段授权暂不可得（容量/保护/状态）不是失败：保持 RUNNING、
 			// 限频告警、不重发，等条件恢复后由下一轮重新申请。
@@ -1748,14 +1760,18 @@ func (w *Worker) recoverStalledSegment(ctx context.Context, taskID, deviceID str
 }
 
 // segmentEndReached 判断已下发的段订单是否已到段末：读取本任务本步骤最近一条
-// planned 段订单（且有发送尝试）的 to_node，与车辆可信位置比较。
+// planned 段订单（且有发送尝试）的 to_node，与调用方传入的车辆位置快照比较。
+//
+// 位置快照由 driveIntent 每轮只取一次，并与订单编译共用：若这里自己再读一次，
+// 两次读之间的位姿更新会让判定使用旧位置、编单使用新位置，同键订单被重编译成
+// 不同内容而撞 SEGMENT_AUTHORIZATION_IMMUTABLE。
 //
 // 不区分 partial 与末段：只要车辆已到该段 to_node，订单内容就不可再变化（同一
 // 订单键重编译必然改变起点/节点集，会撞 SEGMENT_AUTHORIZATION_IMMUTABLE），只能
 // 等终态证据；partial 段由停摆恢复确认并换键续段，末段则等终态证据收敛任务。
 // 末段（to_node == 站点）到站后同样不重编译，交给终态证据/末段停摆分支。
-func (w *Worker) segmentEndReached(ctx context.Context, taskID, deviceID string,
-	it *workerIntent) (bool, error) {
+func (w *Worker) segmentEndReached(ctx context.Context, taskID string, it *workerIntent,
+	node string, pose *rcsv1.Pose) (bool, error) {
 	var toNode string
 	err := w.st.db.QueryRow(ctx,
 		`SELECT COALESCE(oa.to_node_id,'')
@@ -1774,10 +1790,6 @@ func (w *Worker) segmentEndReached(ctx context.Context, taskID, deviceID string,
 	}
 	if toNode == "" {
 		return false, nil
-	}
-	node, pose, perr := w.vehiclePosition(ctx, deviceID)
-	if perr != nil {
-		return false, perr
 	}
 	return node == toNode && poseUsable(pose), nil
 }
