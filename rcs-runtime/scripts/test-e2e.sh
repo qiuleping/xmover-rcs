@@ -7,10 +7,11 @@ set -euo pipefail
 
 RUNTIME_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COMPOSE_FILE="$RUNTIME_ROOT/deploy/compose.dev.yaml"
-TEST_LOG="$(mktemp)"
+# 日志落固定路径并保留：CI 失败时上传 artifact，避免偶发问题无原始输出可查。
+TEST_LOG="$RUNTIME_ROOT/test-artifacts/e2e.log"
+mkdir -p "$(dirname "$TEST_LOG")"
 
 cleanup() {
-  rm -f "$TEST_LOG"
   if [ "${RCS_DEV_KEEP:-}" != "1" ]; then
     # 回收本次启动的容器；清理失败不影响测试结果与退出码。
     docker compose -f "$COMPOSE_FILE" down >/dev/null 2>&1 || true
@@ -52,7 +53,9 @@ fi
 export RCS_TEST_PG_URL="${RCS_TEST_PG_URL:-postgres://rcs:rcs-dev-secret@127.0.0.1:15432/rcs}"
 # 必需用例被跳过时门禁明确失败。
 set +e
-go test -count=1 -v ./tests/e2e/... 2>&1 | tee "$TEST_LOG"
+# 显式放宽包级超时：e2e 要多进程起停，默认 10m 在慢机器上会中途杀死进程并把
+# 当时正在运行的用例误报为失败。
+go test -count=1 -v -timeout 30m ./tests/e2e/... 2>&1 | tee "$TEST_LOG"
 status=${PIPESTATUS[0]}
 set -e
 if [ "$status" -ne 0 ]; then

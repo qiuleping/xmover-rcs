@@ -26,6 +26,8 @@ monitor-ops/monitor/beszel-source/
 
 # Go 构建与测试产物
 rcs-runtime/bin/
+# 测试门禁保留的原始日志（CI 以 artifact 上传，不入库）
+rcs-runtime/test-artifacts/
 *.test
 *.out
 

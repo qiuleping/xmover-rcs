@@ -111,10 +111,11 @@ func TestQ1ACCR0503ProtocolSwitchDedupNotReused(t *testing.T) {
 	robot := &r0503ProtocolSwitchAdapter{fakeRobotAdapter: base, dedup: true}
 
 	luaClient := startLuaServer(t, []string{"site-a"})
-	cancel, _ := runWorker(t, store, sched, core.WorkerConfig{
+	workerCfg := core.WorkerConfig{
 		SiteID: "site-a", Interval: 20 * time.Millisecond, ResendAfter: 50 * time.Millisecond,
 		Lua: luaClient, Robot: robot, OrderContractMode: core.OrderContractEnforce,
-	})
+	}
+	cancel, done := runWorker(t, store, sched, workerCfg)
 	defer cancel()
 
 	// 阶段一（2.1.0）：结果未知 + 已签收回去重 → 必须真的按原命令重发一次。
@@ -129,12 +130,16 @@ func TestQ1ACCR0503ProtocolSwitchDedupNotReused(t *testing.T) {
 	if robot.probesCount() == 0 {
 		t.Fatalf("证据缺失：阶段一未调用 GetCapabilities，去重结论无从产生")
 	}
-	base.mu.Lock()
-	sendsBefore := base.sendCalls
-	base.mu.Unlock()
-	probesBefore := robot.probesCount()
-	attemptsBefore := queryCount(t, testURL,
-		`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id='site-a' AND device_id='V-1'`)
+	// 静默切换：先停 worker 并等它真正退出。切换瞬间在飞的工作周期可能已经读到
+	// 2.1.0 档的“可去重”结论，切换后落地的这次重发不属于“复用结论”，若计入会
+	// 在慢机器上稳定误报（本机 master 基线 10/10 复现）。停下来再切，才测得到
+	// “切换后的行为”。
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("证据缺失：worker 未在 5s 内退出，协议切换无法静默进行")
+	}
 
 	// 协议切换（2.1.0 → 3.0.1）：新协议适配器不认识旧命令（结果未知），
 	// 且该协议档的车型未登记 pick 能力（不可查询、不可去重）。
@@ -152,8 +157,34 @@ func TestQ1ACCR0503ProtocolSwitchDedupNotReused(t *testing.T) {
 	}
 	robot.setDedup(false)
 
-	// 观察窗口（≥10 个调度周期）：任何复用旧结论的重发都会发生在该窗口内。
-	time.Sleep(600 * time.Millisecond)
+	// 行为基线：worker 已停、协议档已切，此后任何重发都只能来自复用旧结论。
+	base.mu.Lock()
+	sendsBefore := base.sendCalls
+	base.mu.Unlock()
+	probesBefore := robot.probesCount()
+	attemptsBefore := queryCount(t, testURL,
+		`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id='site-a' AND device_id='V-1'`)
+
+	// 重启 worker（配置不变，去重能力已随协议档变为不可去重）。
+	cancelWorker, _ := runWorker(t, store, sched, workerCfg)
+	defer cancelWorker()
+
+	// 观察窗口：轮询到“切换后重新取证”或“出现复用旧结论的重发”或到上限（5s）。
+	// 原实现固定 sleep 600ms，重载机器上调度周期不足会漏掉取证，误判为“未重新取证”。
+	const switchObserveMax = 5 * time.Second
+	deadline := time.Now().Add(switchObserveMax)
+	for {
+		base.mu.Lock()
+		sendsNow := base.sendCalls
+		base.mu.Unlock()
+		if sendsNow != sendsBefore || robot.probesCount() > probesBefore || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// 再留 ≥10 个调度周期（Interval 20ms）：条件一成立就跳出时，也要给“复用旧结论”
+	// 的重发留出发生窗口，保证原断言语义（不得重发）不被提前退出削弱。
+	time.Sleep(250 * time.Millisecond)
 
 	// 行为：切换后不得再按原命令重发。
 	base.mu.Lock()
