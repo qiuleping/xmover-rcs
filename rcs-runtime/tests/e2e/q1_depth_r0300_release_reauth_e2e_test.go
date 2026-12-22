@@ -13,8 +13,9 @@ package e2e
 //     窄道活跃占用水位归零，且站点级授权父行 resource_authorizations.state
 //     从占用态回到 RELEASED（容量可再授权）；
 //   - 随后 sim-agv-22 请求同一窄道：必须拿到新授权（预约行 vehicle_id 为第二台车、
-//     authorization_version 单调递增、授权父行重新进入派发态）并真实下发订单推进
-//     （send_attempts 可查）。
+//     authorization_version 单调递增、授权父行被本次再授权重新持有——以“父行版本覆盖
+//     该预约版本”为持久证据；采样时预约仍活跃还要求父行非 RELEASED 且 reserved_by 指向
+//     本任务）并真实下发订单推进（send_attempts 可查）。
 //
 // 权威口径：
 //   - 当前 schema 没有 resource_occupancy 表；站点级物理占用/保护的权威是
@@ -276,15 +277,17 @@ func TestSixServiceReleaseReauthorizationE2E(t *testing.T) {
 	// 无活跃预约且无实占时置 RELEASED 并递增授权版本），仅“预约行 RELEASED”不足以
 	// 证明站点侧真的放开了窄道。
 	type authRow struct {
-		state   string
-		version int64
+		state      string
+		version    int64
+		reservedBy *string
 	}
 	authOf := func() authRow {
 		var a authRow
 		if err := conn.QueryRow(ctx,
-			`SELECT state, authorization_version FROM rcs_core.resource_authorizations
+			`SELECT state, authorization_version, reserved_by
+			 FROM rcs_core.resource_authorizations
 			 WHERE site_id=$1 AND physical_resource_id='R-N1P01'`, siteID).
-			Scan(&a.state, &a.version); err != nil {
+			Scan(&a.state, &a.version, &a.reservedBy); err != nil {
 			t.Fatalf("R03-00：读取窄道授权父行失败: %v", err)
 		}
 		return a
@@ -308,36 +311,77 @@ func TestSixServiceReleaseReauthorizationE2E(t *testing.T) {
 			 WHERE site_id=$1 AND device_id=$2`, siteID, secondVehicle).Scan(&n)
 		return n > 0
 	})
-	var secondVersion int64
-	if err := conn.QueryRow(ctx,
-		`SELECT authorization_version FROM rcs_core.resource_reservations
-		 WHERE site_id=$1 AND task_id=$2 AND physical_resource_id='R-N1P01'
-		 ORDER BY created_at LIMIT 1`, siteID, task2).
-		Scan(&secondVersion); err != nil {
-		t.Fatalf("R03-00：第二台车未登记窄道预约（未取得授权）: %v", err)
-	}
-	if secondVersion <= rc.version {
-		t.Errorf("R03-00：再授权的授权版本必须单调递增（前 %d，现 %d）", rc.version, secondVersion)
-	}
-	// 站点级物理占用权威必须由第二台车重新持有：授权父行离开 RELEASED 并推进版本。
-	// 实现口径（commit/order_segment 均写 strongestState(authState,"RESERVED")）：
-	// 正常派发的父行状态是 RESERVED（ENTER_GRANTED/OCCUPIED/UNKNOWN/FROZEN 是保护态，
-	// 出现即会挡住放行），因此断言“重新进入派发态”而非凭空假定 OCCUPIED。
-	secondAuth := authRow{}
-	waitCond(t, 60*time.Second, "窄道授权父行再授权", func() bool {
-		switch authOf().state {
-		case "RESERVED", "ENTER_GRANTED", "OCCUPIED":
-			return true
+	secondResOf := func() resRow {
+		var r resRow
+		if err := conn.QueryRow(ctx,
+			`SELECT state, released_at, released_by_evidence, protection_reason,
+			        protected_since, authorization_version, COALESCE(vehicle_id,'')
+			 FROM rcs_core.resource_reservations
+			 WHERE site_id=$1 AND task_id=$2 AND physical_resource_id='R-N1P01'
+			 ORDER BY created_at DESC LIMIT 1`, siteID, task2).
+			Scan(&r.state, &r.releasedAt, &r.evidence, &r.protectionReason,
+				&r.protectedSince, &r.version, &r.vehicle); err != nil {
+			return resRow{}
 		}
-		return false
+		return r
+	}
+	// 下发订单前必须先落窄道预约：没有预约行就是“未取得授权”，直接给明确失败。
+	if secondResOf().state == "" {
+		t.Fatalf("R03-00：第二台车未登记窄道预约（未取得授权）")
+	}
+	// 再授权的持久证据（不采样瞬时状态）：
+	//   - 本用例是“单段短程 + 站点动作”，真 PG 下第二任务下发后数百毫秒即可能收敛并
+	//     按证据释放，父行随之回到 RELEASED。若断言“此刻父行仍是我方持有态”，会把
+	//     “再授权已发生且已按证据释放”误判为“未再授权”——现场出现过的 60s 超时正是
+	//     这个竞态（任务已收敛、释放证据已落库，只是父行不再处于 RESERVED）。
+	//   - commit.go / order_segment.go 在同一事务里写预约版本与父行版本，父行状态取
+	//     strongestState(authState,"RESERVED")（至少 RESERVED 并记 reserved_by），因此
+	//     “父行版本 >= 该预约版本”即父行确实被本次再授权重新持有的持久证据：释放只会在
+	//     此基础上再加 1，旧令牌始终失效。
+	//   - 采样时预约仍活跃，则父行必须仍被本任务持有（非 RELEASED 且 reserved_by 指向
+	//     本任务，这才是“容量真的被占住”）；预约已释放，则父行必须同步结算且释放证据合法。
+	waitCond(t, 60*time.Second, "窄道再授权（父行版本覆盖第二台车预约版本）", func() bool {
+		r := secondResOf()
+		return r.version > rc.version && authOf().version >= r.version
 	})
-	secondAuth = authOf()
-	if secondAuth.state == "RELEASED" {
-		t.Errorf("R03-00：第二台车必须重新持有窄道授权，父行仍为 RELEASED（未再授权）")
+	secondRes := secondResOf()
+	secondAuth := authOf()
+	if secondRes.vehicle != secondVehicle {
+		t.Errorf("R03-00：再授权预约必须归属第二台车 %s，实际 %q", secondVehicle, secondRes.vehicle)
+	}
+	if secondRes.version <= rc.version {
+		t.Errorf("R03-00：再授权的授权版本必须单调递增（前 %d，现 %d）", rc.version, secondRes.version)
+	}
+	if secondAuth.version < secondRes.version {
+		t.Errorf("R03-00 行为错：授权父行版本 %d 未覆盖第二台车预约版本 %d"+
+			"（再授权只写了预约、没推进父行）", secondAuth.version, secondRes.version)
 	}
 	if secondAuth.version <= authAfterFirst.version {
 		t.Errorf("R03-00：授权父行版本必须随再授权递增（释放后 %d，再授权 %d）",
 			authAfterFirst.version, secondAuth.version)
+	}
+	activeStates := map[string]bool{
+		"RESERVED": true, "ENTER_GRANTED": true, "OCCUPIED": true, "UNKNOWN": true,
+	}
+	if activeStates[secondRes.state] && secondRes.releasedAt == nil {
+		if secondAuth.state == "RELEASED" {
+			t.Errorf("R03-00 行为错：第二台车预约仍活跃（%s/版本 %d）却父行为 RELEASED"+
+				"（容量可被再次放行，I05）", secondRes.state, secondRes.version)
+		}
+		if secondAuth.reservedBy == nil || *secondAuth.reservedBy != task2 {
+			t.Errorf("R03-00 行为错：父行应记录第二台车的持有任务 %s，实际 %v",
+				task2, secondAuth.reservedBy)
+		}
+	} else {
+		switch secondAuth.state {
+		case "RELEASED", "OCCUPIED", "UNKNOWN":
+		default:
+			t.Errorf("R03-00 行为错：第二台车预约已结算（%s），父行应同步结算，实际 %q",
+				secondRes.state, secondAuth.state)
+		}
+		if secondRes.evidence != nil && !allowedEvidence[*secondRes.evidence] {
+			t.Errorf("R03-00 行为错：第二任务释放证据 %q 不属三要素", *secondRes.evidence)
+		}
 	}
 	// 第二台车必须真正推进：要么已到终态，要么在 RUNNING（已受理订单）。
 	waitCond(t, 120*time.Second, "第二任务推进", func() bool {
@@ -358,11 +402,21 @@ func TestSixServiceReleaseReauthorizationE2E(t *testing.T) {
 	if rc.protectionReason != nil {
 		protectionText = *rc.protectionReason
 	}
+	secondEvidence := "<nil>"
+	if secondRes.evidence != nil {
+		secondEvidence = *secondRes.evidence
+	}
+	secondHolder := "<nil>"
+	if secondAuth.reservedBy != nil {
+		secondHolder = *secondAuth.reservedBy
+	}
 	t.Logf("R03-00 证据：第一任务预约 state=%s released_at=%v released_by_evidence=%s "+
 		"protection_reason=%s protected_since=%v 版本=%d；"+
-		"窄道授权父行 释放后=%s(版本 %d) 再授权后=%s(版本 %d)；"+
-		"第二任务授权版本=%d 任务状态=%d", rc.state, rc.releasedAt, evidenceText,
+		"窄道授权父行 释放后=%s(版本 %d) 再授权后=%s(版本 %d reserved_by=%s)；"+
+		"第二任务预约 state=%s 版本=%d 归属=%s 释放证据=%s 任务状态=%d",
+		rc.state, rc.releasedAt, evidenceText,
 		protectionText, rc.protectedSince, rc.version,
 		authAfterFirst.state, authAfterFirst.version, secondAuth.state, secondAuth.version,
-		secondVersion, secondState)
+		secondHolder, secondRes.state, secondRes.version, secondRes.vehicle,
+		secondEvidence, secondState)
 }
