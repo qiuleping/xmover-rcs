@@ -149,6 +149,10 @@ type Worker struct {
 	typedOrderCache map[string]typedOrderCapability
 	// contractLedgerSeen 是契约台账限频表（模式|任务|命令 → 最近落库时间）。
 	contractLedgerSeen map[string]time.Time
+	// deadlockSig 是上一轮已审计的死锁处置签名：同域同环（节点集合归一化）只记一次，
+	// 环成员或处置结果变化才再记；闭环消失后清空，同环再出现仍会记录。
+	deadlockSigMu sync.Mutex
+	deadlockSig   string
 }
 
 // typedOrderCapability 是类型化订单能力探测结果与时间。
@@ -553,17 +557,51 @@ func (w *Worker) reconcileTraffic(ctx context.Context) {
 			map[string]any{"error": err.Error()})
 		return
 	}
+	// 持货保护的域级台账：冻结/解冻只在状态变化时各记一条（object_key = domainId），
+	// Store 下一轮据此判定在册状态，实现“无持货环即自动解冻”与重复审计收敛。
+	for _, domainID := range res.HoldFrozenDomains {
+		w.auditMaintenanceObject(ctx, holdDomainFrozenAction, domainID, auditResultOK,
+			map[string]any{"domainId": domainID, "heldBlocked": res.HeldBlocked})
+	}
+	for _, domainID := range res.HoldUnfrozenDomains {
+		w.auditMaintenanceObject(ctx, holdDomainUnfrozenAction, domainID, auditResultOK,
+			map[string]any{"domainId": domainID})
+	}
+	// 每轮维护收尾都推进取消处理中的任务（D23，开关关闭时 no-op）：
+	// 放在 defer 里覆盖“无闭环 / 签名去重跳过 / 正常记录”三条成功路径。
+	defer w.advanceControlTasks(ctx)
 	if len(res.Cycles) == 0 {
-		w.advanceControlTasks(ctx)
+		w.resetDeadlockSignature()
 		return
 	}
-	w.cfg.Logger.Warn("traffic deadlock resolved", "siteId", w.cfg.SiteID,
-		"cycles", len(res.Cycles), "revoked", len(res.Revoked), "frozenDomains", res.Frozen)
-	w.auditMaintenance(ctx, "traffic.resolve_deadlocks", auditResultOK, map[string]any{
+	// 同域同环只在首次或环成员变化时记录，避免每轮维护重复审计与重复告警。
+	if !w.claimDeadlockSignature(res.Signature()) {
+		return
+	}
+	// 审计增持货保护计数（03 §4）：heldBlocked 是含持货的环数，protectedHolders 是
+	// 未被撤销的 cargoTransferId 数；observe 另记 would-block 清单（不改变业务结果）。
+	detail := map[string]any{
 		"cycles": len(res.Cycles), "revokedReservations": len(res.Revoked),
-		"frozenDomains": res.Frozen,
-	})
-	w.advanceControlTasks(ctx)
+		"frozenDomains": res.Frozen, "waitGraphCargoMode": string(res.Mode),
+		"heldBlocked": len(res.HeldBlocked), "protectedHolders": len(res.ProtectedHolders),
+	}
+	if res.Mode == WaitGraphCargoObserve {
+		detail["wouldFreezeDomains"] = res.WouldFreeze
+		detail["wouldClearCargoEdges"] = len(res.WouldClearCargoEdges)
+		w.cfg.Logger.Warn("traffic deadlock would-block (observe)", "siteId", w.cfg.SiteID,
+			"cycles", len(res.Cycles), "heldBlocked", len(res.HeldBlocked),
+			"protectedHolders", len(res.ProtectedHolders), "wouldFreezeDomains", res.WouldFreeze)
+	} else {
+		w.cfg.Logger.Warn("traffic deadlock resolved", "siteId", w.cfg.SiteID,
+			"cycles", len(res.Cycles), "revoked", len(res.Revoked), "frozenDomains", res.Frozen)
+	}
+	if len(res.HeldBlocked) > 0 {
+		// 持货保护：不撤持货预约，只能冻结域 + 告警 + 拒绝新受理，处置权交上游裁决（P-45 ③）。
+		w.cfg.Logger.Warn("traffic deadlock hold protected", "siteId", w.cfg.SiteID,
+			"heldBlocked", res.HeldBlocked, "protectedHolders", res.ProtectedHolders,
+			"frozenDomains", res.Frozen)
+	}
+	w.auditMaintenance(ctx, "traffic.resolve_deadlocks", auditResultOK, detail)
 }
 
 // advanceControlTasks 推进取消处理中的任务（D23，开关关闭时 no-op）：
@@ -590,6 +628,13 @@ func (w *Worker) advanceControlTasks(ctx context.Context) {
 // auditMaintenance 尽力而为地登记兜底维护审计（worker 上下文取消后仍落库）：
 // 失败仅记录日志，不影响调度主循环与下一次维护。
 func (w *Worker) auditMaintenance(ctx context.Context, action, result string, detail map[string]any) {
+	w.auditMaintenanceObject(ctx, action, w.cfg.SiteID, result, detail)
+}
+
+// auditMaintenanceObject 与 auditMaintenance 相同，但可指定 objectKey：
+// 持货保护域级台账按 domainId 建账，供下一轮判定是否仍需冻结。
+func (w *Worker) auditMaintenanceObject(ctx context.Context, action, objectKey, result string,
+	detail map[string]any) {
 	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	detailJSON := ""
@@ -598,10 +643,28 @@ func (w *Worker) auditMaintenance(ctx context.Context, action, result string, de
 	}
 	if err := w.st.RecordAudit(auditCtx, w.cfg.SiteID, &rcsv1.AuditRecord{
 		RequestId: newID(), PrincipalId: "core:worker:" + w.cfg.SiteID,
-		Action: action, ObjectKey: w.cfg.SiteID, Result: result, Detail: detailJSON,
+		Action: action, ObjectKey: objectKey, Result: result, Detail: detailJSON,
 	}); err != nil {
 		w.cfg.Logger.Warn("traffic maintenance audit failed", "action", action, "error", err)
 	}
+}
+
+// claimDeadlockSignature 认领本轮处置签名：与上一轮相同返回 false（不重复记录）。
+func (w *Worker) claimDeadlockSignature(sig string) bool {
+	w.deadlockSigMu.Lock()
+	defer w.deadlockSigMu.Unlock()
+	if w.deadlockSig == sig {
+		return false
+	}
+	w.deadlockSig = sig
+	return true
+}
+
+// resetDeadlockSignature 在闭环消失后清空签名：同环再次出现视为新事件。
+func (w *Worker) resetDeadlockSignature() {
+	w.deadlockSigMu.Lock()
+	w.deadlockSig = ""
+	w.deadlockSigMu.Unlock()
 }
 
 // permitContext 构造发令许可请求上下文并携带当前站点代次（D18：许可入口

@@ -90,6 +90,16 @@ func main() {
 	st.ConfigureCapacityMutex(capacityMutexMode)
 	logger.Info("capacity mutex mode", "siteId", siteID, "mode", string(capacityMutexMode))
 
+	// V1.2 等待图货物持有维度开关（RCS_WAITGRAPH_CARGO_MODE=off|observe|enforce，
+	// 默认 off 走 V1.1 原 SQL/原分支）。非法取值启动即失败，避免拼写错误静默降级。
+	waitGraphMode, err := core.ParseWaitGraphCargoMode(os.Getenv("RCS_WAITGRAPH_CARGO_MODE"))
+	if err != nil {
+		logger.Error("wait graph cargo mode", "error", err)
+		os.Exit(1)
+	}
+	st.ConfigureWaitGraphCargo(waitGraphMode)
+	logger.Info("wait graph cargo mode", "siteId", siteID, "mode", string(waitGraphMode))
+
 	// 服务端 mTLS：配置错误启动报错；未配置明文兼容。
 	tlsOpt, err := platform.ServerTLSOption(os.Getenv)
 	if err != nil {

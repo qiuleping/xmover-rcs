@@ -8,6 +8,7 @@ package integration
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +24,8 @@ import (
 var seedReservationCounter int64
 
 // startScheduler 建临时库、跑全部迁移并返回存储与调度引擎。
+// RCS_TEST_WAITGRAPH_CARGO_MODE 可把整套用例切到 observe/enforce（用于对照回归，
+// 未设置或 off 时行为与 V1.1 完全一致）。
 func startScheduler(t *testing.T, siteID string) (*core.Store, *core.Scheduler, string) {
 	t.Helper()
 	ctx := context.Background()
@@ -33,6 +36,9 @@ func startScheduler(t *testing.T, siteID string) (*core.Store, *core.Scheduler, 
 		t.Fatalf("创建存储失败: %v", err)
 	}
 	t.Cleanup(store.Close)
+	if mode := strings.TrimSpace(os.Getenv("RCS_TEST_WAITGRAPH_CARGO_MODE")); mode != "" {
+		store.ConfigureWaitGraphCargo(core.WaitGraphCargoMode(mode))
+	}
 	return store, core.NewScheduler(store, 2), testURL
 }
 

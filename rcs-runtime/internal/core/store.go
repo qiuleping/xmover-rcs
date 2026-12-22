@@ -48,6 +48,9 @@ type Store struct {
 	controlMode ControlMode
 	// allowReassignWithCargo 是“落货后改派”站点开关（默认关：已在货腿禁止改派）。
 	allowReassignWithCargo bool
+	// 等待图货物持有维度模式（RCS_WAITGRAPH_CARGO_MODE，默认 off）：
+	// 零值即 off，ResolveDeadlocks 走 V1.1 原 SQL 与原分支。
+	waitGraphCargoMode WaitGraphCargoMode
 }
 
 // NewStore 建立 PostgreSQL 连接池并返回存储（兼容既有调用，D03-1 前行为不变）。
