@@ -669,6 +669,147 @@ func TestConsoleReadFacilityKindsAndCargoHold(t *testing.T) {
 	}
 }
 
+// TestConsoleReadFacilityKindFiltersDisjoint 覆盖 kind 筛选与 kind 展示同口径：
+// RESOURCE 不得把门/电梯/提升机/输送线卷进「未归类」，且 RESOURCE、ELEVATOR、
+// CARGO_LIFT 三个筛选结果两两不重叠，并集等于全量中这三个类别的全部记录。
+func TestConsoleReadFacilityKindFiltersDisjoint(t *testing.T) {
+	h := newConsoleE2E(t, false)
+	h.seedGrant(t, consoleE2EPrincipal, "fleet.read")
+	ctx := context.Background()
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := h.conn.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("SQL 失败: %v\n%s", err, sql)
+		}
+	}
+	for _, taskID := range []string{"task-gate", "task-lift", "task-elev",
+		"task-cargo", "task-conv", "task-unk"} {
+		seedConsoleTaskFull(t, h.url, taskID, 5, time.Now().UTC().Add(-time.Minute), `{}`)
+	}
+	// 充电桩靠主数据进入清单；其余靠设施动作前缀或实际占用进入清单。
+	exec(`INSERT INTO rcs_core.chargers (charger_id, site_id, resource_id, machine_types)
+	      VALUES ('CH-1',$1,'RES-CHARGER','{XQE201}')`, consoleSite)
+	exec(`INSERT INTO rcs_core.resource_authorizations
+	      (site_id, physical_resource_id, authorization_version, state, capacity_unit)
+	      VALUES ($1,'RES-CHARGER',1,'RESERVED',1), ($1,'RES-GATE',1,'RESERVED',1),
+	             ($1,'RES-LIFT',1,'RESERVED',1), ($1,'RES-ELEV',1,'RESERVED',1),
+	             ($1,'RES-CARGO',1,'RESERVED',1), ($1,'RES-CONV',1,'RESERVED',1),
+	             ($1,'RES-UNK',1,'RESERVED',1), ($1,'RES-PLAIN',1,'RESERVED',1)`, consoleSite)
+	// RES-UNK 只有未知前缀动作，RES-PLAIN 只有实际占用，二者都必须回落 RESOURCE。
+	exec(`INSERT INTO rcs_core.device_occupancy
+	      (site_id, physical_resource_id, device_id, occupancy, authorization_version, observed_at)
+	      VALUES ($1,'RES-UNK','PLC-1','clear',1,now()),
+	             ($1,'RES-PLAIN','PLC-2','clear',1,now())`, consoleSite)
+	exec(`INSERT INTO rcs_core.command_intents
+	      (intent_id, site_id, task_id, step_key, iteration, action_type, target_resource_id,
+	       parameters, state, command_id, device_id, session_generation, result_state, committed_at)
+	      VALUES ('intent-gate',$1,'task-gate','STEP-01',1,'gate.open','RES-GATE',
+	              '{}','committed','CMD-GATE','GATE-1',1,NULL,now()),
+	             ('intent-lift',$1,'task-lift','STEP-01',1,'lift.request_floor','RES-LIFT',
+	              '{}','committed','CMD-LIFT','LIFT-1',1,NULL,now()),
+	             ('intent-elev',$1,'task-elev','STEP-01',1,'elevator.request_floor','RES-ELEV',
+	              '{}','committed','CMD-ELEV','ELEV-1',1,NULL,now()),
+	             ('intent-cargo',$1,'task-cargo','STEP-01',1,'cargoLift.request_dropoff','RES-CARGO',
+	              '{}','committed','CMD-CARGO','CLIFT-1',1,NULL,now()),
+	             ('intent-conv',$1,'task-conv','STEP-01',1,'conveyor.start','RES-CONV',
+	              '{}','committed','CMD-CONV','CONV-1',1,NULL,now()),
+	             ('intent-unk',$1,'task-unk','STEP-01',1,'vendor.custom','RES-UNK',
+	              '{}','committed','CMD-UNK','PLC-1',1,NULL,now())`, consoleSite)
+
+	// list 取一次设施清单，返回资源 ID 顺序集合与 ID→kind 映射。
+	list := func(filter string) ([]string, map[string]string) {
+		t.Helper()
+		path := "/api/v1/sites/" + consoleSite + "/console/facilities"
+		if filter != "" {
+			path += "?kind=" + filter
+		}
+		status, _, raw := h.request(http.MethodGet, path, "console-ok", "", nil)
+		body := readJSON(t, status, raw)
+		ids := make([]string, 0, len(jsonList(body, "items")))
+		kinds := map[string]string{}
+		for _, item := range jsonList(body, "items") {
+			facility := item.(map[string]any)
+			id := jsonStr(facility, "resourceId")
+			ids = append(ids, id)
+			kinds[id] = jsonStr(facility, "kind")
+		}
+		if total := jsonStr(jsonMap(body, "page"), "totalCount"); total != fmt.Sprint(len(ids)) {
+			t.Fatalf("%q 清单 totalCount=%s 与返回条数 %d 不一致: %s",
+				filter, total, len(ids), string(raw))
+		}
+		return ids, kinds
+	}
+
+	allIDs, allKinds := list("")
+	wantAll := map[string]string{
+		"RES-CHARGER": "CHARGER", "RES-GATE": "GATE",
+		"RES-LIFT": "ELEVATOR", "RES-ELEV": "ELEVATOR",
+		"RES-CARGO": "CARGO_LIFT", "RES-CONV": "CONVEYOR",
+		"RES-UNK": "RESOURCE", "RES-PLAIN": "RESOURCE",
+	}
+	if len(allIDs) != len(wantAll) {
+		t.Fatalf("全量设施清单期望 %d 条，实际 %d: %v", len(wantAll), len(allIDs), allIDs)
+	}
+	for id, want := range wantAll {
+		if got := allKinds[id]; got != want {
+			t.Fatalf("%s 全量 kind=%q，期望 %q", id, got, want)
+		}
+	}
+
+	// 三个筛选的期望集合：按 kind 展示口径，RESOURCE 只保留无法归类的记录。
+	wantByFilter := map[string]map[string]bool{
+		"RESOURCE":   {"RES-UNK": true, "RES-PLAIN": true},
+		"ELEVATOR":   {"RES-LIFT": true, "RES-ELEV": true},
+		"CARGO_LIFT": {"RES-CARGO": true},
+	}
+	union := map[string]bool{}
+	for _, filter := range []string{"RESOURCE", "ELEVATOR", "CARGO_LIFT"} {
+		ids, kinds := list(filter)
+		want := wantByFilter[filter]
+		if len(ids) != len(want) {
+			t.Fatalf("kind=%s 期望 %d 条，实际 %d: %v", filter, len(want), len(ids), ids)
+		}
+		for _, id := range ids {
+			if !want[id] {
+				t.Fatalf("kind=%s 不应返回 %s（全量 kind=%q）", filter, id, allKinds[id])
+			}
+			if got := kinds[id]; got != filter {
+				t.Fatalf("kind=%s 返回项 %s 的 kind=%q，筛选与展示不一致", filter, id, got)
+			}
+			if union[id] {
+				t.Fatalf("kind=%s 与其他类别筛选结果重叠：%s", filter, id)
+			}
+			union[id] = true
+		}
+		// 旧别名 LIFT 与 ELEVATOR 等价，不得产生第二个电梯类。
+		if filter == "ELEVATOR" {
+			aliasIDs, _ := list("LIFT")
+			if len(aliasIDs) != len(ids) {
+				t.Fatalf("kind=LIFT 应与 kind=ELEVATOR 等价，实际 %v vs %v", aliasIDs, ids)
+			}
+		}
+	}
+	// 并集语义：三个筛选的并集等于全量中这三类的全部记录。
+	wantUnion := 0
+	for _, kind := range allKinds {
+		switch kind {
+		case "RESOURCE", "ELEVATOR", "CARGO_LIFT":
+			wantUnion++
+		}
+	}
+	if len(union) != wantUnion {
+		t.Fatalf("三个筛选并集 %d 条与全量口径 %d 条不一致: %v", len(union), wantUnion, union)
+	}
+	for _, id := range allIDs {
+		switch allKinds[id] {
+		case "RESOURCE", "ELEVATOR", "CARGO_LIFT":
+			if !union[id] {
+				t.Fatalf("%s（kind=%s）应出现在对应筛选结果中", id, allKinds[id])
+			}
+		}
+	}
+}
+
 // TestConsoleReadAlarmsDerived 覆盖四类告警派生、三态与责任人缺口。
 func TestConsoleReadAlarmsDerived(t *testing.T) {
 	h := newConsoleE2E(t, false)
