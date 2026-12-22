@@ -96,14 +96,17 @@ RCS_API_CONSOLE_TOKENS='ops-token:site-b1b:ops-console;dispatch-token:site-b1b:d
 
 ## 7. 与既有清单的偏差（实现侧，未改代码，仅登记）
 
+> 契约类结论一律从**提交对象**取数（`git show <ref>:<path>`），并对文件本身先做哈希/行数/blob 校验；原因是本仓库工作区 HEAD 在 `trae/*` 分支，其 `22-1` 为 478 行旧版本（`686d958b…`），`bb806fe` 版本为 530 行（`c7098750…`）。直接用工作区文件 grep 会得出「§9.2 不存在」的错误结论。
+
 | 编号 | 偏差 | 处置 |
 | --- | --- | --- |
 | DEV-1 | `writeState()`（#36）口径由「只看 ingress」改为 **ingress 与 dispatch 同时批准**；判定依据文案改为「模式/租约/两条门禁同时成立」、CLOSED 原因改为「…（停写以 dispatch 失效为准）」 | 已改断言并新增 `c8-write-dispatch-denied`；A23 清单 §4 需同步（见 §8） |
 | DEV-2 | gates 卡 hint 改为「ingress / dispatch（write 由租约+代次+门禁派生）」；「两条文件门禁 + 一个派生写入态」只保留在 HA 未启用的空态卡 | 已改断言，`c1/c7` 均通过 |
 | DEV-3 | gates 新增 `blockErrors` / `unavailableBlocks` 双口径与「未下发」占位、「门禁自身错误」合并提示 | 原清单未覆盖，新增 `c9/c10` 用例并通过 |
-| DEV-4 | 契约补文档（#39）已入库 `rcs-runtime/doc/22-1D22运营态势只读接口契约.md`，§9.1 明确 15 条打码路径与三态 | 原清单 Q4/Q5 关闭；`redactedFields` 实采 12（降级授权不存在，其 3 条未计入，属正常） |
-| DEV-5 | `system.js` 注释引用「契约 §9.2」，但该文档**没有 §9.2**，派生 `write` 规则仍无权威章节 | 需产品/架构补 §9.2；当前只能以代码 + D18 处置方案为准 |
-| DEV-6 | 契约 §9 的 `blockErrors[].block` 枚举为 `mode/epoch/epochDetail/lease/degradedGrant/reconciliation`，**不含 `gates`**，而 #36 实现与 `c10` 用例依赖 gates 读失败 | 需在契约 §9 补 `gates` 及其例外口径（仅 `unavailableBlocks` 不算整块降级） |
+| DEV-4 | 契约补文档（#39）已入库 `rcs-runtime/doc/22-1D22运营态势只读接口契约.md`（`bb806fe` 版本 530 行、SHA-256 `c7098750…d47c9`、blob `41b7fb43a3`），§9.1 明确 15 条打码路径与三态、§9.2 明确 write 派生 | 原清单 Q4/Q5 关闭；`redactedFields` 实采 12（降级授权不存在，其 3 条未计入，属正常） |
+| DEV-5 | ~~契约没有 §9.2~~ **撤回：取数锚点错误，不是契约缺失**。`22-1` 的 write 派生是三级标题 `### 9.2 写入态（write）派生`（第 447 行），挂在 `## 9.`（第 352 行）下；上一轮用 `^## 9.2` 匹配必然为 0 | 已改为 `^### 9\.2` 锚点复检通过，13 条断言 0 失败（`dev/contract-anchors.txt`）。契约 §9.2 OPEN 行明确要求 `gate=ingress` 与 `gate=dispatch` 的 `approved` 均为 true，与 #36 实现一致 |
+| DEV-6 | ~~契约未定义 gates 读失败~~ **撤回：同样取数锚点错误**。`gates` 不在 `unavailableBlocks` 枚举列，但同表整句已写明「`gates` 读失败时两条门禁**照常完整下发**并各带 `error`，只登记一次 `blockErrors[block=gates]`，**不列入 `unavailableBlocks`**」 | 断言改为匹配该整句（`只登记一次 blockErrors[block=gates]` + `不列入 unavailableBlocks`），已通过；枚举串不含 `gates` 作为事实保留，不再是缺陷 |
+| DEV-7 | **新发现（实现 vs 契约）**：契约 §9.1 三态表与 §9.2 UNKNOWN 行都规定「`gates[].error` 非空 → `write=UNKNOWN`」，但 `writeState()` 的 `gatesErr` 只取 `blockErrors[].block==='gates'`，不看 `gates[].error` | `c9`（仅 `unavailableBlocks` + `gates[].error`）实测 `write=OPEN`，与契约冲突；本轮按实测记录，未改前端，待产品/架构定口径 |
 
 ## 8. 复现
 
@@ -111,8 +114,10 @@ RCS_API_CONSOLE_TOKENS='ops-token:site-b1b:ops-console;dispatch-token:site-b1b:d
 cd b1b-a23
 ./collect-a23.sh                        # 默认读 127.0.0.1:8080 / site-b1b / 本机 PG
 REF=bb806fe ./run-a23.sh                # fixture 回归（不需要后端）
+./check-contract-anchors.sh bb806fe     # 契约锚点复检（DEV-5/DEV-6），输出见 dev/contract-anchors.txt
 ```
 
 - `collect-a23.sh` 不拉起服务，只采集；服务起法见 §1。
 - 断言明细：`live/manifest.json`（`assertions[]`、`cases[]`、`summary`）。
+- 契约锚点复检：`dev/contract-anchors.txt`（13 条断言 / 0 失败，含文件身份校验）。
 - 全量文件哈希：`SHA256SUMS`。

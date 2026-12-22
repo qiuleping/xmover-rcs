@@ -1,0 +1,239 @@
+{
+  "generator": "a23-shots.mjs",
+  "generatedAt": "2026-12-22T05:38:52.261Z",
+  "mode": "fixture",
+  "implRef": "bb806fe4e1f0c8d199b2122ab224a63415ad12fa",
+  "siteId": "site-b1b",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "baseUrl": "http://127.0.0.1:34243/",
+  "assertions": [
+    {
+      "case": "c8-write-dispatch-denied",
+      "ok": true,
+      "label": "#pv-gates 含「写入受限（CLOSED）」",
+      "detail": ""
+    },
+    {
+      "case": "c8-write-dispatch-denied",
+      "ok": true,
+      "label": "#pv-gates 含「存在未满足的写入条件（停写以 dispatch 失效为准）」",
+      "detail": ""
+    },
+    {
+      "case": "c8-write-dispatch-denied",
+      "ok": true,
+      "label": "#pv-gates 含「未放行」",
+      "detail": ""
+    },
+    {
+      "case": "c8-write-dispatch-denied",
+      "ok": true,
+      "label": "#pv-gates 含「dispatch 门禁」",
+      "detail": ""
+    },
+    {
+      "case": "c8-write-dispatch-denied",
+      "ok": true,
+      "label": "#pv-gates 含「未批准」",
+      "detail": ""
+    },
+    {
+      "case": "c8-write-dispatch-denied",
+      "ok": true,
+      "label": "#pv-gates 不含「写入放行（OPEN）」",
+      "detail": ""
+    },
+    {
+      "case": "c8-write-dispatch-denied",
+      "ok": true,
+      "label": "整页不含「部分子块降级展示」",
+      "detail": ""
+    },
+    {
+      "case": "c8-write-dispatch-denied",
+      "ok": true,
+      "label": "用例结论：PASS",
+      "detail": "7/7 条断言通过，耗时 864ms"
+    },
+    {
+      "case": "c9-gates-unavailable-only",
+      "ok": true,
+      "label": "#pv-gates 含「unavailableBlocks」",
+      "detail": ""
+    },
+    {
+      "case": "c9-gates-unavailable-only",
+      "ok": true,
+      "label": "#pv-gates 含「不按整块降级处理」",
+      "detail": ""
+    },
+    {
+      "case": "c9-gates-unavailable-only",
+      "ok": true,
+      "label": "#pv-gates 含「写入放行（OPEN）」",
+      "detail": ""
+    },
+    {
+      "case": "c9-gates-unavailable-only",
+      "ok": true,
+      "label": "#pv-gates 含「gates[1].approvers 读取超时（逐项）」",
+      "detail": ""
+    },
+    {
+      "case": "c9-gates-unavailable-only",
+      "ok": true,
+      "label": "#pv-gates 不含「本次未下发门禁条目」",
+      "detail": ""
+    },
+    {
+      "case": "c9-gates-unavailable-only",
+      "ok": true,
+      "label": "#pv-gates 不含「写入态未知（UNKNOWN）」",
+      "detail": ""
+    },
+    {
+      "case": "c9-gates-unavailable-only",
+      "ok": true,
+      "label": "整页不含「部分子块降级展示」",
+      "detail": ""
+    },
+    {
+      "case": "c9-gates-unavailable-only",
+      "ok": true,
+      "label": "用例结论：PASS",
+      "detail": "7/7 条断言通过，耗时 591ms"
+    },
+    {
+      "case": "c10-gates-block-error",
+      "ok": true,
+      "label": "整页包含「部分子块降级展示（可重试）」",
+      "detail": ""
+    },
+    {
+      "case": "c10-gates-block-error",
+      "ok": true,
+      "label": "#pv-gates 含「门禁子块读失败（可重试）」",
+      "detail": ""
+    },
+    {
+      "case": "c10-gates-block-error",
+      "ok": true,
+      "label": "#pv-gates 含「写入态未知（UNKNOWN）」",
+      "detail": ""
+    },
+    {
+      "case": "c10-gates-block-error",
+      "ok": true,
+      "label": "#pv-gates 含「三重门禁读取失败」",
+      "detail": ""
+    },
+    {
+      "case": "c10-gates-block-error",
+      "ok": true,
+      "label": "#pv-gates 含「未下发」",
+      "detail": ""
+    },
+    {
+      "case": "c10-gates-block-error",
+      "ok": true,
+      "label": "#pv-gates 含「门禁自身错误：见上方降级提示」",
+      "detail": ""
+    },
+    {
+      "case": "c10-gates-block-error",
+      "ok": true,
+      "label": "#pv-gates 不含「写入放行（OPEN）」",
+      "detail": ""
+    },
+    {
+      "case": "c10-gates-block-error",
+      "ok": true,
+      "label": "#pv-gates 不含「本次未下发门禁条目」",
+      "detail": ""
+    },
+    {
+      "case": "c10-gates-block-error",
+      "ok": true,
+      "label": "用例结论：PASS",
+      "detail": "8/8 条断言通过，耗时 601ms"
+    }
+  ],
+  "cases": [
+    {
+      "case": "c8-write-dispatch-denied",
+      "status": 200,
+      "requestId": "req-c8-write-dispatch-denied",
+      "readMeta": "读取时间（本地）：2026-12-22 13:38:50 requestId：req-c8-write-dispatch-denied",
+      "responseFile": "responses/production-state--c8-write-dispatch-denied.json"
+    },
+    {
+      "case": "c9-gates-unavailable-only",
+      "status": 200,
+      "requestId": "req-c9-gates-unavailable-only",
+      "readMeta": "读取时间（本地）：2026-12-22 13:38:50 requestId：req-c9-gates-unavailable-only",
+      "responseFile": "responses/production-state--c9-gates-unavailable-only.json"
+    },
+    {
+      "case": "c10-gates-block-error",
+      "status": 200,
+      "requestId": "req-c10-gates-block-error",
+      "readMeta": "读取时间（本地）：2026-12-22 13:38:51 requestId：req-c10-gates-block-error",
+      "responseFile": "responses/production-state--c10-gates-block-error.json"
+    }
+  ],
+  "summary": {
+    "total": 25,
+    "failed": 0,
+    "pass": true
+  },
+  "files": [
+    {
+      "name": "shots/c8-write-dispatch-denied.png",
+      "bytes": 365662,
+      "sha256": "34adbb4bcfb5a04a3cce3a488911bd95f074e970202fa9358bf5fc42165d4a2a"
+    },
+    {
+      "name": "shots/meta--c8-write-dispatch-denied.png",
+      "bytes": 6421,
+      "sha256": "34f11bb859404ba4075b592c3df2fe5d13768ae4afe1836a7135a91d78c76167"
+    },
+    {
+      "name": "responses/production-state--c8-write-dispatch-denied.json",
+      "bytes": 2396,
+      "sha256": "0f5d57b3d058a6dfb8915a67916f20b1ac7b307835fb3336c8083571b9c78ccb"
+    },
+    {
+      "name": "shots/c9-gates-unavailable-only.png",
+      "bytes": 378379,
+      "sha256": "09c5de40035f7f4456243606bd659911205aab63ce4619be71dbd72b65b0686b"
+    },
+    {
+      "name": "shots/meta--c9-gates-unavailable-only.png",
+      "bytes": 6502,
+      "sha256": "f23c043f0f098e10846c52a1ebecda421d7b2cedd68c78c51ecc670d9fd9cc8f"
+    },
+    {
+      "name": "responses/production-state--c9-gates-unavailable-only.json",
+      "bytes": 2470,
+      "sha256": "f0a731a3e57880235f166bc709428f8dabf0019b2f774335eb84585cc67bc1c8"
+    },
+    {
+      "name": "shots/c10-gates-block-error.png",
+      "bytes": 396150,
+      "sha256": "16e51e8d42f3a69144b824eaebad75dca28700d5a36d82b8bf48a849e42f2579"
+    },
+    {
+      "name": "shots/meta--c10-gates-block-error.png",
+      "bytes": 6020,
+      "sha256": "858a8934fa1cae26f242fff8eb33c5f7e1f1f9ce21d74397e781dbc89f12d6e4"
+    },
+    {
+      "name": "responses/production-state--c10-gates-block-error.json",
+      "bytes": 2023,
+      "sha256": "397854600b81111ad5e9623dfe967fe2562c3b62d9400693fdfc4e4052b3da2f"
+    }
+  ]
+}
