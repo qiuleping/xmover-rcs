@@ -32,6 +32,7 @@ func main() {
 		service     = flag.Duration("service", 12*time.Second, "到站装卸服务时间")
 		charge      = flag.Duration("charge", 5*time.Minute, "单次充电占用时长")
 		candidates  = flag.Int("candidates", 8, "每任务候选车辆上限 K")
+		quotaCap    = flag.Int("quota-capacity", 1, "charger 场景共享供电配额 quota-1 的容量（正整数）")
 		pick        = flag.String("candidate-pick", "cost", "候选截断规则：cost=按代价（与核心一致），id=按车辆 ID（仅历史对照）")
 		out         = flag.String("out", "../rcs-architecture/testdata/sched-capacity/sched-capacity-20261218.json", "JSON 结果路径")
 		markdown    = flag.String("markdown", "../rcs-architecture/testdata/sched-capacity/sched-capacity-20261218.md", "Markdown 结果路径")
@@ -48,6 +49,10 @@ func main() {
 	if len(scenarioList) == 0 || len(tierList) == 0 || len(policyList) == 0 {
 		fatal("场景、车数档位与策略组合不能为空")
 	}
+	if *quotaCap <= 0 {
+		fatal("供电配额容量非法: %d（必须为正整数）", *quotaCap)
+	}
+	fmt.Printf("charger 夹具共享供电配额 quota-1 容量=%d\n", *quotaCap)
 
 	report := schedbench.Report{
 		GeneratedFor: *tag,
@@ -68,7 +73,8 @@ func main() {
 					WaitTimeout:             *waitTimeout, MaxWait: *maxWait,
 					ServiceTime: *service, ChargeDuration: *charge,
 					MaxCandidates: *candidates, CandidatePick: *pick,
-					Policy: set,
+					QuotaCapacity: *quotaCap,
+					Policy:        set,
 				}
 				start := time.Now()
 				res, rerr := schedbench.Run(cfg)

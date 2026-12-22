@@ -105,6 +105,32 @@ func TestUnknownPolicyRejected(t *testing.T) {
 	}
 }
 
+// TestQuotaCapacityWired charger 夹具的共享供电配额容量应随配置贯通，缺省保持 1。
+func TestQuotaCapacityWired(t *testing.T) {
+	cases := []struct {
+		name     string
+		set      int
+		expected int
+	}{
+		{name: "缺省", set: 0, expected: 1},
+		{name: "显式1", set: 1, expected: 1},
+		{name: "显式4", set: 4, expected: 4},
+	}
+	for _, c := range cases {
+		s, err := newSite(Config{Scenario: ScenarioCharger, Vehicles: 10, Seed: 1, QuotaCapacity: c.set}.withDefaults())
+		if err != nil {
+			t.Fatalf("%s: 构造充电场景失败: %v", c.name, err)
+		}
+		q := s.resources["quota-1"]
+		if q == nil || q.class != classQuota || q.capacity != c.expected {
+			t.Fatalf("%s: 供电配额容量应为 %d，实际 %+v", c.name, c.expected, q)
+		}
+		if got := s.fixtureSummary()["quotaCapacity"]; got != c.expected {
+			t.Fatalf("%s: 夹具摘要应记录配额容量 %d，实际 %v", c.name, c.expected, got)
+		}
+	}
+}
+
 // TestPercentile 最近秩百分位：1..100 的 P95 应为 95。
 func TestPercentile(t *testing.T) {
 	var samples []time.Duration
