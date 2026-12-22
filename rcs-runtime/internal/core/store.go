@@ -37,6 +37,11 @@ type Store struct {
 	// 数据库中的站点策略优先于这里的缺省值。
 	epochPolicyMode   string
 	epochEnforceSites map[string]bool
+	// controlMode 是 D23 在途控制开关（默认 off：ControlTask 保持 V1.1 语义、
+	// 不写 0033 新列与新表，既有回归零差异）。
+	controlMode ControlMode
+	// allowReassignWithCargo 是“落货后改派”站点开关（默认关：已在货腿禁止改派）。
+	allowReassignWithCargo bool
 }
 
 // NewStore 建立 PostgreSQL 连接池并返回存储（兼容既有调用，D03-1 前行为不变）。
@@ -464,10 +469,15 @@ func (s *Store) writeTaskEvent(ctx context.Context, tx store.Tx, siteID, destina
 	if err != nil {
 		return err
 	}
-	return s.repo.WriteTaskOutboxEvent(ctx, tx, store.OutboxEventInput{
+	if err := s.repo.WriteTaskOutboxEvent(ctx, tx, store.OutboxEventInput{
 		SiteID: siteID, DestinationID: destinationID, EventKey: event.GetEventId(),
 		TaskID: taskID, ProjectionVersion: taskVersion, Payload: payload,
-	})
+	}); err != nil {
+		return err
+	}
+	// D24：同一事务内刷新派生投影（开关关闭时不写新表，既有行为零差异）。
+	// 投影输入是本事务已更新的腿状态，因此必须放在任务行更新之后。
+	return s.syncWmsProjectionTx(ctx, tx, siteID, taskID)
 }
 
 // admittedWmsStatus 构造受理后的 WMS 投影：wait + 已登记车辆（若有）。
@@ -658,12 +668,25 @@ func (s *Store) buildBatchView(ctx context.Context, tx store.Tx, batchID, siteID
 // ControlTask 执行等待态控制、暂停恢复、优先级调整或终态归档。
 // operation_id 幂等：重复请求返回既有结果；控制审计与业务同事务
 // （Q04 关键审计可靠，principalID 为已核验操作者）。
+//
+// D23：站点在途控制开关（RCS_D23_CONTROL_MODE）关闭时完全走 V1.1 语义
+// （controlTaskLegacy）；打开后由 controlTaskV12 扩展 C0–C3 取消、段边界暂停、
+// 恢复六项校验，开关关闭不改变任何既有行为。
 func (s *Store) ControlTask(ctx context.Context, req *rcsv1.ControlTaskRequest,
 	siteID, principalID string) (*rcsv1.OperationView, error) {
 	if req.GetOperationId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 缺少 operationId")
 	}
+	if s.controlEnabled() {
+		return s.controlTaskV12(ctx, req, siteID, principalID)
+	}
+	return s.controlTaskLegacy(ctx, req, siteID, principalID)
+}
 
+// controlTaskLegacy 是 V1.1 等待态控制：仅 ACCEPTED/WAITING_DEPENDENCY/READY 可取消
+// 与暂停，RESUME 仅 PAUSED→READY，进入分配或授权阶段一律 TASK_STATE_CONFLICT。
+func (s *Store) controlTaskLegacy(ctx context.Context, req *rcsv1.ControlTaskRequest,
+	siteID, principalID string) (*rcsv1.OperationView, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, err
