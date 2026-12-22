@@ -135,9 +135,17 @@ func TestQ1ACCR0304UnobservedVersusEmptyDistinguishable(t *testing.T) {
 	const siteID = "site-a"
 	const resourceID = "RZ-R0304"
 	reasons := make(map[string]string)
+	executed := 0
 	for i, c := range r0304ObsCases() {
 		c := c
 		t.Run(c.name, func(t *testing.T) {
+			// 子场景可能因夹具/嵌入式 PG 不可用整体跳过；跳过的场景不产生证据，
+			// 不能让父级区分码断言拿空值判“证据缺失”。
+			defer func() {
+				if !t.Skipped() {
+					executed++
+				}
+			}()
 			resID, testURL := r0304RunObsCase(t, c, "EXT-R0304-VE-"+itoaR0304(i))
 
 			// 行为：预约状态不得被结算改动（OCCUPIED / UNKNOWN 冻结）。
@@ -176,6 +184,11 @@ func TestQ1ACCR0304UnobservedVersusEmptyDistinguishable(t *testing.T) {
 
 	// 区分码：两类证据的原因码必须互不相同，否则现场无法区分“设施没上报”与
 	// “上报了空但不可信”。
+	// 一个场景都没跑（全部因夹具/嵌入式 PG 不可用而跳过）时没有证据可判：父级跟着
+	// 跳过，而不是拿空原因码报“证据缺失”制造假失败（CI 偶发即此形态：FAIL 计时 0.00s）。
+	if executed == 0 {
+		t.Skip("全部子场景已跳过（夹具/嵌入式 PG 不可用），区分码断言无证据可判")
+	}
 	unobserved := reasons["未观测"]
 	emptySet := map[string]bool{
 		"OBSERVATION_UNTRUSTED": true, "OBSERVATION_STALE": true,

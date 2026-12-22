@@ -67,3 +67,12 @@ jobs:
         run: |
           docker compose -f deploy/compose.dev.yaml up -d --wait
           bash ./scripts/test-e2e.sh
+
+      - name: 上传测试日志
+        # 偶发失败的原始输出必须可追溯（脚本已把日志落 test-artifacts/ 并保留）。
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rcs-test-logs
+          path: rcs-runtime/test-artifacts/
+          if-no-files-found: ignore
