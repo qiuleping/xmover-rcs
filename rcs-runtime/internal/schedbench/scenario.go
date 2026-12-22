@@ -3,7 +3,7 @@ package schedbench
 // 三类争用场景夹具：
 //   hotspot  —— 右侧窄道容量 1 + 4 个工位，验证热点入口与工位排队；
 //   elevator —— 两层路网仅通过容量 1 的电梯连通，验证跨层瓶颈；
-//   charger  —— 低电量车队 + 4 个桩位共享容量 1 的供电配额，验证补电争用。
+//   charger  —— 低电量车队 + 4 个桩位共享供电配额（容量由 Config.QuotaCapacity 给定，缺省 1），验证补电争用。
 // 路网全部为有向边，正反向共用同一物理资源；普通道路容量 3，窄道/电梯容量 1。
 
 import (
@@ -124,8 +124,9 @@ func (s *site) buildElevator() {
 	sort.Strings(s.startPool)
 }
 
-// buildCharger 充电场景：普通仓储网格 + 4 个桩位，桩位共享容量 1 的供电配额，
-// 车队初始电量偏低，用于观察强制补电对可用车数和任务吞吐的影响。
+// buildCharger 充电场景：普通仓储网格 + 4 个桩位，桩位共享供电配额 quota-1
+// （容量取 cfg.QuotaCapacity，缺省 1），车队初始电量偏低，用于观察强制补电对
+// 可用车数和任务吞吐的影响。
 func (s *site) buildCharger() {
 	s.buildGrid(0, 0, 14, 10,
 		func(_, _ int) int { return 3 },
@@ -136,7 +137,7 @@ func (s *site) buildCharger() {
 			s.addStation(nodeID(x, y))
 		}
 	}
-	// 左侧充电桩：桩位资源容量 1，四个桩共享 quota-1（容量 1）。
+	// 左侧充电桩：桩位资源容量 1，四个桩共享 quota-1（容量取 cfg.QuotaCapacity）。
 	for i := 1; i <= 4; i++ {
 		id := fmt.Sprintf("C-%d", i)
 		res := "charger:" + id
@@ -145,7 +146,7 @@ func (s *site) buildCharger() {
 			id: id, resourceID: res, powerQuotaID: "quota-1", machineTypes: []string{"agv"},
 		})
 	}
-	s.addResource("quota-1", classQuota, 1)
+	s.addResource("quota-1", classQuota, s.cfg.QuotaCapacity)
 	for x := 0; x <= 3; x++ {
 		for y := 4; y <= 8; y++ {
 			s.startPool = append(s.startPool, nodeID(x, y))
@@ -206,5 +207,6 @@ func (s *site) fixtureSummary() map[string]any {
 		"chargeDurationSec": s.cfg.ChargeDuration.Seconds(),
 		"initialSOC":        []float64{s.cfg.InitialSOCMin, s.cfg.InitialSOCMax},
 		"chargerCapacity":   capacities,
+		"quotaCapacity":     s.cfg.QuotaCapacity,
 	}
 }

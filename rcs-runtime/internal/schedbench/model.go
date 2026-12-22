@@ -78,6 +78,7 @@ type Config struct {
 	MaxCandidates           int           // 每任务候选车辆上限（对应 maxCandidatesPerTask）
 	CandidatePick           string        // cost：按代价截断（与修复后核心一致）；id：按车辆 ID（仅用于历史对照）
 	QueueLimit              int           // 等待队列上限（超出计为入口拒绝）
+	QuotaCapacity           int           // charger 场景共享供电配额 quota-1 的容量（缺省 1）
 	Policy                  PolicySet     // 四类策略组合
 	EnergyPerTask           float64       // 每任务预计耗电（百分点）
 	IdleThreshold           float64       // 机会补电阈值
@@ -302,6 +303,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.QueueLimit <= 0 {
 		c.QueueLimit = 5000
+	}
+	if c.QuotaCapacity <= 0 {
+		c.QuotaCapacity = 1 // 保持历史夹具：四个桩位共享容量 1 的供电配额。
 	}
 	if c.EnergyPerTask <= 0 {
 		c.EnergyPerTask = 5
