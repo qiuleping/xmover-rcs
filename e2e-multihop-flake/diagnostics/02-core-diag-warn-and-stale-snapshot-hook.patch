@@ -1,0 +1,53 @@
+diff --git a/rcs-runtime/internal/core/worker.go b/rcs-runtime/internal/core/worker.go
+index ed6a1b9..1a01dfd 100644
+--- a/rcs-runtime/internal/core/worker.go
++++ b/rcs-runtime/internal/core/worker.go
+@@ -15,6 +15,8 @@ import (
+ 	"encoding/json"
+ 	"fmt"
+ 	"log/slog"
++	"os"
++	"strconv"
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
+@@ -1068,6 +1070,13 @@ func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *
+ 			return perr
+ 		}
+ 	}
++	// 诊断钩子（仅本地复现抖动用）：在取到车辆位置快照之后人为停顿，放大
++	// “意图快照 → 段末判定/编单”之间的窗口，用于稳定复现并发证据落库的时序。
++	if d := os.Getenv("RCS_WORKER_STALE_SNAPSHOT_MS"); d != "" {
++		if ms, cerr := strconv.Atoi(d); cerr == nil && ms > 0 {
++			time.Sleep(time.Duration(ms) * time.Millisecond)
++		}
++	}
+ 	// N04 §4.3 第 1 条：接管冻结期间不新建命令，也不为未外发意图推进任务执行态。
+ 	// 只拦 commandID 为空的意图；已有命令的在途收尾与重发仍按原回执链处理。
+ 	if it.commandID == "" && takeoverFrozen {
+@@ -1127,6 +1136,25 @@ func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *
+ 		}
+ 		// R04：授权段与目标位姿随订单键持久化，订单外发前先落绑定（可核对、可对账）。
+ 		if orderPlan != nil {
++			// 诊断（本地抖动定位）：已下发命令被重编译到一个“新段键”，说明本步骤的段
++			// 已在他处确认而本轮意图快照仍是旧状态；该新键的段行不会被下发，属幽灵段。
++			if it.commandID != "" {
++				inflight, kerr := w.st.LatestAttemptOrderKey(ctx, w.cfg.SiteID, deviceID, it.commandID)
++				if kerr == nil && inflight != "" && inflight != orderPlan.Segment.OrderKey {
++					w.cfg.Logger.Warn("INFLIGHT_ORDER_KEY_SWITCH", "taskId", taskID,
++						"vehicleId", vehicleID, "stepKey", it.stepKey, "intentId", it.intentID,
++						"commandId", it.commandID, "intentResult", it.resultState,
++						"inflightKey", inflight, "newKey", orderPlan.Segment.OrderKey,
++						"from", orderPlan.Segment.FromNode, "to", orderPlan.Segment.ToNode,
++						"partial", orderPlan.Segment.Partial, "seq", orderPlan.Segment.Seq)
++				}
++			}
++			if seg := orderPlan.Segment; seg.Seq > 1 && seg.FromNode == seg.ToNode {
++				w.cfg.Logger.Warn("DEGENERATE_SEGMENT_PLAN", "taskId", taskID,
++					"vehicleId", vehicleID, "stepKey", it.stepKey, "intentId", it.intentID,
++					"commandId", it.commandID, "intentResult", it.resultState,
++					"orderKey", seg.OrderKey, "node", seg.FromNode, "partial", seg.Partial)
++			}
+ 			taskVersion, verr := w.currentTaskVersion(ctx, taskID)
+ 			if verr != nil {
+ 				taskVersion = 0

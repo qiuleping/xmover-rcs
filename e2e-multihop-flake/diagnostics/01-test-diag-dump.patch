@@ -1,0 +1,101 @@
+diff --git a/rcs-runtime/tests/e2e/closed_loop_e2e_test.go b/rcs-runtime/tests/e2e/closed_loop_e2e_test.go
+index 4fd1716..5225778 100644
+--- a/rcs-runtime/tests/e2e/closed_loop_e2e_test.go
++++ b/rcs-runtime/tests/e2e/closed_loop_e2e_test.go
+@@ -109,7 +109,10 @@ func startBinaryWithLines(t *testing.T, target string, env []string, onLine func
+ 	}
+ 	cmd := exec.Command(bin)
+ 	cmd.Env = append(os.Environ(), env...)
+-	logDir := "/tmp/rcs-e2e-logs"
++	logDir := os.Getenv("RCS_E2E_LOG_DIR")
++	if logDir == "" {
++		logDir = "/tmp/rcs-e2e-logs"
++	}
+ 	if err := os.MkdirAll(logDir, 0o755); err != nil {
+ 		t.Fatalf("创建日志目录失败: %v", err)
+ 	}
+diff --git a/rcs-runtime/tests/e2e/q1_multihop_e2e_test.go b/rcs-runtime/tests/e2e/q1_multihop_e2e_test.go
+index f5203b7..2002b04 100644
+--- a/rcs-runtime/tests/e2e/q1_multihop_e2e_test.go
++++ b/rcs-runtime/tests/e2e/q1_multihop_e2e_test.go
+@@ -674,6 +674,11 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
+ 			 WHERE site_id=$1 AND external_task_id=$2`, siteID, extTaskID).Scan(&taskID) == nil
+ 	})
+ 
++	// 诊断（本地抖动复现用）：无论通过或失败，落一份段证据/意图/尝试全量快照。
++	if os.Getenv("RCS_E2E_DIAG") == "1" {
++		t.Cleanup(func() { q1e2eDiagDump(t, conn, siteID, taskID) })
++	}
++
+ 	// 断言 1（R02-00/⑧⑩）：一个任务按 WMS 步骤拆多段订单，必须形成 4 段闭环
+ 	// P1-s1/MV-s1/MV-s2/P2-s1；一段一行授权、段间新键，禁止单条订单携带完整路径。
+ 	type segment struct {
+@@ -892,3 +897,68 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
+ 		wirePositions["M-02"][0], wirePositions["M-02"][1],
+ 		attempts, actionCount["pick"], actionCount["drop"], countFinished())
+ }
++
++// q1e2eDiagDump 输出任务的段授权、命令意图与发送尝试全量快照（本地抖动定位用，
++// 由 RCS_E2E_DIAG=1 打开）。幽灵段（无发送尝试的段行）是本次抖动的主要观察对象。
++func q1e2eDiagDump(t *testing.T, conn *pgx.Conn, siteID, taskID string) {
++	t.Helper()
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	rows, err := conn.Query(ctx,
++		`SELECT oa.segment_seq, oa.order_key, oa.step_key, oa.segment_state,
++		        COALESCE(oa.from_node_id,''), COALESCE(oa.to_node_id,''),
++		        COALESCE((oa.target_pose->>'stepPartial')::boolean,false),
++		        oa.command_id, oa.created_at,
++		        (SELECT count(*) FROM rcs_core.send_attempts sa
++		          WHERE sa.site_id=oa.site_id AND sa.command_id=oa.command_id),
++		        COALESCE((SELECT ci.result_state FROM rcs_core.command_intents ci
++		          WHERE ci.site_id=oa.site_id AND ci.command_id=oa.command_id LIMIT 1),'<none>')
++		 FROM rcs_core.order_authorization oa
++		 WHERE oa.site_id=$1 AND oa.task_id=$2
++		 ORDER BY oa.created_at, oa.order_key`, siteID, taskID)
++	if err != nil {
++		t.Logf("[DIAG] 读取段授权失败: %v", err)
++		return
++	}
++	defer rows.Close()
++	for rows.Next() {
++		var seq, attempts int
++		var key, step, state, from, to, cmdID, resState string
++		var partial bool
++		var created time.Time
++		if err := rows.Scan(&seq, &key, &step, &state, &from, &to, &partial,
++			&cmdID, &created, &attempts, &resState); err != nil {
++			t.Logf("[DIAG] 扫描段授权失败: %v", err)
++			return
++		}
++		t.Logf("[DIAG] SEG seq=%d key=%s step=%s state=%s %s→%s partial=%v cmd=%s attempts=%d intent=%s created=%s",
++			seq, key, step, state, from, to, partial, cmdID, attempts, resState,
++			created.Format("15:04:05.000"))
++	}
++	irows, err := conn.Query(ctx,
++		`SELECT step_key, iteration, action_type, COALESCE(command_id,''), COALESCE(result_state,''),
++		        committed_at::text
++		 FROM rcs_core.command_intents WHERE site_id=$1 AND task_id=$2
++		 ORDER BY committed_at, intent_id`, siteID, taskID)
++	if err != nil {
++		t.Logf("[DIAG] 读取命令意图失败: %v", err)
++		return
++	}
++	defer irows.Close()
++	for irows.Next() {
++		var step, action, cmdID, res, committed string
++		var iter int
++		if err := irows.Scan(&step, &iter, &action, &cmdID, &res, &committed); err != nil {
++			t.Logf("[DIAG] 扫描命令意图失败: %v", err)
++			return
++		}
++		t.Logf("[DIAG] INTENT step=%s iter=%d action=%s cmd=%s result=%s committed=%s",
++			step, iter, action, cmdID, res, committed)
++	}
++	var taskState int32
++	var wms string
++	_ = conn.QueryRow(ctx,
++		`SELECT state, wms_state FROM rcs_core.tasks WHERE site_id=$1 AND task_id=$2`,
++		siteID, taskID).Scan(&taskState, &wms)
++	t.Logf("[DIAG] TASK state=%d wms=%s", taskState, wms)
++}
