@@ -30,6 +30,7 @@ import (
 type d13SimProcess struct {
 	profile modelProfile
 	control string
+	proc    *e2eProcess
 }
 
 // d13Capture 收集订阅到的 MQTT 报文（主题与载荷）。
@@ -98,11 +99,40 @@ func startD13Simulator(t *testing.T, bin, broker string, p modelProfile) *d13Sim
 	if err != nil {
 		t.Fatalf("读取 %s 标准输出失败: %v", p.Model, err)
 	}
-	cmd.Stderr = io.Discard
+	// 进程输出落 /tmp/rcs-e2e-logs（每车型一份）：仿真器“没反应”时必须能查原始日志，
+	// 不能像以前那样 io.Discard 丢掉，否则失败只剩空证据。
+	logDir := "/tmp/rcs-e2e-logs"
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatalf("创建日志目录失败: %v", err)
+	}
+	logOut, err := os.Create(filepath.Join(logDir, "rcs-simulator-"+p.Model+".out.log"))
+	if err != nil {
+		t.Fatalf("创建 %s 日志失败: %v", p.Model, err)
+	}
+	logErr, err := os.Create(filepath.Join(logDir, "rcs-simulator-"+p.Model+".err.log"))
+	if err != nil {
+		t.Fatalf("创建 %s 日志失败: %v", p.Model, err)
+	}
+	stderrTail := newTailBuffer(8 << 10)
+	cmd.Stderr = io.MultiWriter(logErr, stderrTail)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("启动 %s 仿真器失败: %v", p.Model, err)
 	}
-	t.Cleanup(func() { stopSimulator(cmd) })
+	handle := &e2eProcess{
+		name: p.Model + " 仿真器", cmd: cmd,
+		stdoutPath: filepath.Join(logDir, "rcs-simulator-"+p.Model+".out.log"),
+		stderrPath: filepath.Join(logDir, "rcs-simulator-"+p.Model+".err.log"),
+		stderrTail: stderrTail, done: make(chan struct{}),
+	}
+	go func() {
+		handle.waitErr = cmd.Wait()
+		close(handle.done)
+	}()
+	t.Cleanup(func() {
+		stopE2EProcess(handle)
+		_ = logOut.Close()
+		_ = logErr.Close()
+	})
 
 	controlCh := make(chan string, 1)
 	cbCh := make(chan string, 1)
@@ -110,6 +140,7 @@ func startD13Simulator(t *testing.T, bin, broker string, p modelProfile) *d13Sim
 		scanner := bufio.NewScanner(stdout)
 		for scanner.Scan() {
 			line := scanner.Text()
+			_, _ = fmt.Fprintln(logOut, line)
 			if v, ok := strings.CutPrefix(line, "simulator-control-addr="); ok {
 				controlCh <- v
 			}
@@ -120,17 +151,26 @@ func startD13Simulator(t *testing.T, bin, broker string, p modelProfile) *d13Sim
 	}()
 	control := waitChannel(t, controlCh, p.Model+" 控制地址")
 	waitChannel(t, cbCh, p.Model+" 回调地址")
-	return &d13SimProcess{profile: p, control: control}
+	return &d13SimProcess{profile: p, control: control, proc: handle}
 }
 
-// d13Wait 轮询条件直到超时或满足。
-func d13Wait(timeout time.Duration, cond func() bool) bool {
+// d13Wait 轮询条件直到超时或满足；仿真器进程已退出时立即失败并带出 stderr 尾部。
+func d13Wait(t *testing.T, proc *d13SimProcess, timeout time.Duration, what string, cond func() bool) bool {
+	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
+		if proc != nil {
+			if ok, err := proc.proc.exited(); ok {
+				t.Fatalf("%s：%s 已退出（%v）；%s", what, proc.profile.Model, err, proc.proc.detail())
+			}
+		}
 		if cond() {
 			return true
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	if proc != nil {
+		t.Logf("%s 超时，现场：%s", what, proc.proc.detail())
 	}
 	return cond()
 }
@@ -138,7 +178,7 @@ func d13Wait(timeout time.Duration, cond func() bool) bool {
 // d13WaitOnline 等待车辆在仿真器内连接上线。
 func d13WaitOnline(t *testing.T, proc *d13SimProcess) {
 	t.Helper()
-	ok := d13Wait(20*time.Second, func() bool {
+	ok := d13Wait(t, proc, 20*time.Second, "仿真车连接上线", func() bool {
 		stats := controlJSON(t, "GET", "http://"+proc.control+"/api/v1/sim/stats", nil)
 		vehicles, ok := stats["vehicles"].([]any)
 		if !ok || len(vehicles) == 0 {
@@ -278,10 +318,10 @@ func d13AllStates(t *testing.T, cap *d13Capture, stateTopic string) []simulator.
 }
 
 // d13WaitTerminal 等待指定订单的全动作 FINISHED 终态。
-func d13WaitTerminal(t *testing.T, cap *d13Capture, stateTopic, orderID string) simulator.StatePayload {
+func d13WaitTerminal(t *testing.T, proc *d13SimProcess, cap *d13Capture, stateTopic, orderID string) simulator.StatePayload {
 	t.Helper()
 	var got simulator.StatePayload
-	ok := d13Wait(15*time.Second, func() bool {
+	ok := d13Wait(t, proc, 15*time.Second, "订单终态报文", func() bool {
 		for _, st := range d13StatePayloads(t, cap, stateTopic, orderID) {
 			if st.Finished() {
 				got = st
@@ -297,10 +337,10 @@ func d13WaitTerminal(t *testing.T, cap *d13Capture, stateTopic, orderID string) 
 }
 
 // d13WaitActionFinished 等待指定即时动作回执 FINISHED。
-func d13WaitActionFinished(t *testing.T, cap *d13Capture, stateTopic, actionID string) simulator.StatePayload {
+func d13WaitActionFinished(t *testing.T, proc *d13SimProcess, cap *d13Capture, stateTopic, actionID string) simulator.StatePayload {
 	t.Helper()
 	var got simulator.StatePayload
-	ok := d13Wait(10*time.Second, func() bool {
+	ok := d13Wait(t, proc, 10*time.Second, "即时动作 FINISHED 回执", func() bool {
 		for _, st := range d13AllStates(t, cap, stateTopic) {
 			for _, a := range st.ActionStates {
 				if a.ActionId == actionID && a.ActionStatus == "FINISHED" {
@@ -325,7 +365,7 @@ func d13RunOrder(t *testing.T, proc *d13SimProcess, cap *d13Capture, pub mqtt.Cl
 	before := d13ActionCount(t, proc.control, p.DeviceID)
 	order := toSimOrder(t, p, env, orderID, updateID, actions)
 	d13Publish(t, pub, p.simTopic("order"), order)
-	term := d13WaitTerminal(t, cap, p.simTopic("state"), orderID)
+	term := d13WaitTerminal(t, proc, cap, p.simTopic("state"), orderID)
 	if got, want := d13ActionCount(t, proc.control, p.DeviceID), before+len(order.Actions); got != want {
 		t.Errorf("%s 订单 %s 物理动作计数 %d，期望 %d", p.Model, orderID, got, want)
 	}
@@ -386,9 +426,9 @@ func TestFourVehicleConcurrentScenarios(t *testing.T) {
 				before := d13ActionCount(t, proc.control, p.DeviceID)
 				im := toSimInstant(t, p, cancelFrame)
 				d13Publish(t, pub, p.simTopic("instantActions"), im)
-				d13WaitActionFinished(t, cap, p.simTopic("state"), im.ActionID)
+				d13WaitActionFinished(t, proc, cap, p.simTopic("state"), im.ActionID)
 				d13Publish(t, pub, p.simTopic("instantActions"), im)
-				if !d13Wait(5*time.Second, func() bool {
+				if !d13Wait(t, proc, 5*time.Second, "重复取消帧去重", func() bool {
 					return d13CountRecords(t, proc.control, "duplicate", p.DeviceID, "action:"+im.ActionID) >= 1
 				}) {
 					t.Errorf("重复取消帧未被去重")
@@ -403,9 +443,9 @@ func TestFourVehicleConcurrentScenarios(t *testing.T) {
 				before := d13ActionCount(t, proc.control, p.DeviceID)
 				im := toSimInstant(t, p, finishFrame)
 				d13Publish(t, pub, p.simTopic("instantActions"), im)
-				d13WaitActionFinished(t, cap, p.simTopic("state"), im.ActionID)
+				d13WaitActionFinished(t, proc, cap, p.simTopic("state"), im.ActionID)
 				d13Publish(t, pub, p.simTopic("instantActions"), im)
-				if !d13Wait(5*time.Second, func() bool {
+				if !d13Wait(t, proc, 5*time.Second, "重复结束握手帧去重", func() bool {
 					return d13CountRecords(t, proc.control, "duplicate", p.DeviceID, "action:"+im.ActionID) >= 1
 				}) {
 					t.Errorf("重复结束握手帧未被去重")
@@ -422,17 +462,17 @@ func TestFourVehicleConcurrentScenarios(t *testing.T) {
 				orderID := p.Model + "-RECONNECT"
 				d13Publish(t, pub, p.simTopic("order"),
 					toSimOrder(t, p, orderEnv, orderID, 1, []fixtureAction{pickFrame}))
-				if !d13Wait(10*time.Second, func() bool {
+				if !d13Wait(t, proc, 10*time.Second, "断线场景动作执行", func() bool {
 					return d13ActionCount(t, proc.control, p.DeviceID) >= before+1
 				}) {
 					t.Fatalf("断线场景动作未执行")
 				}
-				if !d13Wait(10*time.Second, func() bool {
+				if !d13Wait(t, proc, 10*time.Second, "断线场景 OFFLINE", func() bool {
 					return d13CountRecords(t, proc.control, "connection", p.DeviceID, "OFFLINE") >= 1
 				}) {
 					t.Errorf("断线场景未发布 OFFLINE")
 				}
-				if !d13Wait(15*time.Second, func() bool {
+				if !d13Wait(t, proc, 15*time.Second, "断线场景重连 ONLINE", func() bool {
 					return d13CountRecords(t, proc.control, "connection", p.DeviceID, "ONLINE") >= 2
 				}) {
 					t.Errorf("断线场景重连后未再次发布 ONLINE")
@@ -447,7 +487,7 @@ func TestFourVehicleConcurrentScenarios(t *testing.T) {
 				orderID := p.Model + "-DROP-RECEIPT"
 				frames := []fixtureAction{pickFrame, dropFrame}
 				d13Publish(t, pub, p.simTopic("order"), toSimOrder(t, p, orderEnv, orderID, 1, frames))
-				if !d13Wait(10*time.Second, func() bool {
+				if !d13Wait(t, proc, 10*time.Second, "丢回执场景动作执行", func() bool {
 					return d13ActionCount(t, proc.control, p.DeviceID) >= before+2
 				}) {
 					t.Fatalf("丢回执场景动作未执行")
@@ -467,7 +507,7 @@ func TestFourVehicleConcurrentScenarios(t *testing.T) {
 				orderID := p.Model + "-DUP-STATE"
 				d13Publish(t, pub, p.simTopic("order"),
 					toSimOrder(t, p, orderEnv, orderID, 1, []fixtureAction{pickFrame}))
-				if !d13Wait(10*time.Second, func() bool {
+				if !d13Wait(t, proc, 10*time.Second, "重复状态报文翻倍", func() bool {
 					return len(d13StatePayloads(t, cap, p.simTopic("state"), orderID)) >= 10
 				}) {
 					t.Fatalf("重复状态未按预期翻倍: %d 条",
@@ -487,7 +527,7 @@ func TestFourVehicleConcurrentScenarios(t *testing.T) {
 				d13Publish(t, pub, p.simTopic("order"),
 					toSimOrder(t, p, orderEnv, orderID, 2, []fixtureAction{pickFrame}))
 				// out_of_order 只递增计数、不写事件记录，按捕获到的旧更新号状态等待。
-				if !d13Wait(10*time.Second, func() bool {
+				if !d13Wait(t, proc, 10*time.Second, "乱序迟到状态", func() bool {
 					for _, st := range d13StatePayloads(t, cap, p.simTopic("state"), orderID) {
 						if st.OrderUpdateId == 1 {
 							return true

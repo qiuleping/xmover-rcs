@@ -550,8 +550,6 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
 	mapAddr := freePort(t)
 	mapHTTPAddr := freePort(t)
 	apiAddr := freePort(t)
-	simCtrlAddr := freePort(t)
-	simCBAddr := freePort(t)
 
 	startBinary(t, "rcs-lua", []string{
 		"RCS_SITE_ID=" + siteID,
@@ -591,23 +589,14 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
 		"RCS_VDA_VEHICLE_TYPES=" + vehicleID + "=SIM-01",
 		"RCS_CORE_ADDR=" + coreAddr,
 	})
-	startBinary(t, "rcs-api", []string{
-		"RCS_SITE_ID=" + siteID,
-		"RCS_WMS_CLIENT_ID=sim-wms-01",
-		"RCS_CORE_ADDR=" + coreAddr,
-		"RCS_HTTP_ADDR=" + apiAddr,
-		"RCS_WMS_CALLBACK_STATUS_URL=http://" + simCBAddr + "/external/v2.0/task/status",
-		"RCS_WMS_CALLBACK_CLIENT_ID=RCS-01",
-	})
 	for _, probe := range []struct{ addr, what string }{
 		{luaAddr, "rcs-lua"}, {periphAddr, "rcs-periph"}, {coreAddr, "rcs-core"},
 		{mapAddr, "rcs-map gRPC"}, {mapHTTPAddr, "rcs-map HTTP"},
-		{vdaAddr, "rcs-vda5050"}, {apiAddr, "rcs-api"},
+		{vdaAddr, "rcs-vda5050"},
 	} {
 		waitTCP(t, probe.addr, probe.what)
 	}
 	waitReady(t, "http://"+mapHTTPAddr+"/readyz", "rcs-map 就绪")
-	waitReady(t, "http://"+apiAddr+"/readyz", "rcs-api 就绪")
 
 	// 车型 profile 必须命中显式配置（SIM-01），不能落到 fallback：否则能力位
 	// 为 false/NONE，订单 revision 门禁会整单拒绝。
@@ -620,19 +609,30 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
 
 	// 仿真车必须声明本次发布的真实地图版本（R02）：订单的 mapRevision 来自激活
 	// 清单，车端 maps[] 缺版本或版本不符时订单完成判定回退 UNKNOWN，续段不会推进。
-	startBinary(t, "rcs-simulator", []string{
+	// 控制/回调端口由内核在子进程 bind 瞬间分配（127.0.0.1:0 + 打印实际地址）：
+	// 预分配端口与本进程实际绑定之间存在 TOCTOU，仿真器又是最晚启动的进程。
+	simCtrlAddr, simCBAddr, simProc := startSimulatorPrinted(t, []string{
 		"RCS_SIM_SITE_ID=" + siteID,
 		"RCS_SIM_WMS_CLIENT_ID=sim-wms-01",
 		"RCS_SIM_API_ADDR=http://" + apiAddr,
-		"RCS_SIM_CB_ADDR=" + simCBAddr,
-		"RCS_SIM_HTTP_ADDR=" + simCtrlAddr,
 		"RCS_SIM_MQTT_ADDR=" + broker,
 		"RCS_SIM_NS=rcs/sim",
 		"RCS_SIM_VEHICLES=" + vehicleID + ":2.1.0",
 		"RCS_SIM_MAP_VERSION=" + mapRevision,
 	})
-	waitTCP(t, simCtrlAddr, "rcs-simulator 控制")
-	waitReady(t, "http://"+simCtrlAddr+"/readyz", "rcs-simulator 就绪")
+	// api 的回传地址必须指向仿真器真实回调端口，所以 api 在仿真器之后启动。
+	startBinary(t, "rcs-api", []string{
+		"RCS_SITE_ID=" + siteID,
+		"RCS_WMS_CLIENT_ID=sim-wms-01",
+		"RCS_CORE_ADDR=" + coreAddr,
+		"RCS_HTTP_ADDR=" + apiAddr,
+		"RCS_WMS_CALLBACK_STATUS_URL=http://" + simCBAddr + "/external/v2.0/task/status",
+		"RCS_WMS_CALLBACK_CLIENT_ID=RCS-01",
+	})
+	waitTCP(t, apiAddr, "rcs-api")
+	waitReady(t, "http://"+apiAddr+"/readyz", "rcs-api 就绪")
+	waitTCP(t, simCtrlAddr, "rcs-simulator 控制", simProc)
+	waitReady(t, "http://"+simCtrlAddr+"/readyz", "rcs-simulator 就绪", simProc)
 
 	// 仿真车上线并上报 N1：调度候选依赖车辆位置可达。
 	waitCond(t, 60*time.Second, "仿真车位置上报核心", func() bool {

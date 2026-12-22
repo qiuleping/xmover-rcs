@@ -69,10 +69,14 @@ jobs:
           bash ./scripts/test-e2e.sh
 
       - name: 上传测试日志
-        # 偶发失败的原始输出必须可追溯（脚本已把日志落 test-artifacts/ 并保留）。
+        # 偶发失败的原始输出必须可追溯：脚本已把 go test 输出落 test-artifacts/，
+        # e2e 用例启动的子进程日志（每个进程 stdout/stderr）落 /tmp/rcs-e2e-logs/，
+        # 两者一并上传，否则“仿真器没反应”这类偶发只剩空证据。
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: rcs-test-logs
-          path: rcs-runtime/test-artifacts/
+          path: |
+            rcs-runtime/test-artifacts/
+            /tmp/rcs-e2e-logs/
           if-no-files-found: ignore

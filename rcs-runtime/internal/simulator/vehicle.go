@@ -171,17 +171,23 @@ type VehicleSim struct {
 	rec      *Recorder
 	logger   *slog.Logger
 
-	mu          sync.Mutex
-	client      mqtt.Client
-	connected   bool
-	lastOrderID string
-	lastUpdate  int
-	headerID    int
-	fault       string
-	lastPos     posMessage
-	lastNodeID  string          // 车辆最后已知图节点（初始为仿真图起点，行驶时更新）
-	mapVersion  string          // 车端声明已装载地图版本（空=不上报 maps）
-	seenActions map[string]bool // 已处理即时动作 ID（重复下发不重复执行）
+	mu        sync.Mutex
+	client    mqtt.Client
+	connected bool
+	// manualDisconnect 标记主动断开：主动断开不再自动重连，意外掉线才自愈。
+	manualDisconnect bool
+	// heartbeatStarted 保证心跳协程只启动一次（重连不应叠加心跳）。
+	heartbeatStarted bool
+	// reconnecting 防止多次掉线并发重连。
+	reconnecting bool
+	lastOrderID  string
+	lastUpdate   int
+	headerID     int
+	fault        string
+	lastPos      posMessage
+	lastNodeID   string          // 车辆最后已知图节点（初始为仿真图起点，行驶时更新）
+	mapVersion   string          // 车端声明已装载地图版本（空=不上报 maps）
+	seenActions  map[string]bool // 已处理即时动作 ID（重复下发不重复执行）
 	// 周期状态心跳（真实车辆按固定频率上报状态）与最近一帧快照。
 	stateIntervalMs int
 	hasHeartbeat    bool
@@ -293,7 +299,10 @@ func (v *VehicleSim) Topics() map[string]string {
 	}
 }
 
-// Connect 连接 MQTT broker（测试环境）；onConnect 时订阅主题并发布 ONLINE。
+// Connect 连接 MQTT broker（测试环境）；连接后由 onConnect 订阅主题并发布 ONLINE。
+//
+// 心跳只启动一次：重连会重复调用 Connect，若每次都起一个心跳协程，状态报文会成倍
+// 重复，破坏“重复状态”这类按报文条数断言的用例。
 func (v *VehicleSim) Connect(ctx context.Context) error {
 	opts := mqtt.NewClientOptions().
 		AddBroker(v.broker).
@@ -307,6 +316,10 @@ func (v *VehicleSim) Connect(ctx context.Context) error {
 	cl := mqtt.NewClient(opts)
 	v.mu.Lock()
 	v.client = cl
+	v.manualDisconnect = false
+	startHeartbeat := !v.heartbeatStarted
+	v.heartbeatStarted = true
+	interval := time.Duration(v.stateIntervalMs) * time.Millisecond
 	v.mu.Unlock()
 	tok := cl.Connect()
 	if !tok.WaitTimeout(5 * time.Second) {
@@ -317,29 +330,59 @@ func (v *VehicleSim) Connect(ctx context.Context) error {
 	}
 	// 周期状态心跳：真实车辆按固定频率上报状态，核心的定位新鲜度与订单证据
 	// 都依赖持续状态；间隔 0 表示关闭（由 RCS_SIM_STATE_INTERVAL_MS 控制）。
-	go v.heartbeat(time.Duration(v.stateIntervalMs) * time.Millisecond)
+	if startHeartbeat {
+		go v.heartbeat(interval)
+	}
 	return nil
 }
 
-// Disconnect 主动断开（断网故障与关闭场景使用）。
+// Disconnect 主动断开（断网故障与关闭场景使用）；主动断开不触发自动重连。
 func (v *VehicleSim) Disconnect() {
 	v.mu.Lock()
 	cl := v.client
 	v.connected = false
+	v.manualDisconnect = true
 	v.mu.Unlock()
 	if cl != nil && cl.IsConnected() {
 		cl.Disconnect(50)
 	}
 }
 
-// onConnect 订阅订单与即时动作主题，并发布连接上线。
+// onConnect 连接建立后异步完成订阅与上线宣告。
 func (v *VehicleSim) onConnect(cl mqtt.Client) {
+	go v.subscribeAndAnnounce(cl)
+}
+
+// subscribeAndAnnounce 订阅订单与即时动作主题，成功后才宣告 ONLINE 并发布初始状态。
+//
+// 订阅失败必须显式记录并重试：SUBSCRIBE 令牌超时或报错时把车辆标记为“已连接但未
+// 订阅”，后续订单永远收不到，用例只剩空证据（#32 之后 TestFourVehicleConcurrentScenarios
+// /XQE201CE 的丢回执/重复状态/乱序三个子场景就是这样全部超时的）。
+func (v *VehicleSim) subscribeAndAnnounce(cl mqtt.Client) {
 	topics := map[string]byte{
 		v.topicOrder():          1,
 		v.topicInstantActions(): 1,
 	}
-	if tok := cl.SubscribeMultiple(topics, nil); !tok.WaitTimeout(5 * time.Second) {
-		v.logger.Warn("vehicle subscribe failed", "vehicle", v.id)
+	var lastErr error
+	for attempt := 0; attempt < 10 && cl.IsConnected(); attempt++ {
+		tok := cl.SubscribeMultiple(topics, nil)
+		if tok.WaitTimeout(5*time.Second) && tok.Error() == nil {
+			lastErr = nil
+			break
+		}
+		if err := tok.Error(); err != nil {
+			lastErr = err
+		} else {
+			lastErr = fmt.Errorf("订阅超时")
+		}
+		v.logger.Warn("vehicle subscribe failed", "vehicle", v.id, "attempt", attempt+1,
+			"reason", lastErr.Error())
+		time.Sleep(200 * time.Millisecond)
+	}
+	if lastErr != nil {
+		v.rec.Record("connection", v.id, "SUBSCRIBE_FAILED:"+lastErr.Error())
+		v.logger.Error("vehicle subscribe failed，车辆视为未上线", "vehicle", v.id,
+			"reason", lastErr.Error())
 		return
 	}
 	v.mu.Lock()
@@ -359,12 +402,46 @@ func (v *VehicleSim) onConnect(cl mqtt.Client) {
 	v.logger.Info("vehicle online", "vehicle", v.id, "version", v.version)
 }
 
-// onConnectionLost 记录连接丢失。
+// onConnectionLost 记录连接丢失；非主动断开时自动重连，避免车辆永久失联。
 func (v *VehicleSim) onConnectionLost(_ mqtt.Client, err error) {
 	v.mu.Lock()
 	v.connected = false
+	reconnect := !v.manualDisconnect
 	v.mu.Unlock()
 	v.rec.Record("connection", v.id, "OFFLINE:"+err.Error())
+	if reconnect {
+		v.logger.Warn("vehicle connection lost, reconnecting", "vehicle", v.id,
+			"reason", err.Error())
+		go v.reconnect()
+	}
+}
+
+// reconnect 以退避重试重连（订阅在 onConnect 内完成）；上限 5 次后记录失败证据。
+func (v *VehicleSim) reconnect() {
+	v.mu.Lock()
+	if v.reconnecting {
+		v.mu.Unlock()
+		return
+	}
+	v.reconnecting = true
+	v.mu.Unlock()
+	defer func() {
+		v.mu.Lock()
+		v.reconnecting = false
+		v.mu.Unlock()
+	}()
+	for attempt := 0; attempt < 5; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := v.Connect(ctx)
+		cancel()
+		if err == nil {
+			return
+		}
+		v.logger.Warn("vehicle reconnect failed", "vehicle", v.id, "attempt", attempt+1,
+			"reason", err.Error())
+		time.Sleep(time.Duration(200*(attempt+1)) * time.Millisecond)
+	}
+	v.rec.Record("connection", v.id, "RECONNECT_FAILED")
 }
 
 // SetFault 注入车辆故障；空字符串清除。

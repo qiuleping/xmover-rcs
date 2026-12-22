@@ -8,9 +8,11 @@
 package e2e
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -18,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -27,9 +30,81 @@ import (
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 )
 
+// e2eProcess 是 startBinary 启动的子进程句柄：保留日志路径、stderr 尾部与退出状态，
+// 让就绪等待在子进程已退出时立即失败并带出现场证据，而不是干等满超时。
+type e2eProcess struct {
+	name       string
+	cmd        *exec.Cmd
+	stdoutPath string
+	stderrPath string
+	stderrTail *tailBuffer
+	done       chan struct{}
+	waitErr    error
+}
+
+// tailBuffer 只保留最近 limit 字节的写入内容，用于失败时回显子进程 stderr 尾部。
+type tailBuffer struct {
+	mu    sync.Mutex
+	limit int
+	buf   []byte
+}
+
+// newTailBuffer 构造保留最近 limit 字节的环形截断缓冲。
+func newTailBuffer(limit int) *tailBuffer { return &tailBuffer{limit: limit} }
+
+// Write 追加内容并裁剪到 limit 字节。
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf = append(b.buf, p...)
+	if len(b.buf) > b.limit {
+		b.buf = append([]byte(nil), b.buf[len(b.buf)-b.limit:]...)
+	}
+	return len(p), nil
+}
+
+// String 返回当前保留的内容。
+func (b *tailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
+
+// exited 返回子进程是否已退出及其退出错误（关闭 done 之前不读 waitErr，避免竞态）。
+func (p *e2eProcess) exited() (bool, error) {
+	select {
+	case <-p.done:
+		return true, p.waitErr
+	default:
+		return false, nil
+	}
+}
+
+// detail 返回失败定位信息：进程状态、日志路径与 stderr 尾部。
+func (p *e2eProcess) detail() string {
+	state := "仍在运行"
+	if ok, err := p.exited(); ok {
+		state = fmt.Sprintf("已退出（%v）", err)
+	}
+	out := fmt.Sprintf("子进程 %s %s；stdout=%s stderr=%s", p.name, state, p.stdoutPath, p.stderrPath)
+	if tail := strings.TrimSpace(p.stderrTail.String()); tail != "" {
+		out += fmt.Sprintf("\n--- %s stderr 尾部 ---\n%s", p.name, tail)
+	}
+	return out
+}
+
 // startBinary 构建并启动 cmd/<target> 二进制（环境变量透传 + 覆盖），测试结束 SIGTERM。
-// 进程日志写回 t.TempDir（失败定位用，避免与测试输出交错）。
-func startBinary(t *testing.T, target string, env []string) {
+// 进程日志写回 /tmp/rcs-e2e-logs（失败定位用，CI 作为工件上传）。
+func startBinary(t *testing.T, target string, env []string) *e2eProcess {
+	t.Helper()
+	return startBinaryWithLines(t, target, env, nil)
+}
+
+// startBinaryWithLines 启动子进程；onLine 非空时逐行旁路读取 stdout（仿真器据此打印
+// 实际监听地址），stdout 同时照常写入日志文件。
+//
+// 同名环境变量以先出现者为准（Go 在 Linux 上取 environ 首个匹配），调用方不要重复设置。
+func startBinaryWithLines(t *testing.T, target string, env []string, onLine func(string)) *e2eProcess {
 	t.Helper()
 	root := moduleRoot(t)
 	bin := filepath.Join(t.TempDir(), target)
@@ -44,42 +119,81 @@ func startBinary(t *testing.T, target string, env []string) {
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		t.Fatalf("创建日志目录失败: %v", err)
 	}
-	logOut, err := os.Create(filepath.Join(logDir, target+".out.log"))
+	p := &e2eProcess{
+		name:       target,
+		cmd:        cmd,
+		stdoutPath: filepath.Join(logDir, target+".out.log"),
+		stderrPath: filepath.Join(logDir, target+".err.log"),
+		stderrTail: newTailBuffer(8 << 10),
+		done:       make(chan struct{}),
+	}
+	logOut, err := os.Create(p.stdoutPath)
 	if err != nil {
 		t.Fatalf("创建日志文件失败: %v", err)
 	}
-	logErr, err := os.Create(filepath.Join(logDir, target+".err.log"))
+	logErr, err := os.Create(p.stderrPath)
 	if err != nil {
 		t.Fatalf("创建日志文件失败: %v", err)
 	}
-	cmd.Stdout = logOut
-	cmd.Stderr = logErr
+	var pipeW *os.File
+	if onLine != nil {
+		pipeR, pipeWr, perr := os.Pipe()
+		if perr != nil {
+			t.Fatalf("创建标准输出管道失败: %v", perr)
+		}
+		pipeW = pipeWr
+		cmd.Stdout = pipeWr
+		go func() {
+			defer pipeR.Close()
+			scanner := bufio.NewScanner(pipeR)
+			for scanner.Scan() {
+				line := scanner.Text()
+				_, _ = fmt.Fprintln(logOut, line)
+				onLine(line)
+			}
+		}()
+	} else {
+		cmd.Stdout = logOut
+	}
+	cmd.Stderr = io.MultiWriter(logErr, p.stderrTail)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("启动 %s 失败: %v", target, err)
 	}
+	if pipeW != nil {
+		_ = pipeW.Close() // 父进程只留读端，子进程退出后扫描器收到 EOF。
+	}
+	go func() {
+		p.waitErr = cmd.Wait()
+		close(p.done)
+	}()
 	t.Cleanup(func() {
-		stopE2EProcess(cmd)
+		stopE2EProcess(p)
 		_ = logOut.Close()
 		_ = logErr.Close()
 	})
+	return p
 }
 
-// stopE2EProcess 发送 SIGTERM 并等待进程干净退出。
-func stopE2EProcess(cmd *exec.Cmd) {
-	if cmd.Process == nil {
+// stopE2EProcess 发送 SIGTERM 并等待进程干净退出（等待由启动时的 goroutine 统一负责）。
+func stopE2EProcess(p *e2eProcess) {
+	if p.cmd.Process == nil {
 		return
 	}
-	_ = cmd.Process.Signal(syscall.SIGTERM)
-	done := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(done) }()
+	if ok, _ := p.exited(); ok {
+		return
+	}
+	_ = p.cmd.Process.Signal(syscall.SIGTERM)
 	select {
-	case <-done:
+	case <-p.done:
 	case <-time.After(10 * time.Second):
-		_ = cmd.Process.Kill()
+		_ = p.cmd.Process.Kill()
+		<-p.done
 	}
 }
 
 // freePort 预分配一个可用监听地址（host:port，供进程固定监听）。
+// 注意：返回端口在子进程真正 bind 前仍可能被本机其它监听或出向连接占用
+// （listen→close 只是探测，不构成保留），晚启动的进程应改用 :0 + 打印实际地址。
 func freePort(t *testing.T) string {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -91,11 +205,77 @@ func freePort(t *testing.T) string {
 	return addr
 }
 
-// waitTCP 轮询 TCP 端口可连（进程监听就绪）。
-func waitTCP(t *testing.T, addr, what string) {
+// startSimulatorPrinted 以 127.0.0.1:0 启动仿真器，返回其打印的实际控制/回调地址。
+//
+// 仿真器控制端口不能用 freePort 预分配：预分配（listen→close）与子进程实际 bind
+// 之间存在 TOCTOU 窗口，而仿真器是六/七进程里最晚启动的一个（前面还有地图发布与
+// 激活），窗口最大；端口一旦被本机其它监听或出向连接占用，子进程 bind 失败即退出，
+// 就绪等待只能干等到超时（#32 run 50959665799）。让内核在 bind 瞬间分配并从
+// RCS_SIM_PRINT_ADDRS=1 的打印行读回真实地址，可彻底消除该竞态。
+func startSimulatorPrinted(t *testing.T, env []string) (controlAddr, callbackAddr string, p *e2eProcess) {
+	t.Helper()
+	controlCh := make(chan string, 1)
+	callbackCh := make(chan string, 1)
+	full := append(append([]string(nil), env...),
+		"RCS_SIM_HTTP_ADDR=127.0.0.1:0",
+		"RCS_SIM_CB_ADDR=127.0.0.1:0",
+		"RCS_SIM_PRINT_ADDRS=1",
+	)
+	p = startBinaryWithLines(t, "rcs-simulator", full, func(line string) {
+		if v, ok := strings.CutPrefix(line, "simulator-control-addr="); ok {
+			select {
+			case controlCh <- v:
+			default:
+			}
+		}
+		if v, ok := strings.CutPrefix(line, "simulator-callback-addr="); ok {
+			select {
+			case callbackCh <- v:
+			default:
+			}
+		}
+	})
+	controlAddr = waitPrintedAddr(t, controlCh, "rcs-simulator 控制地址", p)
+	// 打印行是完整 URL（含 scheme），统一成 host:port 与调用方拼接方式一致。
+	callbackAddr = strings.TrimPrefix(waitPrintedAddr(t, callbackCh, "rcs-simulator 回调地址", p), "http://")
+	return controlAddr, callbackAddr, p
+}
+
+// waitPrintedAddr 等待子进程打印的监听地址行；子进程退出或超时立即失败并带出证据。
+func waitPrintedAddr(t *testing.T, ch <-chan string, what string, p *e2eProcess) string {
+	t.Helper()
+	timeout := time.After(15 * time.Second)
+	for {
+		select {
+		case v := <-ch:
+			if v == "" {
+				t.Fatalf("子进程未打印 %s：%s", what, p.detail())
+			}
+			return v
+		case <-p.done:
+			// 打印行可能已就绪但退出更快，先取一次再判定失败。
+			select {
+			case v := <-ch:
+				if v != "" {
+					return v
+				}
+			default:
+			}
+			t.Fatalf("等待 %s 失败：%s", what, p.detail())
+		case <-timeout:
+			t.Fatalf("等待 %s 超时：%s", what, p.detail())
+		}
+	}
+}
+
+// waitTCP 轮询 TCP 端口可连（进程监听就绪）；被监视的子进程已退出时立即失败。
+func waitTCP(t *testing.T, addr, what string, watch ...*e2eProcess) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
+		if detail := watchExitedDetail(watch); detail != "" {
+			t.Fatalf("等待 %s 监听就绪失败（%s）：%s", what, addr, detail)
+		}
 		conn, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
 		if err == nil {
 			conn.Close()
@@ -103,7 +283,29 @@ func waitTCP(t *testing.T, addr, what string) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	t.Fatalf("等待 %s 监听就绪超时: %s", what, addr)
+	t.Fatalf("等待 %s 监听就绪超时: %s\n%s", what, addr, watchDetail(watch))
+}
+
+// watchExitedDetail 返回第一个已退出的被监视子进程证据（无则空串）。
+func watchExitedDetail(watch []*e2eProcess) string {
+	for _, p := range watch {
+		if ok, _ := p.exited(); ok {
+			return p.detail()
+		}
+	}
+	return ""
+}
+
+// watchDetail 汇总被监视子进程的现场信息（无监视时为空串）。
+func watchDetail(watch []*e2eProcess) string {
+	var b strings.Builder
+	for _, p := range watch {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString(p.detail())
+	}
+	return b.String()
 }
 
 // waitCond 轮询条件直到超时（失败时报告等待目标）。
@@ -272,14 +474,13 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 	// 嵌入式 MQTT broker（车辆/适配器共用）。
 	broker := startE2EBroker(t)
 
-	// 预分配全部监听端口（进程固定监听，避免日志解析依赖）。
+	// 预分配固定监听端口（进程固定监听，避免日志解析依赖）；仿真器的控制/回调端口
+	// 改由内核在子进程 bind 瞬间分配（见 startSimulatorPrinted）。
 	luaAddr := freePort(t)
 	periphAddr := freePort(t)
 	vdaAddr := freePort(t)
 	coreAddr := freePort(t)
 	apiAddr := freePort(t)
-	simCtrlAddr := freePort(t)
-	simCBAddr := freePort(t)
 
 	// 六进程启动：lua → periph → core → vda5050 → simulator → api。
 	// core 需要 lua/机器人/外设地址；vda5050 与 periph 通过 RCS_CORE_ADDR 上报；
@@ -322,12 +523,10 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 		"RCS_VDA_VEHICLE_TYPES=sim-agv-21=SIM-01",
 		"RCS_CORE_ADDR=" + coreAddr,
 	})
-	startBinary(t, "rcs-simulator", []string{
+	simCtrlAddr, simCBAddr, simProc := startSimulatorPrinted(t, []string{
 		"RCS_SIM_SITE_ID=" + siteID,
 		"RCS_SIM_WMS_CLIENT_ID=sim-wms-01",
 		"RCS_SIM_API_ADDR=http://" + apiAddr,
-		"RCS_SIM_CB_ADDR=" + simCBAddr,
-		"RCS_SIM_HTTP_ADDR=" + simCtrlAddr,
 		"RCS_SIM_MQTT_ADDR=" + broker,
 		"RCS_SIM_NS=rcs/sim",
 		"RCS_SIM_VEHICLES=sim-agv-21:2.1.0",
@@ -343,15 +542,16 @@ func TestSixServiceClosedLoopE2E(t *testing.T) {
 		"RCS_WMS_CALLBACK_CLIENT_ID=RCS-01",
 	})
 
-	// 就绪等待：全部监听端口可连；api 与仿真器探针返回 200。
+	// 就绪等待：全部监听端口可连；api 与仿真器探针返回 200（监视仿真器提前退出）。
 	for _, probe := range []struct{ addr, what string }{
 		{luaAddr, "rcs-lua"}, {periphAddr, "rcs-periph"}, {coreAddr, "rcs-core"},
-		{vdaAddr, "rcs-vda5050"}, {apiAddr, "rcs-api"}, {simCtrlAddr, "rcs-simulator 控制"},
+		{vdaAddr, "rcs-vda5050"}, {apiAddr, "rcs-api"},
 	} {
 		waitTCP(t, probe.addr, probe.what)
 	}
+	waitTCP(t, simCtrlAddr, "rcs-simulator 控制", simProc)
 	waitReady(t, "http://"+apiAddr+"/readyz", "rcs-api 就绪")
-	waitReady(t, "http://"+simCtrlAddr+"/readyz", "rcs-simulator 就绪")
+	waitReady(t, "http://"+simCtrlAddr+"/readyz", "rcs-simulator 就绪", simProc)
 
 	// 核心闭环前置：仿真车上线并把位置图节点 N1 上报到核心 device_states，
 	// 调度候选依赖车辆位置可达（Q01 验收前提，禁止夹具替代）。
@@ -531,11 +731,14 @@ func simBookingFinishedCount(t *testing.T, ctrlAddr, taskID string) int {
 	return n
 }
 
-// waitReady 轮询健康探针直到 200。
-func waitReady(t *testing.T, url, what string) {
+// waitReady 轮询健康探针直到 200；被监视的子进程已退出时立即失败。
+func waitReady(t *testing.T, url, what string, watch ...*e2eProcess) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
+		if detail := watchExitedDetail(watch); detail != "" {
+			t.Fatalf("等待 %s 失败（%s）：%s", what, url, detail)
+		}
 		resp, err := http.Get(url)
 		if err == nil {
 			body, _ := io.ReadAll(resp.Body)
@@ -546,7 +749,7 @@ func waitReady(t *testing.T, url, what string) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	t.Fatalf("等待 %s 超时", what)
+	t.Fatalf("等待 %s 超时（%s）\n%s", what, url, watchDetail(watch))
 }
 
 // simActionCounts 从仿真器 records 统计车辆物理动作类型计数（kind=action）。
