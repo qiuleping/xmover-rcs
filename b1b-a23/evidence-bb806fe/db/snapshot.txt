@@ -1,0 +1,30 @@
+== site_production_states
+mode | phase | protection_level | site_epoch | token_present | grant_id | reason | updated_by | updated_at
+ACTIVE_SYNC |  | ASYNC_WAL | 1 | True |  | 接入对账、双门禁与业务探针通过 | rcs-core | 2026-12-22 13:27:51.261449+08:00
+
+== current_site_epoch
+epoch | timeline_id | promoted_by | promoted_at
+1 | 1 | rcs-core | 2026-12-22 13:27:01.342521+08:00
+
+== site_epoch_policies
+coalesce
+
+== site_production_lease
+holder_node | holder_instance | mode | protection_tier | coalesce | epoch | heartbeat_at | expires_at | active
+node-b1b | boot-b1b | ACTIVE | ASYNC_WAL |  | 1 | 2026-12-22 13:32:27.263660+08:00 | 2026-12-22 13:32:33.263660+08:00 | True
+
+== degradation_grants
+grant_id | state | protection_level | approved_by | ticket | granted_at | expires_at | scope
+
+== console_grants
+principal_id | actions | has_sensitive | has_read
+dispatch-console | 10 | False | True
+ops-console | 11 | True | True
+
+== tasks
+count
+1
+
+== command_intents
+count
+0

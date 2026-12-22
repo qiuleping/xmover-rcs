@@ -1,0 +1,1 @@
+{"page":{"pageSize":50}, "inventoryBasis":"resource_authorizations ∩ (chargers ∪ device_occupancy ∪ 近24h设施命令)", "gaps":["FACILITY_MASTER_MISSING", "FACILITY_KIND_DERIVED"]}

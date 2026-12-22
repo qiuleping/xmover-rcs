@@ -1,0 +1,7 @@
+tasks          HTTP 200  requestId=4130587e2b1c1ddc  bytes=359
+devices        HTTP 200  requestId=85c12b7eb4966bf1  bytes=74
+facilities     HTTP 200  requestId=00549ba39aec37ea  bytes=188
+resources      HTTP 200  requestId=5fadd061a210188f  bytes=24
+waiting-graph  HTTP 200  requestId=71dfeb4e3bf6162e  bytes=133
+-- tasks 列表首条 taskId=task-a23-001
+taskDetail     HTTP 200  requestId=e20e6f10c8b17a90  bytes=394

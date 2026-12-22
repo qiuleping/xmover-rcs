@@ -1,0 +1,2 @@
+audit_id | site_id | request_id | principal_id | action | object_key | result | occurred_at
+23 | site-b1b | fc6b4006fb459061 | nogrant | system.read | site:site-b1b | denied:ACTION_ACCESS_DENIED | 2026-12-22 13:31:55.294231+08:00

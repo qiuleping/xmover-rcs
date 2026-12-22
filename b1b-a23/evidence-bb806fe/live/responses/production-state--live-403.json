@@ -1,0 +1,10 @@
+{
+  "status": 403,
+  "headers": {
+    "x-request-id": "fc6b4006fb459061",
+    "content-length": "147",
+    "date": "Tue, 22 Dec 2026 05:31:55 GMT",
+    "content-type": "application/json"
+  },
+  "body": "{\"code\":\"PermissionDenied\",\"msg\":\"ACTION_ACCESS_DENIED: 缺少 system.read 授权\",\"reason\":\"ACTION_ACCESS_DENIED\",\"requestId\":\"fc6b4006fb459061\"}\n"
+}

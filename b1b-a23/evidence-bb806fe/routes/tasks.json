@@ -1,0 +1,1 @@
+{"items":[{"taskId":"task-a23-001", "externalTaskId":"WMS-A23-001", "sourceId":"wms", "state":"TASK_ACCEPTED", "taskVersion":"1", "priorityClass":"TASK_PRIORITY_CLASS_UNSPECIFIED", "wmsStatus":{"state":"WAIT", "rawState":"wait"}, "createdAt":"2026-12-22T05:28:34.125519Z", "updatedAt":"2026-12-22T05:28:34.125519Z"}], "page":{"pageSize":50, "totalCount":"1"}}

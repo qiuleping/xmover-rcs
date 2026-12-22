@@ -1,0 +1,598 @@
+{
+  "generator": "a23-shots.mjs",
+  "generatedAt": "2026-12-22T05:32:25.804Z",
+  "mode": "live",
+  "implRef": "bb806fe",
+  "siteId": "site-b1b",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "baseUrl": "http://127.0.0.1:8080/console/",
+  "assertions": [
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "整页包含「读取时间（本地）」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "整页包含「requestId：」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "整页不含「字段级打码」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "整页不含「部分子块降级」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "整页不含「HA 未启用」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "整页不含「无权限：」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-mode 存在",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-gates 存在",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-epoch 存在",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-isolation 存在",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-grant 存在",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-reconciliation 存在",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-lease 存在",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-mode 含「ACTIVE_SYNC」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-mode 不含「无权限」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-mode 不含「无生产状态行」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-gates 含「写入放行（OPEN）」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-gates 含「模式/租约/两条门禁同时成立」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-gates 含「已放行」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-gates 含「dispatch 门禁」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-gates 含「已批准」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-gates 含「CHG-B1B」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-gates 不含「未放行」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-epoch 含「站点代次」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-epoch 含「observe」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-epoch 不含「无代次记录」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-lease 含「持有中」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-lease 含「node-b1b」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-lease 含「boot-b1b」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-lease 不含「未发现租约」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-grant 含「无降级授权」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-grant 不含「授权范围被服务端打码」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-isolation 含「未提供隔离证据」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-isolation 不含「无权限查看隔离证据」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-isolation 不含「读取失败」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-reconciliation 含「在途对账」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "#pv-reconciliation 含「activeTasks」",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": ".locked 命中 0 个（期望 0–0）",
+      "detail": ""
+    },
+    {
+      "case": "live-ops",
+      "ok": true,
+      "label": "用例结论：PASS",
+      "detail": "38/38 条断言通过，耗时 1354ms"
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "整页包含「字段级打码：无敏感授权（HTTP 200）」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "整页包含「redactedBlocks：isolationEvidence」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "整页不含「部分子块降级」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "整页不含「无权限：缺少动作码」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "#pv-mode 含「ACTIVE_SYNC」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "#pv-mode 含「已打码 1」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "#pv-mode 不含「无生产状态行」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "#pv-epoch 含「已打码 3」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "#pv-epoch 不含「无代次记录」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "#pv-gates 含「已打码 5」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "#pv-gates 含「写入放行（OPEN）」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "#pv-gates 含「已放行」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "#pv-gates 不含「未放行」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "#pv-lease 含「持有中」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "#pv-lease 含「已打码 3」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "#pv-lease 不含「未发现租约」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "#pv-isolation 含「无权限查看隔离证据」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "#pv-isolation 不含「未提供隔离证据」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "#pv-isolation 不含「读取失败」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "#pv-grant 含「无降级授权」",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": ".locked 命中 17 个（期望 15–40）",
+      "detail": ""
+    },
+    {
+      "case": "live-dispatch",
+      "ok": true,
+      "label": "用例结论：PASS",
+      "detail": "21/21 条断言通过，耗时 1064ms"
+    },
+    {
+      "case": "live-403",
+      "ok": true,
+      "label": "整页包含「无权限：缺少动作码 system.read（HTTP 403 PermissionDenied）」",
+      "detail": ""
+    },
+    {
+      "case": "live-403",
+      "ok": true,
+      "label": "整页包含「ACTION_ACCESS_DENIED」",
+      "detail": ""
+    },
+    {
+      "case": "live-403",
+      "ok": true,
+      "label": "整页包含「rcs_core.console_grants」",
+      "detail": ""
+    },
+    {
+      "case": "live-403",
+      "ok": true,
+      "label": "整页不含「无生产状态行」",
+      "detail": ""
+    },
+    {
+      "case": "live-403",
+      "ok": true,
+      "label": "#pv-mode 不存在",
+      "detail": ""
+    },
+    {
+      "case": "live-403",
+      "ok": true,
+      "label": "#pv-gates 不存在",
+      "detail": ""
+    },
+    {
+      "case": "live-403",
+      "ok": true,
+      "label": "#pv-epoch 不存在",
+      "detail": ""
+    },
+    {
+      "case": "live-403",
+      "ok": true,
+      "label": "#pv-isolation 不存在",
+      "detail": ""
+    },
+    {
+      "case": "live-403",
+      "ok": true,
+      "label": "#pv-grant 不存在",
+      "detail": ""
+    },
+    {
+      "case": "live-403",
+      "ok": true,
+      "label": "#pv-reconciliation 不存在",
+      "detail": ""
+    },
+    {
+      "case": "live-403",
+      "ok": true,
+      "label": "#pv-lease 不存在",
+      "detail": ""
+    },
+    {
+      "case": "live-403",
+      "ok": true,
+      "label": ".state.error 存在",
+      "detail": ""
+    },
+    {
+      "case": "live-403",
+      "ok": true,
+      "label": "用例结论：PASS",
+      "detail": "12/12 条断言通过，耗时 30386ms"
+    }
+  ],
+  "cases": [
+    {
+      "case": "live-ops",
+      "status": 200,
+      "requestId": "9161cf652153a77e",
+      "readMeta": "读取时间（本地）：2026-12-22 13:31:52 requestId：9161cf652153a77e",
+      "responseFile": "responses/production-state--live-ops.json"
+    },
+    {
+      "case": "live-dispatch",
+      "status": 200,
+      "requestId": "0b567f048f525745",
+      "readMeta": "读取时间（本地）：2026-12-22 13:31:54 requestId：0b567f048f525745",
+      "responseFile": "responses/production-state--live-dispatch.json"
+    },
+    {
+      "case": "live-403",
+      "status": 403,
+      "requestId": "fc6b4006fb459061",
+      "readMeta": "",
+      "responseFile": "responses/production-state--live-403.json"
+    }
+  ],
+  "summary": {
+    "total": 74,
+    "failed": 0,
+    "pass": true
+  },
+  "files": [
+    {
+      "name": "shots/live-ops.png",
+      "bytes": 338526,
+      "sha256": "7f131e23815ab9d4c8249c624d9dffe01ba74eed7f3d6fce5f2fe55a53f26592"
+    },
+    {
+      "name": "shots/meta--live-ops.png",
+      "bytes": 5423,
+      "sha256": "06d1f9aae96162f00f24ecc04308ed75843f3564067bfc3706001d8e880be7cc"
+    },
+    {
+      "name": "shots/card--pv-mode--live-ops.png",
+      "bytes": 28051,
+      "sha256": "d78a122f953c6bbeec234278479496059c57b0298de6ed9e124b6d8acf577159"
+    },
+    {
+      "name": "shots/card--pv-gates--live-ops.png",
+      "bytes": 81231,
+      "sha256": "ff681c4115f92498f79b65a14f201f2eaba274a0d84ae8e9abf4a3367a895ddb"
+    },
+    {
+      "name": "shots/card--pv-epoch--live-ops.png",
+      "bytes": 14279,
+      "sha256": "f25c32afc85d7bced0fe596b81fce4e1a914ae6b285d65fd2c3fd00e9c48ad13"
+    },
+    {
+      "name": "shots/card--pv-isolation--live-ops.png",
+      "bytes": 15588,
+      "sha256": "b6e1153f6f450b78838b72fa0c293b8f37a34fb06a1f6e46c5f24ca13797720c"
+    },
+    {
+      "name": "shots/card--pv-grant--live-ops.png",
+      "bytes": 10906,
+      "sha256": "dfa9d772c344acda4caf05fc0e58efb3090a530243cf3bc7297eca2d18e3d4b9"
+    },
+    {
+      "name": "shots/card--pv-reconciliation--live-ops.png",
+      "bytes": 21273,
+      "sha256": "3c9654043f0cdfaf73fcddd0f8f8748c3ec54040a5730ec906dfa4092e5dcd51"
+    },
+    {
+      "name": "shots/card--pv-lease--live-ops.png",
+      "bytes": 19275,
+      "sha256": "0c700adb84ca33cfd059f609ef8ee300ace23ddaa8824846de82103302d6be0b"
+    },
+    {
+      "name": "responses/production-state--live-ops.json",
+      "bytes": 1890,
+      "sha256": "ffe7a8a6c7344eae0d05ca5fd4fe29c1ea491b6ee4131fd00cbefc3b632fcbae"
+    },
+    {
+      "name": "shots/live-dispatch.png",
+      "bytes": 433269,
+      "sha256": "d9910852c0bd3f5b212b98af1b3968cf3a279a9a2691edfb867a95eddc43539a"
+    },
+    {
+      "name": "shots/meta--live-dispatch.png",
+      "bytes": 5633,
+      "sha256": "44903995d41a59b9f93498e907325c4129efac0e13a53fb8eb714fffd1f641a4"
+    },
+    {
+      "name": "shots/card--pv-mode--live-dispatch.png",
+      "bytes": 34783,
+      "sha256": "d2f4d3d3729903c166e69b8ec0ded2dff7fb4dd2d08bf837de7c7ce74ab0958c"
+    },
+    {
+      "name": "shots/card--pv-gates--live-dispatch.png",
+      "bytes": 95044,
+      "sha256": "5b3ebb17d1f69cd1f23abc9e9c285a4c1bad3cb23e48a7c86b9a3ddb9f793bcd"
+    },
+    {
+      "name": "shots/card--pv-epoch--live-dispatch.png",
+      "bytes": 23920,
+      "sha256": "cad56076b248a79690d9372561587deeb2ec55174909bd17830b21508d94c9a8"
+    },
+    {
+      "name": "shots/card--pv-isolation--live-dispatch.png",
+      "bytes": 35057,
+      "sha256": "780f25a88cd27cbec624636d7def0cdf39e1350d048c8716f528a2835f850a67"
+    },
+    {
+      "name": "shots/card--pv-grant--live-dispatch.png",
+      "bytes": 11269,
+      "sha256": "273b6400e619189fd12bcb838ebf99c5816e5bb7d5dbe357ee05b4ec30b5e270"
+    },
+    {
+      "name": "shots/card--pv-reconciliation--live-dispatch.png",
+      "bytes": 21375,
+      "sha256": "14587b0ed9b9c53f832a1bc968a23ae765d8e975d3b3145f763e3374239e5e5f"
+    },
+    {
+      "name": "shots/card--pv-lease--live-dispatch.png",
+      "bytes": 28552,
+      "sha256": "b50dae8adaa58c2fd0531ee1f4cdbc550657ea2f26bd01eb6f5da581545db98d"
+    },
+    {
+      "name": "responses/production-state--live-dispatch.json",
+      "bytes": 1650,
+      "sha256": "2ff46ff208471f25428b898eeb15487f496c65b6187b3210348d1162d2071b4f"
+    },
+    {
+      "name": "shots/live-403.png",
+      "bytes": 170790,
+      "sha256": "1b73bbd7cd489d7f7cfdbdc1c5e7c05c6b61ca2fe2758092d0fdc965d5a7835d"
+    },
+    {
+      "name": "responses/production-state--live-403.json",
+      "bytes": 370,
+      "sha256": "d1087720e52069f860ad96448782cdd03688a91ffa4d6a44c63eac997bf494fa"
+    }
+  ]
+}

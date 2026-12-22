@@ -1,0 +1,1 @@
+{"time":"2026-12-22T13:31:55.295069385+08:00","level":"INFO","msg":"console production-state access","service":"rcs-api","siteId":"site-b1b","path":"/api/v1/sites/site-b1b/console/production-state","siteId":"site-b1b","principalId":"nogrant","requestId":"fc6b4006fb459061","action":"system.read","result":"denied","durationMs":1}

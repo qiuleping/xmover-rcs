@@ -76,6 +76,8 @@ function loadChromium() {
 const T0 = '2026-12-22T02:10:00Z';
 const T1 = '2026-12-22T03:10:00Z';
 
+const PV_CARDS = ['pv-mode', 'pv-gates', 'pv-epoch', 'pv-isolation', 'pv-grant', 'pv-reconciliation', 'pv-lease'];
+
 const D06_FIELDS = [
   'mode.updatedBy',
   'epoch.timelineId', 'epoch.promotedBy', 'epoch.reason',
@@ -185,7 +187,8 @@ const CASES = [
       { kind: 'exists', sel: '#pv-lease' },
       { kind: 'text', sel: '#pv-mode', has: ['ACTIVE_SYNC', 'ASYNC_WAL', 'ops-lead', '是（不返回令牌原文）'], lacks: ['无权限', '无生产状态行'] },
       { kind: 'text', sel: '#pv-epoch', has: ['站点代次', 'observe', 'rcs-core'], lacks: ['无代次记录'] },
-      { kind: 'text', sel: '#pv-gates', has: ['两条文件门禁 + 一个派生写入态', '写入放行（OPEN）', '三项必要条件同时成立', '已放行', 'CHG-B1B'], lacks: ['未放行'] },
+      // bb806fe：#36 把派生 write 改成「ingress 与 dispatch 同时批准」，hint 与判定依据文案随之变化。
+      { kind: 'text', sel: '#pv-gates', has: ['ingress / dispatch（write 由租约+代次+门禁派生）', '写入放行（OPEN）', '模式/租约/两条门禁同时成立', '已放行', 'CHG-B1B', 'dispatch 门禁', '已批准'], lacks: ['未放行', '三项必要条件同时成立'] },
       { kind: 'order', sel: '#pv-gates table.data tbody tr td:first-of-type', first: 'ingress', second: 'dispatch' },
       { kind: 'text', sel: '#pv-lease', has: ['持有中', 'node-a', 'boot-b1b', 'grant-lease-1'], lacks: ['未发现租约'] },
       { kind: 'text', sel: '#pv-grant', has: ['当前有效', 'grant-d06', '授权范围（scopeJson', 'CHG-D06'], lacks: ['授权范围被服务端打码', '无降级授权'] },
@@ -319,6 +322,126 @@ const CASES = [
       { kind: 'text', sel: '#pv-lease', has: ['未发现租约'], lacks: [] },
       { kind: 'text', sel: '#pv-grant', has: ['无降级授权'], lacks: [] },
       { kind: 'text', sel: '#pv-isolation', has: ['未提供隔离证据'], lacks: ['读取失败', '无权限查看隔离证据'] },
+    ],
+  },
+  {
+    id: 'c8-write-dispatch-denied',
+    desc: 'bb806fe 新口径：ingress 已批准但 dispatch 未批准 → 派生写入态 CLOSED（停写以 dispatch 失效为准）',
+    role: 'ops',
+    token: 'console-ops',
+    state: () => {
+      const s = fullState();
+      s.gates = s.gates.map((g) => (g.gate === 'dispatch' ? { ...g, approved: false, reason: 'dispatch 已撤销' } : g));
+      return s;
+    },
+    waitFor: '#pv-gates',
+    expects: [
+      { kind: 'text', sel: '#pv-gates', has: ['写入受限（CLOSED）', '存在未满足的写入条件（停写以 dispatch 失效为准）', '未放行', 'dispatch 门禁', '未批准'], lacks: ['写入放行（OPEN）'] },
+      { kind: 'body', has: [], lacks: ['部分子块降级展示'] },
+    ],
+  },
+  {
+    id: 'c9-gates-unavailable-only',
+    desc: 'bb806fe 新口径：gates 仅在 unavailableBlocks（块已完整下发）→ 不按整块降级，write 仍可 OPEN',
+    role: 'ops',
+    token: 'console-ops',
+    state: () => {
+      const s = fullState();
+      s.unavailableBlocks = ['gates'];
+      s.gates = s.gates.map((g) => (g.gate === 'ingress' ? { ...g, error: 'gates[1].approvers 读取超时（逐项）' } : g));
+      return s;
+    },
+    waitFor: '#pv-gates',
+    expects: [
+      { kind: 'text', sel: '#pv-gates', has: ['unavailableBlocks', '不按整块降级处理', '写入放行（OPEN）', 'gates[1].approvers 读取超时（逐项）'], lacks: ['本次未下发门禁条目', '写入态未知（UNKNOWN）'] },
+      { kind: 'body', has: [], lacks: ['部分子块降级展示'] },
+    ],
+  },
+  {
+    id: 'c10-gates-block-error',
+    desc: 'bb806fe 新口径：blockErrors 含 gates → 表格按已下发条目渲染、缺失字段「未下发」占位，write 一律 UNKNOWN',
+    role: 'ops',
+    token: 'console-ops',
+    state: () => {
+      const s = fullState();
+      delete s.gates;
+      s.gates = [{ gate: 'ingress', approved: true, epoch: '1', error: '门禁文件读取超时' }];
+      s.blockErrors = [{ block: 'gates', code: 'BLOCK_UNAVAILABLE', message: '门禁子块读取失败' }];
+      s.unavailableBlocks = ['gates'];
+      return s;
+    },
+    waitFor: '#pv-gates',
+    expects: [
+      { kind: 'body', has: ['部分子块降级展示（可重试）'], lacks: [] },
+      { kind: 'text', sel: '#pv-gates', has: ['门禁子块读失败（可重试）', '写入态未知（UNKNOWN）', '三重门禁读取失败', '未下发', '门禁自身错误：见上方降级提示'], lacks: ['写入放行（OPEN）', '本次未下发门禁条目'] },
+    ],
+  },
+];
+
+// LIVE_CASES 是真实环境（rcs-api + 真库）的断言集。与 fixture 的差别：
+//   1) 降级授权在空库下不存在 → 授权卡必须是「无降级授权」，不能套 fixture 的「已打码 3」；
+//   2) 只采真响应，不做任何打桩；响应原文逐案落盘，供 A23 与库内比对。
+const LIVE_CASES = [
+  {
+    id: 'live-ops',
+    desc: '运维主体（system.read + system.read.sensitive）：七卡全量、无灰锁',
+    role: 'ops',
+    token: 'ops-token',
+    cards: true,
+    waitFor: '#pv-mode',
+    expects: [
+      { kind: 'body', has: ['读取时间（本地）', 'requestId：'], lacks: ['字段级打码', '部分子块降级', 'HA 未启用', '无权限：'] },
+      { kind: 'exists', sel: '#pv-mode' },
+      { kind: 'exists', sel: '#pv-gates' },
+      { kind: 'exists', sel: '#pv-epoch' },
+      { kind: 'exists', sel: '#pv-isolation' },
+      { kind: 'exists', sel: '#pv-grant' },
+      { kind: 'exists', sel: '#pv-reconciliation' },
+      { kind: 'exists', sel: '#pv-lease' },
+      { kind: 'text', sel: '#pv-mode', has: ['ACTIVE_SYNC'], lacks: ['无权限', '无生产状态行'] },
+      { kind: 'text', sel: '#pv-gates', has: ['写入放行（OPEN）', '模式/租约/两条门禁同时成立', '已放行', 'dispatch 门禁', '已批准', 'CHG-B1B'], lacks: ['未放行'] },
+      { kind: 'text', sel: '#pv-epoch', has: ['站点代次', 'observe'], lacks: ['无代次记录'] },
+      { kind: 'text', sel: '#pv-lease', has: ['持有中', 'node-b1b', 'boot-b1b'], lacks: ['未发现租约'] },
+      { kind: 'text', sel: '#pv-grant', has: ['无降级授权'], lacks: ['授权范围被服务端打码'] },
+      { kind: 'text', sel: '#pv-isolation', has: ['未提供隔离证据'], lacks: ['无权限查看隔离证据', '读取失败'] },
+      { kind: 'text', sel: '#pv-reconciliation', has: ['在途对账', 'activeTasks'], lacks: [] },
+      { kind: 'count', sel: '.locked', min: 0, max: 0 },
+    ],
+  },
+  {
+    id: 'live-dispatch',
+    desc: '调度员主体（仅 system.read）：灰锁 + 隔离证据整块打码，且 0 个 403',
+    role: 'dispatcher',
+    token: 'dispatch-token',
+    cards: true,
+    waitFor: '#pv-mode',
+    expects: [
+      { kind: 'body', has: ['字段级打码：无敏感授权（HTTP 200）', 'redactedBlocks：isolationEvidence'], lacks: ['部分子块降级', '无权限：缺少动作码'] },
+      { kind: 'text', sel: '#pv-mode', has: ['ACTIVE_SYNC', '已打码 1'], lacks: ['无生产状态行'] },
+      { kind: 'text', sel: '#pv-epoch', has: ['已打码 3'], lacks: ['无代次记录'] },
+      { kind: 'text', sel: '#pv-gates', has: ['已打码 5', '写入放行（OPEN）', '已放行'], lacks: ['未放行'] },
+      { kind: 'text', sel: '#pv-lease', has: ['持有中', '已打码 3'], lacks: ['未发现租约'] },
+      { kind: 'text', sel: '#pv-isolation', has: ['无权限查看隔离证据'], lacks: ['未提供隔离证据', '读取失败'] },
+      { kind: 'text', sel: '#pv-grant', has: ['无降级授权'], lacks: [] },
+      { kind: 'count', sel: '.locked', min: 15, max: 40 },
+    ],
+  },
+  {
+    id: 'live-403',
+    desc: '越权三件套之页面：nogrant 令牌缺 system.read → 整页红态，七卡全不渲染',
+    role: 'dispatcher',
+    token: 'nogrant-token',
+    waitFor: '.state.error',
+    expects: [
+      { kind: 'body', has: ['无权限：缺少动作码 system.read（HTTP 403 PermissionDenied）', 'ACTION_ACCESS_DENIED', 'rcs_core.console_grants'], lacks: ['无生产状态行'] },
+      { kind: 'absent', sel: '#pv-mode' },
+      { kind: 'absent', sel: '#pv-gates' },
+      { kind: 'absent', sel: '#pv-epoch' },
+      { kind: 'absent', sel: '#pv-isolation' },
+      { kind: 'absent', sel: '#pv-grant' },
+      { kind: 'absent', sel: '#pv-reconciliation' },
+      { kind: 'absent', sel: '#pv-lease' },
+      { kind: 'exists', sel: '.state.error' },
     ],
   },
 ];
@@ -498,13 +621,13 @@ async function main() {
 
   const results = [];
   const shots = [];
+  const caseMeta = [];
   let failed = 0;
 
-  // live 模式：只跑一套断言（由 --expect 指定），不写死任何服务端状态。
-  const liveCaseId = args.expect || 'c1-ops-full';
+  // live 模式跑 LIVE_CASES（真响应）；--expect 可只跑其中一条。
   const cases = mode === 'fixture'
     ? CASES.filter((c) => !only || only.includes(c.id))
-    : CASES.filter((c) => c.id === liveCaseId);
+    : LIVE_CASES.filter((c) => (!only || only.includes(c.id)) && (!args.expect || c.id === args.expect));
 
   for (const c of cases) {
     const caseRole = args.role || c.role;
@@ -519,6 +642,15 @@ async function main() {
     page.on('pageerror', (err) => {
       results.push({ case: c.id, ok: false, label: '页面 JS 异常', detail: err.message });
       failed += 1;
+    });
+
+    // 抓 production-state 响应原文：fixture 用于核对打桩内容，live 是 A23 与库内比对的原始证据。
+    let prodResp = null;
+    page.on('response', async (resp) => {
+      if (!resp.url().includes('/console/production-state')) return;
+      try {
+        prodResp = { status: resp.status(), headers: resp.headers(), body: await resp.text() };
+      } catch { /* 响应体不可读时留空，不影响断言 */ }
     });
 
     if (mode === 'fixture') {
@@ -568,17 +700,45 @@ async function main() {
     await page.screenshot({ path: path.join(outDir, shot), fullPage: true });
     shots.push(shot);
 
-    // 全量用例额外给七卡各出一张单卡图，供 A23 分卡归档。
-    if (c.id === 'c1-ops-full') {
-      for (const id of ['pv-mode', 'pv-gates', 'pv-epoch', 'pv-isolation', 'pv-grant', 'pv-reconciliation', 'pv-lease']) {
+    // 元信息条（读取时间 + requestId）单独出图：每张卡截图都要能对上同一刻的请求。
+    const metaText = (await page.locator('#pv-read-meta').innerText().catch(() => ''))
+      .replace(/\s+/g, ' ').trim();
+    if (metaText) {
+      const metaShot = path.join('shots', `meta--${c.id}.png`);
+      const metaLoc = page.locator('#pv-read-meta').first();
+      if (await metaLoc.count()) {
+        await metaLoc.screenshot({ path: path.join(outDir, metaShot) }).catch(() => {});
+        shots.push(metaShot);
+      }
+    }
+
+    // 七卡分卡图：fixture 全量用例与 live 两个角色都出。
+    if (c.cards || c.id === 'c1-ops-full') {
+      for (const id of PV_CARDS) {
         const loc = page.locator(`#${id}`).first();
         if (await loc.count()) {
-          const name = path.join('shots', `card--${id}.png`);
+          const name = path.join('shots', `card--${id}--${c.id}.png`);
           await loc.screenshot({ path: path.join(outDir, name) });
           shots.push(name);
         }
       }
     }
+
+    // 响应原文落盘（含状态码与 X-Request-Id），供 A23 与库内逐项比对。
+    let respFile = '';
+    if (prodResp) {
+      await fsp.mkdir(path.join(outDir, 'responses'), { recursive: true });
+      respFile = path.join('responses', `production-state--${c.id}.json`);
+      await fsp.writeFile(path.join(outDir, respFile), JSON.stringify(prodResp, null, 2));
+      shots.push(respFile);
+    }
+    caseMeta.push({
+      case: c.id,
+      status: prodResp ? prodResp.status : 0,
+      requestId: prodResp ? (prodResp.headers['x-request-id'] || '') : '',
+      readMeta: metaText,
+      responseFile: respFile,
+    });
 
     const caseOk = rec.every((r) => r.ok);
     for (const r of rec) {
@@ -677,6 +837,7 @@ async function main() {
     viewport,
     baseUrl: base,
     assertions: results,
+    cases: caseMeta,
     summary: {
       total: results.length,
       failed,

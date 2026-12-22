@@ -1,0 +1,5 @@
+8792ccbdc64b15729d1c261c53a4c677ba80127d3011327e19a5f065eb4fa50c  ingress.approved  mode=600
+8792ccbdc64b15729d1c261c53a4c677ba80127d3011327e19a5f065eb4fa50c  dispatch.approved  mode=600
+8792ccbdc64b15729d1c261c53a4c677ba80127d3011327e19a5f065eb4fa50c  ingress.json  mode=644
+8792ccbdc64b15729d1c261c53a4c677ba80127d3011327e19a5f065eb4fa50c  dispatch.json  mode=644
+fence-evidence.json 不存在（隔离证据按口径为 present=false，且只对运维可见）

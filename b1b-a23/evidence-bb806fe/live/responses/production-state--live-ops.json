@@ -1,0 +1,10 @@
+{
+  "status": 200,
+  "headers": {
+    "x-request-id": "9161cf652153a77e",
+    "content-length": "1471",
+    "date": "Tue, 22 Dec 2026 05:31:52 GMT",
+    "content-type": "application/json"
+  },
+  "body": "{\"mode\":{\"exists\":true, \"mode\":\"ACTIVE_SYNC\", \"protectionLevel\":\"ASYNC_WAL\", \"reason\":\"接入对账、双门禁与业务探针通过\", \"siteEpoch\":\"1\", \"updatedBy\":\"rcs-core\", \"updatedAt\":\"2026-12-22T05:27:51.261449Z\", \"leaseTokenPresent\":true}, \"epoch\":{\"epoch\":\"1\", \"timelineId\":\"1\", \"hasEpoch\":true, \"enforcement\":\"observe\", \"promotedAt\":\"2026-12-22T05:27:01.342521Z\", \"promotedBy\":\"rcs-core\", \"reason\":\"promote\"}, \"gates\":[{\"gate\":\"ingress\", \"approved\":true, \"siteId\":\"site-b1b\", \"bootId\":\"boot-b1b\", \"epoch\":\"1\", \"actor\":\"ops-lead\", \"ticket\":\"CHG-B1B-001\", \"approvers\":[\"ops-a\", \"ops-b\"], \"scope\":\"site\", \"approvedAt\":\"2026-12-22T05:26:58Z\", \"expiresAt\":\"2026-12-22T07:26:58Z\", \"reason\":\"A23 证据采集\"}, {\"gate\":\"dispatch\", \"approved\":true, \"siteId\":\"site-b1b\", \"bootId\":\"boot-b1b\", \"epoch\":\"1\", \"actor\":\"ops-lead\", \"ticket\":\"CHG-B1B-001\", \"approvers\":[\"ops-a\", \"ops-b\"], \"scope\":\"site\", \"approvedAt\":\"2026-12-22T05:26:58Z\", \"expiresAt\":\"2026-12-22T07:26:58Z\", \"reason\":\"A23 证据采集\"}], \"lease\":{\"found\":true, \"active\":true, \"holderNode\":\"node-b1b\", \"holderInstance\":\"boot-b1b\", \"mode\":\"ACTIVE\", \"protectionTier\":\"ASYNC_WAL\", \"epoch\":\"1\", \"heartbeatAt\":\"2026-12-22T05:31:51.265009Z\", \"expiresAt\":\"2026-12-22T05:31:57.265009Z\"}, \"degradedGrant\":{}, \"isolationEvidence\":{\"path\":\"/tmp/b1b/gates/fence-evidence.json\", \"readAt\":\"2026-12-22T05:31:52.788556175Z\"}, \"reconciliation\":{\"activeTasks\":1, \"checkedAt\":\"2026-12-22T05:31:52.788595782Z\"}, \"haEnabled\":true}"
+}
