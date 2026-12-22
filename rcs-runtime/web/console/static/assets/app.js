@@ -278,15 +278,13 @@ function render() {
   </div>`;
 
   const root = app.querySelector('#page-root');
-  if (!can(r, meta.perm)) {
-    // D18 六视图（system/takeover）页面本身不改权限，但要让用户看懂缺什么：
-    // 默认「调度员」没有 system.read，需要切到运营只读角色。
-    const permHint = (parsed.head === 'system' && ctx.sub === 'takeover')
-      ? '六视图需要动作码 system.read（运营只读角色：只读访客 / 运维）；默认「调度员」不含该动作码，可在左侧「角色」切换后重试。'
-      : '';
+  // 页面闸：优先用页面模块导出的 permFor(ctx)；返回空串表示该页面不做本地闸，
+  // 只依赖服务端结果（401/403/200），避免前端预设与服务端判定冲突（B1a F1）。
+  const pagePerm = mod.permFor ? mod.permFor(ctx) : meta.perm;
+  if (pagePerm && !can(r, pagePerm)) {
     root.innerHTML = `<div class="card"><div class="card-body">
-      ${notice('warn', `权限不足：需要动作码 ${esc(meta.perm)}（${esc(permLabel(meta.perm))}）`,
-        `${permHint ? `${permHint}<br>` : ''}控制台按钮按 22 契约 §3.2 的动作码收敛，服务端会在 rcs-core 的 console_grants 中校验 SITE 级授权行，`
+      ${notice('warn', `权限不足：需要动作码 ${esc(pagePerm)}（${esc(permLabel(pagePerm))}）`,
+        '控制台按钮按 22 契约 §3.2 的动作码收敛，服务端会在 rcs-core 的 console_grants 中校验 SITE 级授权行，'
         + '缺失时返回 403 ACTION_ACCESS_DENIED；区域级（DOMAIN/AREA）授权行本期不参与鉴权。')}
       <div class="mt10"><button class="btn sm" data-go="#/overview">返回总览</button></div>
     </div></div>`;

@@ -12,6 +12,15 @@ export function badge(text, tone = '', title = '') {
   return `<span class="badge ${tone}" ${title ? `title="${esc(title)}"` : ''}>${esc(text)}</span>`;
 }
 
+// lockedValue 渲染字段级打码的灰锁占位（22-1 §9.1 三态之一：无敏感授权）。
+// 与「—」（未发生/未知/缺失）区分：灰锁表示服务端按 redactedFields 省略了该字段，
+// 语义是「无权限读取」，不是空数据，也不触发自动重试。字段路径放 title 与卡片脚注，
+// 徽标本身只显示「无权限」，避免在窄卡片里撑破表格。
+export function lockedValue(field = '', tip = '') {
+  const title = tip || `无权限读取${field ? `：${field}` : ''}（服务端按 redactedFields 打码，需要动作码 system.read.sensitive）`;
+  return `<span class="locked" title="${esc(title)}"><span class="lock-glyph" aria-hidden="true"></span>无权限</span>`;
+}
+
 const TASK_STATE = {
   TASK_ACCEPTED: ['已受理', 'info'],
   TASK_WAITING_DEPENDENCY: ['等依赖', 'warn'],
