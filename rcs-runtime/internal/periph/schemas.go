@@ -6,6 +6,8 @@ package periph
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -13,6 +15,7 @@ import (
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 	"rcs.local/runtime/internal/periph/conveyor"
+	"rcs.local/runtime/internal/periph/elevator"
 	"rcs.local/runtime/internal/periph/gate"
 )
 
@@ -21,7 +24,8 @@ type actionSchema struct {
 	actionType      string
 	parameterSchema string
 	required        []string        // 必填业务参数（Struct 字符串字段）
-	enum            map[string]bool // 枚举校验（如 direction）
+	enumKey         string          // 需要枚举校验的参数名（如 direction、doorSide）
+	enum            map[string]bool // 枚举校验取值
 }
 
 // schemas 是已登记的动作 Schema（现场新增动作由项目联调冻结后登记）。
@@ -40,15 +44,37 @@ var schemas = []actionSchema{
 		required: []string{"passageResourceId"}},
 	{actionType: gate.ActionReset, parameterSchema: gate.SchemaID(gate.ActionReset),
 		required: []string{"maintenanceAuthorizationId"}},
-	// lift.request_floor 是机器人电梯的既有客户端契约（兼容动作名）。
-	{actionType: "lift.request_floor", parameterSchema: "rcs.lift.request_floor.v1",
+	{actionType: elevator.ActionCall, parameterSchema: elevator.SchemaID(elevator.ActionCall),
+		required: []string{"vehicleId", "handoffId", "sourceFloorId", "doorSide"},
+		enumKey:  "doorSide", enum: map[string]bool{"FRONT": true, "REAR": true}},
+	{actionType: elevator.ActionBoarded, parameterSchema: elevator.SchemaID(elevator.ActionBoarded),
+		required: []string{"vehicleId", "handoffId"}},
+	{actionType: elevator.ActionClose, parameterSchema: elevator.SchemaID(elevator.ActionClose),
+		required: []string{"handoffId", "doorSide"},
+		enumKey:  "doorSide", enum: map[string]bool{"FRONT": true, "REAR": true}},
+	{actionType: elevator.ActionMove, parameterSchema: elevator.SchemaID(elevator.ActionMove),
+		required: []string{"vehicleId", "handoffId", "targetFloorId", "doorSide"},
+		enumKey:  "doorSide", enum: map[string]bool{"FRONT": true, "REAR": true}},
+	{actionType: elevator.ActionOpen, parameterSchema: elevator.SchemaID(elevator.ActionOpen),
+		required: []string{"handoffId", "doorSide"},
+		enumKey:  "doorSide", enum: map[string]bool{"FRONT": true, "REAR": true}},
+	{actionType: elevator.ActionExited, parameterSchema: elevator.SchemaID(elevator.ActionExited),
+		required: []string{"vehicleId", "handoffId"}},
+	{actionType: elevator.ActionClear, parameterSchema: elevator.SchemaID(elevator.ActionClear),
+		required: []string{"handoffId"}},
+	{actionType: elevator.ActionRelease, parameterSchema: elevator.SchemaID(elevator.ActionRelease),
+		required: []string{"vehicleId", "handoffId"}},
+	{actionType: elevator.ActionReset, parameterSchema: elevator.SchemaID(elevator.ActionReset),
+		required: []string{"maintenanceAuthorizationId"}},
+	// lift.request_floor 是 elevator.call 的兼容别名（D12-Δ1：lift 仅为 elevator 旧名）。
+	{actionType: elevator.ActionRequestFloor, parameterSchema: elevator.SchemaID(elevator.ActionRequestFloor),
 		required: []string{"targetFloorId", "handoffId"}},
 	// 输送线（24 §7.1/§7.2 与 D12-P6）：申请按方向写 1/8，驶入写 2，退出写 4，
 	// 释放按 profile 清零；vehicleId 用于工位占用归属，tailClear/transferSucceeded
 	// 由驱动在写入前强制校验（布尔参数不进必填字符串表）。
 	{actionType: conveyor.ActionRequestTransfer, parameterSchema: conveyor.SchemaID(conveyor.ActionRequestTransfer),
 		required: []string{"handoverId", "loadId", "stationPointId", "direction", "vehicleId"},
-		enum:     map[string]bool{"LOAD": true, "UNLOAD": true}},
+		enumKey:  "direction", enum: map[string]bool{"LOAD": true, "UNLOAD": true}},
 	{actionType: conveyor.ActionEnter, parameterSchema: conveyor.SchemaID(conveyor.ActionEnter),
 		required: []string{"handoverId", "stationPointId", "vehicleId"}},
 	{actionType: conveyor.ActionLeave, parameterSchema: conveyor.SchemaID(conveyor.ActionLeave),
@@ -88,11 +114,11 @@ var schemas = []actionSchema{
 }
 
 // capabilityActions 是设施类型支持的动作矩阵（顺序即能力查询返回顺序）。
-// 键为规范化后的设施类型（lift→elevator）；门与输送线动作矩阵分别取自
-// gate/conveyor 包常量，避免与 P4/P6 驱动的能力列表漂移。
+// 键为规范化后的设施类型（lift→elevator）；门/电梯/输送线动作矩阵分别取自
+// gate/elevator/conveyor 包常量，避免与 P4/P5/P6 驱动的能力列表漂移。
 var capabilityActions = map[string][]string{
 	KindGate:     gate.ActionTypes(),
-	KindElevator: {"lift.request_floor"},
+	KindElevator: elevator.ActionTypes(),
 	KindConveyor: conveyor.ActionTypes(),
 	KindCharger:  {"charger.start", "charger.stop", "charger.stop_only", "charger.release"},
 	KindCargoLift: {"cargoLift.request_dropoff", "cargoLift.request_pickup",
@@ -133,14 +159,24 @@ func validateAction(action *rcsv1.DeviceAction) error {
 		}
 	}
 	if sc.enum != nil {
-		dir := params.GetFields()["direction"].GetStringValue()
-		if !sc.enum[dir] {
+		value := params.GetFields()[sc.enumKey].GetStringValue()
+		if !sc.enum[value] {
 			return status.Error(codes.InvalidArgument,
-				fmt.Sprintf("INVALID_REQUEST: 动作 %s 参数 direction=%s 非法（LOAD/UNLOAD）",
-					action.GetActionType(), dir))
+				fmt.Sprintf("INVALID_REQUEST: 动作 %s 参数 %s=%s 非法（%s）",
+					action.GetActionType(), sc.enumKey, value, enumValues(sc.enum)))
 		}
 	}
 	return nil
+}
+
+// enumValues 返回枚举合法取值（稳定顺序，报错信息用）。
+func enumValues(enum map[string]bool) string {
+	values := make([]string, 0, len(enum))
+	for value := range enum {
+		values = append(values, value)
+	}
+	sort.Strings(values)
+	return strings.Join(values, "/")
 }
 
 // capabilitiesFor 返回设施类型支持的动作能力矩阵（lift 按 elevator 兼容别名处理）。

@@ -16,9 +16,12 @@ import (
 // 25 V12-D1）：配置里写 lift 会规范化为 elevator，动作仍兼容 lift.request_floor；
 // 货物提升机使用独立 KindCargoLift，禁止复用 lift，避免同名把电梯命令发到提升机。
 const (
-	KindGate      = "gate"
+	KindGate = "gate"
+	// KindElevator 是机器人电梯的正式 kind（D12-Δ1 命名冻结）。
+	KindElevator = "elevator"
+	// KindLift 是 KindElevator 的兼容别名：现网 `elev-01:lift` 继续可用，
+	// 别名永不接受 cargoLift.*（货物提升机走独立 kind）。
 	KindLift      = "lift"
-	KindElevator  = "elevator"
 	KindConveyor  = "conveyor"
 	KindCharger   = "charger"
 	KindCargoLift = "cargoLift"
@@ -299,8 +302,9 @@ func checkProfileKind(profileID, kind string) error {
 		return nil
 	case strings.HasPrefix(profileID, "gate."), strings.HasPrefix(profileID, "elevator."),
 		strings.HasPrefix(profileID, "conveyor."), strings.HasPrefix(profileID, "cargoLift."):
-		// 门（P4）/提升机（P7）驱动已交付但未登记进 profile 工厂（由 RegisterDriver
-		// 注入），电梯（P5）/输送线（P6）现场驱动未交付：显式拒绝而不是回落模拟驱动。
+		// 门（P4）/提升机（P7）/电梯（P5）驱动已交付但未登记进 profile 工厂
+		// （由 RegisterDriver 注入），输送线（P6）现场驱动未交付：
+		// 显式拒绝而不是回落模拟驱动。
 		return fmt.Errorf("profile %q 未接入驱动工厂（现场驱动需注入或尚未交付）", profileID)
 	}
 	return fmt.Errorf("profile %q 未登记", profileID)

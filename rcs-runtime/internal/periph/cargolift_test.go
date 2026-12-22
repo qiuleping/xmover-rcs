@@ -143,7 +143,8 @@ func TestCargoLiftCapabilitiesAndSchema(t *testing.T) {
 	if err := validateAction(badSchema); err == nil {
 		t.Error("Schema 与动作不匹配应被拒绝")
 	}
-	// 兼容别名：lift.request_floor 仍合法，且电梯能力矩阵不含 cargoLift.*。
+	// 兼容别名：lift.request_floor 仍合法；电梯能力矩阵（elevator/lift 共用）
+	// 里不得混入任何 cargoLift.* 动作。
 	legacy := &rcsv1.DeviceAction{
 		ActionType: "lift.request_floor",
 		Parameters: cargoParamsOf(t, map[string]any{"targetFloorId": "F2", "handoffId": "H1"}),
@@ -152,7 +153,7 @@ func TestCargoLiftCapabilitiesAndSchema(t *testing.T) {
 		t.Errorf("lift.request_floor 兼容别名应通过: %v", err)
 	}
 	for _, cap := range capabilitiesFor(KindLift) {
-		if cap.GetActionType() != "lift.request_floor" {
+		if strings.HasPrefix(cap.GetActionType(), "cargoLift.") {
 			t.Errorf("电梯能力被提升机动作污染: %s", cap.GetActionType())
 		}
 	}
