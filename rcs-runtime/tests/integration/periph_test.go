@@ -91,11 +91,11 @@ func TestPeriphFourFacilitiesHandshake(t *testing.T) {
 		"door-01:gate", "elev-01:lift", "roll-01:conveyor", "charge-01:charger",
 	})
 
-	// 能力矩阵按设施类型。
+	// 能力矩阵按设施类型：门已扩展到开门/关门/常开/常闭/维护复位。
 	caps, err := client.GetCapabilities(ctx, &rcsv1.DeviceRequest{
 		Context: periphCtx("site-a"), DeviceId: "door-01",
 	})
-	if err != nil || len(caps.GetActions()) != 1 ||
+	if err != nil || len(caps.GetActions()) != 6 ||
 		caps.GetActions()[0].GetActionType() != "gate.request_passage" {
 		t.Fatalf("门能力错误: %v %+v", err, caps)
 	}

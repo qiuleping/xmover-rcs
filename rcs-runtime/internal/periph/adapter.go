@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/periph/gate"
 	"rcs.local/runtime/internal/platform"
 )
 
@@ -65,6 +66,19 @@ func NewService(cfg Config) *Service {
 		}
 	}
 	return s
+}
+
+// RegisterDriver 在服务启动前替换设备驱动（现场驱动或测试注入）。设备必须已
+// 在配置中登记；替换只允许发生在 Serve 之前，避免并发读写驱动引用。
+func (s *Service) RegisterDriver(deviceID string, driver Driver) bool {
+	d := s.device(deviceID)
+	if d == nil || driver == nil {
+		return false
+	}
+	d.mu.Lock()
+	d.driver = driver
+	d.mu.Unlock()
+	return true
 }
 
 // quota 是工作额度（有界并发）。
@@ -277,6 +291,12 @@ func (s *Service) SendCommand(ctx context.Context, req *rcsv1.SendCommandRequest
 	}
 	if err := checkSession(d, req.GetTarget()); err != nil {
 		return nil, err
+	}
+	// 维护复位只接受核心经维护授权送出的动作；非核心角色在物理写前拒绝（P-21）。
+	if action.GetActionType() == gate.ActionReset {
+		if err := platform.CheckPeerRole(ctx, "core"); err != nil {
+			return nil, err
+		}
 	}
 	// 动作 Schema 校验（未登记动作或参数缺失明确拒绝）。
 	if err := validateAction(action); err != nil {

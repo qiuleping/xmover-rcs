@@ -11,6 +11,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
+	"rcs.local/runtime/internal/periph/gate"
 )
 
 // actionSchema 描述一个设施动作：参数 Schema ID 与必填业务参数。
@@ -23,8 +24,18 @@ type actionSchema struct {
 
 // schemas 是已登记的动作 Schema（现场新增动作由项目联调冻结后登记）。
 var schemas = []actionSchema{
-	{actionType: "gate.request_passage", parameterSchema: "rcs.gate.request_passage.v1",
+	{actionType: gate.ActionRequestPassage, parameterSchema: gate.SchemaID(gate.ActionRequestPassage),
 		required: []string{"vehicleId", "passageResourceId"}},
+	{actionType: gate.ActionOpen, parameterSchema: gate.SchemaID(gate.ActionOpen),
+		required: []string{"passageResourceId"}},
+	{actionType: gate.ActionClose, parameterSchema: gate.SchemaID(gate.ActionClose),
+		required: []string{"passageResourceId"}},
+	{actionType: gate.ActionHoldOpen, parameterSchema: gate.SchemaID(gate.ActionHoldOpen),
+		required: []string{"passageResourceId"}},
+	{actionType: gate.ActionHoldClose, parameterSchema: gate.SchemaID(gate.ActionHoldClose),
+		required: []string{"passageResourceId"}},
+	{actionType: gate.ActionReset, parameterSchema: gate.SchemaID(gate.ActionReset),
+		required: []string{"maintenanceAuthorizationId"}},
 	{actionType: "lift.request_floor", parameterSchema: "rcs.lift.request_floor.v1",
 		required: []string{"targetFloorId", "handoffId"}},
 	{actionType: "conveyor.request_transfer", parameterSchema: "rcs.conveyor.request_transfer.v1",
@@ -96,7 +107,7 @@ func validateAction(action *rcsv1.DeviceAction) error {
 // capabilitiesFor 返回设施类型支持的动作能力矩阵。
 func capabilitiesFor(kind string) []*rcsv1.SupportedAction {
 	actionTypes := map[string][]string{
-		KindGate:     {"gate.request_passage"},
+		KindGate:     gate.ActionTypes(),
 		KindLift:     {"lift.request_floor"},
 		KindConveyor: {"conveyor.request_transfer"},
 		KindCharger:  {"charger.start", "charger.stop"},

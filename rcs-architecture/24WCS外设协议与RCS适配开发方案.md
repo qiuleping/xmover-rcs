@@ -385,6 +385,19 @@ stateDiagram-v2
 4. 取得后续关到位证据后按签收的清零时机写 0（RemoteIO `[0,0]`），读回。若清零会使控制器动作提前停止，必须采用明确的现场握手时机。释放包含关闭条件的门资源时检查关闭和通道清空；通道是否可提前释放由地图资源模型定义且仍受物理证据约束。
 5. 复位时仅当前授权维护操作员发单门复位值或清输出，重新读状态与通道占用。门卡住、故障、开关同时到位、遥测失联时保持门区占用保护并告警，机器人不得依据旧开到位信号进入。
 
+**D12-P4 门动作、阶段证据与故障码。**
+
+| 动作 | 参数 | 物理写入 | 完成证据 |
+| --- | --- | --- | --- |
+| `gate.request_passage` | `vehicleId`、`passageResourceId` | B+1=1 或 RemoteIO `[1,0]` | 新鲜开到位且关到位 false、无故障；通道持有给申请车辆，第二辆车拒绝 |
+| `gate.open` | `passageResourceId` | 同上 | 同上；不占用通道 |
+| `gate.close` | `passageResourceId`、`channelClear=true`、`waitClosed`（默认 true） | B+1=2 或 `[0,1]` | 关到位后按 profile 写 0 并读回；`waitClosed=false` 只异步受理，不提前成功 |
+| `gate.hold_open` | `passageResourceId` | B+1=1 或 `[1,0]` | 开到位后保持常开；持有/常开期间开到位丢失即隔离 |
+| `gate.hold_close` | `passageResourceId`、`channelClear=true` | B+1=2 或 `[0,1]` | 关到位并清零；常闭期间拒绝开门 |
+| `gate.reset` | `maintenanceAuthorizationId` | 通道 1–10 `0x0000=0x0200+n`；RemoteIO `0x3008=[0,0]` | 仅核心维护授权且通道清空时写，写后读回状态 |
+
+阶段按 `AVAILABLE → OPENING → PASSABLE/OCCUPIED → CLOSING → CLEARING → AVAILABLE` 推进，超时、故障位、限位矛盾或失联进入 `UNKNOWN` 并保持原会话占用，禁止据旧信号放行。故障码：`GATE_FAULT_BIT`（B bit0）、`GATE_LIMIT_CONTRADICTION`（开关限位同时为 1）、`GATE_OPEN_TIMEOUT`、`GATE_CLOSE_TIMEOUT`、`GATE_CLEAR_TIMEOUT`、`GATE_FEEDBACK_STALE`、`GATE_FEEDBACK_INVALID`。RemoteIO 状态没有 PLC 故障位，故障能力标记为不可观测，不得虚构 `fault=true`。默认读取口径只合并同类别且无缝相邻的块（`modbus.PlanReads`），PLC 门块与 RemoteIO 分开读取，不跨类别合并。
+
 ## 6. 机器人电梯适配
 
 ### 6.1 电梯寄存器与控制动作
