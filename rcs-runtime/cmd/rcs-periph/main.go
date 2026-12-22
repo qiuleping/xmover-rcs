@@ -54,7 +54,13 @@ func main() {
 	}
 	ctx, stopSignal := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignal()
-	svc := periph.NewService(cfg)
+	svc, err := periph.NewService(cfg)
+	if err != nil {
+		// 任一设施驱动无法按 profile 构造即拒绝启动（不回落模拟驱动）。
+		logger.Error("device drivers", "error", err)
+		os.Exit(1)
+	}
+	defer func() { _ = svc.Close() }()
 	grpcServer := grpc.NewServer(serverOpts...)
 	rcsv1.RegisterPeripheralAdapterServer(grpcServer, svc)
 	logger.Info("rcs-periph listening", "address", listener.Addr().String())
@@ -74,7 +80,7 @@ func main() {
 		base := fmt.Sprintf("rcs-periph-%s-%d", cfg.SiteID, os.Getpid())
 		reporters := make(map[string]*devicecore.Reporter, len(cfg.Devices))
 		for _, d := range cfg.Devices {
-			reporters[d.ID] = devicecore.NewReporter(client, cfg.SiteID, d.ID, base, "periph.sim.v1")
+			reporters[d.ID] = devicecore.NewReporter(client, cfg.SiteID, d.ID, base, periph.ProfileOf(&d))
 			// D18：配置 HA 门禁目录时，会话与证据上报携带 dispatch 门禁声明的站点代次。
 			reporters[d.ID].SetGateEpochSource(os.Getenv("RCS_HA_GATE_DIR"))
 		}

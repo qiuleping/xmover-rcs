@@ -43,9 +43,11 @@ func firstSegmentGrant(snap *contract.Snapshot, route *contract.Route, now time.
 	// 容量水位：预约+授权+实占+未知（各计一次）。
 	if rv.Used+1 > rv.Capacity {
 		te := &contract.TrafficError{Code: contract.TrafficErrCapacity, ResourceID: first.ResourceID}
-		if len(rv.Holders) > 0 {
-			te.BlockerTaskID = rv.Holders[0].TaskID
-			te.BlockerVehicleID = rv.Holders[0].VehicleID
+		if b := rv.Blocker(); b != nil {
+			te.BlockerTaskID = b.TaskID
+			te.BlockerVehicleID = b.VehicleID
+			te.BlockerReservationID = b.ReservationID
+			te.BlockerHandoffID = b.HandoffID
 		}
 		return nil, te
 	}
@@ -145,6 +147,7 @@ func (s *SequentialTraffic) Schedule(ctx context.Context, in contract.TrafficInp
 			res.Waits = append(res.Waits, &contract.TrafficWait{
 				TaskID: req.TaskID, ResourceID: terr.ResourceID, WaitPointID: terr.WaitPointID,
 				Reason: terr.Error(), BlockerTaskID: terr.BlockerTaskID, BlockerVehicleID: terr.BlockerVehicleID,
+				BlockerReservationID: terr.BlockerReservationID, BlockerHandoffID: terr.BlockerHandoffID,
 			})
 			continue
 		}
@@ -174,6 +177,7 @@ func (w *WindowTraffic) Schedule(ctx context.Context, in contract.TrafficInput) 
 			res.Waits = append(res.Waits, &contract.TrafficWait{
 				TaskID: req.TaskID, ResourceID: terr.ResourceID, WaitPointID: terr.WaitPointID,
 				Reason: terr.Error(), BlockerTaskID: terr.BlockerTaskID, BlockerVehicleID: terr.BlockerVehicleID,
+				BlockerReservationID: terr.BlockerReservationID, BlockerHandoffID: terr.BlockerHandoffID,
 			})
 			continue
 		}

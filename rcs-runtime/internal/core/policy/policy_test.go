@@ -506,3 +506,43 @@ func TestChargingQuotaCapacity(t *testing.T) {
 
 // ptrFloat 构造 float64 指针。
 func ptrFloat(v float64) *float64 { return &v }
+
+// TestTrafficBlockerVehicleLess cargoTransfer 无车持有：资源容量被占时必须带出
+// 预约/交接单身份，不能只留“容量已满”而没有阻塞者（D12-P1-a）。
+func TestTrafficBlockerVehicleLess(t *testing.T) {
+	snap := &contract.Snapshot{
+		Resources: map[string]*contract.ResourceView{
+			"clift-platform-01": {
+				ResourceID: "clift-platform-01", Capacity: 1, Used: 1, State: "RESERVED",
+				// 无车持有：源车已退出，平台由运输单持有。
+				Holders: []contract.Holder{{
+					ReservationID: "res-ct-1", HandoffID: "ho-ct-1",
+				}},
+			},
+		},
+	}
+	in := contract.TrafficInput{
+		Snapshot: snap,
+		Now:      time.Now(),
+		Requests: []*contract.TrafficRequest{{
+			TaskID: "T-1", VehicleID: "AGV-1", Priority: 2,
+			Route: &contract.Route{Edges: []*contract.GraphEdge{{
+				EdgeID: "E-1", ResourceID: "clift-platform-01", Cost: time.Second,
+			}}},
+		}},
+	}
+	res, err := NewSequentialTraffic().Schedule(context.Background(), in)
+	if err != nil {
+		t.Fatalf("交通调度失败: %v", err)
+	}
+	if len(res.Waits) != 1 || len(res.Grants) != 0 {
+		t.Fatalf("容量已满应等待: %+v", res)
+	}
+	w := res.Waits[0]
+	if w.BlockerVehicleID != "" || w.BlockerTaskID != "" {
+		t.Fatalf("无车持有不应伪造车辆/任务: %+v", w)
+	}
+	if w.BlockerReservationID != "res-ct-1" || w.BlockerHandoffID != "ho-ct-1" {
+		t.Fatalf("无车持有身份丢失: %+v", w)
+	}
+}
