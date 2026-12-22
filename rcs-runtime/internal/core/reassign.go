@@ -110,7 +110,7 @@ func (s *Store) ReassignTask(ctx context.Context, siteID, taskID, principalID, r
 			return nil, status.Errorf(codes.FailedPrecondition,
 				"%s: 货物尚未落位，请先落货再改派", refuseReassignCargoPending)
 		}
-		if err := s.requireDualConfirmTx(ctx, tx, siteID, consoleActionTaskReassign,
+		if _, err := s.requireDualConfirmTx(ctx, tx, siteID, consoleActionTaskReassign,
 			"TASK", taskID, principalID, confirmationToken); err != nil {
 			return nil, err
 		}

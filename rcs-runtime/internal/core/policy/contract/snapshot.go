@@ -132,6 +132,9 @@ type Snapshot struct {
 	WaitPoints     map[string]*WaitPointView
 	ConflictGroups map[string][]string // 互斥空间 → 组内资源列表
 	Chargers       map[string]*ChargerView
+	// FrozenTasks 是处于人工接管冻结中的任务集合（N04 §4.3：FORCED 工单
+	// 建单即冻结整任务派发）。快照构建时派生，策略候选与派发门禁据此跳过。
+	FrozenTasks map[string]bool
 }
 
 // ---------- 交通对象（首段进入许可与拒绝原因） ----------

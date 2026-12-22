@@ -69,6 +69,22 @@ func main() {
 		os.Exit(1)
 	}
 	st.SetControlMode(controlMode)
+	// N04 接管冻结门禁：冻结窗口（默认 600 s，60–3600 s）与强制恢复站点开关
+	// （默认 on，本批只保留判定入口）。非法取值启动即失败。
+	freezeTimeout, err := core.ParseFreezeTimeout(os.Getenv("RCS_N04_TAKEOVER_FREEZE_TIMEOUT"))
+	if err != nil {
+		logger.Error("takeover freeze timeout configuration", "error", err)
+		os.Exit(1)
+	}
+	st.SetFreezeTimeout(freezeTimeout)
+	forcedRecovery, err := core.ParseForcedRecovery(os.Getenv("RCS_N04_FORCED_RECOVERY"))
+	if err != nil {
+		logger.Error("forced recovery configuration", "error", err)
+		os.Exit(1)
+	}
+	st.SetForcedRecoveryEnabled(forcedRecovery)
+	logger.Info("takeover freeze gate", "freezeTimeout", freezeTimeout.String(),
+		"forcedRecovery", forcedRecovery)
 	if on := strings.TrimSpace(os.Getenv("RCS_D23_REASSIGN_WITH_CARGO")); on != "" {
 		allow, perr := strconv.ParseBool(on)
 		if perr != nil {

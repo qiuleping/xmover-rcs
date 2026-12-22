@@ -51,6 +51,12 @@ type Store struct {
 	// 等待图货物持有维度模式（RCS_WAITGRAPH_CARGO_MODE，默认 off）：
 	// 零值即 off，ResolveDeadlocks 走 V1.1 原 SQL 与原分支。
 	waitGraphCargoMode WaitGraphCargoMode
+	// freezeTimeout 是 N04 接管冻结窗口（RCS_N04_TAKEOVER_FREEZE_TIMEOUT，
+	// 零值按默认 600 s）：FORCED 工单建单即冻结整任务派发，超时自动解冻。
+	freezeTimeout time.Duration
+	// forcedRecoveryOff 是 N04 强制恢复站点开关的反向存储（RCS_N04_FORCED_RECOVERY，
+	// 默认关闭为 false 即开启）：本批只保留判定入口，动作码由第二批实现。
+	forcedRecoveryOff bool
 }
 
 // NewStore 建立 PostgreSQL 连接池并返回存储（兼容既有调用，D03-1 前行为不变）。
