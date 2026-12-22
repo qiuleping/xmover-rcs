@@ -674,6 +674,14 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
 			 WHERE site_id=$1 AND external_task_id=$2`, siteID, extTaskID).Scan(&taskID) == nil
 	})
 
+	// 失败/超时留证：段授权、命令意图、发送尝试三张表放在一起才能分辨“编了没发”
+	// 的幽灵段，避免失败现场只能靠 60s 报文超时倒推。
+	t.Cleanup(func() {
+		if t.Failed() {
+			q1e2eDiagDump(t, conn, siteID, taskID)
+		}
+	})
+
 	// 断言 1（R02-00/⑧⑩）：一个任务按 WMS 步骤拆多段订单，必须形成 4 段闭环
 	// P1-s1/MV-s1/MV-s2/P2-s1；一段一行授权、段间新键，禁止单条订单携带完整路径。
 	type segment struct {
@@ -708,29 +716,80 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
 		return out
 	}
 	var segments []segment
-	waitCond(t, 120*time.Second, "四段闭环订单登记", func() bool {
-		segments = segmentsFor()
-		return len(segments) == 4
-	})
-	if len(segments) != 4 {
-		t.Fatalf("R02-00：4 段闭环应登记 4 段订单，实际 %d 段（%+v）", len(segments), segments)
-	}
-	wantRoutes := [][2]string{{"N1", "P-01"}, {"P-01", "M-01"}, {"M-01", "M-02"}, {"M-02", "D-01"}}
-	wantPartial := []bool{false, true, true, false}
 	wantKeys := []string{
 		"RO-" + taskID + "-load-1-s1",
 		"RO-" + taskID + "-unload-2-s1",
 		"RO-" + taskID + "-unload-2-s2",
 		"RO-" + taskID + "-unload-2-s3",
 	}
-	seenKey := map[string]bool{}
-	for i, seg := range segments {
-		if seenKey[seg.key] {
-			t.Errorf("R02-00：段订单键重复 %s（下一段必须新键）", seg.key)
+	// 齐备用“段键集合”而不是“行数==4”：幽灵段（同一 command_id 被编出的下一段）
+	// 会让行数变成 5 而键集合缺一段，行数口径漏判；行数 4 但键错位（如 load-1-s2
+	// 顶掉 unload-2-s1）同样漏判。
+	missingKeys := func(rows []segment) []string {
+		seen := make(map[string]bool, len(rows))
+		for _, s := range rows {
+			seen[s.key] = true
 		}
-		seenKey[seg.key] = true
-		if seg.key != wantKeys[i] {
-			t.Errorf("R02-00：第 %d 段键应为 %s，实际 %s", i+1, wantKeys[i], seg.key)
+		missing := make([]string, 0, len(wantKeys))
+		for _, key := range wantKeys {
+			if !seen[key] {
+				missing = append(missing, key)
+			}
+		}
+		return missing
+	}
+	// orderedSegments 按期望段键顺序返回段行：键集合齐备时 ok=true，调用方只需
+	// 按固定下标核对路由/stepPartial，不必依赖 created_at 的排序巧合。
+	orderedSegments := func() ([]segment, bool) {
+		rows := segmentsFor()
+		if len(missingKeys(rows)) != 0 {
+			return rows, false
+		}
+		byKey := make(map[string]segment, len(rows))
+		for _, s := range rows {
+			byKey[s.key] = s
+		}
+		out := make([]segment, 0, len(wantKeys))
+		for _, key := range wantKeys {
+			out = append(out, byKey[key])
+		}
+		return out, true
+	}
+	waitCond(t, 120*time.Second, "四段闭环订单登记（段键齐备）", func() bool {
+		segments = segmentsFor()
+		return len(missingKeys(segments)) == 0
+	})
+	if missing := missingKeys(segments); len(missing) != 0 {
+		t.Fatalf("R02-00：4 段闭环应登记 %v，缺少 %v，实际 %d 行（%+v）",
+			wantKeys, missing, len(segments), segments)
+	}
+	// 多出来的段键只可能是幽灵段（落库但从未下发）；先点名，避免被后面的 60s
+	// 报文等待掩盖成超时。
+	wantSet := make(map[string]bool, len(wantKeys))
+	for _, key := range wantKeys {
+		wantSet[key] = true
+	}
+	extras := make([]string, 0, len(segments))
+	for _, seg := range segments {
+		if !wantSet[seg.key] {
+			extras = append(extras, fmt.Sprintf("%s(seq=%d %s→%s state=%s)", seg.key, seg.seq,
+				seg.from, seg.to, seg.state))
+		}
+	}
+	if len(extras) != 0 {
+		t.Errorf("R02-00：出现期望之外的段行（幽灵段/多余段）%v", extras)
+	}
+	segments, ok := orderedSegments()
+	if !ok {
+		t.Fatalf("R02-00：段键集合按期望顺序整理失败（%+v）", segments)
+	}
+	wantRoutes := [][2]string{{"N1", "P-01"}, {"P-01", "M-01"}, {"M-01", "M-02"}, {"M-02", "D-01"}}
+	wantPartial := []bool{false, true, true, false}
+	wantSeq := []int{1, 1, 2, 3}
+	for i, seg := range segments {
+		if seg.seq != wantSeq[i] {
+			t.Errorf("R02-00：第 %d 段段序号应为 %d，实际 %d（%s）",
+				i+1, wantSeq[i], seg.seq, seg.key)
 		}
 		if seg.from != wantRoutes[i][0] || seg.to != wantRoutes[i][1] {
 			t.Errorf("R02-00：第 %d 段应为 %s→%s，实际 %s→%s",
@@ -773,7 +832,7 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
 			 WHERE site_id=$1 AND task_id=$2`, siteID, taskID).Scan(&state, &wms)
 		return err == nil && state == 9 && wms == "finished"
 	})
-	if after := segmentsFor(); len(after) == 4 {
+	if after, complete := orderedSegments(); complete {
 		segments = after
 		t.Logf("任务成功时段状态：%s=%s %s=%s %s=%s %s=%s",
 			segments[0].key, segments[0].state, segments[1].key, segments[1].state,
@@ -792,7 +851,7 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
 		}
 		return true
 	})
-	if after := segmentsFor(); len(after) == 4 {
+	if after, complete := orderedSegments(); complete {
 		segments = after
 		t.Logf("段终态：%s=%s %s=%s %s=%s %s=%s",
 			segments[0].key, segments[0].state, segments[1].key, segments[1].state,
@@ -891,4 +950,97 @@ func TestSixServiceMultiHopClosedLoopE2E(t *testing.T) {
 		wirePositions["M-01"][0], wirePositions["M-01"][1],
 		wirePositions["M-02"][0], wirePositions["M-02"][1],
 		attempts, actionCount["pick"], actionCount["drop"], countFinished())
+}
+
+// q1e2eDiagDump 输出任务的段授权、命令意图与发送尝试全量快照（失败/超时调用）。
+//
+// 幽灵段（segment_state=planned、且没有任何以本段订单键登记的发送尝试）只有把三张
+// 表放在一起看才能定位：段行说明“编了没发”，命令意图说明本步骤快照读到过什么，
+// 发送尝试说明真实下发过哪些订单键、与哪个 command_id 共用。
+func q1e2eDiagDump(t *testing.T, conn *pgx.Conn, siteID, taskID string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	t.Logf("[DIAG] 任务 %s 证据快照（site=%s）", taskID, siteID)
+	rows, err := conn.Query(ctx,
+		`SELECT oa.segment_seq, oa.order_key, oa.step_key, oa.segment_state,
+		        COALESCE(oa.from_node_id,''), COALESCE(oa.to_node_id,''),
+		        COALESCE((oa.target_pose->>'stepPartial')::boolean,false),
+		        oa.command_id, oa.created_at,
+		        (SELECT count(*) FROM rcs_core.send_attempts sa
+		          WHERE sa.site_id=oa.site_id AND sa.command_id=oa.command_id),
+		        (SELECT count(*) FROM rcs_core.send_attempts sa
+		          WHERE sa.site_id=oa.site_id AND sa.protocol_ref->>'orderId'=oa.order_key),
+		        COALESCE((SELECT ci.result_state FROM rcs_core.command_intents ci
+		          WHERE ci.site_id=oa.site_id AND ci.command_id=oa.command_id LIMIT 1),'<none>')
+		 FROM rcs_core.order_authorization oa
+		 WHERE oa.site_id=$1 AND oa.task_id=$2
+		 ORDER BY oa.created_at, oa.order_key`, siteID, taskID)
+	if err != nil {
+		t.Logf("[DIAG] 读取段授权失败: %v", err)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq, cmdAttempts, keyAttempts int
+		var key, step, state, from, to, cmdID, resState string
+		var partial bool
+		var created time.Time
+		if err := rows.Scan(&seq, &key, &step, &state, &from, &to, &partial,
+			&cmdID, &created, &cmdAttempts, &keyAttempts, &resState); err != nil {
+			t.Logf("[DIAG] 扫描段授权失败: %v", err)
+			return
+		}
+		t.Logf("[DIAG] SEG seq=%d key=%s step=%s state=%s %s→%s partial=%v cmd=%s "+
+			"attemptsByCmd=%d attemptsByKey=%d intent=%s created=%s",
+			seq, key, step, state, from, to, partial, cmdID, cmdAttempts, keyAttempts,
+			resState, created.Format("15:04:05.000"))
+	}
+	irows, err := conn.Query(ctx,
+		`SELECT step_key, iteration, action_type, COALESCE(command_id,''),
+		        COALESCE(result_state,''), committed_at::text
+		 FROM rcs_core.command_intents WHERE site_id=$1 AND task_id=$2
+		 ORDER BY committed_at, intent_id`, siteID, taskID)
+	if err != nil {
+		t.Logf("[DIAG] 读取命令意图失败: %v", err)
+		return
+	}
+	defer irows.Close()
+	for irows.Next() {
+		var step, action, cmdID, res, committed string
+		var iter int
+		if err := irows.Scan(&step, &iter, &action, &cmdID, &res, &committed); err != nil {
+			t.Logf("[DIAG] 扫描命令意图失败: %v", err)
+			return
+		}
+		t.Logf("[DIAG] INTENT step=%s iter=%d action=%s cmd=%s result=%s committed=%s",
+			step, iter, action, cmdID, res, committed)
+	}
+	arows, err := conn.Query(ctx,
+		`SELECT command_id, attempt_no, COALESCE(protocol_ref->>'orderId',''),
+		        disposition, sent_at
+		 FROM rcs_core.send_attempts WHERE site_id=$1 AND task_id=$2
+		 ORDER BY sent_at, command_id, attempt_no`, siteID, taskID)
+	if err != nil {
+		t.Logf("[DIAG] 读取发送尝试失败: %v", err)
+		return
+	}
+	defer arows.Close()
+	for arows.Next() {
+		var cmdID, orderID, disposition string
+		var attemptNo int
+		var sentAt time.Time
+		if err := arows.Scan(&cmdID, &attemptNo, &orderID, &disposition, &sentAt); err != nil {
+			t.Logf("[DIAG] 扫描发送尝试失败: %v", err)
+			return
+		}
+		t.Logf("[DIAG] ATTEMPT cmd=%s no=%d orderId=%s disposition=%s sent=%s",
+			cmdID, attemptNo, orderID, disposition, sentAt.Format("15:04:05.000"))
+	}
+	var taskState int32
+	var wms string
+	_ = conn.QueryRow(ctx,
+		`SELECT state, wms_state FROM rcs_core.tasks WHERE site_id=$1 AND task_id=$2`,
+		siteID, taskID).Scan(&taskState, &wms)
+	t.Logf("[DIAG] TASK state=%d wms=%s", taskState, wms)
 }

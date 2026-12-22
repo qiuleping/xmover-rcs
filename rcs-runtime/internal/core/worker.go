@@ -1125,6 +1125,30 @@ func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *
 			}
 			return err
 		}
+		// 同一命令永不更换订单键：已下发命令的编单键必须与本命令最近一次发送尝试登记的
+		// 订单键一致。意图快照（driveTask 本轮读到的 result_state）可能落后于并发的执行
+		// 证据落库——证据已确认本段、快照仍是 attempted 时，段序号会被 +1 编出下一段的
+		// 键；若沿用在途 command_id 落库，该行永远不会外发（reconcile 见 disposition 已
+		// 终态直接返回），成为停在 planned 的幽灵段。续段只能由段末推进新建意图（新
+		// command_id + 新订单键）产生，所以这里丢弃本轮编译结果，交回 reconcile 等证据。
+		if orderPlan != nil && it.commandID != "" {
+			inflightKey, kerr := w.st.LatestAttemptOrderKey(ctx, w.cfg.SiteID, deviceID, it.commandID)
+			if kerr != nil {
+				return kerr
+			}
+			if inflightKey != "" && inflightKey != orderPlan.Segment.OrderKey {
+				// 正式告警：出现即说明意图快照落后于执行证据，是幽灵段的直接前兆。
+				w.cfg.Logger.Warn("INFLIGHT_ORDER_KEY_SWITCH",
+					"taskId", taskID, "vehicleId", vehicleID, "deviceId", deviceID,
+					"stepKey", it.stepKey, "intentId", it.intentID, "commandId", it.commandID,
+					"intentResult", it.resultState, "inflightKey", inflightKey,
+					"newKey", orderPlan.Segment.OrderKey,
+					"from", orderPlan.Segment.FromNode, "to", orderPlan.Segment.ToNode,
+					"partial", orderPlan.Segment.Partial, "seq", orderPlan.Segment.Seq)
+				return w.reconcilePendingIntent(ctx, taskID, deviceID, deviceAction,
+					isRobot, it, nil, 0, probe)
+			}
+		}
 		// R04：授权段与目标位姿随订单键持久化，订单外发前先落绑定（可核对、可对账）。
 		if orderPlan != nil {
 			taskVersion, verr := w.currentTaskVersion(ctx, taskID)
@@ -1889,8 +1913,14 @@ func (w *Worker) recoverStalledSegment(ctx context.Context, taskID, deviceID str
 	return recovered, nil
 }
 
-// segmentEndReached 判断已下发的段订单是否已到段末：读取本任务本步骤最近一条
-// planned 段订单（且有发送尝试）的 to_node，与调用方传入的车辆位置快照比较。
+// segmentEndReached 判断已下发的段订单是否已到段末：读取本步骤最近一条有发送
+// 尝试的段订单（**任意段状态**，本命令自己的行优先）的 to_node，与调用方传入的
+// 车辆位置快照比较。
+//
+// 不能只查 segment_state='planned'：设备执行证据由另一条协程落库，证据把本段确认
+// 之后本轮的意图快照仍是 attempted，只查 planned 会查不到行而误判“未到段末”，
+// 于是车辆明明已在段末却继续走编单分支，把已确认的段再编出一段（幽灵段）。
+// 段状态只影响“证据是否已确认”，不改变“车辆是否已到段末”，因此这里不看状态。
 //
 // 位置快照由 driveIntent 每轮只取一次，并与订单编译共用：若这里自己再读一次，
 // 两次读之间的位姿更新会让判定使用旧位置、编单使用新位置，同键订单被重编译成
@@ -1903,15 +1933,17 @@ func (w *Worker) recoverStalledSegment(ctx context.Context, taskID, deviceID str
 func (w *Worker) segmentEndReached(ctx context.Context, taskID string, it *workerIntent,
 	node string, pose *rcsv1.Pose) (bool, error) {
 	var toNode string
+	// 同一 command_id 的行排在最前（布尔降序 true 在前）：本段证据是唯一权威；
+	// 历史行没有 command_id（迁移前订单）时回退到本步骤最新一条有发送尝试的段行。
 	err := w.st.db.QueryRow(ctx,
 		`SELECT COALESCE(oa.to_node_id,'')
 		 FROM rcs_core.order_authorization oa
 		 WHERE oa.site_id=$1 AND oa.task_id=$2 AND oa.step_key=$3
-		   AND oa.segment_state='planned'
 		   AND EXISTS (SELECT 1 FROM rcs_core.send_attempts sa
 		                WHERE sa.site_id=oa.site_id AND sa.command_id=oa.command_id)
-		 ORDER BY oa.segment_seq DESC, oa.created_at DESC LIMIT 1`,
-		w.cfg.SiteID, taskID, it.stepKey).Scan(&toNode)
+		 ORDER BY (oa.command_id=$4) DESC,
+		          oa.segment_seq DESC, oa.created_at DESC LIMIT 1`,
+		w.cfg.SiteID, taskID, it.stepKey, it.commandID).Scan(&toNode)
 	if err == store.ErrNoRows {
 		return false, nil
 	}
