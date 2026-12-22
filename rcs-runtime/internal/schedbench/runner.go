@@ -185,6 +185,8 @@ func (s *site) chargingRound(pol *strategies, m *runMetrics) {
 		cv := &contract.ChargerView{
 			ChargerID: ch.id, ResourceID: ch.resourceID, MachineTypes: ch.machineTypes,
 			PowerQuotaID: ch.powerQuotaID, State: state,
+			// 配额容量随配置贯通到策略：-quota-capacity 不只影响夹具模型。
+			PowerQuotaCapacity: int32(s.cfg.QuotaCapacity),
 		}
 		if r != nil {
 			cv.Capacity = int32(r.capacity)

@@ -4,9 +4,12 @@ package schedbench
 // 未知策略组合显式报错。测试不依赖 PostgreSQL/MQTT。
 
 import (
+	"context"
 	"reflect"
 	"testing"
 	"time"
+
+	"rcs.local/runtime/internal/core/policy/contract"
 )
 
 // TestRunDeterministic 固定种子重复运行应得到完全一致的业务指标。
@@ -127,6 +130,94 @@ func TestQuotaCapacityWired(t *testing.T) {
 		}
 		if got := s.fixtureSummary()["quotaCapacity"]; got != c.expected {
 			t.Fatalf("%s: 夹具摘要应记录配额容量 %d，实际 %v", c.name, c.expected, got)
+		}
+	}
+}
+
+// captureCharging 记录充电策略收到的输入，用于核对配置贯通（不参与业务决策）。
+type captureCharging struct {
+	got contract.ChargingInput
+}
+
+// Recommend 只保存输入并返回空结果，测试无需真实补电决策。
+func (c *captureCharging) Recommend(_ context.Context, in contract.ChargingInput) (contract.ChargingResult, error) {
+	c.got = in
+	return contract.ChargingResult{}, nil
+}
+
+// TestChargingInputQuotaCapacity 充电轮次应把夹具配额容量随 ChargingInput 交给策略
+// （缺省 1、显式 2），使 -quota-capacity 真正作用于策略而不只是夹具模型。
+func TestChargingInputQuotaCapacity(t *testing.T) {
+	cases := []struct {
+		name string
+		set  int
+		want int32
+	}{
+		{name: "缺省", set: 0, want: 1},
+		{name: "显式2", set: 2, want: 2},
+	}
+	for _, c := range cases {
+		s, err := newSite(Config{Scenario: ScenarioCharger, Vehicles: 10, Seed: 1, QuotaCapacity: c.set}.withDefaults())
+		if err != nil {
+			t.Fatalf("%s: 构造充电场景失败: %v", c.name, err)
+		}
+		pol, err := newStrategies(BaselinePolicies())
+		if err != nil {
+			t.Fatalf("%s: 构造策略失败: %v", c.name, err)
+		}
+		cap := &captureCharging{}
+		pol.charging = cap
+		s.chargingRound(pol, &runMetrics{})
+		if len(cap.got.Chargers) != len(s.chargers) {
+			t.Fatalf("%s: 充电策略应收到全部 %d 个桩位，实际 %d", c.name, len(s.chargers), len(cap.got.Chargers))
+		}
+		for _, cv := range cap.got.Chargers {
+			if cv.PowerQuotaID != "quota-1" {
+				t.Fatalf("%s: %s 应共享配额 quota-1，实际 %q", c.name, cv.ChargerID, cv.PowerQuotaID)
+			}
+			if cv.PowerQuotaCapacity != c.want {
+				t.Fatalf("%s: %s 配额容量应传 %d，实际 %d", c.name, cv.ChargerID, c.want, cv.PowerQuotaCapacity)
+			}
+		}
+	}
+}
+
+// TestChargingQuotaParallel 配额容量 2 时两台车可并行补电、第三台等待下一轮；
+// 缺省容量 1 时只允许一台（容量贯通到策略判定与资源预约两层，AL21-04）。
+func TestChargingQuotaParallel(t *testing.T) {
+	cases := []struct {
+		name string
+		set  int
+		want int
+	}{
+		{name: "缺省", set: 0, want: 1},
+		{name: "容量2", set: 2, want: 2},
+	}
+	for _, c := range cases {
+		s, err := newSite(Config{Scenario: ScenarioCharger, Vehicles: 4, Seed: 1, QuotaCapacity: c.set}.withDefaults())
+		if err != nil {
+			t.Fatalf("%s: 构造充电场景失败: %v", c.name, err)
+		}
+		for _, v := range s.vehicles {
+			v.soc = 20 // 全部低于保留阈值，触发强制补电
+		}
+		pol, err := newStrategies(PolicySet{Name: "charging-main", Assignment: "baseline",
+			Route: "baseline", Traffic: "baseline", Charging: "main"})
+		if err != nil {
+			t.Fatalf("%s: 构造策略失败: %v", c.name, err)
+		}
+		s.chargingRound(pol, &runMetrics{})
+		charging := 0
+		for _, v := range s.vehicles {
+			if v.state == vehicleCharging {
+				charging++
+			}
+		}
+		if charging != c.want {
+			t.Fatalf("%s: 应同时补电 %d 台，实际 %d", c.name, c.want, charging)
+		}
+		if got := len(s.resources["quota-1"].holders); got != c.want {
+			t.Fatalf("%s: 配额实际占用应为 %d，实际 %d", c.name, c.want, got)
 		}
 	}
 }
