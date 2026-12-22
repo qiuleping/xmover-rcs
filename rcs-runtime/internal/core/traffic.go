@@ -124,7 +124,9 @@ func (s *Store) ClearWaitEdge(ctx context.Context, siteID, taskID, resourceID st
 
 // RevokeExpiredReservations 撤销未放行的超窗预约（RESERVED 且窗口已过且无实占），
 // 已授权进入与实占保持保护（03 §3.3 晚到超窗重算未放行区间，已发放许可与实占
-// 按现场证据推进）。返回撤销条数。
+// 按现场证据推进）。货物持有保护（hold_state='CARGO_HELD' + cargo_transfer_id）
+// 的超窗预约不参与撤销：持货窗口语义由 cargoTransfer 推进，超窗不等于可弃
+// （25 §5.1-2、P-34/P-45）。返回撤销条数。
 func (s *Store) RevokeExpiredReservations(ctx context.Context, siteID string) (int, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -141,6 +143,8 @@ func (s *Store) RevokeExpiredReservations(ctx context.Context, siteID string) (i
 		`UPDATE rcs_core.resource_reservations rr
 		 SET state='RELEASED', released_at=now(), updated_at=now()
 		 WHERE rr.site_id=$1 AND rr.state='RESERVED' AND rr.window_end < now()
+		   -- 持货保护例外：CARGO_HELD 预约不因超窗被撤销（默认数据恒真，行为不变）。
+		   AND rr.hold_state <> 'CARGO_HELD' AND rr.cargo_transfer_id IS NULL
 		   AND NOT EXISTS (SELECT 1 FROM rcs_core.device_occupancy o
 		     WHERE o.site_id=rr.site_id AND o.physical_resource_id=rr.physical_resource_id
 		       AND o.occupancy IN ('occupied','unknown'))
@@ -271,10 +275,13 @@ func (s *Store) ResolveDeadlocks(ctx context.Context, siteID string) (*DeadlockR
 		if r.State == "RESERVED" {
 			// 未放行预约可撤销（先撤未对外放行的预约，03 §3.4）。
 			// 仅统计真正命中的行：并发维护已释放时跳过，避免重复计数与重复清理。
+			// 持货保护例外：CARGO_HELD 预约在此不可能被撤销（SQL 层硬编码护栏），
+			// 环内含持货的处置由后续“异构图 + 持货保护”步骤负责（01 §5.2）。
 			tag, err := tx.Exec(ctx,
 				`UPDATE rcs_core.resource_reservations
 				 SET state='RELEASED', released_at=now(), updated_at=now()
-				 WHERE reservation_id=$1 AND state='RESERVED'`, r.ID)
+				 WHERE reservation_id=$1 AND state='RESERVED'
+				   AND hold_state <> 'CARGO_HELD' AND cargo_transfer_id IS NULL`, r.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -403,11 +410,13 @@ func (s *Store) cleanupAuthAfterRelease(ctx context.Context, tx store.Tx, siteID
 			return err
 		}
 		var active int64
+		// 活跃计数与超窗撤销同一口径：持货（CARGO_HELD）即使窗口已过也持续计容量，
+		// 否则持货行的父授权会被误置 RELEASED（25 §5.1-2、P-34）。
 		if err := tx.QueryRow(ctx,
 			`SELECT count(*) FROM rcs_core.resource_reservations
 			 WHERE site_id=$1 AND physical_resource_id=$2
 			   AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')
-			   AND (state <> 'RESERVED' OR window_end > now())`,
+			   AND (state <> 'RESERVED' OR window_end > now() OR hold_state = 'CARGO_HELD')`,
 			siteID, resourceID).Scan(&active); err != nil {
 			return err
 		}
