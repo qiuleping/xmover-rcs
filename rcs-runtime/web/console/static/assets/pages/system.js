@@ -132,6 +132,12 @@ function redactedFootnote(d, paths) {
   return `<div class="tiny muted-2 mt6">打码字段（<span class="mono">redactedFields</span>，需 <span class="mono">system.read.sensitive</span>）：<span class="mono">${hit.map(esc).join('、')}</span></div>`;
 }
 
+// prodBlockFailed 判断子块是否读失败：blockErrors 与 unavailableBlocks 任一命中即算失败。
+function prodBlockFailed(d, block) {
+  return (d.blockErrors || []).some((e) => e.block === block)
+    || (d.unavailableBlocks || []).includes(block);
+}
+
 // prodBlockNotice 子块降级提示（契约 §9：单块失败不影响其余视图）。
 function prodBlockNotice(block, d) {
   const err = (d.blockErrors || []).find((e) => e.block === block);
@@ -197,24 +203,128 @@ function gateApprovalCell(d, g) {
     <div class="tiny mono">bootId ${val(d, 'gates[].bootId', esc(g.bootId || '—'))}</div>`;
 }
 
+// FILE_GATES 是契约固定的两条文件门禁及其顺序：write 是派生态，不是第三个门禁文件。
+const FILE_GATES = ['ingress', 'dispatch'];
+
+// orderedGates 按 ingress → dispatch 固定顺序展示；未知门禁名保持服务端顺序排在后面。
+function orderedGates(d) {
+  const rank = (g) => {
+    const i = FILE_GATES.indexOf(g.gate);
+    return i < 0 ? FILE_GATES.length : i;
+  };
+  return [...(d.gates || [])].sort((a, b) => rank(a) - rank(b));
+}
+
+// scopeActions 读取降级授权 scopeJson 的 allowedActions：
+// 返回数组表示可见且已解析；null 表示对该角色不可见或不可解析（不能据此判可写）。
+function scopeActions(d) {
+  if (isRedacted(d, 'degradedGrant.scopeJson')) return null;
+  const g = d.degradedGrant || {};
+  if (!boolOf(g.found) || !g.scopeJson) return null;
+  const parsed = safeJSON(g.scopeJson);
+  if (!parsed || typeof parsed !== 'object') return null;
+  return Array.isArray(parsed.allowedActions) ? parsed.allowedActions.map(String) : [];
+}
+
+// writeState 派生写入态（G-11 架构签字口径）：只看 ingress 门禁，dispatch 不参与，
+// 两者可能不一致，不合并成一个结论。
+//   UNKNOWN：mode/lease/degradedGrant/gates 任一读失败；或降级态下 scopeJson 对当前角色不可见。
+//   OPEN：mode.exists 且 mode ∈ {ACTIVE_SYNC, ACTIVE_DEGRADED}、租约 found+active、ingress 已放行；
+//         降级态另需 degradedGrant.validNow 且 scopeJson.allowedActions 含 ingress.accept。
+//   CLOSED：其余可读情况。
+function writeState(d) {
+  const mode = d.mode || {};
+  const lease = d.lease || {};
+  const grant = d.degradedGrant || {};
+  const modeName = String(mode.mode || '');
+  const degraded = modeName === 'ACTIVE_DEGRADED';
+  const ingress = (d.gates || []).find((g) => g.gate === 'ingress') || null;
+  const failed = ['mode', 'lease', 'degradedGrant', 'gates'].filter((b) => prodBlockFailed(d, b));
+  const actions = scopeActions(d);
+  const scopeHidden = isRedacted(d, 'degradedGrant.scopeJson');
+
+  const modeOK = boolOf(mode.exists) && (modeName === 'ACTIVE_SYNC' || degraded);
+  const leaseOK = boolOf(lease.found) && boolOf(lease.active);
+  const ingressOK = boolOf(ingress && ingress.approved);
+  const grantOK = boolOf(grant.validNow);
+  const scopeOK = !!actions && actions.includes('ingress.accept');
+
+  // 读失败的块在判定依据里显示「读取失败」，不复用 exists=false / 未发现 等空态措辞。
+  const modeVal = prodBlockFailed(d, 'mode') ? '读取失败'
+    : (boolOf(mode.exists) ? (modeName || '—') : 'mode.exists=false');
+  const leaseVal = prodBlockFailed(d, 'lease') ? '读取失败'
+    : (boolOf(lease.found) ? (boolOf(lease.active) ? '持有中' : '未激活') : '未发现');
+  const ingressVal = prodBlockFailed(d, 'gates') ? '读取失败'
+    : (ingress ? (boolOf(ingress.approved) ? '已放行' : '未放行') : '未返回');
+  const grantVal = prodBlockFailed(d, 'degradedGrant') ? '读取失败'
+    : (boolOf(grant.found) ? (grantOK ? '当前有效' : (grant.invalidReason || '不可用')) : '未发现');
+
+  const items = [
+    { k: '生产模式', v: modeVal, ok: modeOK },
+    { k: '生产租约', v: leaseVal, ok: leaseOK },
+    { k: 'ingress 门禁', v: ingressVal, ok: ingressOK },
+  ];
+  if (degraded) {
+    items.push({ k: '降级授权', v: grantVal, ok: grantOK });
+    items.push({
+      k: '写入范围',
+      v: scopeHidden ? '无权限' : (actions ? (scopeOK ? '含 ingress.accept' : `不含 ingress.accept（${actions.join('、') || '空'}）`) : 'scopeJson 不可解析'),
+      ok: scopeOK,
+    });
+  }
+
+  if (failed.length) {
+    return { state: 'UNKNOWN', tone: 'warn', items, reason: `${failed.map((b) => PROD_BLOCKS[b] || b).join('、')}读取失败` };
+  }
+  if (degraded && scopeHidden) {
+    // 打码时不给 OPEN/CLOSED：写入范围对当前角色不可见，结论无法成立。
+    return { state: 'UNKNOWN', tone: 'lock', items, reason: '降级授权生效、写入范围待运维确认' };
+  }
+  if (modeOK && leaseOK && ingressOK && (!degraded || (grantOK && scopeOK))) {
+    return { state: 'OPEN', tone: 'ok', items, reason: '三项必要条件同时成立' };
+  }
+  return { state: 'CLOSED', tone: '', items, reason: '存在未满足的写入条件' };
+}
+
+const WRITE_LABEL = { OPEN: '写入放行（OPEN）', CLOSED: '写入受限（CLOSED）', UNKNOWN: '写入态未知（UNKNOWN）' };
+
+// writeStateBlock 渲染派生写入态：状态徽标 + 判定依据逐项打勾，便于截图逐条核对。
+function writeStateBlock(d) {
+  const w = writeState(d);
+  const detail = w.items.map((it) => `<span class="badge ${it.ok ? 'ok' : 'warn'}">${it.ok ? '✓' : '✗'}</span>`
+    + `<span class="mono">${esc(it.k)}</span> ${esc(it.v)}`).join(' · ');
+  return `<div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
+      <span class="tiny muted-2">派生写入态 write</span>
+      ${badge(WRITE_LABEL[w.state], w.tone, `判定依据：${w.reason}；只看 ingress 门禁，不含 dispatch`)}
+      <span class="tiny muted-2">${esc(w.reason)}</span>
+    </div>
+    <div class="tiny mt6" style="line-height:1.9">${detail}</div>`;
+}
+
 function gatesCard(d) {
   const gatePaths = ['gates[].actor', 'gates[].ticket', 'gates[].approvers', 'gates[].scope', 'gates[].bootId'];
+  const write = writeStateBlock(d);
   const degraded = prodBlockNotice('gates', d);
-  if (degraded) return card({ id: PV_IDS.gates, title: '三重门禁', hint: 'gates', body: degraded });
+  if (degraded) {
+    return card({ id: PV_IDS.gates, cls: 'span-2', title: '三重门禁', hint: '两条文件门禁 + 一个派生写入态', body: `${degraded}${write}` });
+  }
   if (!boolOf(d.haEnabled)) {
     return card({
       id: PV_IDS.gates,
+      cls: 'span-2',
       title: '三重门禁',
       hint: 'haEnabled=false',
-      body: emptyState('HA 未启用，门禁为空', 'haEnabled=false 时契约不返回门禁；空门禁不代表 ingress/dispatch 已放行，也不代表写保护缺失。'),
+      body: `${emptyState('HA 未启用，门禁文件为空', 'haEnabled=false 时契约不返回门禁文件；两条文件门禁缺失不等于写入放行，派生写入态按下表条件判定。')}
+        <div class="mt10">${write}</div>`,
     });
   }
   return card({
     id: PV_IDS.gates,
+    cls: 'span-2',
     title: '三重门禁',
-    hint: 'ingress / dispatch（第三重 write 待口径）',
+    hint: '两条文件门禁 + 一个派生写入态',
     right: redactedBadge(d, gatePaths),
-    body: `${table({
+    body: `<div class="mb10">${write}</div>${table({
       compact: true,
       columns: [
         { label: 'gate', cls: 'mono', render: (g) => esc(g.gate || '—') },
@@ -227,12 +337,13 @@ function gatesCard(d) {
         { label: 'approvedAt / expiresAt', cls: 'tiny mono', render: (g) => `${esc(fmtAt(g.approvedAt, true))}<div class="muted-2">${esc(fmtAt(g.expiresAt, true))}</div>` },
         { label: 'reason / error', cls: 'tiny', render: (g) => `${esc(g.reason || '—')}${g.error ? `<div style="color:var(--danger)">${esc(g.error)}</div>` : ''}` },
       ],
-      rows: d.gates || [],
+      rows: orderedGates(d),
       empty: '门禁列表为空',
-      emptyDesc: 'HA 启用时门禁应逐项返回；空列表表示服务端未返回，不代表已放行。',
+      emptyDesc: 'HA 启用时两条文件门禁应逐项返回；空列表表示服务端未返回，不代表已放行。',
     })}${redactedFootnote(d, gatePaths)}
-    <div class="tiny muted-2 mt6">第三重 <span class="mono">write</span> 门禁：只读接口当前只返回 <span class="mono">ingress</span> / <span class="mono">dispatch</span> 两个门禁文件，
-    本版只留位、不展示取值（口径待架构签字，G-11）。写保护实际由站点代次 + 生产租约/降级授权 + 生产模式共同表达。</div>`,
+    <div class="tiny muted-2 mt6">本卡是<strong>两条文件门禁</strong>（<span class="mono">ingress</span>、<span class="mono">dispatch</span>）加<strong>一个派生写入态</strong>，不是三个门禁文件。
+    派生 <span class="mono">write</span> 只读 <span class="mono">ingress</span>，<span class="mono">dispatch</span> 不参与判定，两者可能不一致，不要合并成一个结论。
+    降级态（<span class="mono">ACTIVE_DEGRADED</span>）还需降级授权当前有效且 <span class="mono">scopeJson.allowedActions</span> 含 <span class="mono">ingress.accept</span>。</div>`,
   });
 }
 
@@ -471,11 +582,12 @@ function bindProdRetry(scope, reload) {
 
 // focusProdView 支持 #/system/takeover?view=gates 深链到某张视图（G-02 锚点的可分享形式）。
 // view 取子块名（mode/gates/epoch/lease/degradedGrant/isolationEvidence/reconciliation）。
+// 用瞬时定位而不是平滑滚动：深链/截图取证需要一次到位，避免动画未结束就截屏。
 function focusProdView(scope, view) {
   if (!view) return;
   const id = PV_IDS[view] || `pv-${String(view).replace(/[^A-Za-z0-9_-]/g, '')}`;
   const el = scope.querySelector(`#${id}`);
-  if (el && el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  if (el && el.scrollIntoView) el.scrollIntoView({ block: 'start' });
 }
 
 // ---------- RBAC ----------
