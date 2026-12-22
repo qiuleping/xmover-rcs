@@ -2,7 +2,8 @@
 //
 // 真实只读接口：GET /ops/status、GET /ops/audit、GET /console/production-state（D22）。
 // 生产控制面六视图（生产模式/三重门禁/站点代次/隔离证据/降级授权/在途对账，生产租约单列为附加视图）
-// 来自 D22 只读契约，子块失败按 blockErrors / unavailableBlocks 降级；Q12 复核申请仍属写操作，本版不提供。
+// 契约见 doc/22-1D22运营态势只读接口契约.md §9（子块失败按 blockErrors / unavailableBlocks 降级）；
+// Q12 复核申请仍属写操作，本版不提供。
 
 import { api, consoleReadApi } from '../api.js';
 import { ROLES, PERMISSIONS, can } from '../roles.js';
@@ -28,7 +29,7 @@ const SUBS = {
 };
 
 // permFor 返回该页签参与本地收敛的动作码；空串表示不做本地闸，只看服务端结果。
-// D18 六视图（takeover）按 22-1 §9.1 由服务端判定：持 system.read 返回 200（敏感字段
+// D18 六视图（takeover）按 doc/22-1D22运营态势只读接口契约.md §9.1 由服务端判定：持 system.read 返回 200（敏感字段
 // 在 redactedFields 打码），缺 system.read 才 403 ACTION_ACCESS_DENIED。
 // 本地角色预设仅用于按钮收敛，不能把调度员等角色挡在页面外（B1a F1）。
 export function permFor(ctx) {
@@ -99,7 +100,7 @@ const PROD_BLOCKS = {
   degradedGrant: '降级授权', isolationEvidence: '隔离证据', reconciliation: '在途对账',
 };
 
-// 三态口径（22-1 §9.1）：
+// 三态口径（doc/22-1D22运营态势只读接口契约.md §9.1）：
 //   灰锁 = 字段/子块在 redactedFields/redactedBlocks（无 system.read.sensitive，HTTP 200）；
 //   黄   = 子块读失败（blockErrors/unavailableBlocks，可重试，其余子块照常）；
 //   红   = 整页不可用（401/403/404/500/503，页面级错误）。
@@ -138,7 +139,7 @@ function prodBlockFailed(d, block) {
     || (d.unavailableBlocks || []).includes(block);
 }
 
-// prodBlockNotice 子块降级提示（契约 §9：单块失败不影响其余视图）。
+// prodBlockNotice 子块降级提示（doc/22-1D22运营态势只读接口契约.md §9：单块失败不影响其余视图）。
 function prodBlockNotice(block, d) {
   const err = (d.blockErrors || []).find((e) => e.block === block);
   const missing = (d.unavailableBlocks || []).includes(block);
@@ -190,7 +191,7 @@ function modeCard(d) {
 }
 
 // gateMissingHtml 渲染 gates 子块降级时「字段未下发」的占位：
-// 契约 22-1 新增把 gates 列入 blockErrors[].block / unavailableBlocks[]，此时门禁表仍按
+// doc/22-1D22运营态势只读接口契约.md 把 gates 列入 blockErrors[].block / unavailableBlocks[]，此时门禁表仍按
 // 已下发内容渲染，缺失字段用本占位标注，既不读成空值（—），也不读成打码灰锁（无权限）。
 function gateMissingHtml() {
   return '<span class="locked" title="gates 子块降级（blockErrors / unavailableBlocks 含 gates），该字段本次未下发，不是空值，也不是无权限">未下发</span>';
@@ -236,7 +237,7 @@ function scopeActions(d) {
   return Array.isArray(parsed.allowedActions) ? parsed.allowedActions.map(String) : [];
 }
 
-// writeState 派生写入态（22-1 §9.2 / D18 处置方案）：
+// writeState 派生写入态（doc/22-1D22运营态势只读接口契约.md §9.2 / D18 处置方案）：
 //   停写以 dispatch 失效为准——OPEN 必须 ingress 与 dispatch 同时批准，不再「只看 ingress」。
 //   UNKNOWN：mode/lease/degradedGrant 读失败，或 gates 子块报读失败（blockErrors 含 gates）；
 //            或降级态下 scopeJson 对当前角色不可见。
@@ -326,7 +327,7 @@ function writeStateBlock(d) {
 
 function gatesCard(d) {
   const gatePaths = ['gates[].actor', 'gates[].ticket', 'gates[].approvers', 'gates[].scope', 'gates[].bootId'];
-  // 契约 22-1：gates 可能出现在 blockErrors[].block 与 unavailableBlocks[]。
+  // 契约 doc/22-1D22运营态势只读接口契约.md：gates 可能出现在 blockErrors[].block 与 unavailableBlocks[]。
   //   - blockErrors 含 gates：确实读失败 → 降级提示 + 派生写入态 UNKNOWN，表格仍渲染已下发条目。
   //   - 仅 unavailableBlocks 含 gates：后端确认该块完整下发、只是逐项带 error →
   //     不做整块降级（不弹降级提示、不强制 UNKNOWN），门禁行照常渲染，逐项错误见 error 列。
@@ -358,13 +359,13 @@ function gatesCard(d) {
     id: PV_IDS.gates,
     cls: 'span-2',
     title: '三重门禁',
-    hint: gatesErr ? '门禁子块读失败（可重试）' : '两条文件门禁 + 一个派生写入态',
+    hint: gatesErr ? '门禁子块读失败（可重试）' : 'ingress / dispatch（write 由租约+代次+门禁派生）',
     right: redactedBadge(d, gatePaths),
     body: `${degraded}<div class="mb10">${write}</div>${table({
       compact: true,
       columns: [
         { label: 'gate', cls: 'mono', render: (g) => esc(g.gate || '—') },
-        // siteId 按契约 §9.1 对调度员同样可见，单独成列便于与门禁文件逐项比对（G-04）。
+        // siteId 按 doc/22-1D22运营态势只读接口契约.md §9.1 对调度员同样可见，单独成列便于与门禁文件逐项比对（G-04）。
         { label: 'siteId', cls: 'mono tiny', render: (g) => (g.siteId ? esc(g.siteId) : (gatesListed ? gateMissingHtml() : '—')) },
         { label: 'approved', render: (g) => (boolOf(g.approved) ? badge('已放行', 'ok') : badge('未放行', 'danger')) },
         { label: 'epoch', cls: 'num mono', render: (g) => (g.epoch === undefined ? '—' : esc(g.epoch)) },
@@ -607,7 +608,7 @@ function renderProduction(d, meta = {}) {
       ${isolationCard(d)}
     </div>
     <div class="mt14">${reconcileCard(d)}</div>
-    <div class="mt14">${notice('', 'Q12 入口位置（契约 §6.10）',
+    <div class="mt14">${notice('', 'Q12 入口位置（契约见 rcs-architecture/08服务间接口契约.md 控制台处置小节）',
       '「申请重新评估」只在<strong>任务详情 · 派发门禁</strong>页签展示；V1.1 只读版不开放该写入口。'
       + '本页不提供站点级门禁开关，避免让人以为可以绕过证据校验。')}</div>`;
 }
