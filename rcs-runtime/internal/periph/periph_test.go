@@ -63,8 +63,8 @@ func TestSchemaValidation(t *testing.T) {
 func TestSimDriverHandshake(t *testing.T) {
 	// 门：请求通行 → 执行中 → 自动完成。
 	door := newDriver(&DeviceConfig{ID: "door-01", Kind: KindGate})
-	if len(door.Capabilities()) != 1 || door.Capabilities()[0].GetActionType() != "gate.request_passage" {
-		t.Errorf("门能力矩阵错误: %+v", door.Capabilities())
+	if !hasActionType(door.Capabilities(), "gate.request_passage") {
+		t.Errorf("门能力矩阵应包含 gate.request_passage: %+v", door.Capabilities())
 	}
 	if err := door.Send("CMD-1", &rcsv1.DeviceAction{ActionType: "gate.request_passage"}); err != nil {
 		t.Fatalf("门动作失败: %v", err)
@@ -162,7 +162,8 @@ func TestTelemetryStoreQuery(t *testing.T) {
 
 func TestCapabilitiesByKind(t *testing.T) {
 	for kind, want := range map[string][]string{
-		KindGate:     {"gate.request_passage"},
+		KindGate: {"gate.request_passage", "gate.open", "gate.close",
+			"gate.hold_open", "gate.hold_close", "gate.reset"},
 		KindLift:     {"lift.request_floor"},
 		KindConveyor: {"conveyor.request_transfer"},
 		KindCharger:  {"charger.start", "charger.stop"},
@@ -178,4 +179,14 @@ func TestCapabilitiesByKind(t *testing.T) {
 			}
 		}
 	}
+}
+
+// hasActionType 判断能力矩阵是否包含指定动作。
+func hasActionType(actions []*rcsv1.SupportedAction, want string) bool {
+	for _, action := range actions {
+		if action.GetActionType() == want {
+			return true
+		}
+	}
+	return false
 }
