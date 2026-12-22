@@ -1,0 +1,61 @@
+V1.1 签收包 · 取证环境（真实环境，非仿真替身）
+================================================
+
+被测基线
+  commit          794e827b45f3f3eb7c5461cafe4ba4b26d71a6cb（master；工作区当前分支 trae/agent-d77fc82485c8cf0e，与 master 同点）
+  repo            xmover-rcs（rcs-runtime Go 模块 rcs.local/runtime）
+  取证日期        2026-12-22（Asia/Shanghai）
+  制品            rcs-core sha256 7198beba997d14e4d47024072196991a46cd5474219b84f1f7629483b098e661
+                  rcs-api  sha256 ac05800ef1f1b3294ae7617e6a44cb9847e4355fc8c846eab3a1fbade4e5ad8d
+                  均由本机 `go build ./cmd/rcs-core`、`go build ./cmd/rcs-api` 从上述 commit 直接编译
+
+依赖版本
+  PostgreSQL      17.12 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 7.5.0-3ubuntu1~18.04) 7.5.0
+                  集群由本机 initdb 新建：/home/trae/v11-pg/data，监听 127.0.0.1:15432
+                  迁移：`RCS_PG_URL=... go run ./cmd/migrate -domain core` 与 `-domain map` 全量执行成功
+  Go              go1.25.1 linux/amd64（构建用；模块要求与仓库 go.mod 一致）
+  Node            v22.23.4（仅用于 playwright-core 1.56.0 驱动）
+  Chromium        131.0.6778.33（headless，~/.cache/ms-playwright/chromium-1148）
+  MQTT            **未使用**：本次证据不涉及机器人/外设闭环，未起 Mosquitto，也未起 rcs-vda5050/rcs-simulator
+  Redis           **未使用**：代码尚未接入
+
+服务拓扑（本次实跑）
+  rcs-core        127.0.0.1:19201   RCS_HA_ENABLED=1 / RCS_HA_GATE_DIR=/tmp/v11run/gate
+                                    RCS_HA_NODE_ID=node-b / RCS_HA_BOOT_ID=boot-b（接管后的新主）
+                                    RCS_LEASE_TTL_MS=4000 / RCS_LEASE_HEARTBEAT_MS=1000
+                                    RCS_HA_EPOCH_ALLOCATOR=core / RCS_HA_AUTO_ACTIVATE=1 / RCS_EPOCH_MODE=observe
+  rcs-api         127.0.0.1:18100   RCS_API_CONSOLE_TOKENS="tok-ops:…:ops-zhang;tok-dispatcher:…:disp-li;tok-nogrant:…:no-grant-user"
+                                    RCS_API_ADMIN_TOKENS="admin-ops-token:…"
+  rcs-lua/periph/vda5050/simulator  **未启动**（本次验收对象是只读视图与门禁/租约/授权，不含设备闭环）
+
+站点与角色
+  siteId          v11-site
+  运维（ops）     令牌 tok-ops，主体 ops-zhang，console_grants：task.read / fleet.read / alarm.read /
+                  system.read / system.read.sensitive（敏感授权仅运维持有，D-06 答案 B）
+  调度员（dispatcher） 令牌 tok-dispatcher，主体 disp-li，console_grants：task.read / fleet.read /
+                  alarm.read / system.read（无 system.read.sensitive）
+  无授权主体      tok-nogrant，主体 no-grant-user，无任何 console_grants 行
+
+数据来源声明（重要）
+  * 七卡的六个视图（生产模式/三重门禁/站点代次/生产租约/降级授权/隔离证据/在途对账）**全部由
+    rcs-core 从真 PG 与磁盘门禁目录实时读取**，接口路径 GET /api/v1/sites/v11-site/console/production-state，
+    无任何前端兜底或 mock。
+  * `fence-evidence.json` 由本机真实接管演练（scripts/drill.sh：旧主 SIGKILL → 租约到期 → 新 boot 接管）产出，
+    时间点、boot_id、代次、门禁文件摘要均取自演练过程实际值，见 evidence/ha-drill/。
+  * `degradation_grants` 行由真实表结构与真实约束（双签 ≥2 人、TTL ≤60 分钟、绑定当前代次与 timeline）
+    注入，rcs-core 读取后 validNow=true；**授予动作本身无 HTTP/gRPC 生产入口**，间隔说明见遗留项 L-02。
+  * 任务/车辆/设施/资源/等待边/回传积压/跨域交接行由 scripts/seed.sql 按真实表结构注入（与
+    tests/integration 夹具同源做法），**不是 MQTT 设备闭环产出**——该闭环另有既有 e2e 证据，本包不重复采集。
+
+浏览器与视口
+  Playwright      playwright-core 1.56.0，Chromium headless，--no-sandbox
+  视口            1440x900 与 1200x800 两档，deviceScaleFactor=1
+  交互方式        真实 UI：打开「连接设置」抽屉录入站点与控制台令牌 → 切换角色下拉 → 进入 #/system/takeover
+                  （不注入 sessionStorage、不直连接口取数）
+
+未覆盖（本包明确不含）
+  * 告警视图（N02 随 V1.2，A23 不含告警证据）
+  * 查询 P95（随 D22 转 V1.2，本版不出 P95）
+  * 全量 13 路由、等待图跨域交接的最小 KPI（转 V1.2）
+  * 设备/机器人闭环（MQTT/VDA5050）、现场签收、四车型实车
+  * A24/A25（V1.2）

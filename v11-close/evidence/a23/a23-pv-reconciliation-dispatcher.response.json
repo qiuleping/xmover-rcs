@@ -1,0 +1,48 @@
+{
+  "evidence": "A23/在途对账",
+  "card": "reconciliation",
+  "role": {
+    "roleId": "dispatcher",
+    "name": "调度员",
+    "principal": "disp-li"
+  },
+  "httpStatus": 200,
+  "requestId": "12967c59132cfd5b",
+  "receivedAt": "2026-12-22T08:11:35.334Z",
+  "haEnabled": true,
+  "payload": {
+    "activeTasks": 5,
+    "unknownCommandResults": 3,
+    "unknownOccupancy": 1,
+    "inFlightHandoffs": 1,
+    "outboxPending": 2,
+    "outboxReview": 1,
+    "frozenResources": 4,
+    "checkedAt": "2026-12-22T08:11:35.206259847Z",
+    "frozenIntents": 1
+  },
+  "redactedFields": [
+    "mode.updatedBy",
+    "epoch.timelineId",
+    "epoch.promotedBy",
+    "epoch.reason",
+    "gates[].approvers",
+    "gates[].scope",
+    "gates[].ticket",
+    "gates[].actor",
+    "gates[].bootId",
+    "lease.holderNode",
+    "lease.holderInstance",
+    "lease.grantId",
+    "degradedGrant.scopeJson",
+    "degradedGrant.approvedBy",
+    "degradedGrant.ticket"
+  ],
+  "redactedBlocks": [
+    "isolationEvidence"
+  ],
+  "blockErrors": [],
+  "unavailableBlocks": [],
+  "fieldRedacted": [],
+  "blockRedacted": false
+}

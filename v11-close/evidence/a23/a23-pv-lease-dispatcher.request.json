@@ -1,0 +1,30 @@
+{
+  "evidence": "A23/生产租约",
+  "card": "lease",
+  "role": {
+    "roleId": "dispatcher",
+    "name": "调度员",
+    "principal": "disp-li",
+    "consoleGrants": [
+      "task.read",
+      "fleet.read",
+      "alarm.read",
+      "system.read"
+    ]
+  },
+  "site": "v11-site",
+  "endpoint": "GET /api/v1/sites/v11-site/console/production-state",
+  "http": {
+    "method": "GET",
+    "url": "http://127.0.0.1:18100/api/v1/sites/v11-site/console/production-state",
+    "headers": {
+      "Authorization": "Bearer tok-***（RCS_API_CONSOLE_TOKENS 条目，principal=disp-li）",
+      "Accept": "application/json"
+    },
+    "at": "2026-12-22T08:11:35.334Z",
+    "browser": "Chromium headless (playwright-core 1.56.0), viewport 1440x900"
+  },
+  "httpStatus": 200,
+  "requestId": "12967c59132cfd5b",
+  "note": "七张卡同源同一只读端点；本文件记录该次真实请求，响应对应 response.json 的字段切片。"
+}

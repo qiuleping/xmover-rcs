@@ -1,0 +1,27 @@
+== 0 清理上一轮门禁与状态
+清理完成
+== 1 启动 A（boot-a，首启分配站点代次）
+A 首启 epoch=1
+== 2 写入 ingress/dispatch 门禁（boot-a, epoch=1）后重启 A
+门禁 sha256 ingress=05da52a70dbec124b60ebddc1e2363b661704f531e690c3e972e513b5bf0b0eb dispatch=05da52a70dbec124b60ebddc1e2363b661704f531e690c3e972e513b5bf0b0eb
+A 进入 ACTIVE_SYNC
+A 租约 holder|epoch|expires=node-a|1|2026-12-22T16:09:14.044381+08
+== 3 演练：隔离旧主 A（SIGKILL），等待租约自然到期
+A 已强制终止，t0=1797926950372 (2026-12-22T08:09:10Z)
+租约到期剩余 5172ms，等待后切换门禁到 boot-b
+== 4 门禁交接：删除 boot-a 门禁、写入 boot-b 门禁
+boot-b 门禁 sha256 ingress=031475baef7f4b2d230042f8207e170b4db49c5627c35382d1918772bbcfc3ab dispatch=031475baef7f4b2d230042f8207e170b4db49c5627c35382d1918772bbcfc3ab
+== 5 启动 B（boot-b）并等待接管
+B 接管成功 RTO=5996ms
+接管后 epoch=1 租约 holder|epoch|mode=node-b|1|ACTIVE
+== 6 落盘 fence-evidence.json（字段取自本次真实演练）
+<stdin>:7: DeprecationWarning: datetime.datetime.utcfromtimestamp() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.fromtimestamp(timestamp, datetime.UTC).
+<stdin>:8: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+fence-evidence.json written: /tmp/v11run/gate/fence-evidence.json
+== 7 采集库内快照（供证据索引与六视图一致性比对）
+epoch=1 timeline=1
+lease=node-b/1/ACTIVE
+mode=ACTIVE_SYNC/ASYNC_WAL
+DRILL_SUMMARY site=v11-site epoch_a=1 epoch_b=1 rto_ms=5996
+B 仍在运行（pid=11555），供浏览器走查使用
+DRILL_RESULT=PASS

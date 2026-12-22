@@ -1,0 +1,30 @@
+{
+  "evidence": "A23/在途对账",
+  "card": "reconciliation",
+  "role": {
+    "roleId": "ops",
+    "name": "运维",
+    "principal": "ops-zhang"
+  },
+  "httpStatus": 200,
+  "requestId": "6aab83c19e503859",
+  "receivedAt": "2026-12-22T08:11:30.281Z",
+  "haEnabled": true,
+  "payload": {
+    "activeTasks": 5,
+    "unknownCommandResults": 3,
+    "unknownOccupancy": 1,
+    "inFlightHandoffs": 1,
+    "outboxPending": 2,
+    "outboxReview": 1,
+    "frozenResources": 4,
+    "checkedAt": "2026-12-22T08:11:30.244725585Z",
+    "frozenIntents": 1
+  },
+  "redactedFields": [],
+  "redactedBlocks": [],
+  "blockErrors": [],
+  "unavailableBlocks": [],
+  "fieldRedacted": [],
+  "blockRedacted": false
+}

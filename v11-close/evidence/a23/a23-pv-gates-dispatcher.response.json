@@ -1,0 +1,63 @@
+{
+  "evidence": "A23/三重门禁",
+  "card": "gates",
+  "role": {
+    "roleId": "dispatcher",
+    "name": "调度员",
+    "principal": "disp-li"
+  },
+  "httpStatus": 200,
+  "requestId": "12967c59132cfd5b",
+  "receivedAt": "2026-12-22T08:11:35.334Z",
+  "haEnabled": true,
+  "payload": [
+    {
+      "gate": "ingress",
+      "approved": true,
+      "siteId": "v11-site",
+      "epoch": "1",
+      "approvedAt": "2026-12-22T08:09:15Z",
+      "expiresAt": "2026-12-22T10:09:15Z",
+      "reason": "V1.1 接管演练-B 接管放行"
+    },
+    {
+      "gate": "dispatch",
+      "approved": true,
+      "siteId": "v11-site",
+      "epoch": "1",
+      "approvedAt": "2026-12-22T08:09:15Z",
+      "expiresAt": "2026-12-22T10:09:15Z",
+      "reason": "V1.1 接管演练-B 接管放行"
+    }
+  ],
+  "redactedFields": [
+    "mode.updatedBy",
+    "epoch.timelineId",
+    "epoch.promotedBy",
+    "epoch.reason",
+    "gates[].approvers",
+    "gates[].scope",
+    "gates[].ticket",
+    "gates[].actor",
+    "gates[].bootId",
+    "lease.holderNode",
+    "lease.holderInstance",
+    "lease.grantId",
+    "degradedGrant.scopeJson",
+    "degradedGrant.approvedBy",
+    "degradedGrant.ticket"
+  ],
+  "redactedBlocks": [
+    "isolationEvidence"
+  ],
+  "blockErrors": [],
+  "unavailableBlocks": [],
+  "fieldRedacted": [
+    "gates[].approvers",
+    "gates[].scope",
+    "gates[].ticket",
+    "gates[].actor",
+    "gates[].bootId"
+  ],
+  "blockRedacted": false
+}

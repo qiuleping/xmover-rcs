@@ -1,0 +1,25 @@
+{
+  "evidence": "A23/隔离证据",
+  "card": "isolationEvidence",
+  "role": {
+    "roleId": "ops",
+    "name": "运维",
+    "principal": "ops-zhang"
+  },
+  "httpStatus": 200,
+  "requestId": "6aab83c19e503859",
+  "receivedAt": "2026-12-22T08:11:30.281Z",
+  "haEnabled": true,
+  "payload": {
+    "present": true,
+    "path": "/tmp/v11run/gate/fence-evidence.json",
+    "contentJson": "{\n  \"schemaVersion\": \"v1.1-fence-evidence/1\",\n  \"siteId\": \"v11-site\",\n  \"drillId\": \"V11-DRILL-20261222T080910Z\",\n  \"recordedAt\": \"2026-12-22T08:09:16Z\",\n  \"method\": \"process-kill + lease-expiry\",\n  \"methodNotes\": \"软件隔离：旧主 rcs-core 进程 SIGKILL 后由生产租约自然到期，新 boot 在同一 gRPC 端口接管；未执行 BMC/PDU 硬件断电。\",\n  \"executedBy\": \"v11-test（测试工程师）\",\n  \"targetNode\": {\n    \"nodeId\": \"node-a\",\n    \"bootId\": \"boot-a\",\n    \"grpcAddr\": \"127.0.0.1:19201\"\n  },\n  \"successor\": {\n    \"nodeId\": \"node-b\",\n    \"bootId\": \"boot-b\"\n  },\n  \"hardware\": {\n    \"bmc\": {\n      \"vendor\": null,\n      \"serial\": null,\n      \"powerPort\": null,\n      \"status\": \"not_executed\"\n    },\n    \"pdu\": {\n      \"vendor\": null,\n      \"serial\": null,\n      \"outlet\": null,\n      \"status\": \"not_executed\"\n    },\n    \"dualPsu\": {\n      \"psu1\": \"not_available\",\n      \"psu2\": \"not_available\",\n      \"status\": \"not_executed\",\n      \"reason\": \"演练环境为容器/虚拟机，无 BMC/PDU 与双路 PSU 可观测对象\"\n    }\n  },\n  \"timeline\": {\n    \"oldPrimaryKilledAt\": \"2026-12-22T08:09:10Z\",\n    \"oldPrimaryKilledAtMs\": 1797926950372,\n    \"leaseExpiredAtMs\": 1797926955742,\n    \"gateFilesRemovedAtMs\": 1797926955778,\n    \"newGateFilesWrittenAtMs\": 1797926955922,\n    \"newPrimaryActiveAtMs\": 1797926956368,\n    \"rtoMs\": 5996\n  },\n  \"epochs\": {\n    \"beforeDrill\": 1,\n    \"afterDrill\": 1\n  },\n  \"leases\": {\n    \"old\": \"node-a|1|2026-12-22T16:09:14.044381+08\",\n    \"new\": \"node-b|1|ACTIVE\"\n  },\n  \"gateFiles\": [\n    {\n      \"gate\": \"ingress\",\n      \"phase\": \"old-primary\",\n      \"bootId\": \"boot-a\",\n      \"path\": \"/tmp/v11run/gate/ingress.approved\",\n      \"sha256\": \"05da52a70dbec124b60ebddc1e2363b661704f531e690c3e972e513b5bf0b0eb\",\n      \"action\": \"created\"\n    },\n    {\n      \"gate\": \"dispatch\",\n      \"phase\": \"old-primary\",\n      \"bootId\": \"boot-a\",\n      \"path\": \"/tmp/v11run/gate/dispatch.approved\",\n      \"sha256\": \"05da52a70dbec124b60ebddc1e2363b661704f531e690c3e972e513b5bf0b0eb\",\n      \"action\": \"created\"\n    },\n    {\n      \"gate\": \"ingress\",\n      \"phase\": \"handover\",\n      \"bootId\": \"boot-a\",\n      \"path\": \"/tmp/v11run/gate/ingress.approved\",\n      \"sha256\": \"05da52a70dbec124b60ebddc1e2363b661704f531e690c3e972e513b5bf0b0eb\",\n      \"action\": \"removed\",\n      \"removedAtMs\": 1797926955778\n    },\n    {\n      \"gate\": \"dispatch\",\n      \"phase\": \"handover\",\n      \"bootId\": \"boot-a\",\n      \"path\": \"/tmp/v11run/gate/dispatch.approved\",\n      \"sha256\": \"05da52a70dbec124b60ebddc1e2363b661704f531e690c3e972e513b5bf0b0eb\",\n      \"action\": \"removed\",\n      \"removedAtMs\": 1797926955778\n    },\n    {\n      \"gate\": \"ingress\",\n      \"phase\": \"new-primary\",\n      \"bootId\": \"boot-b\",\n      \"path\": \"/tmp/v11run/gate/ingress.approved\",\n      \"sha256\": \"031475baef7f4b2d230042f8207e170b4db49c5627c35382d1918772bbcfc3ab\",\n      \"action\": \"created\",\n      \"createdAtMs\": 1797926955922\n    },\n    {\n      \"gate\": \"dispatch\",\n      \"phase\": \"new-primary\",\n      \"bootId\": \"boot-b\",\n      \"path\": \"/tmp/v11run/gate/dispatch.approved\",\n      \"sha256\": \"031475baef7f4b2d230042f8207e170b4db49c5627c35382d1918772bbcfc3ab\",\n      \"action\": \"created\",\n      \"createdAtMs\": 1797926955922\n    }\n  ],\n  \"ticket\": {\n    \"id\": \"CHG-V11-DRILL-001\",\n    \"approvers\": [\n      \"ops-a\",\n      \"ops-b\"\n    ],\n    \"scope\": \"site\"\n  },\n  \"conclusion\": {\n    \"isolated\": true,\n    \"oldPrimaryNoLongerDispatching\": true,\n    \"evidenceSource\": \"site_production_lease / current_site_epoch / gate 文件摘要（真实库内与磁盘状态）\"\n  },\n  \"limitations\": [\n    \"未做 BMC/PDU 硬件断电隔离：硬件字段为 not_executed，不得表述为已完成硬件隔离\",\n    \"未做双路 PSU 状态核对：演练环境无可观测 PSU\",\n    \"旧主是否为物理机未验证：以进程终止 + 租约到期等效\"\n  ]\n}",
+    "readAt": "2026-12-22T08:11:30.244378037Z"
+  },
+  "redactedFields": [],
+  "redactedBlocks": [],
+  "blockErrors": [],
+  "unavailableBlocks": [],
+  "fieldRedacted": [],
+  "blockRedacted": false
+}

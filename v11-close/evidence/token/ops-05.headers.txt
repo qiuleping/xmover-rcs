@@ -1,0 +1,6 @@
+HTTP/1.1 403 Forbidden
+Content-Type: application/json
+X-Request-Id: 7fceb7a9af3574f1
+Date: Tue, 22 Dec 2026 08:12:48 GMT
+Content-Length: 121
+

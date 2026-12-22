@@ -1,0 +1,33 @@
+== 六视图与库内状态一致性比对（运维角色，证据 2026-12-22T08:12:20Z）
+-- 基线：master 794e827，真 PostgreSQL 17.12，rcs-core 19201 / rcs-api 18100
+PASS 视图1 生产模式 mode | view=ACTIVE_SYNC | db=ACTIVE_SYNC
+PASS 视图1 生产模式 protectionLevel | view=ASYNC_WAL | db=ASYNC_WAL
+PASS 视图1 生产模式 siteEpoch | view=1 | db=1
+PASS 视图3 站点代次 epoch | view=1 | db=1
+PASS 视图3 站点代次 timelineId | view=1 | db=1
+PASS 视图3 站点代次 记录存在 | view=1 | db=1
+PASS 视图2 三重门禁 条数 | view=2 | db=2
+PASS 视图2 门禁 ingress approved | view=true | db=true
+PASS 视图2 门禁 ingress bootId | view=boot-b | db=boot-b
+PASS 视图2 门禁 ingress epoch | view=1 | db=1
+PASS 视图2 门禁 ingress ticket | view=CHG-V11-DRILL-001 | db=CHG-V11-DRILL-001
+PASS 视图2 门禁 dispatch approved | view=true | db=true
+PASS 视图2 门禁 dispatch bootId | view=boot-b | db=boot-b
+PASS 视图2 门禁 dispatch epoch | view=1 | db=1
+PASS 视图2 门禁 dispatch ticket | view=CHG-V11-DRILL-001 | db=CHG-V11-DRILL-001
+PASS 视图4 生产租约 found|active|holder|instance|epoch | view=true|true|node-b|boot-b|1 | db=true|true|node-b|boot-b|1
+PASS 视图5 降级授权 found|grantId|state|validNow|level | view=true|v11-grant-001|active|true|DEGRADED | db=true|v11-grant-001|active|true|DEGRADED
+PASS 视图5 降级授权 approvedBy（双签） | view=ops-a,ops-b | db=ops-a,ops-b
+PASS 视图5 降级授权 allowedActions | view=dispatch,gate.open,ingress.accept | db=dispatch,gate.open,ingress.accept
+PASS 视图6 隔离证据 present | view=true | db=true
+PASS 视图6 隔离证据 contentJson 与文件 SHA-256 一致 | view=0ed7526cadec47ba20f19e65549aa6a8f6c7d0ad78806fff7542b12a581cbcce | db=0ed7526cadec47ba20f19e65549aa6a8f6c7d0ad78806fff7542b12a581cbcce
+PASS 视图7 在途对账 activeTasks | view=5 | db=5
+PASS 视图7 在途对账 unknownCommandResults | view=3 | db=3
+PASS 视图7 在途对账 unknownOccupancy | view=1 | db=1
+PASS 视图7 在途对账 inFlightHandoffs | view=1 | db=1
+PASS 视图7 在途对账 outboxPending | view=2 | db=2
+PASS 视图7 在途对账 outboxReview | view=1 | db=1
+PASS 视图7 在途对账 frozenResources | view=4 | db=4
+PASS 视图7 在途对账 frozenIntents | view=1 | db=1
+----
+RESULT pass=29 fail=0

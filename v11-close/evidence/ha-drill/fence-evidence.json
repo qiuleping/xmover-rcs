@@ -1,0 +1,127 @@
+{
+  "schemaVersion": "v1.1-fence-evidence/1",
+  "siteId": "v11-site",
+  "drillId": "V11-DRILL-20261222T080910Z",
+  "recordedAt": "2026-12-22T08:09:16Z",
+  "method": "process-kill + lease-expiry",
+  "methodNotes": "软件隔离：旧主 rcs-core 进程 SIGKILL 后由生产租约自然到期，新 boot 在同一 gRPC 端口接管；未执行 BMC/PDU 硬件断电。",
+  "executedBy": "v11-test（测试工程师）",
+  "targetNode": {
+    "nodeId": "node-a",
+    "bootId": "boot-a",
+    "grpcAddr": "127.0.0.1:19201"
+  },
+  "successor": {
+    "nodeId": "node-b",
+    "bootId": "boot-b"
+  },
+  "hardware": {
+    "bmc": {
+      "vendor": null,
+      "serial": null,
+      "powerPort": null,
+      "status": "not_executed"
+    },
+    "pdu": {
+      "vendor": null,
+      "serial": null,
+      "outlet": null,
+      "status": "not_executed"
+    },
+    "dualPsu": {
+      "psu1": "not_available",
+      "psu2": "not_available",
+      "status": "not_executed",
+      "reason": "演练环境为容器/虚拟机，无 BMC/PDU 与双路 PSU 可观测对象"
+    }
+  },
+  "timeline": {
+    "oldPrimaryKilledAt": "2026-12-22T08:09:10Z",
+    "oldPrimaryKilledAtMs": 1797926950372,
+    "leaseExpiredAtMs": 1797926955742,
+    "gateFilesRemovedAtMs": 1797926955778,
+    "newGateFilesWrittenAtMs": 1797926955922,
+    "newPrimaryActiveAtMs": 1797926956368,
+    "rtoMs": 5996
+  },
+  "epochs": {
+    "beforeDrill": 1,
+    "afterDrill": 1
+  },
+  "leases": {
+    "old": "node-a|1|2026-12-22T16:09:14.044381+08",
+    "new": "node-b|1|ACTIVE"
+  },
+  "gateFiles": [
+    {
+      "gate": "ingress",
+      "phase": "old-primary",
+      "bootId": "boot-a",
+      "path": "/tmp/v11run/gate/ingress.approved",
+      "sha256": "05da52a70dbec124b60ebddc1e2363b661704f531e690c3e972e513b5bf0b0eb",
+      "action": "created"
+    },
+    {
+      "gate": "dispatch",
+      "phase": "old-primary",
+      "bootId": "boot-a",
+      "path": "/tmp/v11run/gate/dispatch.approved",
+      "sha256": "05da52a70dbec124b60ebddc1e2363b661704f531e690c3e972e513b5bf0b0eb",
+      "action": "created"
+    },
+    {
+      "gate": "ingress",
+      "phase": "handover",
+      "bootId": "boot-a",
+      "path": "/tmp/v11run/gate/ingress.approved",
+      "sha256": "05da52a70dbec124b60ebddc1e2363b661704f531e690c3e972e513b5bf0b0eb",
+      "action": "removed",
+      "removedAtMs": 1797926955778
+    },
+    {
+      "gate": "dispatch",
+      "phase": "handover",
+      "bootId": "boot-a",
+      "path": "/tmp/v11run/gate/dispatch.approved",
+      "sha256": "05da52a70dbec124b60ebddc1e2363b661704f531e690c3e972e513b5bf0b0eb",
+      "action": "removed",
+      "removedAtMs": 1797926955778
+    },
+    {
+      "gate": "ingress",
+      "phase": "new-primary",
+      "bootId": "boot-b",
+      "path": "/tmp/v11run/gate/ingress.approved",
+      "sha256": "031475baef7f4b2d230042f8207e170b4db49c5627c35382d1918772bbcfc3ab",
+      "action": "created",
+      "createdAtMs": 1797926955922
+    },
+    {
+      "gate": "dispatch",
+      "phase": "new-primary",
+      "bootId": "boot-b",
+      "path": "/tmp/v11run/gate/dispatch.approved",
+      "sha256": "031475baef7f4b2d230042f8207e170b4db49c5627c35382d1918772bbcfc3ab",
+      "action": "created",
+      "createdAtMs": 1797926955922
+    }
+  ],
+  "ticket": {
+    "id": "CHG-V11-DRILL-001",
+    "approvers": [
+      "ops-a",
+      "ops-b"
+    ],
+    "scope": "site"
+  },
+  "conclusion": {
+    "isolated": true,
+    "oldPrimaryNoLongerDispatching": true,
+    "evidenceSource": "site_production_lease / current_site_epoch / gate 文件摘要（真实库内与磁盘状态）"
+  },
+  "limitations": [
+    "未做 BMC/PDU 硬件断电隔离：硬件字段为 not_executed，不得表述为已完成硬件隔离",
+    "未做双路 PSU 状态核对：演练环境无可观测 PSU",
+    "旧主是否为物理机未验证：以进程终止 + 租约到期等效"
+  ]
+}

@@ -1,0 +1,498 @@
+{
+  "generatedAt": "2026-12-22T08:11:39.167Z",
+  "base": "http://127.0.0.1:18100",
+  "site": "v11-site",
+  "files": 56,
+  "consoleErrors": [
+    "[dispatcher/1440] Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "[dispatcher/1440] Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "[dispatcher/1440] Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "[dispatcher/1440] Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "[dispatcher/1440] Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "[dispatcher/1440] Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "[dispatcher/1200] Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "[dispatcher/1200] Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "[dispatcher/1200] Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "[dispatcher/1200] Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "[dispatcher/1200] Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "[dispatcher/1200] Failed to load resource: the server responded with a status of 401 (Unauthorized)"
+  ],
+  "items": [
+    {
+      "kind": "screenshot",
+      "card": "mode",
+      "role": "ops",
+      "viewport": "1440",
+      "file": "a23-pv-mode-ops-1440.png",
+      "bytes": 28173,
+      "sha256": "863d44af4536c25f99c786a54de0ac1dc561585f6856944f431fad6c92a23fc5"
+    },
+    {
+      "kind": "screenshot",
+      "card": "epoch",
+      "role": "ops",
+      "viewport": "1440",
+      "file": "a23-pv-epoch-ops-1440.png",
+      "bytes": 14342,
+      "sha256": "c9739b7e8aee8deb9713db473ad03f21e6e827539e0304eef4fbe523709ab577"
+    },
+    {
+      "kind": "screenshot",
+      "card": "gates",
+      "role": "ops",
+      "viewport": "1440",
+      "file": "a23-pv-gates-ops-1440.png",
+      "bytes": 86757,
+      "sha256": "0e194a93f2c031553bd049d10222786407e3057b496597cb9b8c597b105b902c"
+    },
+    {
+      "kind": "screenshot",
+      "card": "lease",
+      "role": "ops",
+      "viewport": "1440",
+      "file": "a23-pv-lease-ops-1440.png",
+      "bytes": 26689,
+      "sha256": "d98daffdc6293d1013a5aa8a9d68dfc2349cf322813b8533acc841df7ef2d559"
+    },
+    {
+      "kind": "screenshot",
+      "card": "degradedGrant",
+      "role": "ops",
+      "viewport": "1440",
+      "file": "a23-pv-grant-ops-1440.png",
+      "bytes": 49671,
+      "sha256": "1144a5fc19d9a2a8c19225b48e7ccbcc2513b8d58e59975f2def1e4df1ab40a3"
+    },
+    {
+      "kind": "screenshot",
+      "card": "isolationEvidence",
+      "role": "ops",
+      "viewport": "1440",
+      "file": "a23-pv-isolation-ops-1440.png",
+      "bytes": 218361,
+      "sha256": "e2fa36bdb7067aa18d2d38f2c002772fe09a14909ebe3d51174bbf8dd385a07f"
+    },
+    {
+      "kind": "screenshot",
+      "card": "reconciliation",
+      "role": "ops",
+      "viewport": "1440",
+      "file": "a23-pv-reconciliation-ops-1440.png",
+      "bytes": 21177,
+      "sha256": "3ff816f4a33598da88c4ca8b0796b2e2c3fbabbc218ec492bf0758960525dc5d"
+    },
+    {
+      "kind": "request",
+      "card": "mode",
+      "role": "ops",
+      "file": "a23-pv-mode-ops.request.json",
+      "bytes": 958,
+      "sha256": "b977a7e3073e0355b04a2c73f18731fdf006b7e0532038fe4d38e26d458e1f07"
+    },
+    {
+      "kind": "response",
+      "card": "mode",
+      "role": "ops",
+      "file": "a23-pv-mode-ops.response.json",
+      "bytes": 705,
+      "sha256": "1c6354251af449ab60360f3f0d3c26730d1dfeeaac012c49bbd466e43f3614f5"
+    },
+    {
+      "kind": "request",
+      "card": "epoch",
+      "role": "ops",
+      "file": "a23-pv-epoch-ops.request.json",
+      "bytes": 959,
+      "sha256": "9dfb35927c17a0ca47b02f99a041cae9104524b7ca4c7a9880ae47c4a8391681"
+    },
+    {
+      "kind": "response",
+      "card": "epoch",
+      "role": "ops",
+      "file": "a23-pv-epoch-ops.response.json",
+      "bytes": 627,
+      "sha256": "b69d1553ea7dc9f8434c612dbb69012a134067c4e8087aa1397b64889774a28f"
+    },
+    {
+      "kind": "request",
+      "card": "gates",
+      "role": "ops",
+      "file": "a23-pv-gates-ops.request.json",
+      "bytes": 959,
+      "sha256": "cd69f2c70d7d40f35dc59204f889c92eb192446aa9bbade13e3fde61708b2bcf"
+    },
+    {
+      "kind": "response",
+      "card": "gates",
+      "role": "ops",
+      "file": "a23-pv-gates-ops.response.json",
+      "bytes": 1279,
+      "sha256": "ff8281e82d897e4a876624ac5623d05e17b657af947a5d500fce195178e3a727"
+    },
+    {
+      "kind": "request",
+      "card": "lease",
+      "role": "ops",
+      "file": "a23-pv-lease-ops.request.json",
+      "bytes": 959,
+      "sha256": "0e69d9d7ade512f01913799679004b8c0ec0b9afb7452821419751f64f965655"
+    },
+    {
+      "kind": "response",
+      "card": "lease",
+      "role": "ops",
+      "file": "a23-pv-lease-ops.response.json",
+      "bytes": 702,
+      "sha256": "a683bdb98058fa740a0783457e2f667e0a2bf0d3c8c7f9dc51ccbc17bc28f779"
+    },
+    {
+      "kind": "request",
+      "card": "degradedGrant",
+      "role": "ops",
+      "file": "a23-pv-grant-ops.request.json",
+      "bytes": 967,
+      "sha256": "2401f46e92ed04890fa7cc7c253c88e1c03482c331e5b75fdf72dcf80981c77c"
+    },
+    {
+      "kind": "response",
+      "card": "degradedGrant",
+      "role": "ops",
+      "file": "a23-pv-grant-ops.response.json",
+      "bytes": 919,
+      "sha256": "3b5403fa2f311dc733afe8725481828b2deffe64c74d0ac03c70c7e1c10d9a43"
+    },
+    {
+      "kind": "request",
+      "card": "isolationEvidence",
+      "role": "ops",
+      "file": "a23-pv-isolation-ops.request.json",
+      "bytes": 971,
+      "sha256": "e4ed21e2d0b4eb6aa5707c1eb3769137ccdff033efa71b968636e0035de04b62"
+    },
+    {
+      "kind": "response",
+      "card": "isolationEvidence",
+      "role": "ops",
+      "file": "a23-pv-isolation-ops.response.json",
+      "bytes": 4865,
+      "sha256": "313fdb43e51c60aee6e3781dd9d9ae8aa85c70cb1e32bce3c37d41d7fa411f68"
+    },
+    {
+      "kind": "request",
+      "card": "reconciliation",
+      "role": "ops",
+      "file": "a23-pv-reconciliation-ops.request.json",
+      "bytes": 968,
+      "sha256": "d8fbd6f461a3c827c77cd2e09c2d014c8e5a6ff62a6551aa2b42f645283402b0"
+    },
+    {
+      "kind": "response",
+      "card": "reconciliation",
+      "role": "ops",
+      "file": "a23-pv-reconciliation-ops.response.json",
+      "bytes": 695,
+      "sha256": "e731801f833b3fb8dbf435be955d3948e2724f32d3f894c654e0e3b358fd7640"
+    },
+    {
+      "kind": "screenshot",
+      "card": "mode",
+      "role": "ops",
+      "viewport": "1200",
+      "file": "a23-pv-mode-ops-1200.png",
+      "bytes": 29497,
+      "sha256": "c5a92d33f59e26203cc37f40e57fd05243a26b4e552ac1e51a2ea7ed43e59cf0"
+    },
+    {
+      "kind": "screenshot",
+      "card": "epoch",
+      "role": "ops",
+      "viewport": "1200",
+      "file": "a23-pv-epoch-ops-1200.png",
+      "bytes": 15285,
+      "sha256": "4f45d995819d2c27c2aa0694c55011d43e67f0842e3105a89635037e430220aa"
+    },
+    {
+      "kind": "screenshot",
+      "card": "gates",
+      "role": "ops",
+      "viewport": "1200",
+      "file": "a23-pv-gates-ops-1200.png",
+      "bytes": 86442,
+      "sha256": "4b6f40dd1eaf42f073e07557ce983ae4d804170e4f187fce5e74d3a36fcac19a"
+    },
+    {
+      "kind": "screenshot",
+      "card": "lease",
+      "role": "ops",
+      "viewport": "1200",
+      "file": "a23-pv-lease-ops-1200.png",
+      "bytes": 20488,
+      "sha256": "38a874d3cd99cee1f5d134caecf825b0b88c808f69eaaa612c025b5cfbacd4e1"
+    },
+    {
+      "kind": "screenshot",
+      "card": "degradedGrant",
+      "role": "ops",
+      "viewport": "1200",
+      "file": "a23-pv-grant-ops-1200.png",
+      "bytes": 40643,
+      "sha256": "4cfc162cb82e44bdd757bd56980aa2da46d31e1a6ad500186becfddcf19f45f7"
+    },
+    {
+      "kind": "screenshot",
+      "card": "isolationEvidence",
+      "role": "ops",
+      "viewport": "1200",
+      "file": "a23-pv-isolation-ops-1200.png",
+      "bytes": 226886,
+      "sha256": "6e5f90aa6235dfff309983c44488a00c44284e4a2f4994e78611d294063bc267"
+    },
+    {
+      "kind": "screenshot",
+      "card": "reconciliation",
+      "role": "ops",
+      "viewport": "1200",
+      "file": "a23-pv-reconciliation-ops-1200.png",
+      "bytes": 20682,
+      "sha256": "dc018acb6e1ee5d56d63e5fbec736df09e2b71d3d754f7156a06519aef176188"
+    },
+    {
+      "kind": "screenshot",
+      "card": "mode",
+      "role": "dispatcher",
+      "viewport": "1440",
+      "file": "a23-pv-mode-dispatcher-1440.png",
+      "bytes": 35036,
+      "sha256": "f2633a648e5163934ba99e8c24286273f73d5a2ec9b351b641e136f08d9b438c"
+    },
+    {
+      "kind": "screenshot",
+      "card": "epoch",
+      "role": "dispatcher",
+      "viewport": "1440",
+      "file": "a23-pv-epoch-dispatcher-1440.png",
+      "bytes": 23992,
+      "sha256": "ef4f7ecb37b2b1c306bfc59d98c6652ea10b9e25cf3e6a0f1d1b6e72972170b2"
+    },
+    {
+      "kind": "screenshot",
+      "card": "gates",
+      "role": "dispatcher",
+      "viewport": "1440",
+      "file": "a23-pv-gates-dispatcher-1440.png",
+      "bytes": 103367,
+      "sha256": "93820090cc545eeb381d4c21472b8993e74f8af6e8f62d172657fc824240964c"
+    },
+    {
+      "kind": "screenshot",
+      "card": "lease",
+      "role": "dispatcher",
+      "viewport": "1440",
+      "file": "a23-pv-lease-dispatcher-1440.png",
+      "bytes": 29272,
+      "sha256": "2d3e76556ba11de5d91d8976c90282440804072d4282e0eab0b2ce43028bd0bf"
+    },
+    {
+      "kind": "screenshot",
+      "card": "degradedGrant",
+      "role": "dispatcher",
+      "viewport": "1440",
+      "file": "a23-pv-grant-dispatcher-1440.png",
+      "bytes": 42551,
+      "sha256": "1219b14def0442357224fd99e7a54d8bce64d48fc130d4b0c39a203ac66eed89"
+    },
+    {
+      "kind": "screenshot",
+      "card": "isolationEvidence",
+      "role": "dispatcher",
+      "viewport": "1440",
+      "file": "a23-pv-isolation-dispatcher-1440.png",
+      "bytes": 35954,
+      "sha256": "0d34d61ee902352c304e70bd4c6780438c960bda93656ae1c1ab20f56948ff4a"
+    },
+    {
+      "kind": "screenshot",
+      "card": "reconciliation",
+      "role": "dispatcher",
+      "viewport": "1440",
+      "file": "a23-pv-reconciliation-dispatcher-1440.png",
+      "bytes": 40489,
+      "sha256": "64b5f2fdfcb4bfe209269fe383a1fef0acf97812029b85c4798fafa034213b61"
+    },
+    {
+      "kind": "request",
+      "card": "mode",
+      "role": "dispatcher",
+      "file": "a23-pv-mode-dispatcher.request.json",
+      "bytes": 933,
+      "sha256": "0b4b1822b7318fad24a2976bb7d5d022f81e9f0c3ce8b085e1224db31c7dfbd3"
+    },
+    {
+      "kind": "response",
+      "card": "mode",
+      "role": "dispatcher",
+      "file": "a23-pv-mode-dispatcher.response.json",
+      "bytes": 1102,
+      "sha256": "ca5ea9b3d0eee982db746df604c7bda60cfc3881a4fe1e2186432e6362e79c4c"
+    },
+    {
+      "kind": "request",
+      "card": "epoch",
+      "role": "dispatcher",
+      "file": "a23-pv-epoch-dispatcher.request.json",
+      "bytes": 934,
+      "sha256": "39af7f4c0fcabedff833a7e2ddd9f8faf2adcfb96fc1f0aa68ecce47376a94c4"
+    },
+    {
+      "kind": "response",
+      "card": "epoch",
+      "role": "dispatcher",
+      "file": "a23-pv-epoch-dispatcher.response.json",
+      "bytes": 1021,
+      "sha256": "1d1eebe304f248156758768bc62daaa97d5378796c3c047c225aae90493d7eaa"
+    },
+    {
+      "kind": "request",
+      "card": "gates",
+      "role": "dispatcher",
+      "file": "a23-pv-gates-dispatcher.request.json",
+      "bytes": 934,
+      "sha256": "a3f4293bda070d52c6dec32198145d34374ef34879f304004a84962cc0a6a9aa"
+    },
+    {
+      "kind": "response",
+      "card": "gates",
+      "role": "dispatcher",
+      "file": "a23-pv-gates-dispatcher.response.json",
+      "bytes": 1442,
+      "sha256": "21db9535d5ea379dd4949f257a5e583f803448af659db7d9cae263ba1db26c7b"
+    },
+    {
+      "kind": "request",
+      "card": "lease",
+      "role": "dispatcher",
+      "file": "a23-pv-lease-dispatcher.request.json",
+      "bytes": 934,
+      "sha256": "4a10f175ad0f660a8b1bee2cdbc25b8fb35cbe385597d107ff3ecb2fd706b377"
+    },
+    {
+      "kind": "response",
+      "card": "lease",
+      "role": "dispatcher",
+      "file": "a23-pv-lease-dispatcher.response.json",
+      "bytes": 1119,
+      "sha256": "15d87586335eebd69d9b97559cc99f0c367b05348238ce3cbb589abae409d31a"
+    },
+    {
+      "kind": "request",
+      "card": "degradedGrant",
+      "role": "dispatcher",
+      "file": "a23-pv-grant-dispatcher.request.json",
+      "bytes": 942,
+      "sha256": "e2bbf237fe14747c44989978b67f56be8fa64123a3d2de0a013c5654ece30668"
+    },
+    {
+      "kind": "response",
+      "card": "degradedGrant",
+      "role": "dispatcher",
+      "file": "a23-pv-grant-dispatcher.response.json",
+      "bytes": 1190,
+      "sha256": "ae474c30498e1790928a9f0d694fc82b1a1d51e5b5b9b100c45a57d53f8aa3f4"
+    },
+    {
+      "kind": "request",
+      "card": "isolationEvidence",
+      "role": "dispatcher",
+      "file": "a23-pv-isolation-dispatcher.request.json",
+      "bytes": 946,
+      "sha256": "5d9a43fb1fc60495d54b23df43003f984f355f345e04d5ea0cbffcd171ba1199"
+    },
+    {
+      "kind": "response",
+      "card": "isolationEvidence",
+      "role": "dispatcher",
+      "file": "a23-pv-isolation-dispatcher.response.json",
+      "bytes": 843,
+      "sha256": "bebf3a4d5f8765ea571d3bf9215779517081ea49c4e0f979001a145d4b49bd77"
+    },
+    {
+      "kind": "request",
+      "card": "reconciliation",
+      "role": "dispatcher",
+      "file": "a23-pv-reconciliation-dispatcher.request.json",
+      "bytes": 943,
+      "sha256": "69ae7bf458e82899b4a3f84087041c2253bb5513218bbaa08fb3225928ca7ffa"
+    },
+    {
+      "kind": "response",
+      "card": "reconciliation",
+      "role": "dispatcher",
+      "file": "a23-pv-reconciliation-dispatcher.response.json",
+      "bytes": 1097,
+      "sha256": "689450ee39729246dab54232e5106ab117a2012ea7f9292cfe14a47cd8aaa519"
+    },
+    {
+      "kind": "screenshot",
+      "card": "mode",
+      "role": "dispatcher",
+      "viewport": "1200",
+      "file": "a23-pv-mode-dispatcher-1200.png",
+      "bytes": 36493,
+      "sha256": "d590fb875f5b2aed123ec1d11334fa86d7f0ce1416d6e0201e53d316feb29344"
+    },
+    {
+      "kind": "screenshot",
+      "card": "epoch",
+      "role": "dispatcher",
+      "viewport": "1200",
+      "file": "a23-pv-epoch-dispatcher-1200.png",
+      "bytes": 25472,
+      "sha256": "d70a1d256dfdd3db83ca41f1d3778b2ee146df7cd8150e60d6e1851c4298ef8d"
+    },
+    {
+      "kind": "screenshot",
+      "card": "gates",
+      "role": "dispatcher",
+      "viewport": "1200",
+      "file": "a23-pv-gates-dispatcher-1200.png",
+      "bytes": 98193,
+      "sha256": "bebe2b1ccba78c9e8151d896c8fc98276ed676c0c39f3485189e0c9560c00c87"
+    },
+    {
+      "kind": "screenshot",
+      "card": "lease",
+      "role": "dispatcher",
+      "viewport": "1200",
+      "file": "a23-pv-lease-dispatcher-1200.png",
+      "bytes": 29443,
+      "sha256": "3438cd7ac395db285f4db32a46e22858c37466afe4371506f1cb7e7cf936101b"
+    },
+    {
+      "kind": "screenshot",
+      "card": "degradedGrant",
+      "role": "dispatcher",
+      "viewport": "1200",
+      "file": "a23-pv-grant-dispatcher-1200.png",
+      "bytes": 42421,
+      "sha256": "f9aa4ed11219fe8d2680a5945a729bfca98202c0d7544d319cd03d4675838447"
+    },
+    {
+      "kind": "screenshot",
+      "card": "isolationEvidence",
+      "role": "dispatcher",
+      "viewport": "1200",
+      "file": "a23-pv-isolation-dispatcher-1200.png",
+      "bytes": 35233,
+      "sha256": "da1604ebac78d157b53922627924f0b88d7ba9a433fb47211b830d4dcda7b05b"
+    },
+    {
+      "kind": "screenshot",
+      "card": "reconciliation",
+      "role": "dispatcher",
+      "viewport": "1200",
+      "file": "a23-pv-reconciliation-dispatcher-1200.png",
+      "bytes": 20773,
+      "sha256": "1881d628b61bade26049f0bc633eae4911019889f92b98ca7f5e2159c88109c6"
+    }
+  ]
+}

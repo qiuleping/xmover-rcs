@@ -1,0 +1,1 @@
+{"dependencies":[{"latencyMs":1,"name":"core","reachable":true}],"health":{"activeTasks":5,"waitingTasks":2,"runningTasks":2,"failedTasks":1,"frozenResources":4,"outboxPending":2}}
