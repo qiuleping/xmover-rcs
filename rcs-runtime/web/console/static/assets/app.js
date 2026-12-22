@@ -98,7 +98,7 @@ function sidebar(key) {
       <div class="brand-mark">RCS</div>
       <div>
         <div class="brand-title">调度运营工作台</div>
-        <div class="brand-sub">xmover-rcs 2.0 · V1.1 运营只读版</div>
+        <div class="brand-sub">xmover-rcs 2.0 · V1.1 只读 + D23/D24 处置</div>
       </div>
     </div>
     ${NAV.map((g) => `<div class="nav-group">
@@ -136,7 +136,7 @@ function topbar(crumb) {
   return `<header class="topbar">
     <div class="crumb">${crumb}</div>
     <div class="spacer"></div>
-    <span class="sim-flag"><span class="pulse"></span>V1.1 运营只读版（不发送写请求）</span>
+    <span class="sim-flag"><span class="pulse"></span>V1.1 只读 + D23/D24 处置（按动作码）</span>
     ${depsLed()}
     <span class="clock" id="clock">--:--:--</span>
     <button class="btn sm ghost" data-theme-toggle title="切换深色/浅色主题">${state.theme === 'dark' ? '浅色' : '深色'}</button>
