@@ -1,19 +1,46 @@
 # RCS 仓库级 Linux CI（GitHub 仅发现仓库根 .github/workflows 下的工作流）。
 #
-# D02 接入，Q09 修复：工作流放在仓库根，脚本显式以 bash 调用并统一 Git 执行位，
-# 避免干净 Linux 检出后因可执行位丢失导致门禁无法运行；集成/e2e 为硬门禁，
-# 依赖不健康、无场景或必需用例被跳过时脚本明确失败。覆盖契约可复现性、单元
-# 测试与构建、开发依赖编排校验、真实 PostgreSQL 集成与 e2e。
+# D02 接入，Q09 修复脚本调用与执行位。按「快层 / 全量层」分层，控制单次反馈成本：
+#
+# 快层（job: fast，仅 PR 触发，目标 1–2 分钟）
+#   gofmt -l、go vet、go build、scripts/check-generated.sh、
+#   go test ./internal/... ./tests/contract/...
+#   只做静态检查、编译与单元/契约测试，不启动数据库、MQTT 与多进程场景。
+#
+# 全量层（job: full）
+#   快层全部检查 + docker compose 编排校验 + 真实 PostgreSQL 集成 + 多进程 e2e，
+#   均以硬门禁执行（依赖不健康、无场景或必需用例被跳过时脚本明确失败）。
+#   触发条件只有三种自动来源加一种手动加跑：
+#     - push 到 master（合批后不再为每个 PR 付全量成本）
+#     - schedule 每日夜间（UTC 18:30 / 北京时间 02:30）
+#     - workflow_dispatch 手动执行
+#     - PR 打上 full-ci 标签（手动加跑；去掉标签后不再触发）
 name: rcs-runtime-ci
 
 on:
+  pull_request:
+    # labeled/unlabeled 让 full-ci 标签的加跑与取消即时生效，无需新推送。
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [master]
-  pull_request:
+  schedule:
+    # UTC 18:30 = 北京时间次日 02:30，避开工作日白天与本机开发时段。
+    - cron: '30 18 * * *'
+  workflow_dispatch:
+
+# 同一 PR 连续推送时取消旧快层，避免排队等旧提交；master/nightly 全量不取消，
+# 保证合批回归的每次结果都完整保留。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build-and-contract:
+  fast:
+    name: fast（PR 快层）
+    # 只在 PR 上跑；master push / nightly / 手动 由 full 层统一承担，避免重复。
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: rcs-runtime
@@ -23,6 +50,18 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: rcs-runtime/go.mod
+          cache-dependency-path: rcs-runtime/go.sum
+
+      # 格式检查放在最前：不依赖前端产物与生成工具，失败时最快给出反馈。
+      - name: gofmt 检查
+        # gofmt -l 只列出未格式化文件；非空即失败并把清单打进日志。
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "以下文件未经过 gofmt：" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
 
       - uses: actions/setup-node@v4
         with:
@@ -30,9 +69,87 @@ jobs:
           cache: npm
           cache-dependency-path: rcs-runtime/web/map-editor/package-lock.json
 
+      # 生成工具按版本缓存：protoc 25.1 的压缩包与两个插件二进制在缓存命中时跳过下载与编译。
+      - name: 缓存 protoc 25.1 与生成插件
+        id: proto-tools-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/tools/protoc-25.1
+            ~/go/bin/protoc-gen-go
+            ~/go/bin/protoc-gen-go-grpc
+          key: proto-tools-protoc25.1-pggo1.34.2-pggogrpc1.6.1-${{ runner.os }}
+
+      - name: 安装 protoc 25.1 与 Go 生成插件
+        # 版本与 generate-proto.sh 的锁定基线一致；缓存命中时仅为空跑。
+        run: |
+          if [ ! -x "$HOME/tools/protoc-25.1/bin/protoc" ]; then
+            curl -sL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-x86_64.zip
+            mkdir -p "$HOME/tools"
+            unzip -q /tmp/protoc.zip -d "$HOME/tools/protoc-25.1"
+          fi
+          echo "$HOME/tools/protoc-25.1/bin" >> "$GITHUB_PATH"
+          if [ ! -x "$(go env GOPATH)/bin/protoc-gen-go" ]; then
+            go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.34.2
+          fi
+          if [ ! -x "$(go env GOPATH)/bin/protoc-gen-go-grpc" ]; then
+            go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.1
+          fi
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
       # D16-2：先构建 Vue 产物（dist 不入库），go:embed 与 check-generated.sh 依赖它。
       - name: 前端构建（Vue 3 + TypeScript + Vite）
         run: bash ./scripts/build-web.sh
+
+      - name: 契约可复现性检查
+        run: bash ./scripts/check-generated.sh
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go build
+        run: go build ./cmd/...
+
+      - name: 单元与契约测试
+        # 快层只跑不依赖外部数据库/MQTT 的包；集成与 e2e 归 full 层。
+        run: go test ./internal/... ./tests/contract/...
+
+  full:
+    name: full（集成 + e2e）
+    # master 合批后、夜间定时、手动执行，以及 PR 手动加 full-ci 标签。
+    if: |
+      github.event_name == 'push' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: rcs-runtime
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: rcs-runtime/go.mod
+          cache-dependency-path: rcs-runtime/go.sum
+
+      - name: gofmt 检查
+        # 全量层自带同一份格式检查：PR 未走快层（如直接推送分支）时仍要守住基线。
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "以下文件未经过 gofmt：" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: rcs-runtime/web/map-editor/package-lock.json
 
       - name: 安装 protoc 25.1 与 Go 生成插件
         run: |
@@ -43,6 +160,10 @@ jobs:
           go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.34.2
           go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.1
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      # D16-2：先构建 Vue 产物（dist 不入库），go:embed 与 check-generated.sh 依赖它。
+      - name: 前端构建（Vue 3 + TypeScript + Vite）
+        run: bash ./scripts/build-web.sh
 
       - name: 契约可复现性检查
         run: bash ./scripts/check-generated.sh
@@ -57,7 +178,8 @@ jobs:
         run: docker compose -f deploy/compose.dev.yaml config -q
 
       - name: 依赖健康与集成门禁
-        # 硬门禁：真实 reSQL 上运行集成套件（含 Q05 回传确认回归）、依赖不健康或必需用例跳过时失败。
+        # 硬门禁：真实 PostgreSQL 17.12 上运行集成套件（含 Q05 回传确认回归），
+        # 依赖不健康或必需用例跳过时失败。
         run: |
           docker compose -f deploy/compose.dev.yaml up -d --wait
           bash ./scripts/test-integration.sh

@@ -59,9 +59,30 @@ docker compose -f deploy/compose.dev.yaml down            # 回收容器（卷�
 ./scripts/migrate.sh                                      # 迁移入口（D03 起落地 SQL）
 ./scripts/test-integration.sh                             # 集成门禁与执行（无场景时明确失败）
 ./scripts/test-e2e.sh                                     # e2e 门禁与执行（依赖 D07 仿真器）
+bash ./scripts/test-affected.sh                           # 受影响包单测（本地快速反馈）
 ```
 
-Linux CI 定义见 [.github/workflows/ci.yml](../.github/workflows/ci.yml)（Q09 修复后位于仓库根，GitHub 仅识别仓库根工作流）：契约可复现性、`go vet/test/build`、编排校验与依赖健康门禁；脚本以显式 `bash` 调用且 Git 记录可执行位，集成/e2e 脚本在依赖不健康、无场景或必需用例被跳过（`--- SKIP`）时明确失败。
+### CI 分层门禁（PR 快层 / master 合批全量）
+
+Linux CI 定义见 [.github/workflows/ci.yml](../.github/workflows/ci.yml)（Q09 修复后位于仓库根，GitHub 仅识别仓库根工作流），按「谁需要多快反馈」分两层：
+
+| 层 | 触发条件 | 检查内容 |
+| --- | --- | --- |
+| fast（PR 快层） | `pull_request`（open/synchronize/reopen/label） | `gofmt -l`、`go vet`、`go build ./cmd/...`、`scripts/check-generated.sh`、`go test ./internal/... ./tests/contract/...` |
+| full（集成 + e2e） | `push` 到 `master`、`schedule`（UTC 18:30 / 北京 02:30 夜间）、`workflow_dispatch`、PR 打上 `full-ci` 标签 | 快层全部检查 + `docker compose config` 编排校验 + 真实 PostgreSQL 集成 + 多进程 e2e |
+
+PR 默认只付快层成本，集成与 e2e 合批到 master 之后（或夜间、或手动加 `full-ci` 标签）才跑；脚本仍以显式 `bash` 调用且 Git 记录可执行位，集成/e2e 脚本在依赖不健康、无场景或必需用例被跳过（`--- SKIP`）时明确失败。
+
+### PostgreSQL 版本口径
+
+集成、e2e 与开发编排统一为 **PostgreSQL 17.12**：镜像只在 [deploy/compose.dev.yaml](deploy/compose.dev.yaml) 定义（`postgres:17.12-alpine`），[scripts/test-integration.sh](scripts/test-integration.sh) 与 [scripts/test-e2e.sh](scripts/test-e2e.sh) 会读取该镜像标签并断言 `17.12`，标签漂移即失败，避免在别的版本上跑出「通过」。
+
+环境限制（不作为测试逻辑改动依据）：没有 Docker 的沙箱/开发机在未设置 `RCS_TEST_PG_URL` 时由 `embedded-postgres` 起进程内实例，其默认版本是 **16.4**，与 17.12 存在小版本差异。该路径只为在无编排环境保持用例可执行，结论按「真 PG 17.12 由 CI 全量层与 `test-integration.sh` 覆盖，embedded 只作本地兜底」解读。
+
+### 受影响包单测
+
+`bash ./scripts/test-affected.sh` 按 `git diff --name-only origin/master...HEAD` 推断受影响 Go 包并只跑这些包的单测（`--list` 只打印推断结果）。映射规则：`internal/<pkg>/**` 归最近的 Go 包、`tests/contract/**` 归契约包，再按 import 表补反向依赖；`go.mod`/`go.sum`、`internal/gen/**`、`internal/store/**`、`internal/platform/**`、`cmd/**`、`scripts/**`、`deploy/**`、`migrations/**`、`tests/integration|e2e|ha/**`、`rcs-runtime` 之外的路径，以及推断不出任何 Go 包的改动，一律退回全量单测。该脚本只做本地快速反馈，不替代 CI 快层与全量层。
+
 
 ## D00 验证记录
 
@@ -268,3 +289,11 @@ Linux CI 定义见 [.github/workflows/ci.yml](../.github/workflows/ci.yml)（Q09
 按验收结论修复后端四项。**部署可用性**：新增 [scripts/seed-console-grants.sh](scripts/seed-console-grants.sh) 幂等授权初始化（`INSERT ... ON CONFLICT DO UPDATE`，默认授予 `callback.read/callback.resend/evidence.read/evidence.export/dispatch.reevaluation.read/dispatch.reevaluate` 六类动作码，可传自定义动作；不读取也不打印令牌），配套 [deploy/console-ops.env.example](deploy/console-ops.env.example) 与 [doc/22控制台上线授权.md](doc/22控制台上线授权.md)，说明 `RCS_API_CONSOLE_TOKENS` 配置格式、授权/回收 SQL、验证请求与上线顺序。**Q12 门禁**：[console_worker.go](internal/core/console_worker.go) 新增 `RESOURCE_OWNERSHIP`（任务活跃预约与任务/占用设备车辆一致性，缺失 `RESOURCE_OWNER_MISSING`、无法判定 `RESOURCE_OWNER_UNKNOWN`、不一致 `RESOURCE_OWNER_MISMATCH`）与 `HANDOVER_SEQUENCE`（除最后一步外各步最新交接必须 CONFIRMED，缺失 `HANDOVER_PRIOR_MISSING`、未确认 `HANDOVER_PRIOR_UNCONFIRMED`）；证据缺失一律归 `UNKNOWN` 并进入 `STILL_BLOCKED`，`checks[].reason` 给出原因码，不再误判 `SATISFIED`。**Q11 字段与完整性**：[console_evidence_store.go](internal/core/console_evidence_store.go) 交接查询 JOIN `tasks`，`confirmedLoadPointId` 取确认交接的真实 `to_point_id`、`carrierNosMasked` 取 `tasks.program->'carrierNos'` 并掩码；`maskedFields` 改为按实际发生的脱敏计算（仅交接含载具号时返回 `carrierNos`）；`DownloadEvidenceExport` 下发前重算 SHA-256，不符返回 `ARTIFACT_DIGEST_MISMATCH`；三个列表响应新增 `pageSize`/`hasMore`（`console.proto` 重新生成），HTTP 侧 `limit` 作为 `pageSize` 别名，并修复多读一条导致游标跳条的问题。**503 错误质量**：[internal/api/admin.go](internal/api/admin.go) 的 `writeErr` 对 503/DeadlineExceeded 统一补 `reason`（缺省 `DEPENDENCY_UNAVAILABLE`），`msg` 按 reason 映射为对外文案，不再透出内部 gRPC 地址与端口；`Internal`/`DataLoss` 亦改为通用文案并保留 `requestId`。新增真库用例 `TestConsoleReevaluationGateEvidence`（SATISFIED / `RESOURCE_OWNER_MISMATCH` / `HANDOVER_PRIOR_UNCONFIRMED`）、[internal/api/admin_err_test.go](internal/api/admin_err_test.go)（503 脱敏、`SITE_NOT_READY` 保留、`limit` 别名），并扩充 `TestConsoleOrderConflict`（分页）与 `TestConsoleExportAudit`（真实确认点/掩码载具号/`maskedFields`/篡改制品拒绝）。`gofmt`、`go vet ./...`、`go test ./...`、`go build ./...`、`scripts/check-generated.sh` 全部通过。
 
 **HTTP 下载摘要预检顺序**：[internal/api/console.go](internal/api/console.go) 的 `consoleDownloadExport` 先预读流首块，核心的 `ARTIFACT_DIGEST_MISMATCH` 在写响应头前转成 `500` 错误信封（带 `reason` 与 `requestId`），只有摘要一致才写 `Content-Type`/`Content-Disposition` 并流式输出，不再出现“先 200 后空响应”。新增 HTTP 层用例 `TestConsoleDownloadHTTPDigestMismatch`（正常制品 200 有内容；篡改制品非 200 且 `reason=ARTIFACT_DIGEST_MISMATCH`、带 `requestId`）。
+
+## CI 分层门禁验证记录
+
+2026-12-22 在 `ci/layered-gates`（基线 `origin/master` `d6d3e9d`）落地分层门禁与合批回归。PR 快层本地等价命令实测（Go 与 npm 缓存预热后）：`gofmt -l` 1s、`build-web.sh` 6s、`check-generated.sh` 4s、`go vet ./...` 21s、`go build ./cmd/...` 10s、`go test ./internal/... ./tests/contract/...` 19s，合计 61s；CI 冷缓存时主要多出 Go 模块与 npm 依赖下载。全量层保持真实 PostgreSQL 17.12 集成 + 多进程 e2e，触发改为 `push` 到 `master`、`schedule`（UTC 18:30 / 北京 02:30）、`workflow_dispatch` 与 PR `full-ci` 标签，PR 默认不再付全量成本。
+
+PostgreSQL 口径核对：`deploy/compose.dev.yaml`、`scripts/test-integration.sh`、`scripts/test-e2e.sh` 三处同为 17.12（后两者改为从 compose 读取镜像标签并断言 `17.12`，漂移即失败），本次核对未发现版本偏差。沙箱无 Docker 且未设置 `RCS_TEST_PG_URL` 时由 embedded-postgres 16.4 兜底，属环境限制，未据此改动测试逻辑；真 PG 17.12 由 CI 全量层与 `test-integration.sh` 覆盖。
+
+`scripts/test-affected.sh` 已在副本仓库按 `internal/core/policy`、`internal/lua`、`tests/contract`、`internal/store`、工程外文档、无 Go 包目录等场景逐条验证：可归属包精确到最近 Go 包并补齐反向依赖，共享路径与推断失败均退回全量单测。
