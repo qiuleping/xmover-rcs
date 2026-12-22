@@ -243,6 +243,51 @@ func canonicalKind(kind string) (string, bool) {
 	return "", false
 }
 
+// FacilityKindFromAction 由设施动作类型（"kind.action" 的前缀）推导运营台 kind，
+// 与 canonicalKind 同源：lift 与 elevator 都归 ELEVATOR（不产生两个电梯类），
+// cargoLift 归 CARGO_LIFT。未知前缀返回 ok=false，调用方不得猜测类别。
+func FacilityKindFromAction(actionType string) (string, bool) {
+	prefix, _, found := strings.Cut(strings.TrimSpace(actionType), ".")
+	if !found || prefix == "" {
+		return "", false
+	}
+	kind, ok := canonicalKind(prefix)
+	if !ok {
+		return "", false
+	}
+	switch kind {
+	case KindGate:
+		return "GATE", true
+	case KindElevator:
+		return "ELEVATOR", true
+	case KindConveyor:
+		return "CONVEYOR", true
+	case KindCharger:
+		return "CHARGER", true
+	case KindCargoLift:
+		return "CARGO_LIFT", true
+	}
+	return "", false
+}
+
+// FacilityKindPrefixes 返回运营台 kind 对应的动作前缀（ELEVATOR 同时含 lift/elevator），
+// 供只读投影把 kind 筛选下推到 action_type 前缀。未知 kind 返回 ok=false。
+func FacilityKindPrefixes(kind string) ([]string, bool) {
+	switch strings.ToUpper(strings.TrimSpace(kind)) {
+	case "GATE":
+		return []string{KindGate}, true
+	case "ELEVATOR":
+		return []string{KindLift, KindElevator}, true
+	case "CARGO_LIFT":
+		return []string{KindCargoLift}, true
+	case "CONVEYOR":
+		return []string{KindConveyor}, true
+	case "CHARGER":
+		return []string{KindCharger}, true
+	}
+	return nil, false
+}
+
 // parseProfiles 解析 RCS_PERIPH_PROFILES（JSON 数组）；空值返回空集合。
 func parseProfiles(raw string) ([]DeviceProfile, error) {
 	raw = strings.TrimSpace(raw)

@@ -155,3 +155,28 @@ func TestWhitelistRecordDropsUnknown(t *testing.T) {
 		t.Fatalf("数组内未知对象应丢弃: %+v", blocked)
 	}
 }
+
+// TestFacilityKindOf 校验设施 kind 只读投影：三种电梯/提升机前缀映射到正确类别，
+// 未知前缀回落 RESOURCE，充电桩主数据优先。
+func TestFacilityKindOf(t *testing.T) {
+	cases := []struct {
+		name       string
+		chargerID  string
+		actionType string
+		want       string
+	}{
+		{name: "lift 归到 ELEVATOR", actionType: "lift.request_floor", want: "ELEVATOR"},
+		{name: "elevator 归到 ELEVATOR", actionType: "elevator.request_floor", want: "ELEVATOR"},
+		{name: "cargoLift 归到 CARGO_LIFT", actionType: "cargoLift.request_dropoff", want: "CARGO_LIFT"},
+		{name: "门归到 GATE", actionType: "gate.open", want: "GATE"},
+		{name: "未知前缀不误判", actionType: "unknown.do", want: "RESOURCE"},
+		{name: "无动作回落 RESOURCE", actionType: "", want: "RESOURCE"},
+		{name: "充电桩主数据优先", chargerID: "charger-1", actionType: "lift.request_floor", want: "CHARGER"},
+	}
+	for _, c := range cases {
+		if got := facilityKindOf(c.chargerID, c.actionType); got != c.want {
+			t.Fatalf("%s: facilityKindOf(%q,%q)=%q，期望 %q",
+				c.name, c.chargerID, c.actionType, got, c.want)
+		}
+	}
+}

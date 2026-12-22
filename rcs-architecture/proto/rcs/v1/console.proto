@@ -511,7 +511,7 @@ message ListDevicesReply {
 message ListFacilitiesRequest {
   RequestContext context = 1;
   BusinessActor actor = 2;
-  string kind = 3;                 // CHARGER/GATE/LIFT/CONVEYOR/RESOURCE/UNKNOWN
+  string kind = 3;                 // CHARGER/GATE/ELEVATOR/CARGO_LIFT/CONVEYOR/RESOURCE/UNKNOWN
   string domainId = 4;
   string state = 5;                // 授权状态（RESERVED/ENTER_GRANTED/OCCUPIED/UNKNOWN/RELEASED/FROZEN）
   string query = 6;                // 设施/资源号前缀
@@ -522,7 +522,7 @@ message ListFacilitiesRequest {
 message FacilityPendingAction {
   string commandId = 1;
   string taskId = 2;
-  string actionType = 3;           // gate./lift./conveyor./charger.*
+  string actionType = 3;           // gate./lift./elevator./cargoLift./conveyor./charger.*
   string state = 4;
   string resultState = 5;          // committed/attempted/unknown/空
   google.protobuf.Timestamp committedAt = 6;
@@ -532,7 +532,7 @@ message FacilityPendingAction {
 
 message FacilityView {
   string facilityId = 1;           // 现有模型无设施主数据，= resourceId
-  string kind = 2;                 // CHARGER/RESOURCE/UNKNOWN
+  string kind = 2;                 // CHARGER/GATE/ELEVATOR/CARGO_LIFT/CONVEYOR/RESOURCE/UNKNOWN
   string resourceId = 3;
   string domainId = 4;
   string authState = 5;
@@ -546,6 +546,13 @@ message FacilityView {
   repeated FacilityPendingAction pendingActions = 13;
   bool frozen = 14;
   uint64 authorizationVersion = 15;
+  // 持有态只读推导（来自活跃预约）：空=无活跃持有；CARGO_HELD=货物在位、
+  // 平台持有（货物提升机跨层，禁止超窗/死锁撤销）。不改参考预约表结构。
+  string holdState = 16;
+  // 持货车辆；CARGO_HELD 时为空表示无车持有（源车已退出，平台持货）。
+  string holdVehicleId = 17;
+  // 持货运输单 ID（CARGO_HELD 时非空，无车持有的可追溯身份）。
+  string holdCargoTransferId = 18;
 }
 
 message ListFacilitiesReply {
