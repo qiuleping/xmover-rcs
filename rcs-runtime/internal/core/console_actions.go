@@ -1,0 +1,140 @@
+package core
+
+// D24 控制台任务动作码、双人确认策略与泛化后的确认令牌（22 契约 Q9/Q10 扩展）。
+//
+// 六细码（P4 定案）：`task.cancel` / `task.pause` / `task.resume` / `task.reassign` /
+// `takeover.create` / `takeover.confirm`。授权仍是站点级 `console_grants` 行，
+// 单人实名 + 逐条审计；**双人确认只限三类**：载货取消、已载货腿改派、强制接管。
+//
+// 令牌维度泛化（迁移 0033）：原 `console_confirmation_tokens` 只表达“回传事件重投”
+// 维度（event_id + destination_id + payload_digest + delivery_attempt）；任务动作需要
+// 「动作 + 目标」维度。本文件按 action + target_kind + target_id 发放/消费令牌，
+// 事件维度列保留且旧用法不变（同表两种维度，由 CHECK 保证至少一种维度完整）。
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"rcs.local/runtime/internal/store"
+)
+
+// 控制台任务动作码（与 seed-console-grants.sh 的默认集合保持一致）。
+const (
+	consoleActionTaskCancel   = "task.cancel"
+	consoleActionTaskPause    = "task.pause"
+	consoleActionTaskResume   = "task.resume"
+	consoleActionTaskReassign = "task.reassign"
+	consoleActionTakeoverNew  = "takeover.create"
+	consoleActionTakeoverOK   = "takeover.confirm"
+)
+
+// TaskActionCodes 返回六个任务动作细码（登记/校验用，顺序稳定）。
+func TaskActionCodes() []string {
+	return []string{
+		consoleActionTaskCancel, consoleActionTaskPause, consoleActionTaskResume,
+		consoleActionTaskReassign, consoleActionTakeoverNew, consoleActionTakeoverOK,
+	}
+}
+
+// requiresDualConfirm 判定动作是否需要双人确认（P4：只限三类）。
+//
+//   - task.cancel：仅载货取消（cargoOnBoard=true）需要；
+//   - task.reassign：仅已载货腿改派需要；
+//   - takeover.create：仅强制接管需要（forced=true 由 takeover 入口传入）。
+//
+// 其余动作单人实名 + 审计。
+func requiresDualConfirm(action string, riskyContext bool) bool {
+	switch action {
+	case consoleActionTaskCancel, consoleActionTaskReassign, consoleActionTakeoverNew:
+		return riskyContext
+	}
+	return false
+}
+
+// actionTokenTTL 是一次性确认令牌的有效期（与事件维度同一量级，短时有效）。
+const actionTokenTTL = 10 * time.Minute
+
+// IssueActionConfirmationToken 发放任务动作的一次性确认令牌，返回令牌原文（不落库）。
+// 发起人与复核人必须是不同主体：消费时校验 principal 不等于 token 的发起人。
+func (s *Store) IssueActionConfirmationToken(ctx context.Context, siteID, action, targetKind,
+	targetID, principalID string) (string, error) {
+	if siteID == "" || action == "" || targetID == "" || principalID == "" {
+		return "", status.Error(codes.InvalidArgument,
+			"INVALID_REQUEST: 缺少站点、动作、目标或发起人")
+	}
+	raw := make([]byte, 24)
+	if _, err := rand.Read(raw); err != nil {
+		return "", status.Error(codes.Internal, "令牌生成失败")
+	}
+	token := "cfm-" + hex.EncodeToString(raw)
+	sum := sha256.Sum256([]byte(token))
+	now := time.Now().UTC()
+	if _, err := s.db.Exec(ctx,
+		`INSERT INTO rcs_core.console_confirmation_tokens
+		 (token_id, site_id, event_id, destination_id, payload_digest, delivery_attempt,
+		  principal_id, jti, issued_at, expires_at, action, target_kind, target_id)
+		 VALUES ($1,$2,'','','',0,$3,$4,$5,$6,$7,$8,$9)`,
+		hex.EncodeToString(sum[:]), siteID, principalID, "cfm-"+hex.EncodeToString(raw[:8]),
+		now, now.Add(actionTokenTTL), action, targetKind, targetID); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// requireDualConfirmTx 在事务内校验并消费双人确认令牌（一次性、绑定动作与目标、
+// 复核人不得与发起人相同）。令牌缺失稳定拒绝 DUAL_CONFIRMATION_REQUIRED。
+func (s *Store) requireDualConfirmTx(ctx context.Context, tx store.Tx, siteID, action,
+	targetKind, targetID, principalID, token string) error {
+	if strings.TrimSpace(token) == "" {
+		return status.Errorf(codes.FailedPrecondition,
+			"%s: 该动作需要第二操作者确认，请先发放并在提交时携带确认令牌",
+			refuseDualConfirmRequired)
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(token)))
+	tokenID := hex.EncodeToString(sum[:])
+	var (
+		storedAction, storedKind, storedTarget, issuer string
+		expiresAt                                      time.Time
+		usedAt                                         *time.Time
+	)
+	err := tx.QueryRow(ctx,
+		`SELECT action, target_kind, target_id, principal_id, expires_at, used_at
+		 FROM rcs_core.console_confirmation_tokens
+		 WHERE site_id=$1 AND token_id=$2 FOR UPDATE`, siteID, tokenID).
+		Scan(&storedAction, &storedKind, &storedTarget, &issuer, &expiresAt, &usedAt)
+	if err == store.ErrNoRows {
+		return status.Errorf(codes.FailedPrecondition, "%s: 确认令牌不存在", refuseDualConfirmInvalid)
+	}
+	if err != nil {
+		return err
+	}
+	switch {
+	case usedAt != nil:
+		return status.Errorf(codes.FailedPrecondition, "%s: 确认令牌已使用", refuseDualConfirmInvalid)
+	case time.Now().UTC().After(expiresAt):
+		return status.Errorf(codes.FailedPrecondition, "%s: 确认令牌已过期", refuseDualConfirmInvalid)
+	case storedAction != action:
+		return status.Errorf(codes.FailedPrecondition, "%s: 确认令牌动作不匹配", refuseDualConfirmInvalid)
+	case storedKind != "" && storedKind != targetKind:
+		return status.Errorf(codes.FailedPrecondition, "%s: 确认令牌目标类型不匹配", refuseDualConfirmInvalid)
+	case storedTarget != targetID:
+		return status.Errorf(codes.FailedPrecondition, "%s: 确认令牌目标不匹配", refuseDualConfirmInvalid)
+	case issuer == principalID:
+		// 双人确认的语义要求：发起人与复核人不得为同一主体。
+		return status.Errorf(codes.FailedPrecondition,
+			"%s: 双人确认需由另一操作者提交", refuseDualConfirmInvalid)
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE rcs_core.console_confirmation_tokens SET used_at=now()
+		 WHERE site_id=$1 AND token_id=$2 AND used_at IS NULL`, siteID, tokenID); err != nil {
+		return err
+	}
+	return nil
+}

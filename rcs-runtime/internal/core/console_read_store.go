@@ -226,6 +226,7 @@ func (s *Store) consoleTaskSummary(ctx context.Context, siteID, taskID string) (
 	var out rcsv1.TaskDetailSummary
 	var state, priority int32
 	var wmsStateText, externalID, sourceID, activationID, batchID, vehicleID, machineType, stepKey string
+	var pendingControl, cancelScope, cancelEvidence, resumeDisp, lastIntentResult string
 	var wmsStation, wmsVehicle *string
 	var wmsLayer *int32
 	var wmsOpTime *time.Time
@@ -237,6 +238,9 @@ func (s *Store) consoleTaskSummary(ctx context.Context, siteID, taskID string) (
 		        t.created_at, t.updated_at, COALESCE(t.activation_id,''), (t.archived_at IS NOT NULL),
 		        COALESCE(b.batch_id,''), COALESCE(veh.vehicle_id,''), COALESCE(veh.machine_type,''),
 		        COALESCE(st.step_key,''),
+		        COALESCE(t.pending_control,''), COALESCE(t.cancel_scope,''),
+		        COALESCE(t.cancel_stop_evidence,''), COALESCE(t.resume_disposition,''),
+		        COALESCE(st.result_state,''),
 		        ARRAY(SELECT d.predecessor_task_id FROM rcs_core.task_dependencies d
 		              JOIN rcs_core.tasks p ON p.task_id=d.predecessor_task_id
 		              WHERE d.task_id=t.task_id AND d.predecessor_type='task'
@@ -253,7 +257,7 @@ func (s *Store) consoleTaskSummary(ctx context.Context, siteID, taskID string) (
 		   SELECT bt.batch_id FROM rcs_core.batch_tasks bt WHERE bt.task_id=t.task_id LIMIT 1
 		 ) b ON true
 		 LEFT JOIN LATERAL (
-		   SELECT ci.step_key FROM rcs_core.command_intents ci
+		   SELECT ci.step_key, ci.result_state FROM rcs_core.command_intents ci
 		   WHERE ci.site_id=t.site_id AND ci.task_id=t.task_id
 		   ORDER BY ci.committed_at DESC, ci.intent_id DESC LIMIT 1
 		 ) st ON true
@@ -261,7 +265,9 @@ func (s *Store) consoleTaskSummary(ctx context.Context, siteID, taskID string) (
 		Scan(&out.TaskId, &externalID, &sourceID, &state, &out.TaskVersion, &priority,
 			&wmsStateText, &wmsStation, &wmsLayer, &wmsVehicle, &wmsOpTime,
 			&createdAt, &updatedAt, &activationID, &out.Archived,
-			&batchID, &vehicleID, &machineType, &stepKey, &blocked)
+			&batchID, &vehicleID, &machineType, &stepKey,
+			&pendingControl, &cancelScope, &cancelEvidence, &resumeDisp, &lastIntentResult,
+			&blocked)
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +284,43 @@ func (s *Store) consoleTaskSummary(ctx context.Context, siteID, taskID string) (
 	out.CurrentStepId = stepKey
 	out.BlockedByTaskIds = blocked
 	out.WmsStatus = wmsStatusView(wmsStateText, wmsStation, wmsLayer, wmsVehicle, wmsOpTime)
+	// D23：说明“为什么停在这里”与建议下一步（CANCELING/PAUSED/UNKNOWN 必须可解释）。
+	out.PendingControl = pendingControl
+	out.ReasonCode, out.NextAction = controlReasonHints(taskStateName(state), pendingControl,
+		cancelScope, cancelEvidence, resumeDisp, lastIntentResult)
 	return &out, nil
+}
+
+// controlReasonHints 由任务状态与在途控制字段派生原因码与下一步动作说明。
+//
+// 只做解释，不改变任何判定：原因码是稳定字符串（前端灰字与验收断言共用），
+// 下一步动作是可读建议（不构成指令，不允许据此绕过状态机）。
+func controlReasonHints(state, pendingControl, cancelScope, cancelEvidence,
+	resumeDisposition, lastIntentResult string) (string, string) {
+	switch state {
+	case "TASK_CANCELING":
+		if cancelScope == "" {
+			return "CANCEL_SCOPE_MISSING", "补齐取消范围后等待停稳证据"
+		}
+		if cancelEvidence == "" {
+			return "CANCEL_AWAITING_STOP_EVIDENCE", "等待车辆停稳证据（合法停靠点）后自动收尾"
+		}
+		return "CANCEL_CARGO_PENDING_DROP", "载货取消待落货：处理待落货接管工单后收尾"
+	case "TASK_PAUSED":
+		if resumeDisposition == "REDISPATCH" {
+			return "PAUSED_REDISPATCHED", "原段失效已回待调度，等待重新派车"
+		}
+		return "PAUSED", "恢复需通过六项校验；车辆绑定变化时走改派"
+	case "TASK_RECONCILING":
+		return "RESULT_UNKNOWN", "先对账确认现场结果，再决定取消/恢复/改派"
+	}
+	if pendingControl == "PAUSE_REQUESTED" {
+		return "PAUSE_PENDING_BOUNDARY", "到段边界自动暂停；在途动作不中断"
+	}
+	if lastIntentResult == cmdUnknown {
+		return "RESULT_UNKNOWN", "命令结果未知：等待对账，不做二次物理动作"
+	}
+	return "", ""
 }
 
 // consoleTaskVersions 由激活清单还原任务受理时的版本组合（清单损坏时部分返回）。
@@ -1173,6 +1215,8 @@ func (s *Store) consoleWaitingGraph(ctx context.Context, siteID string,
 		        COALESCE(e.waiter_vehicle_id,''), e.resource_id,
 		        COALESCE(e.blocker_task_id,''), COALESCE(e.blocker_vehicle_id,''),
 		        COALESCE(e.reason,''), e.created_at,
+		        COALESCE(e.waiter_kind,'TASK'), COALESCE(e.blocker_kind,'TASK'),
+		        COALESCE(e.blocker_ref_id,''),
 		        EXISTS (SELECT 1 FROM rcs_core.wait_edges r
 		                WHERE r.site_id=e.site_id AND r.waiter_task_id=e.blocker_task_id
 		                  AND r.blocker_task_id=e.waiter_task_id
@@ -1196,7 +1240,8 @@ func (s *Store) consoleWaitingGraph(ctx context.Context, siteID string,
 		var createdAt time.Time
 		if err := rows.Scan(&edge.EdgeId, &edge.DomainId, &edge.WaiterTaskId,
 			&edge.WaiterVehicleId, &edge.ResourceId, &edge.BlockerTaskId,
-			&edge.BlockerVehicleId, &edge.Reason, &createdAt, &cycleRisk); err != nil {
+			&edge.BlockerVehicleId, &edge.Reason, &createdAt,
+			&edge.WaiterKind, &edge.BlockerKind, &edge.BlockerRefId, &cycleRisk); err != nil {
 			return nil, err
 		}
 		edge.CreatedAt = timestamppb.New(createdAt)

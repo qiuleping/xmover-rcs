@@ -554,6 +554,7 @@ func (w *Worker) reconcileTraffic(ctx context.Context) {
 		return
 	}
 	if len(res.Cycles) == 0 {
+		w.advanceControlTasks(ctx)
 		return
 	}
 	w.cfg.Logger.Warn("traffic deadlock resolved", "siteId", w.cfg.SiteID,
@@ -562,6 +563,28 @@ func (w *Worker) reconcileTraffic(ctx context.Context) {
 		"cycles": len(res.Cycles), "revokedReservations": len(res.Revoked),
 		"frozenDomains": res.Frozen,
 	})
+	w.advanceControlTasks(ctx)
+}
+
+// advanceControlTasks 推进取消处理中的任务（D23，开关关闭时 no-op）：
+// 停稳证据成立后收敛 CANCELED；载货三条件不齐备则保持 CANCELING 并告警。
+func (w *Worker) advanceControlTasks(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	advanceCtx, cancel := context.WithTimeout(ctx, w.cfg.MaintainTimeout)
+	defer cancel()
+	advanced, err := w.st.AdvanceCancelingTasks(advanceCtx, w.cfg.SiteID)
+	if err != nil {
+		w.cfg.Logger.Warn("advance canceling tasks failed", "siteId", w.cfg.SiteID,
+			"error", err)
+		return
+	}
+	if advanced > 0 {
+		w.cfg.Logger.Info("canceling tasks settled", "siteId", w.cfg.SiteID, "count", advanced)
+		w.auditMaintenance(ctx, "task.cancel.settle", auditResultOK,
+			map[string]any{"settled": advanced})
+	}
 }
 
 // auditMaintenance 尽力而为地登记兜底维护审计（worker 上下文取消后仍落库）：
@@ -802,6 +825,13 @@ func (w *Worker) driveTask(ctx context.Context, taskID, externalID string) error
 	}
 	if frozen != nil {
 		return w.probeFrozenIntent(ctx, taskID, vehicleID, frozen)
+	}
+	// D23：段边界暂停——无在途动作即边界，先把待决暂停落为 PAUSED，再决定是否继续
+	// 求值下一步（暂停期间不下发新动作，开关关闭时本调用恒为 no-op）。
+	if paused, err := w.st.ApplyPauseBoundaryIfPending(ctx, w.cfg.SiteID, taskID); err != nil {
+		return err
+	} else if paused {
+		return nil
 	}
 	return w.evaluateWorkflow(ctx, taskID, externalID, vehicleID)
 }

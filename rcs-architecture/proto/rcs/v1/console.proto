@@ -442,6 +442,14 @@ message TaskDetailSummary {
   string activationId = 14;      // 受理时绑定的激活版本，空 = 无
   bool archived = 15;
   repeated string blockedByTaskIds = 16; // 未终态的前驱任务
+  // D23：停在此状态的原因码（稳定字符串，供前端与验收断言）：
+  //   CANCEL_AWAITING_STOP_EVIDENCE / CANCEL_CARGO_PENDING_DROP /
+  //   PAUSE_PENDING_BOUNDARY / PAUSED / RESULT_UNKNOWN / RESOURCE_PROTECTED 等；空 = 无需说明。
+  string reasonCode = 17;
+  // D23：建议的下一步动作（可读说明，不构成指令）：如“等待停稳证据后收尾取消”。
+  string nextAction = 18;
+  // D23：待决控制标记（PAUSE_REQUESTED = 段边界暂停排队中）；空 = 无待决控制。
+  string pendingControl = 19;
 }
 
 message TaskDetailView {
@@ -631,6 +639,10 @@ message WaitEdgeView {
   string blockerVehicleId = 7;
   string reason = 8;
   google.protobuf.Timestamp createdAt = 9;
+  // 0032 已落库的类型化持有者维度（V1.2 对外暴露，P-45 持货可见）：
+  string waiterKind = 10;    // TASK / CARGO_TRANSFER；空 = 历史行按 TASK 兼容
+  string blockerKind = 11;   // TASK / CARGO_TRANSFER
+  string blockerRefId = 12;  // kind=TASK 为 taskId，kind=CARGO_TRANSFER 为 cargoTransferId
 }
 
 message WaitingGraphView {

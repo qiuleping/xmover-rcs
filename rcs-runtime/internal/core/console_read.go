@@ -226,7 +226,8 @@ func (s *Service) ListFacilities(ctx context.Context, req *rcsv1.ListFacilitiesR
 		return nil, err
 	}
 	kind := strings.ToUpper(strings.TrimSpace(req.GetKind()))
-	// LIFT 是 ELEVATOR 的兼容筛选别名：输出不出现两个电梯类。
+	// V1.2：设施种类统一大写；LIFT 仅作入参别名归一为 ELEVATOR（24 §1：机器人电梯与
+	// 货物提升机语义独立，对外不再暴露 LIFT），输出不出现两个电梯类。
 	if kind == "LIFT" {
 		kind = "ELEVATOR"
 	}

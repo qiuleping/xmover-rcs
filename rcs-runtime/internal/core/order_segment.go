@@ -250,6 +250,18 @@ func createContinuationIntentTx(ctx context.Context, tx store.Tx, siteID, taskID
 		return "", status.Errorf(codes.FailedPrecondition,
 			"TASK_NOT_ACTIVE: 任务 %s 状态 %d 不接受续段意图", taskID, taskState)
 	}
+	// D23 分段中止：取消处理中或段边界暂停排队中一律不再创建后续段意图
+	// （取消只截断未来，已授出/实占保持保护；暂停期间不下发新动作）。
+	var pending, cancelScope string
+	if err := tx.QueryRow(ctx,
+		`SELECT pending_control, cancel_scope FROM rcs_core.tasks
+		 WHERE task_id=$1 AND site_id=$2`, taskID, siteID).Scan(&pending, &cancelScope); err != nil {
+		return "", err
+	}
+	if pending == pendingControlPause || cancelScope != "" {
+		return "", status.Errorf(codes.FailedPrecondition,
+			"TASK_CONTROL_PENDING: 任务 %s 处于取消/暂停控制中，不再创建续段意图", taskID)
+	}
 	// 幂等：本步骤最后一条意图尚未下发（command_id 为空）且为续段意图时复用。
 	var existingID string
 	var existingIter int64
