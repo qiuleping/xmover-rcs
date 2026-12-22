@@ -4,12 +4,16 @@
 #
 # 快层（job: fast，仅 PR 触发，目标 1–2 分钟）
 #   gofmt -l、go vet、go build、scripts/check-generated.sh、
-#   go test ./internal/... ./tests/contract/...
+#   go test $UNIT_TEST_PKGS（即 ./internal/... ./tests/contract/...）
 #   只做静态检查、编译与单元/契约测试，不启动数据库、MQTT 与多进程场景。
 #
 # 全量层（job: full）
-#   快层全部检查 + docker compose 编排校验 + 真实 PostgreSQL 集成 + 多进程 e2e，
-#   均以硬门禁执行（依赖不健康、无场景或必需用例被跳过时脚本明确失败）。
+#   快层全部检查 + HA 故障注入（tests/ha，进程内 embedded-postgres）+ docker compose
+#   编排校验 + 真实 PostgreSQL 集成 + 多进程 e2e，均以硬门禁执行（依赖不健康、无场景
+#   或必需用例被跳过时脚本明确失败）。
+#   tests/integration 与 tests/e2e 只由各自的 compose 门禁各跑一次：单元步骤显式排除
+#   这两个包，否则同一套集成用例会先用 embedded-postgres 跑一遍，再由 compose 门禁在
+#   真 PG 17.12 上跑第二遍。
 #   触发条件只有三种自动来源加一种手动加跑：
 #     - push 到 master（合批后不再为每个 PR 付全量成本）
 #     - schedule 每日夜间（UTC 18:30 / 北京时间 02:30）
@@ -33,6 +37,11 @@ on:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# 单元/契约测试范围只定义一处，快层与全量层的测试步骤共用，避免两层口径漂移。
+# tests/integration 与 tests/e2e 不在这里：它们只由 compose 门禁（真 PG 17.12）单次执行。
+env:
+  UNIT_TEST_PKGS: ./internal/... ./tests/contract/...
 
 jobs:
   fast:
@@ -115,7 +124,7 @@ jobs:
 
       - name: 单元与契约测试
         # 快层只跑不依赖外部数据库/MQTT 的包；集成与 e2e 归 full 层。
-        run: go test ./internal/... ./tests/contract/...
+        run: go test $UNIT_TEST_PKGS
 
   full:
     name: full（集成 + e2e）
@@ -174,9 +183,14 @@ jobs:
         run: bash ./scripts/check-generated.sh
 
       - name: 构建与单元测试
+        # 集成只由下面的 compose 门禁跑一次：这里用与快层同一份 $UNIT_TEST_PKGS 明确
+        # 排除 tests/integration 与 tests/e2e，避免同一套集成用例先在本步用
+        # embedded-postgres 跑一遍（约 203s），再由 compose 门禁在真 PG 17.12 上跑第二遍
+        # （约 228s）。tests/ha 保留在本步：它用进程内 embedded-postgres，不依赖编排。
+        # go vet 仍覆盖 ./...（含被排除的集成与 e2e 包），编译问题不会漏检。
         run: |
           go vet ./...
-          go test ./...
+          go test $UNIT_TEST_PKGS ./tests/ha/...
           go build ./cmd/...
 
       - name: 开发依赖编排校验
