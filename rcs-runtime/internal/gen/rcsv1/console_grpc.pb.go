@@ -39,6 +39,8 @@ const (
 	ConsoleOps_GetWaitingGraph_FullMethodName             = "/rcs.v1.ConsoleOps/GetWaitingGraph"
 	ConsoleOps_ListAlarms_FullMethodName                  = "/rcs.v1.ConsoleOps/ListAlarms"
 	ConsoleOps_GetProductionState_FullMethodName          = "/rcs.v1.ConsoleOps/GetProductionState"
+	ConsoleOps_IssueTaskActionToken_FullMethodName        = "/rcs.v1.ConsoleOps/IssueTaskActionToken"
+	ConsoleOps_ApplyTaskAction_FullMethodName             = "/rcs.v1.ConsoleOps/ApplyTaskAction"
 )
 
 // ConsoleOpsClient is the client API for ConsoleOps service.
@@ -82,6 +84,16 @@ type ConsoleOpsClient interface {
 	GetWaitingGraph(ctx context.Context, in *GetWaitingGraphRequest, opts ...grpc.CallOption) (*WaitingGraphView, error)
 	ListAlarms(ctx context.Context, in *ListAlarmsRequest, opts ...grpc.CallOption) (*ListAlarmsReply, error)
 	GetProductionState(ctx context.Context, in *GetProductionStateRequest, opts ...grpc.CallOption) (*ProductionStateView, error)
+	// D23/D24 控制台处置写入口（V1.2）：六个任务动作细码
+	// （task.cancel / task.pause / task.resume / task.reassign /
+	//  takeover.create / takeover.confirm）。授权仍按动作码查 console_grants
+	// （单人实名 + 逐条审计）；**双人确认只限三类**：载货取消、已载货腿改派、
+	// 强制接管。其余动作必须单人执行，携带令牌也不改变判定。
+	//
+	// 令牌由第二操作者调用 IssueTaskActionToken 取得，按「动作 + 目标」维度绑定，
+	// 一次性、短时有效；ApplyTaskAction 的 confirmationToken 原样透传到核心校验。
+	IssueTaskActionToken(ctx context.Context, in *IssueTaskActionTokenRequest, opts ...grpc.CallOption) (*TaskActionTokenView, error)
+	ApplyTaskAction(ctx context.Context, in *ApplyTaskActionRequest, opts ...grpc.CallOption) (*TaskActionReply, error)
 }
 
 type consoleOpsClient struct {
@@ -301,6 +313,26 @@ func (c *consoleOpsClient) GetProductionState(ctx context.Context, in *GetProduc
 	return out, nil
 }
 
+func (c *consoleOpsClient) IssueTaskActionToken(ctx context.Context, in *IssueTaskActionTokenRequest, opts ...grpc.CallOption) (*TaskActionTokenView, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TaskActionTokenView)
+	err := c.cc.Invoke(ctx, ConsoleOps_IssueTaskActionToken_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *consoleOpsClient) ApplyTaskAction(ctx context.Context, in *ApplyTaskActionRequest, opts ...grpc.CallOption) (*TaskActionReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TaskActionReply)
+	err := c.cc.Invoke(ctx, ConsoleOps_ApplyTaskAction_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ConsoleOpsServer is the server API for ConsoleOps service.
 // All implementations must embed UnimplementedConsoleOpsServer
 // for forward compatibility.
@@ -342,6 +374,16 @@ type ConsoleOpsServer interface {
 	GetWaitingGraph(context.Context, *GetWaitingGraphRequest) (*WaitingGraphView, error)
 	ListAlarms(context.Context, *ListAlarmsRequest) (*ListAlarmsReply, error)
 	GetProductionState(context.Context, *GetProductionStateRequest) (*ProductionStateView, error)
+	// D23/D24 控制台处置写入口（V1.2）：六个任务动作细码
+	// （task.cancel / task.pause / task.resume / task.reassign /
+	//  takeover.create / takeover.confirm）。授权仍按动作码查 console_grants
+	// （单人实名 + 逐条审计）；**双人确认只限三类**：载货取消、已载货腿改派、
+	// 强制接管。其余动作必须单人执行，携带令牌也不改变判定。
+	//
+	// 令牌由第二操作者调用 IssueTaskActionToken 取得，按「动作 + 目标」维度绑定，
+	// 一次性、短时有效；ApplyTaskAction 的 confirmationToken 原样透传到核心校验。
+	IssueTaskActionToken(context.Context, *IssueTaskActionTokenRequest) (*TaskActionTokenView, error)
+	ApplyTaskAction(context.Context, *ApplyTaskActionRequest) (*TaskActionReply, error)
 	mustEmbedUnimplementedConsoleOpsServer()
 }
 
@@ -411,6 +453,12 @@ func (UnimplementedConsoleOpsServer) ListAlarms(context.Context, *ListAlarmsRequ
 }
 func (UnimplementedConsoleOpsServer) GetProductionState(context.Context, *GetProductionStateRequest) (*ProductionStateView, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetProductionState not implemented")
+}
+func (UnimplementedConsoleOpsServer) IssueTaskActionToken(context.Context, *IssueTaskActionTokenRequest) (*TaskActionTokenView, error) {
+	return nil, status.Error(codes.Unimplemented, "method IssueTaskActionToken not implemented")
+}
+func (UnimplementedConsoleOpsServer) ApplyTaskAction(context.Context, *ApplyTaskActionRequest) (*TaskActionReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method ApplyTaskAction not implemented")
 }
 func (UnimplementedConsoleOpsServer) mustEmbedUnimplementedConsoleOpsServer() {}
 func (UnimplementedConsoleOpsServer) testEmbeddedByValue()                    {}
@@ -786,6 +834,42 @@ func _ConsoleOps_GetProductionState_Handler(srv interface{}, ctx context.Context
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ConsoleOps_IssueTaskActionToken_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(IssueTaskActionTokenRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConsoleOpsServer).IssueTaskActionToken(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConsoleOps_IssueTaskActionToken_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConsoleOpsServer).IssueTaskActionToken(ctx, req.(*IssueTaskActionTokenRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ConsoleOps_ApplyTaskAction_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ApplyTaskActionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConsoleOpsServer).ApplyTaskAction(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConsoleOps_ApplyTaskAction_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConsoleOpsServer).ApplyTaskAction(ctx, req.(*ApplyTaskActionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ConsoleOps_ServiceDesc is the grpc.ServiceDesc for ConsoleOps service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -868,6 +952,14 @@ var ConsoleOps_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetProductionState",
 			Handler:    _ConsoleOps_GetProductionState_Handler,
+		},
+		{
+			MethodName: "IssueTaskActionToken",
+			Handler:    _ConsoleOps_IssueTaskActionToken_Handler,
+		},
+		{
+			MethodName: "ApplyTaskAction",
+			Handler:    _ConsoleOps_ApplyTaskAction_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

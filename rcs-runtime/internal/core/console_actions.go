@@ -61,31 +61,59 @@ func requiresDualConfirm(action string, riskyContext bool) bool {
 // actionTokenTTL 是一次性确认令牌的有效期（与事件维度同一量级，短时有效）。
 const actionTokenTTL = 10 * time.Minute
 
+// TaskActionTokenTTL 返回任务动作确认令牌的有效期（控制台写入口向调用方回显）。
+func TaskActionTokenTTL() time.Duration { return actionTokenTTL }
+
+// DualConfirmActionCodes 返回可能出现双人确认的三个动作码（P4 定案）。
+// 令牌只签发这三个动作：其余动作码单人实名 + 审计，令牌不参与判定。
+func DualConfirmActionCodes() []string {
+	return []string{consoleActionTaskCancel, consoleActionTaskReassign, consoleActionTakeoverNew}
+}
+
+// requiresActionToken 判断动作码是否属于“可能双人确认”的三个动作码。
+func requiresActionToken(action string) bool {
+	switch action {
+	case consoleActionTaskCancel, consoleActionTaskReassign, consoleActionTakeoverNew:
+		return true
+	}
+	return false
+}
+
 // IssueActionConfirmationToken 发放任务动作的一次性确认令牌，返回令牌原文（不落库）。
 // 发起人与复核人必须是不同主体：消费时校验 principal 不等于 token 的发起人。
 func (s *Store) IssueActionConfirmationToken(ctx context.Context, siteID, action, targetKind,
 	targetID, principalID string) (string, error) {
+	token, _, err := s.IssueActionConfirmationTokenWithExpiry(ctx, siteID, action, targetKind,
+		targetID, principalID)
+	return token, err
+}
+
+// IssueActionConfirmationTokenWithExpiry 与 IssueActionConfirmationToken 相同，额外返回
+// 落库的失效时刻（控制台写入口需要把 expiresAt 透出给前端与审计）。
+func (s *Store) IssueActionConfirmationTokenWithExpiry(ctx context.Context, siteID, action,
+	targetKind, targetID, principalID string) (string, time.Time, error) {
 	if siteID == "" || action == "" || targetID == "" || principalID == "" {
-		return "", status.Error(codes.InvalidArgument,
+		return "", time.Time{}, status.Error(codes.InvalidArgument,
 			"INVALID_REQUEST: 缺少站点、动作、目标或发起人")
 	}
 	raw := make([]byte, 24)
 	if _, err := rand.Read(raw); err != nil {
-		return "", status.Error(codes.Internal, "令牌生成失败")
+		return "", time.Time{}, status.Error(codes.Internal, "令牌生成失败")
 	}
 	token := "cfm-" + hex.EncodeToString(raw)
 	sum := sha256.Sum256([]byte(token))
 	now := time.Now().UTC()
+	expiresAt := now.Add(actionTokenTTL)
 	if _, err := s.db.Exec(ctx,
 		`INSERT INTO rcs_core.console_confirmation_tokens
 		 (token_id, site_id, event_id, destination_id, payload_digest, delivery_attempt,
 		  principal_id, jti, issued_at, expires_at, action, target_kind, target_id)
 		 VALUES ($1,$2,'','','',0,$3,$4,$5,$6,$7,$8,$9)`,
 		hex.EncodeToString(sum[:]), siteID, principalID, "cfm-"+hex.EncodeToString(raw[:8]),
-		now, now.Add(actionTokenTTL), action, targetKind, targetID); err != nil {
-		return "", err
+		now, expiresAt, action, targetKind, targetID); err != nil {
+		return "", time.Time{}, err
 	}
-	return token, nil
+	return token, expiresAt, nil
 }
 
 // requireDualConfirmTx 在事务内校验并消费双人确认令牌（一次性、绑定动作与目标、
