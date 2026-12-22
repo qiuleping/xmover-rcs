@@ -62,6 +62,17 @@ func measureSerialEpochBaseline(store *core.Store, ctx context.Context, site str
 	return time.Since(start), nil
 }
 
+// epochRoundDeadlineError 判断错误是否属于「等到存活上限仍未返回」的自锁签名：
+// 自锁时调用只能阻塞到上下文取消，驱动可能原样返回 ctx 错误，也可能包装成
+// 「timeout: context deadline exceeded」，两种都算命中。
+func epochRoundDeadlineError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) ||
+		strings.Contains(strings.ToLower(err.Error()), "deadline exceeded")
+}
+
 // assertEpochRoundAlive 断言一轮并发分配未发生连接池自锁、且在环境预算内完成。
 // 自锁的失败签名是调用阻塞到上下文取消（deadline 错误），与耗时长短无关；
 // 因此先按错误判定自锁，再用同环境预算兜底严重排队。
@@ -72,7 +83,7 @@ func assertEpochRoundAlive(t *testing.T, round string, results []epochAllocResul
 		if r.err == nil {
 			continue
 		}
-		if errors.Is(r.err, context.DeadlineExceeded) {
+		if epochRoundDeadlineError(r.err) {
 			t.Fatalf("%s第 %d 路在 %v 内未返回（%v）：疑似连接池自锁"+
 				"（事务持连接后再次向池申请连接）", round, i, epochAllocRoundTimeout, r.err)
 		}
