@@ -121,11 +121,11 @@ func TestPeriphFourFacilitiesHandshake(t *testing.T) {
 	}
 	waitPeriphDone(t, client, "elev-01", "CMD-L1")
 
-	// 滚筒线：装卸交接握手。
+	// 滚筒线：装卸交接握手（P6 起申请需带工位占用归属 vehicleId）。
 	if _, err := client.SendCommand(ctx, periphActionReq("site-a", "roll-01", "CMD-R1",
 		&rcsv1.DeviceAction{ActionType: "conveyor.request_transfer",
 			Parameters: mustStruct(t, map[string]any{"handoverId": "HV1", "loadId": "L1",
-				"stationPointId": "P-01", "direction": "LOAD"})})); err != nil {
+				"stationPointId": "P-01", "direction": "LOAD", "vehicleId": "AGV-1"})})); err != nil {
 		t.Fatalf("滚筒线动作下发失败: %v", err)
 	}
 	waitPeriphDone(t, client, "roll-01", "CMD-R1")
