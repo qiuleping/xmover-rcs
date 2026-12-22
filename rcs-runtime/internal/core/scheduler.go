@@ -72,6 +72,7 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 		WaitPoints:     make(map[string]*WaitPointView),
 		ConflictGroups: make(map[string][]string),
 		Chargers:       make(map[string]*contract.ChargerView),
+		FrozenTasks:    make(map[string]bool),
 	}
 
 	// 分段加载：域/任务/车辆/图/资源/预约（§4.1 可维护性：按查询边界拆分，
@@ -80,6 +81,10 @@ func (s *Store) BuildSnapshot(ctx context.Context, siteID string, taskIDs []stri
 		return nil, err
 	}
 	if err := loadSnapshotTasks(ctx, s.db, siteID, taskIDs, snap); err != nil {
+		return nil, err
+	}
+	// N04 接管冻结：由 0034 工单派生（FORCED ∧ PENDING ∧ 未超时），快照跳过这些任务。
+	if err := s.loadSnapshotFrozenTasks(ctx, siteID, taskIDs, snap); err != nil {
 		return nil, err
 	}
 	assignedByTask, err := loadSnapshotVehicles(ctx, s.db, siteID, snap)
@@ -760,6 +765,10 @@ func (sc *Scheduler) scheduleDomainOnSnapshot(ctx context.Context, snap *Snapsho
 			dec.Reason = "任务不在快照中"
 		case dom.Frozen:
 			dec.Reason = "域已冻结，暂停新放行"
+		case snap.FrozenTasks[taskID]:
+			// N04 §4.3 第 1 条：FORCED 工单建单即冻结整任务派发（新段/续段均为 0）。
+			dec.Status = decisionSkip
+			dec.Reason = "任务处于接管冻结中，整任务停派"
 		case !schedulableState(t.State):
 			dec.Reason = "任务未就绪（等待依赖或已进入执行）"
 		case t.AssignedVehicle != "":
@@ -1249,6 +1258,11 @@ func (sc *Scheduler) PlanContinuationSegment(ctx context.Context, siteID, taskID
 	t := snap.Tasks[taskID]
 	if t == nil {
 		out.Reason = "任务不在调度快照中"
+		return out, nil
+	}
+	// N04 §4.3 第 1 条：接管冻结期间不产生续段意图（在途命令仍按原回执链收尾）。
+	if snap.FrozenTasks[taskID] {
+		out.Reason = "任务处于接管冻结中，暂停续段"
 		return out, nil
 	}
 	v := snap.Vehicles[vehicleID]

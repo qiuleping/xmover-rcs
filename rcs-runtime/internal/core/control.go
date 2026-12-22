@@ -1204,7 +1204,7 @@ func (s *Store) controlTaskV12WithToken(ctx context.Context, req *rcsv1.ControlT
 		// 载货取消需双人确认（P4 定案：仅三类动作需第二人）。
 		if requiresDualConfirm(actionCode, f.holdCargo || f.cargoOnBoard) &&
 			req.GetCondition() != rcsv1.ControlTaskRequest_WAIT_ONLY {
-			if err := s.requireDualConfirmTx(ctx, tx, siteID, actionCode,
+			if _, err := s.requireDualConfirmTx(ctx, tx, siteID, actionCode,
 				"TASK", r.taskID, principalID, confirmationToken); err != nil {
 				return nil, err
 			}
