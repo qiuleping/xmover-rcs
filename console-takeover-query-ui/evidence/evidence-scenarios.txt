@@ -1,0 +1,88 @@
+
+===== T-1 =====
+未收尾接管工单
+GET /console/tasks/{taskId}/takeovers · task.read
+2 张未收尾
+工单号	类型	状态	签发人	有效期（倒计时）	确认人 / 确认时间	创建时间	操作
+TK-1001
+alice 创建
+	强制接管
+forced=true
+PLT-9001 @ N-3
+	PENDING	bob	2026-12-22 23:00:25
+剩 07:53
+	未确认	2026-12-22 22:49:25	现场确认
+TK-1002
+alice 创建
+	常规协助	ACKNOWLEDGED	无令牌（常规协助）	—	carol
+2026-12-22 22:51:25
+	2026-12-22 22:37:25	已确认 · 第三段走任务恢复
+另有 1 张已收尾工单（SETTLED / CANCELED）不在本列表；已收尾工单不再提供第二段入口。
+数据来自服务端只读查询（非本机记录）：刷新页面或换人进入看到同一份工单事实。有效期是创建时消耗的双人确认令牌窗口，仅供追溯，工单本身不因该时间失效。「现场确认」只登记确认人与确认时间（单人实名 + 审计），不改任务状态、不发物理动作。
+
+===== T-EMPTY =====
+未收尾接管工单
+GET /console/tasks/{taskId}/takeovers · task.read
+0 张未收尾
+该任务没有未收尾接管工单
+服务端只读查询返回 0 张 PENDING / ACKNOWLEDGED 工单；若刚发起接管，点「重新查询」刷新。
+重新查询
+
+===== T-403 =====
+未收尾接管工单
+GET /console/tasks/{taskId}/takeovers · task.read
+无权限查询接管工单（403）
+当前控制台令牌缺少 task.read 动作码（ACTION_ACCESS_DENIED）：请在 console_grants 补齐授权后重试；本条查询未读取、未写入任何工单。
+HTTP 403 · reason ACTION_ACCESS_DENIED · requestId rid-403
+重试查询
+
+===== T-404 =====
+未收尾接管工单
+GET /console/tasks/{taskId}/takeovers · task.read
+任务不存在，无法查询工单（404）
+服务端按 TASK_NOT_FOUND 判定该 taskId 不存在（可能已过保留期或输入有误），因此不返回工单列表；页面不伪造空列表，请回到任务列表重新选择。
+HTTP 404 · reason TASK_NOT_FOUND · requestId rid-404
+重试查询
+
+===== T-503D =====
+未收尾接管工单
+GET /console/tasks/{taskId}/takeovers · task.read
+本环境未开启接管查询（503）
+服务端未配置 RCS_CONSOLE_TAKEOVER_DSN，接管工单只读查询整体关闭（CONSOLE_TAKEOVER_READ_DISABLED）；任务其它只读子块不受影响，接管写入口也仍按原样可用。需要运维为该 rcs-api 配置只读数据库 DSN 后再查询。
+HTTP 503 · reason CONSOLE_TAKEOVER_READ_DISABLED · requestId rid-503d
+重试查询
+
+===== T-503X =====
+未收尾接管工单
+GET /console/tasks/{taskId}/takeovers · task.read
+接管查询依赖暂不可用（503）
+DEPENDENCY_UNAVAILABLE：站点非生产态或核心不可达属临时故障，控制台没拿到工单事实；页面不展示推测数据，请稍后重试。
+HTTP 503 · reason DEPENDENCY_UNAVAILABLE · requestId rid-503x
+重试查询
+
+===== 倒计时 =====
+剩 07:41 -> 剩 07:39
+
+===== 现场确认弹窗 =====
+takeover.confirm（单人实名 + 审计）
+本段只登记现场确认，不改任务状态、不发物理动作；第三段「恢复运行」复用任务恢复（六项校验照旧）。
+takeoverId
+TK-1001
+taskId
+T-1
+动作码
+takeover.confirm
+类型 / 状态
+FORCED · PENDING
+创建人 / 创建时间
+alice · 2026-12-22 22:49:25
+签发人（双人确认令牌）
+bob
+令牌有效期
+2026-12-22 23:00:25
+仅供追溯签发窗口，工单本身不因该时间失效
+货物 / 位置快照
+PLT-9001 @ N-3
+发起原因
+现场需越过自动流程
+现场确认备注（选填）

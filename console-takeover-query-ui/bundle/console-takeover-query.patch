@@ -1,0 +1,466 @@
+diff --git a/rcs-runtime/web/console/static/assets/actions.js b/rcs-runtime/web/console/static/assets/actions.js
+index 67e8b28..4113c4c 100644
+--- a/rcs-runtime/web/console/static/assets/actions.js
++++ b/rcs-runtime/web/console/static/assets/actions.js
+@@ -886,7 +886,6 @@ export function openTaskAction({ action, taskId, task, stageHtml = '', dualSuspe
+         try {
+           const { reply, meta } = await submitTaskAction({ action, taskId, body, forced: isForced });
+           closeModal();
+-          if (action === 'takeover.create' && reply.takeover) rememberTakeover(reply.takeover, taskId);
+           showReceipt({ action, reply, meta, onChanged });
+         } catch (err) {
+           btn.disabled = false;
+@@ -913,18 +912,40 @@ export function openTaskAction({ action, taskId, task, stageHtml = '', dualSuspe
+ }
+ 
+ // openTakeoverConfirm 是接管工单第二段（takeover.confirm）：单人实名 + 审计，不改任务状态。
+-export function openTakeoverConfirm({ takeoverId, taskId, onChanged = null }) {
++// takeover 为 null 时只展示工单号（详情接口未取到该行），不编造签发人/有效期等字段。
++export function openTakeoverConfirm({ takeoverId, taskId, takeover = null, onChanged = null }) {
+   if (actionGuard('接管现场确认', taskId)) return;
++  const t = takeover || {};
++  const rows = [
++    ['takeoverId', `<span class="mono">${esc(takeoverId)}</span>`],
++    ['taskId', `<span class="mono">${esc(taskId || t.taskId || '—')}</span>`],
++    ['动作码', '<span class="mono">takeover.confirm</span>'],
++  ];
++  if (takeover) {
++    rows.push(
++      ['类型 / 状态', `${badge(t.kind || '—', t.forced ? 'danger' : 'info')} · ${badge(t.state || '—', t.state === 'PENDING' ? 'warn' : 'ok')}`],
++      ['创建人 / 创建时间', `<span class="mono tiny">${esc(t.createdBy || '—')}</span> · <span class="mono tiny">${esc(fmtAt(t.createdAt, true))}</span>`],
++      ['签发人（双人确认令牌）', t.issuedBy
++        ? `<span class="mono tiny">${esc(t.issuedBy)}</span>`
++        : '<span class="tiny muted-2">无令牌（常规协助接管，单人实名）</span>'],
++      ['令牌有效期', t.expiresAt
++        ? `<span class="mono tiny">${esc(fmtAt(t.expiresAt, true))}</span><div class="tiny muted-2">仅供追溯签发窗口，工单本身不因该时间失效</div>`
++        : '<span class="muted-2">—</span>'],
++    );
++    if (t.cargoId || t.positionNode) {
++      rows.push(['货物 / 位置快照', `<span class="mono">${esc(t.cargoId || '—')}</span> @ <span class="mono">${esc(t.positionNode || '—')}</span>`]);
++    }
++    if (t.confirmedBy || t.confirmedAt) {
++      rows.push(['已确认', `<span class="mono tiny">${esc(t.confirmedBy || '—')}</span> · ${esc(fmtAt(t.confirmedAt, true))}`]);
++    }
++    if (t.reason) rows.push(['发起原因', esc(t.reason)]);
++  }
+   openModal({
+     title: `现场确认接管工单 · ${takeoverId}`,
+     wide: true,
+     body: `${notice('', 'takeover.confirm（单人实名 + 审计）',
+     '本段只登记现场确认，不改任务状态、不发物理动作；第三段「恢复运行」复用任务恢复（六项校验照旧）。')}
+-      <div class="mt14">${kv([
+-    ['takeoverId', `<span class="mono">${esc(takeoverId)}</span>`],
+-    ['taskId', `<span class="mono">${esc(taskId || '—')}</span>`],
+-    ['动作码', '<span class="mono">takeover.confirm</span>'],
+-  ])}</div>
++      <div class="mt14">${kv(rows)}</div>
+       <div class="mt14"><div class="field"><label for="confirmNote">现场确认备注（选填）</label>
+         <textarea class="textarea" id="confirmNote" rows="3" placeholder="例如：已核对模式/位姿/载荷/在途命令四项，货物在位"></textarea>
+       </div>
+@@ -946,7 +967,6 @@ export function openTakeoverConfirm({ takeoverId, taskId, onChanged = null }) {
+             action: 'takeover.confirm',
+             body: { operationId: opID('takeover-confirm'), takeoverId, confirmNote: note },
+           });
+-          rememberTakeover(reply.takeover, (reply.takeover && reply.takeover.taskId) || taskId);
+           closeModal();
+           showReceipt({ action: 'takeover.confirm', reply, meta, onChanged });
+         } catch (err) {
+@@ -962,47 +982,3 @@ export function openTakeoverConfirm({ takeoverId, taskId, onChanged = null }) {
+     },
+   });
+ }
+-
+-// ---------- 本机未收尾接管工单（服务端暂无列表接口） ----------
+-// PR #70 只提供创建与确认；没有「按任务查工单」的只读接口，所以把本会话创建的工单
+-// 记在本机 localStorage，仅用于把第二段（现场确认）接上，并在界面明示这是本机记录。
+-const TAKEOVER_KEY = 'rcs-console-takeovers';
+-
+-function readTakeovers() {
+-  try {
+-    const arr = JSON.parse(localStorage.getItem(TAKEOVER_KEY) || '[]');
+-    return Array.isArray(arr) ? arr : [];
+-  } catch {
+-    return [];
+-  }
+-}
+-
+-function writeTakeovers(items) {
+-  try {
+-    localStorage.setItem(TAKEOVER_KEY, JSON.stringify(items.slice(-50)));
+-  } catch {
+-    // 隐私模式禁用存储时忽略：只影响第二段入口是否还在，不影响服务端事实。
+-  }
+-}
+-
+-// rememberTakeover 记录/更新一条工单（按 takeoverId 覆盖）。
+-export function rememberTakeover(tv, taskId) {
+-  if (!tv || !tv.takeoverId) return;
+-  const items = readTakeovers().filter((x) => x.takeoverId !== tv.takeoverId);
+-  items.push({
+-    takeoverId: tv.takeoverId,
+-    taskId: taskId || tv.taskId || '',
+-    kind: tv.kind || '',
+-    forced: Boolean(tv.forced),
+-    state: tv.state || '',
+-    confirmedBy: tv.confirmedBy || '',
+-    createdAt: tv.createdAt || new Date().toISOString(),
+-  });
+-  writeTakeovers(items);
+-}
+-
+-// localTakeovers 返回本机记录（可按 taskId 过滤），只用于渲染第二段入口。
+-export function localTakeovers(taskId = '') {
+-  const items = readTakeovers();
+-  return taskId ? items.filter((x) => x.taskId === taskId) : items;
+-}
+diff --git a/rcs-runtime/web/console/static/assets/api.js b/rcs-runtime/web/console/static/assets/api.js
+index 7f3c970..4201ca7 100644
+--- a/rcs-runtime/web/console/static/assets/api.js
++++ b/rcs-runtime/web/console/static/assets/api.js
+@@ -98,6 +98,9 @@ function explain(status, code, reason) {
+     BACKPRESSURE: 'BACKPRESSURE：队列已满，请按 retryAfterMs 退避',
+     IDEMPOTENCY_CONFLICT: 'IDEMPOTENCY_CONFLICT：同 operationId 不同业务参数',
+     DEPENDENCY_UNAVAILABLE: 'DEPENDENCY_UNAVAILABLE：核心 ConsoleOps 不可达（gRPC 未就绪/连接失败）',
++    // 接管工单只读查询（PR #73）：未配 RCS_CONSOLE_TAKEOVER_DSN 时该路由单独 503，不影响其它控制台路由。
++    CONSOLE_TAKEOVER_READ_DISABLED: 'CONSOLE_TAKEOVER_READ_DISABLED：未配置 RCS_CONSOLE_TAKEOVER_DSN，接管工单只读查询未开启',
++    CONSOLE_TAKEOVER_READ_FAILED: 'CONSOLE_TAKEOVER_READ_FAILED：接管工单查询执行失败（按 requestId 追查）',
+     PAYLOAD_OVERRIDE_FORBIDDEN: 'PAYLOAD_OVERRIDE_FORBIDDEN：请求包含禁止字段（禁止改报文/批量）',
+     INTERNAL: 'INTERNAL：后端内部错误，请按 requestId 追查',
+   };
+@@ -221,6 +224,9 @@ export const consoleApi = {
+ export const consoleReadApi = {
+   tasks: (query) => request('/console/tasks', { query }),
+   taskDetail: (taskId, query) => request(`/console/tasks/${encodeURIComponent(taskId)}`, { query }),
++  // D23/D24 第二段（现场确认）：按任务查接管工单（PR #73 只读路由，task.read）。
++  // 返回 { taskId, items[] }；未配置 RCS_CONSOLE_TAKEOVER_DSN 时 503 CONSOLE_TAKEOVER_READ_DISABLED。
++  taskTakeovers: (taskId) => request(`/console/tasks/${encodeURIComponent(taskId)}/takeovers`),
+   devices: (query) => request('/console/devices', { query }),
+   facilities: (query) => request('/console/facilities', { query }),
+   resources: (query) => request('/console/resources', { query }),
+diff --git a/rcs-runtime/web/console/static/assets/pages/task-detail.js b/rcs-runtime/web/console/static/assets/pages/task-detail.js
+index 3e57046..9a258eb 100644
+--- a/rcs-runtime/web/console/static/assets/pages/task-detail.js
++++ b/rcs-runtime/web/console/static/assets/pages/task-detail.js
+@@ -9,10 +9,12 @@
+ // 处置入口（V1.2 · PR #70）：取消/暂停/恢复/改派/发起接管走 actions.js 的真实写路由；
+ // 阶段判定是**前端推导**（只读契约没有 phase 字段），一律标注推导依据，最终以服务端
+ // 稳定拒绝码为准（C4 交接中无法提前判定，交给服务端返回 *_IN_TRANSFER）。
++// 第二段「现场确认」的工单列表来自 PR #73 只读查询 GET /console/tasks/{taskId}/takeovers，
++// 不再读本机 localStorage（刷新页面或换人进入都看到同一份服务端事实）。
+ // 派发门禁申请与证据导出仍属 V1.1 只读版，继续置灰。
+ 
+ import { consoleReadApi, consoleApi, REASON_HINTS } from '../api.js';
+-import { openTaskAction, openTakeoverConfirm, localTakeovers } from '../actions.js';
++import { openTaskAction, openTakeoverConfirm } from '../actions.js';
+ import {
+   pageHead, card, kv, table, tabs, notice, apiPanel, sourceBanner, gapState, emptyState,
+   esc, badge, outcomeBadge, loadingState, errorState, bindRetry, openDrawer, wmsStateBadge,
+@@ -250,11 +252,10 @@ function riskStrip(d, taskId) {
+      ${buttons ? `<div class="row mt6" style="flex-wrap:wrap;gap:6px">${buttons}</div>` : ''}`);
+ }
+ 
+-// actionPanel 是处置区卡片：阶段判定 + 动作矩阵 + 双人确认范围 + 本机未收尾工单。
++// actionPanel 是处置区卡片：阶段判定 + 动作矩阵 + 双人确认范围 + 未收尾工单（服务端查询）。
+ function actionPanel(d, taskId) {
+   const st = stageOf(d);
+   const rows = actionRows(d);
+-  const list = takeoversOf(taskId);
+   const btns = rows.map((r) => actionButton(r)).join('');
+   const matrix = table({
+     compact: true,
+@@ -278,42 +279,161 @@ function actionPanel(d, taskId) {
+          （<span class="mono">CANCEL_IN_TRANSFER</span> / <span class="mono">PAUSE_IN_TRANSFER</span> / <span class="mono">REASSIGN_IN_TRANSFER</span>）。</div>`)}
+       <div class="mt14">${matrix}</div>
+       <div class="mt10">${notice('', '双人确认只限三类', '载货取消、已载货腿改派、强制接管：由第二操作者签发一次性令牌（绑定动作+目标、10 分钟、一次性），签发人必须与提交人不同。其余动作为 L1 单人实名 + 逐条审计；界面按动作码提示，级别最终由服务端现场事实判定。')}</div>
+-      ${takeoverBlock(list)}`,
++      <div class="mt10" data-takeover-block>${takeoverShell()}</div>`,
+   });
+ }
+ 
+-// takeoverBlock 渲染本机记录（服务端暂无「按任务查接管工单」的只读接口）。
+-function takeoverBlock(list) {
+-  if (!list.length) return '';
+-  const rows = list.map((t) => `<tr>
+-      <td class="mono tiny">${esc(t.takeoverId)}</td>
+-      <td>${badge(t.kind || '—', t.forced ? 'danger' : 'info')}</td>
+-      <td>${badge(t.state || '—', t.state === 'PENDING' ? 'warn' : 'ok')}</td>
+-      <td class="tiny mono">${esc(fmtAt(t.createdAt, true))}</td>
+-      <td class="nowrap">${t.state === 'PENDING'
+-    ? `<button class="btn sm" data-takeover-confirm="${esc(t.takeoverId)}">现场确认</button>`
+-    : `<span class="tiny muted-2">已确认${t.confirmedBy ? ` · ${esc(t.confirmedBy)}` : ''}</span>`}</td>
+-    </tr>`).join('');
+-  return `<div class="mt10">${card({
+-    title: '未收尾接管工单（本机记录）',
+-    hint: 'takeover.confirm · 服务端无列表接口',
+-    body: `${table({
++// ---------- 第二段（现场确认）：按 taskId 查服务端工单 ----------
++//
++// 数据来源：PR #73 只读路由 GET /console/tasks/{taskId}/takeovers（task.read）。
++// 只列未收尾工单（PENDING / ACKNOWLEDGED）：SETTLED / CANCELED 已收尾，不再给第二段入口。
++// 本卡只读：查询失败只降级本卡，不影响任务概要/步骤等其它子块，也不写任何数据。
++const OPEN_TAKEOVER_STATES = ['PENDING', 'ACKNOWLEDGED'];
++
++// TAKEOVER_KIND 是工单种类的展示口径（迁移 0034 的 CHECK 约束：FORCED/ASSIST/CARGO_DROP）。
++const TAKEOVER_KIND = {
++  FORCED: ['强制接管', 'danger'],
++  ASSIST: ['常规协助', 'info'],
++  CARGO_DROP: ['载货取消开单', 'warn'],
++};
++
++// takeoverShell 先给加载态：工单查询是独立请求，不阻塞任务详情其它子块。
++function takeoverShell() {
++  return card({
++    title: '未收尾接管工单',
++    hint: 'GET /console/tasks/{taskId}/takeovers · task.read',
++    body: loadingState('正在读取该任务的接管工单…'),
++  });
++}
++
++// expiryState 计算令牌有效期剩余（只用于展示签发窗口）：剩余 ≤0 视为已过期。
++// 注意：过期只说明「当时那张双人确认令牌」的窗口结束，工单本身不因此失效。
++function expiryState(expiresAt, nowMs = Date.now()) {
++  const ts = Date.parse(String(expiresAt || ''));
++  if (!Number.isFinite(ts)) return { text: '—', expired: false };
++  const left = ts - nowMs;
++  if (left <= 0) return { text: '已过期', expired: true };
++  const sec = Math.floor(left / 1000);
++  const mm = String(Math.floor(sec / 60)).padStart(2, '0');
++  const ss = String(sec % 60).padStart(2, '0');
++  return { text: `剩 ${mm}:${ss}`, expired: false };
++}
++
++// takeoverStateCell 渲染工单状态：PENDING 待现场确认，ACKNOWLEDGED 已确认。
++function takeoverStateCell(state) {
++  const s = String(state || '').toUpperCase();
++  const tone = s === 'PENDING' ? 'warn' : s === 'ACKNOWLEDGED' ? 'ok' : '';
++  return badge(s || '—', tone);
++}
++
++// takeoverKindCell 渲染工单种类（强制形态另给 forced 标记与货物/位置快照）。
++function takeoverKindCell(t) {
++  const [label, tone] = TAKEOVER_KIND[t.kind] || [t.kind || '—', ''];
++  const cargo = t.cargoId || t.positionNode
++    ? `<div class="tiny muted-2 mono">${esc(t.cargoId || '—')} @ ${esc(t.positionNode || '—')}</div>`
++    : '';
++  return `${badge(label, tone)}${t.forced ? '<div class="tiny muted-2">forced=true</div>' : ''}${cargo}`;
++}
++
++// takeoverBlock 渲染未收尾工单表：签发人、有效期倒计时、确认人与确认时间均来自服务端。
++function takeoverBlock(items) {
++  const list = Array.isArray(items) ? items : [];
++  const open = list.filter((t) => OPEN_TAKEOVER_STATES.includes(String(t.state || '').toUpperCase()));
++  const closed = list.length - open.length;
++  const closedNote = closed
++    ? `<div class="tiny muted-2 mt6">另有 ${closed} 张已收尾工单（SETTLED / CANCELED）不在本列表；已收尾工单不再提供第二段入口。</div>`
++    : '';
++  const body = open.length
++    ? `${table({
+       compact: true,
+       columns: [
+-        { label: 'takeoverId' }, { label: '类型' }, { label: '状态' }, { label: '创建时间' }, { label: '操作' },
++        {
++          label: '工单号',
++          render: (t) => `<span class="mono tiny">${esc(t.takeoverId)}</span><div class="tiny muted-2">${esc(t.createdBy || '—')} 创建</div>`,
++        },
++        { label: '类型', render: (t) => takeoverKindCell(t) },
++        { label: '状态', render: (t) => takeoverStateCell(t.state) },
++        {
++          label: '签发人',
++          render: (t) => (t.issuedBy
++            ? `<span class="mono tiny">${esc(t.issuedBy)}</span>`
++            : '<span class="tiny muted-2">无令牌（常规协助）</span>'),
++        },
++        {
++          label: '有效期（倒计时）',
++          render: (t) => (t.expiresAt
++            ? `<span class="mono tiny">${esc(fmtAt(t.expiresAt, true))}</span>
++               <div class="tiny" data-takeover-expires="${esc(t.expiresAt)}">${esc(expiryState(t.expiresAt).text)}</div>`
++            : '<span class="tiny muted-2">—</span>'),
++        },
++        {
++          label: '确认人 / 确认时间',
++          render: (t) => (t.confirmedBy || t.confirmedAt
++            ? `<span class="mono tiny">${esc(t.confirmedBy || '—')}</span><div class="tiny muted-2">${esc(fmtAt(t.confirmedAt, true))}</div>`
++            : '<span class="tiny muted-2">未确认</span>'),
++        },
++        { label: '创建时间', render: (t) => `<span class="tiny mono">${esc(fmtAt(t.createdAt, true))}</span>` },
++        {
++          label: '操作',
++          cls: 'nowrap',
++          render: (t) => (String(t.state || '').toUpperCase() === 'PENDING'
++            ? `<button class="btn sm primary" data-takeover-confirm="${esc(t.takeoverId)}">现场确认</button>`
++            : '<span class="tiny muted-2">已确认 · 第三段走任务恢复</span>'),
++        },
+       ],
+-      rows: [],
+-      bodyHtml: rows,
+-    })}<div class="tiny muted-2 mt6">该列表来自本机记录（创建接管时写入 localStorage），不是服务端工单列表；换终端/清缓存后需按 takeoverId 从审计追查。</div>`,
+-  })}</div>`;
++      rows: open,
++    })}
++    ${closedNote}
++    <div class="tiny muted-2 mt6">数据来自服务端只读查询（非本机记录）：刷新页面或换人进入看到同一份工单事实。有效期是创建时消耗的双人确认令牌窗口，仅供追溯，工单本身不因该时间失效。「现场确认」只登记确认人与确认时间（单人实名 + 审计），不改任务状态、不发物理动作。</div>`
++    : `${emptyState('该任务没有未收尾接管工单',
++      '服务端只读查询返回 0 张 PENDING / ACKNOWLEDGED 工单；若刚发起接管，点「重新查询」刷新。',
++      '<button class="btn sm" data-takeover-retry>重新查询</button>')}${closedNote}`;
++  return card({
++    title: '未收尾接管工单',
++    hint: 'GET /console/tasks/{taskId}/takeovers · task.read',
++    right: `<span class="badge">${open.length} 张未收尾</span>`,
++    body,
++  });
+ }
+ 
+-function takeoversOf(taskId) {
+-  try {
+-    return localTakeovers(taskId);
+-  } catch {
+-    return [];
++// takeoverError 按 403/404/503 给明确文案：接管查询失败不得静默，也不能编造工单。
++function takeoverError(err) {
++  const status = Number(err && err.status) || 0;
++  const reason = (err && err.reason) || '';
++  const code = (err && err.code) || '';
++  let title = '接管工单查询失败';
++  let desc = '';
++  if (status === 403) {
++    title = '无权限查询接管工单（403）';
++    desc = reason === 'SITE_ACCESS_DENIED'
++      ? '令牌站点与路径站点不一致（SITE_ACCESS_DENIED）：控制台令牌必须登记为当前站点；本条查询在接入层被拒，未读取任何工单。'
++      : `当前控制台令牌缺少 task.read 动作码（${reason || 'ACTION_ACCESS_DENIED'}）：请在 console_grants 补齐授权后重试；本条查询未读取、未写入任何工单。`;
++  } else if (status === 404) {
++    title = '任务不存在，无法查询工单（404）';
++    desc = '服务端按 TASK_NOT_FOUND 判定该 taskId 不存在（可能已过保留期或输入有误），因此不返回工单列表；页面不伪造空列表，请回到任务列表重新选择。';
++  } else if (status === 503 && reason === 'CONSOLE_TAKEOVER_READ_DISABLED') {
++    title = '本环境未开启接管查询（503）';
++    desc = '服务端未配置 RCS_CONSOLE_TAKEOVER_DSN，接管工单只读查询整体关闭（CONSOLE_TAKEOVER_READ_DISABLED）；'
++      + '任务其它只读子块不受影响，接管写入口也仍按原样可用。需要运维为该 rcs-api 配置只读数据库 DSN 后再查询。';
++  } else if (status === 503) {
++    title = '接管查询依赖暂不可用（503）';
++    desc = `${reason || code || 'DEPENDENCY_UNAVAILABLE'}：站点非生产态或核心不可达属临时故障，控制台没拿到工单事实；页面不展示推测数据，请稍后重试。`;
++  } else if (!status) {
++    title = '接管工单查询未发出';
++    desc = (err && err.message) || '请求未能发出（缺少站点/令牌或网络不可达）。';
++  } else {
++    desc = `${code || 'ERROR'}：${(err && err.message) || '服务端未给出说明'}；本条查询未写任何数据。`;
+   }
++  return card({
++    title: '未收尾接管工单',
++    hint: 'GET /console/tasks/{taskId}/takeovers · task.read',
++    body: `<div class="state error">
++      <div class="title">${esc(title)}</div>
++      <div class="desc">${esc(desc)}</div>
++      <div class="desc mono tiny">HTTP ${esc(status || '—')} · reason ${esc(reason || '—')} · requestId ${esc((err && err.requestId) || '—')}</div>
++      <div class="mt10"><button class="btn sm" data-takeover-retry>重试查询</button></div>
++    </div>`,
++  });
+ }
+ 
+ // summaryPanel 概要：任务标识 + 阻塞 + 时间；summary 必有（404 已在加载层处理）。
+@@ -514,7 +634,7 @@ export function render(ctx) {
+   ].join('');
+   return `
+     ${pageHead(`${taskId || '（缺失 taskId）'} · 任务详情`, 'GET /console/tasks/{taskId} · D22 只读接口；处置区按 D23/D24 阶段判定启用按钮', actions)}
+-    ${sourceBanner('live', '任务概要/步骤/VersionSet/载荷/交接来自 D22 只读接口；命令证据仍走 Q11 只读接口。')}
++    ${sourceBanner('live', '任务概要/步骤/VersionSet/载荷/交接来自 D22 只读接口；接管工单来自按任务只读查询；命令证据仍走 Q11 只读接口。')}
+     <div class="mt14">
+       ${tabs(TABS, 'summary')}
+       <div data-tab-body="summary">${loadingState('正在读取任务详情…')}</div>
+@@ -526,6 +646,7 @@ export function render(ctx) {
+     </div>
+     ${apiPanel([
+       { status: 'existing', path: 'GET /api/v1/sites/{siteId}/console/tasks/{taskId}', note: 'D22 任务详情（真实只读，task.read；支持 includePayload）' },
++      { status: 'existing', path: 'GET /api/v1/sites/{siteId}/console/tasks/{taskId}/takeovers', note: 'D23/D24 接管工单只读查询（task.read；未配置 RCS_CONSOLE_TAKEOVER_DSN 时 503）' },
+       { status: 'existing', path: 'POST /api/v1/sites/{siteId}/console/tasks/{taskId}/cancel', note: 'D23 取消（写；载货取消需双人确认令牌）' },
+       { status: 'existing', path: 'POST /api/v1/sites/{siteId}/console/tasks/{taskId}/pause', note: 'D23 暂停（写；执行中只接段边界，记 PAUSE_REQUESTED）' },
+       { status: 'existing', path: 'POST /api/v1/sites/{siteId}/console/tasks/{taskId}/resume', note: 'D23 恢复（写；六项校验，不提供强制恢复）' },
+@@ -581,6 +702,63 @@ export async function mount(root, ctx) {
+     setPanel('gate', loadingState('正在读取任务详情…'));
+   };
+ 
++  // ---- 第二段（现场确认）：按 taskId 查服务端工单，替代原先的本机 localStorage ----
++  let takeoverById = new Map();
++  let expiryTimer = null;
++  const stopExpiryTicker = () => {
++    if (expiryTimer) {
++      clearInterval(expiryTimer);
++      expiryTimer = null;
++    }
++  };
++  // tick 每秒刷新有效期倒计时；页面被替换（root 脱离文档）或换页后自动停止，避免残留定时器。
++  const startExpiryTicker = () => {
++    stopExpiryTicker();
++    const tick = () => {
++      if (!root.isConnected) {
++        stopExpiryTicker();
++        return;
++      }
++      const nodes = root.querySelectorAll('[data-takeover-expires]');
++      if (!nodes.length) {
++        stopExpiryTicker();
++        return;
++      }
++      nodes.forEach((node) => {
++        const st = expiryState(node.getAttribute('data-takeover-expires'));
++        if (node.textContent !== st.text) node.textContent = st.text;
++        node.classList.toggle('muted-2', st.expired);
++      });
++    };
++    tick();
++    expiryTimer = setInterval(tick, 1000);
++  };
++
++  // loadTakeovers 渲染「未收尾接管工单」卡：查询只影响本卡，失败按 403/404/503 给明确文案。
++  const loadTakeovers = async () => {
++    const slot = root.querySelector('[data-takeover-block]');
++    if (!slot) {
++      stopExpiryTicker();
++      return;
++    }
++    slot.innerHTML = takeoverShell();
++    try {
++      const reply = await consoleReadApi.taskTakeovers(taskId);
++      // 等待期间页面可能已重绘：只写回仍然是当前的那个插槽。
++      if (!slot.isConnected || root.querySelector('[data-takeover-block]') !== slot) return;
++      const items = Array.isArray(reply.items) ? reply.items : [];
++      takeoverById = new Map(items.map((t) => [t.takeoverId, t]));
++      slot.innerHTML = takeoverBlock(items);
++      startExpiryTicker();
++    } catch (err) {
++      if (!slot.isConnected || root.querySelector('[data-takeover-block]') !== slot) return;
++      takeoverById = new Map();
++      slot.innerHTML = takeoverError(err);
++      const retry = slot.querySelector('[data-takeover-retry]');
++      if (retry) retry.addEventListener('click', () => { loadTakeovers(); });
++    }
++  };
++
+   const loadDetail = async () => {
+     setAllLoading();
+     try {
+@@ -601,7 +779,11 @@ export async function mount(root, ctx) {
+         const slot = root.querySelector('[data-tab-body="summary"]');
+         if (slot) slot.insertAdjacentHTML('afterbegin', `<div class="mb10">${notice('warn', '部分子块降级展示', `本次异常子块：<span class="mono">${esc([...new Set(blocks)].join('、'))}</span>；各页签内已按子块标注，不影响其余字段。`)}</div>`);
+       }
++      // 工单列表单独查询：与任务详情解耦，后者成功/失败都不影响本卡的错误文案。
++      await loadTakeovers();
+     } catch (err) {
++      stopExpiryTicker();
++      takeoverById = new Map();
+       const hint = err.status === 404
+         ? emptyState('任务不存在', '契约返回 TASK_NOT_FOUND：taskId 可能已过保留期或输入有误；请回到任务列表重新选择。', '<a class="btn sm" href="#/tasks">返回任务列表</a>')
+         : errorState(err, '任务详情读取失败（task.read）');
+@@ -629,9 +811,12 @@ export async function mount(root, ctx) {
+     }
+     const confirmBtn = e.target.closest('[data-takeover-confirm]');
+     if (confirmBtn) {
++      const takeoverId = confirmBtn.getAttribute('data-takeover-confirm');
+       openTakeoverConfirm({
+-        takeoverId: confirmBtn.getAttribute('data-takeover-confirm'),
++        takeoverId,
+         taskId,
++        // 传服务端查到的工单行，确认弹窗展示签发人/有效期/货物位置（不再猜字段）。
++        takeover: takeoverById.get(takeoverId) || null,
+         onChanged: loadDetail,
+       });
+     }

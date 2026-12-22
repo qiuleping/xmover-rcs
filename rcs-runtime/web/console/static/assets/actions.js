@@ -886,7 +886,6 @@ export function openTaskAction({ action, taskId, task, stageHtml = '', dualSuspe
         try {
           const { reply, meta } = await submitTaskAction({ action, taskId, body, forced: isForced });
           closeModal();
-          if (action === 'takeover.create' && reply.takeover) rememberTakeover(reply.takeover, taskId);
           showReceipt({ action, reply, meta, onChanged });
         } catch (err) {
           btn.disabled = false;
@@ -913,18 +912,40 @@ export function openTaskAction({ action, taskId, task, stageHtml = '', dualSuspe
 }
 
 // openTakeoverConfirm 是接管工单第二段（takeover.confirm）：单人实名 + 审计，不改任务状态。
-export function openTakeoverConfirm({ takeoverId, taskId, onChanged = null }) {
+// takeover 为 null 时只展示工单号（详情接口未取到该行），不编造签发人/有效期等字段。
+export function openTakeoverConfirm({ takeoverId, taskId, takeover = null, onChanged = null }) {
   if (actionGuard('接管现场确认', taskId)) return;
+  const t = takeover || {};
+  const rows = [
+    ['takeoverId', `<span class="mono">${esc(takeoverId)}</span>`],
+    ['taskId', `<span class="mono">${esc(taskId || t.taskId || '—')}</span>`],
+    ['动作码', '<span class="mono">takeover.confirm</span>'],
+  ];
+  if (takeover) {
+    rows.push(
+      ['类型 / 状态', `${badge(t.kind || '—', t.forced ? 'danger' : 'info')} · ${badge(t.state || '—', t.state === 'PENDING' ? 'warn' : 'ok')}`],
+      ['创建人 / 创建时间', `<span class="mono tiny">${esc(t.createdBy || '—')}</span> · <span class="mono tiny">${esc(fmtAt(t.createdAt, true))}</span>`],
+      ['签发人（双人确认令牌）', t.issuedBy
+        ? `<span class="mono tiny">${esc(t.issuedBy)}</span>`
+        : '<span class="tiny muted-2">无令牌（常规协助接管，单人实名）</span>'],
+      ['令牌有效期', t.expiresAt
+        ? `<span class="mono tiny">${esc(fmtAt(t.expiresAt, true))}</span><div class="tiny muted-2">仅供追溯签发窗口，工单本身不因该时间失效</div>`
+        : '<span class="muted-2">—</span>'],
+    );
+    if (t.cargoId || t.positionNode) {
+      rows.push(['货物 / 位置快照', `<span class="mono">${esc(t.cargoId || '—')}</span> @ <span class="mono">${esc(t.positionNode || '—')}</span>`]);
+    }
+    if (t.confirmedBy || t.confirmedAt) {
+      rows.push(['已确认', `<span class="mono tiny">${esc(t.confirmedBy || '—')}</span> · ${esc(fmtAt(t.confirmedAt, true))}`]);
+    }
+    if (t.reason) rows.push(['发起原因', esc(t.reason)]);
+  }
   openModal({
     title: `现场确认接管工单 · ${takeoverId}`,
     wide: true,
     body: `${notice('', 'takeover.confirm（单人实名 + 审计）',
     '本段只登记现场确认，不改任务状态、不发物理动作；第三段「恢复运行」复用任务恢复（六项校验照旧）。')}
-      <div class="mt14">${kv([
-    ['takeoverId', `<span class="mono">${esc(takeoverId)}</span>`],
-    ['taskId', `<span class="mono">${esc(taskId || '—')}</span>`],
-    ['动作码', '<span class="mono">takeover.confirm</span>'],
-  ])}</div>
+      <div class="mt14">${kv(rows)}</div>
       <div class="mt14"><div class="field"><label for="confirmNote">现场确认备注（选填）</label>
         <textarea class="textarea" id="confirmNote" rows="3" placeholder="例如：已核对模式/位姿/载荷/在途命令四项，货物在位"></textarea>
       </div>
@@ -946,7 +967,6 @@ export function openTakeoverConfirm({ takeoverId, taskId, onChanged = null }) {
             action: 'takeover.confirm',
             body: { operationId: opID('takeover-confirm'), takeoverId, confirmNote: note },
           });
-          rememberTakeover(reply.takeover, (reply.takeover && reply.takeover.taskId) || taskId);
           closeModal();
           showReceipt({ action: 'takeover.confirm', reply, meta, onChanged });
         } catch (err) {
@@ -961,48 +981,4 @@ export function openTakeoverConfirm({ takeoverId, taskId, onChanged = null }) {
       });
     },
   });
-}
-
-// ---------- 本机未收尾接管工单（服务端暂无列表接口） ----------
-// PR #70 只提供创建与确认；没有「按任务查工单」的只读接口，所以把本会话创建的工单
-// 记在本机 localStorage，仅用于把第二段（现场确认）接上，并在界面明示这是本机记录。
-const TAKEOVER_KEY = 'rcs-console-takeovers';
-
-function readTakeovers() {
-  try {
-    const arr = JSON.parse(localStorage.getItem(TAKEOVER_KEY) || '[]');
-    return Array.isArray(arr) ? arr : [];
-  } catch {
-    return [];
-  }
-}
-
-function writeTakeovers(items) {
-  try {
-    localStorage.setItem(TAKEOVER_KEY, JSON.stringify(items.slice(-50)));
-  } catch {
-    // 隐私模式禁用存储时忽略：只影响第二段入口是否还在，不影响服务端事实。
-  }
-}
-
-// rememberTakeover 记录/更新一条工单（按 takeoverId 覆盖）。
-export function rememberTakeover(tv, taskId) {
-  if (!tv || !tv.takeoverId) return;
-  const items = readTakeovers().filter((x) => x.takeoverId !== tv.takeoverId);
-  items.push({
-    takeoverId: tv.takeoverId,
-    taskId: taskId || tv.taskId || '',
-    kind: tv.kind || '',
-    forced: Boolean(tv.forced),
-    state: tv.state || '',
-    confirmedBy: tv.confirmedBy || '',
-    createdAt: tv.createdAt || new Date().toISOString(),
-  });
-  writeTakeovers(items);
-}
-
-// localTakeovers 返回本机记录（可按 taskId 过滤），只用于渲染第二段入口。
-export function localTakeovers(taskId = '') {
-  const items = readTakeovers();
-  return taskId ? items.filter((x) => x.taskId === taskId) : items;
 }
