@@ -1,0 +1,331 @@
+{
+  "meta": {
+    "docId": "D12-BREAKDOWN",
+    "version": "1.0",
+    "date": "2026-12-22",
+    "owner": "architect",
+    "repo": "xmover-rcs",
+    "plan": "V1.2",
+    "baseDocs": [
+      "rcs-architecture/24WCS外设协议与RCS适配开发方案.md#10-开发工作包与交付边界",
+      "rcs-architecture/24WCS外设协议与RCS适配开发方案.md#11-可执行测试规格",
+      "rcs-architecture/11开发计划.md#24-v12-五类外设适配开发计划",
+      "rcs-architecture/04机器人与设施接入.md#3-设施适配",
+      "rcs-architecture/08服务间接口契约.md#4"
+    ],
+    "humanDoc": "D12外设开发分解.md"
+  },
+  "milestones": [
+    {
+      "id": "M0",
+      "name": "契约与配置骨架",
+      "exit": "profile 配置可加载并按通道/寄存器白名单拒绝非法配置（零网络写）；factory 按 profile 建驱动；Driver 支持 context/关闭；适配器发送前调用 CheckCommandPermit；Observation 带 quality/observedAt/lastSuccessAt/validUntil",
+      "anchors": ["P-01", "P-05", "P-07"],
+      "blockedBy": []
+    },
+    {
+      "id": "M1",
+      "name": "传输就绪",
+      "exit": "§3.3 全部帧字节级一致；异常帧不刷新采集时间；同端点串行、复合并发；失效/倒序采样不推进命令；全局复位与任意地址写被拒",
+      "anchors": ["P-02", "P-03", "P-04", "P-05", "P-38"],
+      "blockedBy": []
+    },
+    {
+      "id": "M2",
+      "name": "单设备闭环（并行）",
+      "exit": "门/电梯/输送/充电四类阶段机+夹具+集成用例通过；充电含 UDP 拆帧与虚拟桩证据边界",
+      "anchors": ["P-09", "P-10", "P-11", "P-12", "P-13", "P-14", "P-15", "P-16", "P-17", "P-18", "P-19", "P-20", "P-21", "P-22", "P-23", "P-24", "P-25", "P-26", "P-27", "P-28", "P-29", "P-30"],
+      "blockedBy": []
+    },
+    {
+      "id": "M3",
+      "name": "跨设备与货物闭环",
+      "exit": "五类动作经 PeripheralAdapter+DeviceEvents 推进；cargoLift 双车跨层一单一次交接；结果不明按原 commandId 对账",
+      "anchors": ["P-06", "P-08", "P-31", "P-32", "P-33", "P-34", "P-35"],
+      "blockedBy": ["D12-DELTA-1"]
+    },
+    {
+      "id": "M4",
+      "name": "规模回归与现场",
+      "exit": "100 PLC/1000 设备 P95 与背压达标；P-39–P-43 逐 profile 签收",
+      "anchors": ["P-36", "P-37", "P-39", "P-40", "P-41", "P-42", "P-43"],
+      "blockedBy": ["D12-DELTA-3"]
+    }
+  ],
+  "workPackages": [
+    {
+      "id": "P1-a",
+      "name": "公共设施契约、配置、状态（不依赖拍板部分）",
+      "docDep": "D01/D07、D13 命令许可",
+      "deps": [],
+      "parallelGroup": "M0",
+      "blockedBy": [],
+      "scope": [
+        "config.go：profileId/profileRevision/configRevision/endpoint/polling/mapBindings 结构与通道校验",
+        "registry.go + factory.go：kind→构造器、profile→驱动（模拟/现场/虚拟桩）",
+        "schemas.go：动作注册表按 profile 生成能力矩阵（现 5 动作 + 门/电梯/输送/充电扩展动作）",
+        "adapter.go：发送前 CheckCommandPermit、RESULT_UNKNOWN/EXECUTION_ACCEPTED 分支、resourceObservations",
+        "Observation 扩展 quality/observedAt/lastSuccessAt/validUntil/feedback",
+        "四类 kind 的 console 投影保持可用"
+      ],
+      "outOfScope": ["cargoLift 类型", "elevator kind 冻结", "PeripheralObservation proto 扩展", "旧 lift 迁移映射"],
+      "codeLanding": [
+        "internal/periph/config.go",
+        "internal/periph/registry.go",
+        "internal/periph/factory.go",
+        "internal/periph/schemas.go",
+        "internal/periph/drivers.go",
+        "internal/periph/adapter.go",
+        "cmd/rcs-periph/main.go"
+      ],
+      "anchors": ["P-01", "P-05", "P-06", "P-07", "P-37"]
+    },
+    {
+      "id": "P1-b",
+      "name": "cargoLift 类型、elevator 命名冻结、契约扩展、旧 lift 迁移",
+      "docDep": "P1-a、D12-Δ1、D12-Δ3、D25",
+      "deps": ["P1-a"],
+      "parallelGroup": "M1",
+      "blockedBy": ["D12-DELTA-1", "D12-DELTA-2"],
+      "scope": [
+        "kind 白名单加入 elevator/cargoLift，lift 保留兼容别名",
+        "动作命名空间 elevator.* / cargoLift.*，Schema ID 登记",
+        "device.proto 新增 PeripheralObservation（字段号 16），预留 cargoLift 分支号，生成代码由脚本更新",
+        "console_read_store.go 设施 kind 推导与过滤白名单加入 CARGO_LIFT/ELEVATOR",
+        "旧名称→deviceId 迁移对照表结构与校验测试"
+      ],
+      "outOfScope": ["五类 profile 现场能力签收"],
+      "codeLanding": [
+        "rcs-architecture/proto/rcs/v1/device.proto",
+        "rcs-architecture/08服务间接口契约.md",
+        "rcs-architecture/24WCS外设协议与RCS适配开发方案.md",
+        "internal/periph/config.go",
+        "internal/periph/schemas.go",
+        "internal/core/console_read_store.go",
+        "internal/gen/rcsv1/device.pb.go"
+      ],
+      "anchors": ["P-01", "P-35"]
+    },
+    {
+      "id": "P2",
+      "name": "Modbus 共享传输",
+      "docDep": "P1",
+      "deps": ["P1-a"],
+      "parallelGroup": "M1",
+      "blockedBy": [],
+      "scope": [
+        "MBAP/PDU 编解码、FC03/06/16、异常码、字节序、地址校验",
+        "按 (siteId,transport,host,port,slaveId) 逻辑连接池与连接预算",
+        "单连接串行调度、写优先、合并轮询（≤125 字、不跨未授权地址）、重连退避 1/2/4/5s",
+        "testplc 回环测试 PLC 与 24 §3.3 全部帧夹具",
+        "地址白名单、单通道复位公式、全局复位 0x0000 与特殊 0x0002/0x0003 拒绝",
+        "新鲜度 lastSuccessAt / 单调 snapshotSeq / 过期不推进命令"
+      ],
+      "outOfScope": ["设备语义", "cargoLift 块 0x6D–0x80 的命名绑定"],
+      "codeLanding": [
+        "internal/periph/modbus/mbap.go",
+        "internal/periph/modbus/pdu.go",
+        "internal/periph/modbus/client.go",
+        "internal/periph/modbus/pool.go",
+        "internal/periph/modbus/block.go",
+        "internal/periph/modbus/testplc/testplc.go"
+      ],
+      "anchors": ["P-02", "P-03", "P-04", "P-05", "P-36", "P-38"]
+    },
+    {
+      "id": "P3",
+      "name": "充电桩 UDP/TCP",
+      "docDep": "P1",
+      "deps": ["P1-a"],
+      "parallelGroup": "M2",
+      "blockedBy": [],
+      "scope": [
+        "8 字节命令帧（查询/启动/停止）+ CRC 初值 0xFFFF 高字节先发",
+        "17 字节状态帧解析、长度/CRC/地址/功能码校验、坏帧不刷新状态",
+        "UDP 来源白名单与单桩归属；TCP 拆粘包与断连恢复",
+        "虚拟桩 profile：仅车端/配置链路证据，不产生杆回零或在位",
+        "启停与离桩证据链（charging=false ∧ actuatorHome=true）"
+      ],
+      "outOfScope": ["桩预约与功率配额算法（D15/D14）"],
+      "codeLanding": [
+        "internal/periph/charger/codec.go",
+        "internal/periph/charger/udp.go",
+        "internal/periph/charger/tcp.go",
+        "internal/periph/charger/driver.go"
+      ],
+      "anchors": ["P-09", "P-10", "P-11", "P-12", "P-13", "P-14", "P-15"]
+    },
+    {
+      "id": "P4",
+      "name": "电动门 PLC/RemoteIO",
+      "docDep": "P2",
+      "deps": ["P2"],
+      "parallelGroup": "M2",
+      "blockedBy": [],
+      "scope": [
+        "通道 1–10 状态位与 B+1 命令字（1 开/2 关/0 清）",
+        "RemoteIO 通道 0：0x3000 状态、0x3008 输出、FC16 两字 [1,0]/[0,1]/[0,0]",
+        "通行阶段机：Opening/Passable/Occupied/Closing/Clearing/Unknown",
+        "限位与命令回显独立判定、矛盾位隔离、waitClosed 异步受理",
+        "单门复位与清零时机按 profile"
+      ],
+      "outOfScope": ["人员/障碍保护信号（能力缺口登记）"],
+      "codeLanding": [
+        "internal/periph/gate/regs.go",
+        "internal/periph/gate/driver.go",
+        "internal/periph/gate/remoteio.go"
+      ],
+      "anchors": ["P-16", "P-17", "P-18", "P-19", "P-20", "P-21"]
+    },
+    {
+      "id": "P5",
+      "name": "机器人电梯（lift→elevator 语义）",
+      "docDep": "P2、D09 地图楼层契约",
+      "deps": ["P2", "D09"],
+      "parallelGroup": "M2",
+      "blockedBy": ["D12-DELTA-1"],
+      "scope": [
+        "通道 1–5 五字解码：故障/双门限位/当前层(只读)/保留字/命令回显/目标层",
+        "分步阶段机 CALLING→SOURCE_OPENING→BOARDING→SOURCE_CLOSING→MOVING→TARGET_OPENING→EXITING→RELEASING",
+        "门命令 1/2/4/8，DoorIndex 1=FRONT 2=REAR，plcFloor↔floorId 绑定",
+        "轿厢持续持有、目标寄存器回显不得判到层、出口保护",
+        "兼容 lift.request_floor 入参（从已授权任务上下文补齐车辆/楼层/门侧）"
+      ],
+      "outOfScope": ["轿厢占用/平层/门锁等未暴露信号（能力缺口）"],
+      "codeLanding": [
+        "internal/periph/elevator/regs.go",
+        "internal/periph/elevator/driver.go",
+        "internal/periph/elevator/phases.go"
+      ],
+      "anchors": ["P-22", "P-23", "P-24", "P-25", "P-26"]
+    },
+    {
+      "id": "P6",
+      "name": "输送线双向交接",
+      "docDep": "P2、D05/D13 交接",
+      "deps": ["P2", "D05", "D13"],
+      "parallelGroup": "M2",
+      "blockedBy": [],
+      "scope": [
+        "通道 1–15 两字：故障/allowedEnter/命令回显 1/2/4/8/0x10",
+        "方向固化：LOAD→AGV 取货→0x01，UNLOAD→AGV 放货→0x08",
+        "阶段机 RESERVED→REQUESTED→ENTRY_ALLOWED→TRANSFERRING→EXITING→RELEASED",
+        "等待许可可恢复，不在轮询中重复写申请",
+        "项目专用 HTTP 扩展按独立 profileId，默认不启用"
+      ],
+      "outOfScope": ["厂商 HTTP 项目接口（需完整状态协议）"],
+      "codeLanding": [
+        "internal/periph/conveyor/regs.go",
+        "internal/periph/conveyor/driver.go"
+      ],
+      "anchors": ["P-27", "P-28", "P-29", "P-30"]
+    },
+    {
+      "id": "P7",
+      "name": "货物提升机 cargoLift",
+      "docDep": "P2、D05/D09/D13、P1-b",
+      "deps": ["P2", "P1-b", "D05", "D09", "D13"],
+      "parallelGroup": "M3",
+      "blockedBy": ["D12-DELTA-1"],
+      "scope": [
+        "通道 1–4，块起始 0x6D+5(n-1)，复位 0x0600+n",
+        "B 故障/allowedEnter/cargoPresent；B+1 当前层只读；B+2 命令字 1/2/4/8；B+3 目标层；B+4 入口层",
+        "阶段机 RESERVED→PUT_REQUESTED→PUT_ALLOWED→CARGO_LOADED→CARGO_MOVING→AT_TARGET→GET_REQUESTED→CARGO_UNLOADED→RELEASED",
+        "cargoTransferId + loadId 跨层唯一持有；两端 handoverId；moveTrigger=ON_EXIT/TARGET_WRITE",
+        "双车阶段授权；平台占用不得生成为车辆占用"
+      ],
+      "outOfScope": ["载人/载车进入平台模式（需另行签收）"],
+      "codeLanding": [
+        "internal/periph/cargolift/regs.go",
+        "internal/periph/cargolift/driver.go",
+        "internal/periph/cargolift/phases.go",
+        "internal/core（交接与持有）"
+      ],
+      "anchors": ["P-31", "P-32", "P-33", "P-34"]
+    }
+  ],
+  "kindEnums": {
+    "decision": "不新增 proto 枚举值",
+    "reason": "device.proto 无设备类型枚举；设备类型由配置 kind 字符串 + 动作命名空间表达；新增枚举需触发 proto 重生成与 check-generated.sh 校验，收益仅为编译期防错",
+    "deviceKindsAdded": ["elevator", "cargoLift"],
+    "deviceKindsCompatAlias": [{"alias": "lift", "mapsTo": "elevator", "rule": "仅兼容别名，永不接受 cargoLift.* 动作，随 D21 迁移完成后下线"}],
+    "actionNamespacesAdded": ["elevator.", "cargoLift."],
+    "actionCasingFrozen": "cargoLift.*（驼峰，与 24 §2.3、04 §3 一致）；Go 包目录小写 internal/periph/cargolift/",
+    "consoleKindsAdded": ["CARGO_LIFT", "ELEVATOR"],
+    "consoleImpact": "internal/core/console_read_store.go 的 action_type LIKE 前缀与 kind CASE 必须同步，否则 cargoLift.* 在运营台不可见",
+    "explicitlyNotExtended": [
+      {"enum": "ExecutionState", "why": "已可表达 ACCEPTED/RUNNING/UNKNOWN/CONFIRMED_NOT_EXECUTED"},
+      {"enum": "OccupancyState", "why": "货物在位不是车辆/资源占用"},
+      {"enum": "BusinessPhase", "why": "设备阶段不得写入订单业务阶段"}
+    ],
+    "protoChangeRequired": "仅 PeripheralObservation（DeviceSnapshot 字段号 16，oneof），拍板前落 4 分支并预留 cargoLift 字段号"
+  },
+  "addressMap": [
+    {"device": "elevator", "channels": "1-5", "base": "0x01+5*(n-1)", "span": "0x01-0x19", "words": 5, "commandRegs": ["B+3 门", "B+4 目标层"], "reset": "0x0100+n"},
+    {"device": "gate", "channels": "1-10", "base": "0x1A+2*(n-1)", "span": "0x1A-0x2C", "words": 2, "commandRegs": ["B+1"], "reset": "0x0200+n"},
+    {"device": "conveyor", "channels": "1-15", "base": "0x3B+2*(n-1)", "span": "0x3B-0x57", "words": 2, "commandRegs": ["B+1"], "reset": "0x0400+n"},
+    {"device": "cargoLift", "channels": "1-4", "base": "0x6D+5*(n-1)", "span": "0x6D-0x80", "words": 5, "commandRegs": ["B+2 握手", "B+3 目标层", "B+4 入口层"], "reset": "0x0600+n"},
+    {"device": "gate-remoteio", "channels": "0", "base": "状态 0x3000 / 输出 0x3008", "span": "0x3000-0x3009", "words": 2, "commandRegs": ["FC16 两字"], "reset": "清输出 [0,0]"}
+  ],
+  "excludedAddresses": [
+    {"addr": "0x0000=0xFFFF", "why": "全局复位，普通功能禁止"},
+    {"addr": "0x0002 / 0x0003", "why": "输送线特殊写/读，与电梯块 0x01-0x19 重叠，仅独立维护配置"}
+  ],
+  "cargoLiftInvariants": [
+    "I1 平台唯一持有：同一 deviceId 同时只有一个 cargoTransferId 处于 PUT_REQUESTED..CARGO_UNLOADED",
+    "I2 单通道单未决物理动作 + 逐步写入记录",
+    "I3 B+1 只读；B+3/B+4 只接受 mapBindings.plcFloor 标定值",
+    "I4 moveTrigger 二选一，禁止双触发",
+    "I5 源车释放 ≠ 提升机释放",
+    "I6 机器人载荷 + cargoPresent + 交接记录三者同向才提交"
+  ],
+  "namingConflicts": [
+    {"realm": "WCS ResourceCtrl_20", "gate": "eledoor", "elevator": "elevator", "conveyor": "drumline", "cargoLift": "lift", "charger": "charger"},
+    {"realm": "RCS periph", "gate": "gate", "elevator": "lift", "conveyor": "conveyor", "cargoLift": null, "charger": "charger"},
+    {"realm": "RCS simulator", "gate": "door", "elevator": "elevator", "conveyor": "roller", "cargoLift": null, "charger": "charger"}
+  ],
+  "decisions": [
+    {
+      "id": "D12-DELTA-1",
+      "question": "机器人电梯 kind 由 lift 冻结为 elevator；新增 cargoLift；动作前缀大小写；旧 lift 兼容别名期限；WCS lift→cargoLift 迁移判据",
+      "blocks": ["P1-b", "P5 契约面", "P7", "console CARGO_LIFT/ELEVATOR", "D25 迁移", "P-31", "P-32", "P-33", "P-34"],
+      "recommendation": "elevator 正式 + lift 兼容别名（永不接 cargoLift.*）；cargoLift.* 驼峰冻结；迁移只按 ResType + profileId 判定并出旧名→deviceId 对照表",
+      "riskIfDeferred": "货物提升机与机器人电梯同名反义，按名迁移会把提升机配成载人电梯",
+      "rollback": "P1-b 未合并前可整体撤回；不影响 P1-a/P2–P6"
+    },
+    {
+      "id": "D12-DELTA-2",
+      "question": "PeripheralObservation 是否入 device.proto（字段号 16 + oneof）及生成物同步责任人",
+      "blocks": ["P1-b", "可信位反馈放行判据精度"],
+      "recommendation": "P1-b 落 4 分支并预留 cargoLift 字段号；由 D01 生成流程负责人同步 check-generated.sh",
+      "riskIfDeferred": "位反馈只能走固定 metricName 遥测，判据脆弱且难审计",
+      "rollback": "保留遥测兜底路径"
+    },
+    {
+      "id": "D12-DELTA-3",
+      "question": "五类 profile 现场能力冻结清单由谁签收、何时可用于生产启用",
+      "blocks": ["P-39–P-43", "生产开关"],
+      "recommendation": "现场负责人逐设备出冻结表；未冻结设备仅仿真/诊断，配置界面展示缺口原因",
+      "riskIfDeferred": "生产启用无据，签收无法归档",
+      "rollback": "仅启用范围变化，无代码回滚"
+    },
+    {
+      "id": "D12-DELTA-4",
+      "question": "仿真器命名 door/elevator/roller 是否并入 P1-b 对照表",
+      "blocks": ["现场签收可读性"],
+      "recommendation": "只加映射与文档，不改仿真器行为",
+      "riskIfDeferred": "同一设备三个名字，现场签收易错",
+      "rollback": "文档级回滚"
+    },
+    {
+      "id": "D12-DELTA-5",
+      "question": "P-36 规模用例运行门禁（默认集成集 / 独立 tag / 夜间）",
+      "blocks": ["CI 时长", "容量证据可得性"],
+      "recommendation": "独立 tag + 环境开关，D19 强制跑一次并归档 P95/P99",
+      "riskIfDeferred": "容量证据缺失，A19 无法归档",
+      "rollback": "调整 CI 触发方式"
+    }
+  ],
+  "hardBlockers": ["D12-DELTA-1"],
+  "readyWithoutDecision": ["P1-a", "P2", "P3", "P4", "P6", "P7 的纯寄存器编解码"]
+}
