@@ -63,6 +63,16 @@ func main() {
 	st := core.NewStoreWithDB(adapter)
 	defer st.Close()
 
+	// D14 设施容量互斥灰度：本版只支持 off/observe（enforce 需要边级共享资源
+	// 绑定，解析即拒绝，避免运维误判强制互斥已生效）；缺省 observe。
+	capacityMutexMode, err := core.ParseCapacityMutexMode(os.Getenv("RCS_CAPACITY_MUTEX_MODE"))
+	if err != nil {
+		logger.Error("capacity mutex configuration", "error", err)
+		os.Exit(1)
+	}
+	st.ConfigureCapacityMutex(capacityMutexMode)
+	logger.Info("capacity mutex mode", "siteId", siteID, "mode", string(capacityMutexMode))
+
 	// 服务端 mTLS：配置错误启动报错；未配置明文兼容。
 	tlsOpt, err := platform.ServerTLSOption(os.Getenv)
 	if err != nil {

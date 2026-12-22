@@ -96,6 +96,8 @@ func firstSegmentGrant(snap *Snapshot, route []*GraphEdge, t *TaskState, v *Vehi
 
 // RecordWaitEdge 记录任务等待资源（阻塞者 = 资源当前持有任务）。
 // 同任务同资源只保留一条（确定性边键幂等，重启后可重建等待图）。
+// 0032 的类型化持有者维度同步写入 TASK 投影（waiter/blocker kind=TASK、
+// ref_id=taskId），旧 task/vehicle 列保持原语义，供后续异构图读取。
 func (s *Store) RecordWaitEdge(ctx context.Context, siteID, domainID, waiterTask, waiterVehicle,
 	resourceID, blockerTask, blockerVehicle, reason string) error {
 	if waiterTask == "" || resourceID == "" {
@@ -105,8 +107,9 @@ func (s *Store) RecordWaitEdge(ctx context.Context, siteID, domainID, waiterTask
 	_, err := s.db.Exec(ctx,
 		`INSERT INTO rcs_core.wait_edges
 		 (edge_id, site_id, domain_id, waiter_task_id, waiter_vehicle_id, resource_id,
-		  blocker_task_id, blocker_vehicle_id, reason)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		  blocker_task_id, blocker_vehicle_id, reason,
+		  waiter_kind, waiter_ref_id, blocker_kind, blocker_ref_id)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'TASK',$4,'TASK',$7)
 		 ON CONFLICT (edge_id) DO NOTHING`,
 		edgeID, siteID, domainID, waiterTask, nullableString(waiterVehicle), resourceID,
 		nullableString(blockerTask), nullableString(blockerVehicle), nullableString(reason))
@@ -128,7 +131,10 @@ func (s *Store) ClearWaitEdge(ctx context.Context, siteID, taskID, resourceID st
 // 已授权进入与实占保持保护（03 §3.3 晚到超窗重算未放行区间，已发放许可与实占
 // 按现场证据推进）。货物持有保护（hold_state='CARGO_HELD' + cargo_transfer_id）
 // 的超窗预约不参与撤销：持货窗口语义由 cargoTransfer 推进，超窗不等于可弃
-// （25 §5.1-2、P-34/P-45）。返回撤销条数。
+// （25 §5.1-2、P-34/P-45）。
+// D13：设施交接预约（handoff_id 非空）同样不参与超窗撤销——交接单跨门/电梯
+// 连续推进期间资源持有必须保持，等现场离开证据（或 AbortHandoff）才释放。
+// 返回撤销条数。
 func (s *Store) RevokeExpiredReservations(ctx context.Context, siteID string) (int, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -147,6 +153,8 @@ func (s *Store) RevokeExpiredReservations(ctx context.Context, siteID string) (i
 		 WHERE rr.site_id=$1 AND rr.state='RESERVED' AND rr.window_end < now()
 		   -- 持货保护例外：CARGO_HELD 预约不因超窗被撤销（默认数据恒真，行为不变）。
 		   AND rr.hold_state <> 'CARGO_HELD' AND rr.cargo_transfer_id IS NULL
+		   -- 交接持有例外：设施交接预约跨交接保持，超窗不等于可弃（D13）。
+		   AND rr.handoff_id IS NULL
 		   AND NOT EXISTS (SELECT 1 FROM rcs_core.device_occupancy o
 		     WHERE o.site_id=rr.site_id AND o.physical_resource_id=rr.physical_resource_id
 		       AND o.occupancy IN ('occupied','unknown'))
@@ -188,6 +196,9 @@ type DeadlockResult struct {
 	Cycles  [][]string // 检测到的闭环（任务列表）
 	Revoked []string   // 撤销的预约 ID
 	Frozen  []string   // 含不可撤销保护的闭环涉及的域（暂停新放行）
+	// HeldHandoffs 是环内因设施交接持有（handoff_id 非空）而保持活跃的预约 ID：
+	// 这类资源不因死锁被撤销，按交接单证据释放或失联对账（D13）。
+	HeldHandoffs []string
 }
 
 // ResolveDeadlocks 检测等待图闭环：先撤销闭环内任务未放行的预约（RESERVED）；
@@ -247,12 +258,12 @@ func (s *Store) ResolveDeadlocks(ctx context.Context, siteID string) (*DeadlockR
 	unresolvableDomains := make(map[string]bool)
 	// 先收集环内任务的活跃预约（关闭游标后再更新，避免连接复用冲突）。
 	type cycleReservation struct {
-		ID, ResourceID, State, Domain string
+		ID, ResourceID, State, Domain, HandoffID string
 	}
 	var reservations []cycleReservation
 	for _, taskID := range cycleList {
 		rows, err := tx.Query(ctx,
-			`SELECT reservation_id, physical_resource_id, state, domain_id
+			`SELECT reservation_id, physical_resource_id, state, domain_id, COALESCE(handoff_id,'')
 			 FROM rcs_core.resource_reservations
 			 WHERE site_id=$1 AND task_id=$2 AND state IN ('RESERVED','ENTER_GRANTED','OCCUPIED','UNKNOWN')
 			   AND (state <> 'RESERVED' OR window_end > now()) FOR UPDATE`,
@@ -262,7 +273,7 @@ func (s *Store) ResolveDeadlocks(ctx context.Context, siteID string) (*DeadlockR
 		}
 		for rows.Next() {
 			var r cycleReservation
-			if err := rows.Scan(&r.ID, &r.ResourceID, &r.State, &r.Domain); err != nil {
+			if err := rows.Scan(&r.ID, &r.ResourceID, &r.State, &r.Domain, &r.HandoffID); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -274,6 +285,15 @@ func (s *Store) ResolveDeadlocks(ctx context.Context, siteID string) (*DeadlockR
 		}
 	}
 	for _, r := range reservations {
+		if r.State == "RESERVED" && r.HandoffID != "" {
+			// 设施交接持有：跨交接保持，不因死锁撤销；冻结相关域并单独上报，
+			// 由交接单证据释放或失联对账处置（03 §4、D13）。
+			res.HeldHandoffs = append(res.HeldHandoffs, r.ID)
+			if r.Domain != "" {
+				unresolvableDomains[r.Domain] = true
+			}
+			continue
+		}
 		if r.State == "RESERVED" {
 			// 未放行预约可撤销（先撤未对外放行的预约，03 §3.4）。
 			// 仅统计真正命中的行：并发维护已释放时跳过，避免重复计数与重复清理。
@@ -283,7 +303,8 @@ func (s *Store) ResolveDeadlocks(ctx context.Context, siteID string) (*DeadlockR
 				`UPDATE rcs_core.resource_reservations
 				 SET state='RELEASED', released_at=now(), updated_at=now()
 				 WHERE reservation_id=$1 AND state='RESERVED'
-				   AND hold_state <> 'CARGO_HELD' AND cargo_transfer_id IS NULL`, r.ID)
+				   AND hold_state <> 'CARGO_HELD' AND cargo_transfer_id IS NULL
+				   AND handoff_id IS NULL`, r.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -301,6 +322,7 @@ func (s *Store) ResolveDeadlocks(ctx context.Context, siteID string) (*DeadlockR
 		res.Frozen = append(res.Frozen, d)
 	}
 	sort.Strings(res.Frozen)
+	sort.Strings(res.HeldHandoffs)
 	if err := s.cleanupAuthAfterRelease(ctx, tx, siteID, affected); err != nil {
 		return nil, err
 	}

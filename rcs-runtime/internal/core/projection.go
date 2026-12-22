@@ -427,10 +427,29 @@ func (p *releaseProjection) addMapDocument(md *rcsv1.MapDocument) {
 	for _, e := range md.GetEdges() {
 		p.addEdge(md, e, groups, waitCapacity)
 	}
-	// 跨图/跨层连接：只登记两端调度域；连接执行与交接由 D14 处理。
+	// 跨图/跨层连接：登记两端调度域，并把连接声明的物理资源（井道/轿厢/通道）
+	// 落成共享容量账本（D14）：
+	//   - 容量取 connection.capacity（未声明=1；显式 0 表示禁止通行），
+	//     不建冲突组——容量互斥只走 resource_authorizations.capacity_unit；
+	//   - 已由冲突组/边登记的同 ID 资源不覆盖，避免连接声明改写既有容量与
+	//     “冲突组仅表示物理遮挡/未知保护”的语义。
 	for _, c := range md.GetConnections() {
 		p.ensureDomain(c.GetFromDomainId())
 		p.ensureDomain(c.GetToDomainId())
+		capacity := int64(1)
+		if c.Capacity != nil {
+			capacity = int64(c.GetCapacity())
+		}
+		for _, rid := range c.GetPhysicalResourceIds() {
+			if rid == "" {
+				continue
+			}
+			if _, ok := p.resources[rid]; ok {
+				continue
+			}
+			// 跨域共享资源不归属单一域：所有权留空，由站点统一按容量仲裁。
+			p.addResource(rid, "", "", capacity)
+		}
 	}
 }
 

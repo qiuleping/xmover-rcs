@@ -865,11 +865,18 @@ func (sc *Scheduler) scheduleGroup(ctx context.Context, snap *Snapshot, domainID
 		dr.Tasks = append(dr.Tasks, &TaskDecision{
 			TaskID: w.TaskID, Status: decisionWait, Reason: w.Reason,
 		})
-		// 记录等待边（容量不足且存在持有者，03 §3.4 死锁检测输入）。
-		if w.BlockerTaskID != "" {
+		// 记录等待边（存在任何持有者身份即入图：任务/车辆/预约/交接单，03 §3.4）。
+		// 设施（电梯轿厢/井道/门）持有者可能没有车辆身份，只靠预约与交接单可追溯；
+		// 阻塞方任务为空时边仍保留（0032 的 blocker 侧允许为空），供控制台与对账定位。
+		if w.BlockerTaskID != "" || w.BlockerHandoffID != "" || w.BlockerReservationID != "" {
+			reason := "capacity"
+			if w.BlockerHandoffID != "" || w.BlockerReservationID != "" {
+				reason = "facility_capacity:handoff=" + w.BlockerHandoffID +
+					":reservation=" + w.BlockerReservationID
+			}
 			_ = sc.store.RecordWaitEdge(ctx, snap.SiteID, domainID, w.TaskID,
 				vehicleByTask[w.TaskID], w.ResourceID,
-				w.BlockerTaskID, w.BlockerVehicleID, "capacity")
+				w.BlockerTaskID, w.BlockerVehicleID, reason)
 		}
 	}
 

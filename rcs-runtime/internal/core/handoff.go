@@ -40,6 +40,9 @@ type HandoffInput struct {
 	TargetDomainID       string
 	ConnectionResourceID string
 	TargetLandingPointID string
+	// DoorResourceID 是设施联锁的可选门通道绑定（D13）：进梯/选层前门必须已关，
+	// 门通道必须有“已清空且新鲜”的占用证据；为空时不做门联锁判定（既有调用方零改动）。
+	DoorResourceID string
 }
 
 // HandoffView 是交接视图。
@@ -54,6 +57,9 @@ type HandoffView struct {
 	State                string
 	OwnershipVersion     uint64
 	DeviceControlVersion uint64
+	// FacilityReleases 是 COMMITTED 时设施交接资源的释放结论（D13）：
+	// 有离开证据的写 released_by_evidence；证据不足的保持活跃并给出原因码。
+	FacilityReleases []FacilityReleaseNote
 }
 
 // PrepareHandoff 准备跨域交接：锁车辆与连接/落点资源，原子预留并登记 PREPARED。
@@ -62,6 +68,24 @@ func (s *Store) PrepareHandoff(ctx context.Context, in *HandoffInput) (*HandoffV
 	if in == nil || in.HandoffID == "" || in.TaskID == "" || in.VehicleID == "" ||
 		in.SourceDomainID == "" || in.TargetDomainID == "" || in.ConnectionResourceID == "" {
 		return nil, status.Error(codes.InvalidArgument, "INVALID_REQUEST: 交接缺少必要字段")
+	}
+	// D13 门/电梯联锁：进梯前选层要求门已关（门通道有清空证据）。联动失败只挂
+	// 等待边并返回可诊断原因，不占用任何容量，也不留下半截 PREPARED 记录。
+	if in.DoorResourceID != "" {
+		verdict, err := s.EvaluateFacilityInterlock(ctx, FacilityInterlockInput{
+			SiteID: in.SiteID, HandoffID: in.HandoffID, Action: FacilityActionRequestFloor,
+			DoorResourceID: in.DoorResourceID,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !verdict.Allowed {
+			// 等待边以任务为等待方（0032 的 TASK 维度），原因码可定位到具体规则。
+			_ = s.RecordWaitEdge(ctx, in.SiteID, in.SourceDomainID, in.TaskID, in.VehicleID,
+				verdict.ResourceID, "", "", verdict.Reason())
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"FACILITY_INTERLOCK:%s 设施资源 %s %s", verdict.Code, verdict.ResourceID, verdict.Detail)
+		}
 	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -132,6 +156,8 @@ func (s *Store) PrepareHandoff(ctx context.Context, in *HandoffInput) (*HandoffV
 			in.SiteID, rid).Scan(&authState, &authVer, &capacity)
 		switch {
 		case err == store.ErrNoRows:
+			// 首次登记的交接资源按容量 1 兜底：Scan 未命中不会写 capacity，
+			// 必须显式赋值，否则 capacity 保留零值会让本次交接永远判容量不足。
 			if _, err := tx.Exec(ctx,
 				`INSERT INTO rcs_core.resource_authorizations
 				 (site_id, physical_resource_id, authorization_version, state, reserved_by,
@@ -142,6 +168,7 @@ func (s *Store) PrepareHandoff(ctx context.Context, in *HandoffInput) (*HandoffV
 			}
 			authVer = 1
 			authState = "RELEASED"
+			capacity = 1
 		case err != nil:
 			return nil, err
 		}
@@ -154,8 +181,26 @@ func (s *Store) PrepareHandoff(ctx context.Context, in *HandoffInput) (*HandoffV
 			return nil, err
 		}
 		if used+1 > capacity {
-			return nil, status.Errorf(codes.FailedPrecondition,
-				"CAPACITY_CONFLICT: 交接资源 %s 容量不足", rid)
+			// D14：容量互斥只走 resource_authorizations.capacity_unit 的活跃合计，
+			// 不用冲突组。争用返回可诊断原因并写入等待图（等待方=任务，阻塞方=
+			// 当前持有者），让调度与运维能看到“谁占着轿厢/井道”，而不是只报一条
+			// 无上下文的容量不足；交接状态机没有 WAITING 态，记录不落库，
+			// 调用方按同一 handoffId 重试即可（03 §4 幂等恢复）。
+			holder, herr := s.capacityHolder(ctx, tx, in.SiteID, rid)
+			if herr != nil {
+				return nil, herr
+			}
+			mode := s.CapacityMutexMode()
+			_ = s.RecordWaitEdge(ctx, in.SiteID, in.SourceDomainID, in.TaskID, in.VehicleID,
+				rid, holder.TaskID, holder.VehicleID,
+				"facility_capacity:"+string(mode)+":handoff="+holder.HandoffID+
+					":reservation="+holder.ReservationID)
+			s.recordCapacityMutexObserve(ctx, in.SiteID, rid, in.TaskID, in.HandoffID,
+				capacity, used, holder)
+			ce := &FacilityCapacityError{
+				ResourceID: rid, Capacity: capacity, Used: used, Holder: holder, Mode: mode,
+			}
+			return nil, status.Error(codes.Aborted, ce.Error())
 		}
 		reservationID := newID()
 		if _, err := tx.Exec(ctx,
@@ -238,6 +283,23 @@ func (s *Store) CommitHandoff(ctx context.Context, siteID, handoffID string,
 	}
 
 	in := handoffInputOf(siteID, handoffID, task, veh, src, tgt, conn, derefOrEmpty(land))
+	// D13 出口联锁：开门/进梯（转 TRANSFERRING）前目标出口（落点）必须已清空；
+	// 未清空只挂等待边并返回可诊断原因，交接状态不前进（不空转、不误放行）。
+	if !landingConfirmed && derefOrEmpty(land) != "" {
+		verdict, err := s.EvaluateFacilityInterlock(ctx, FacilityInterlockInput{
+			SiteID: siteID, HandoffID: handoffID, Action: FacilityActionOpenDoor,
+			ExitResourceID: derefOrEmpty(land),
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !verdict.Allowed {
+			_ = s.RecordWaitEdge(ctx, siteID, src, task, veh, verdict.ResourceID,
+				"", "", verdict.Reason())
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"FACILITY_INTERLOCK:%s 设施资源 %s %s", verdict.Code, verdict.ResourceID, verdict.Detail)
+		}
+	}
 	if landingConfirmed {
 		// COMMITTED：锁车辆行，原子切换归属并递增所有权与控制版本（03 §4）。
 		var curDomain string
@@ -268,10 +330,21 @@ func (s *Store) CommitHandoff(ctx context.Context, siteID, handoffID string,
 			handoffID, siteID, evidenceJSON); err != nil {
 			return nil, err
 		}
+		// D13：交接提交后按现场离开证据释放设施资源（轿厢/门通道/落点），
+		// 证据不足的保持活跃并落保护原因——共享资源按各自物理释放条件清理（03 §4）。
+		notes, affected, err := s.releaseHandoffFacilitiesTx(ctx, tx, siteID, handoffID, task, veh)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.cleanupAuthAfterRelease(ctx, tx, siteID, affected); err != nil {
+			return nil, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return nil, err
 		}
-		return handoffView(hoStateCommitted, in, uint64(ownVer)+1, uint64(ctlVer)+1), nil
+		view := handoffView(hoStateCommitted, in, uint64(ownVer)+1, uint64(ctlVer)+1)
+		view.FacilityReleases = notes
+		return view, nil
 	}
 	// TRANSFERRING：按已授权连接执行，持久化位置与现场设施证据。
 	if _, err := tx.Exec(ctx,
