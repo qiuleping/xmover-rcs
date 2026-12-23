@@ -1,0 +1,7 @@
+task | 5 | load
+intent | a6f810e67a46caf7640a0ba66a58d9c8|attempted|committed | load-1
+attempt | 1d567aa4c349f7f99825227234c98cba|#1|attempted|2026-12-23 09:18:38.809864+08 | cmd-a6f810e67a46caf7640a0ba66a58d9c8
+order_auth | RO-7c1624397a6838879d240c0b1aaaea83-load-1-s1|seq=1|planned|grantVer=2|to=P-01 | cmd-a6f810e67a46caf7640a0ba66a58d9c8
+reservation | 377b6f74ce14c62fddfd4636c3bd277d|RELEASED|ver=2|winEnd=2026-12-23 09:18:41.787294+08 | R1
+reservation | 9981350e0e4a704c2697579c7379258c|RESERVED|ver=3|winEnd=2026-12-23 09:19:11.808929+08 | R1
+resource_auth | R1|ver=3|RESERVED | 

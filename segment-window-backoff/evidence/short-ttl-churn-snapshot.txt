@@ -1,0 +1,14 @@
+task | 5 | load
+intent | e42594446cf1ee42ea104b98e6f87704|attempted|committed | load-1
+attempt | c9a5d5058dffc6c0a3892a35eba27095|#1|rejected|2026-12-23 09:19:13.00178+08 | cmd-e42594446cf1ee42ea104b98e6f87704
+attempt | 9d127d1d457d9827b9deb987d53e41dd|#2|rejected|2026-12-23 09:19:15.015842+08 | cmd-e42594446cf1ee42ea104b98e6f87704
+order_auth | RO-a2ff0103d46eeacba240022dec37ea5b-load-1-s1|seq=1|planned|grantVer=2|to=P-01 | cmd-e42594446cf1ee42ea104b98e6f87704
+reservation | 6412ef0cd8d21ae1d6343e96ba04e128|RELEASED|ver=2|winEnd=2026-12-23 09:19:15.978032+08 | R1
+reservation | a30bbceac575ae6b30726294cd08430a|RELEASED|ver=3|winEnd=2026-12-23 09:19:16.996628+08 | R1
+reservation | e5b4a7fa15ea87adebd6ffa868394147|RELEASED|ver=4|winEnd=2026-12-23 09:19:18.017398+08 | R1
+reservation | b927b0053c80c523fc7d3a3bbfbbfda6|RELEASED|ver=5|winEnd=2026-12-23 09:19:19.035576+08 | R1
+reservation | 06901873d8cacc18196a044d53fb31c0|RELEASED|ver=6|winEnd=2026-12-23 09:19:20.054894+08 | R1
+reservation | 3c5e15d71a7a7ca04ca84f209f1356c7|RELEASED|ver=7|winEnd=2026-12-23 09:19:21.077962+08 | R1
+reservation | 0f7923f3716e1ab4d0f5c2b092de9aa0|RESERVED|ver=8|winEnd=2026-12-23 09:19:22.095321+08 | R1
+resource_auth | R1|ver=8|RESERVED | 
+audit | order_contract|rejected|CORE_UNREACHABLE | 2026-12-23 09:19:13.006373+08
