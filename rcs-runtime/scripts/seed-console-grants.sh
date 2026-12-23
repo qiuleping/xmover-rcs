@@ -58,14 +58,15 @@ DEFAULT_ACTIONS=(
   fleet.read
   alarm.read
   system.read
-  # D23/D24 任务在途控制六细码（单人实名 + 审计；双人确认只限载货取消、
-  # 已载货腿改派与强制接管三类，见 core/console_actions.go）。
+  # D23/D24 任务在途控制七细码（单人实名 + 审计；双人确认只限载货取消、
+  # 已载货腿改派、强制接管与强制恢复四类，见 core/console_actions.go）。
   task.cancel
   task.pause
   task.resume
   task.reassign
   takeover.create
   takeover.confirm
+  takeover.recover
 )
 # D-06 字段级可见性：生产态势敏感字段（操作者/审批人/票据/租约持有者/
 # 降级授权范围/隔离证据）单独授权，仅运维显式授予，不进入默认授权。

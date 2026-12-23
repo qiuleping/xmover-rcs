@@ -10,16 +10,17 @@ package core
 //   - **不重复实现业务判定**：取消/暂停/恢复仍走 `ControlTaskWithConfirmation`，
 //     改派仍走 `ReassignTask`；本文件只做动作码归一、站点/授权校验与错误映射，
 //     保证「控制台入口」与「WMS 入口」走同一套状态机。
-//   - **双人确认只限三类**：载货取消、已载货腿改派、强制接管。判定仍由核心按
-//     现场事实（`controlFacts`）与 `requiresDualConfirm` 决定，请求体不能声明
+//   - **双人确认只限四类**：载货取消、已载货腿改派、强制接管、强制恢复。判定仍由
+//     核心按现场事实（`controlFacts`）与 `requiresDualConfirm` 决定，请求体不能声明
 //     “我不载货”来绕过；令牌按「动作 + 目标」维度绑定，缺失返回
 //     `DUAL_CONFIRMATION_REQUIRED`，错目标/过期/复用/同人提交返回
 //     `DUAL_CONFIRMATION_INVALID`。
 //   - **接管工单只登记不动作**：`takeover.create` 只落工单（`manual_takeovers`）与
 //     审计，零物理写、不改任务状态；第二段 `takeover.confirm` 由现场实名确认；
-//     第三段“恢复运行”复用 `task.resume`（六项校验照旧，**不提供强制恢复**）。
-//     越过六项校验的强制恢复属 N04 后续批次，本期不实现。
-//   - **幂等**：四个任务动作沿用 `operations` 台账的 operationId 幂等；接管两段
+//     第三段分两条：常规恢复复用 `task.resume`（六项系统校验），强制恢复走
+//     `takeover.recover`（六项硬校验 + 位置/载货两项可降级，双人确认 + 必填
+//     `forceNote`，实现见 takeover_recover.go）。
+//   - **幂等**：四个任务动作沿用 `operations` 台账的 operationId 幂等；接管三段
 //     用 `console_operations`（站点 + 动作 + operationId）保证重放返回同一工单。
 
 import (
@@ -45,14 +46,17 @@ const (
 	// controlActionReassign 见 reassign.go（6）：腿级改派。
 	controlActionTakeoverCreate  = 7 // 接管工单创建
 	controlActionTakeoverConfirm = 8 // 接管工单现场确认
+	controlActionTakeoverRecover = 9 // 接管工单强制恢复（N04 第三段）
 )
 
 // 接管工单种类与状态（与 0034 的 CHECK 约束逐字一致）。
 const (
-	takeoverKindForced    = "FORCED"     // 强制接管：创建时需双人确认
-	takeoverKindAssist    = "ASSIST"     // 常规协助接管：单人实名
-	takeoverKindCargoDrop = "CARGO_DROP" // 载货取消自动开单（0033 语义）
-	takeoverStatePending  = "PENDING"
+	takeoverKindForced        = "FORCED"     // 强制接管：创建时需双人确认
+	takeoverKindAssist        = "ASSIST"     // 常规协助接管：单人实名
+	takeoverKindCargoDrop     = "CARGO_DROP" // 载货取消自动开单（0033 语义）
+	takeoverStatePending      = "PENDING"
+	takeoverStateAcknowledged = "ACKNOWLEDGED" // 现场已确认（强制恢复前置）
+	takeoverStateSettled      = "SETTLED"      // 恢复运行已收尾（只由恢复动作写入）
 )
 
 // 接管目标类型（确认令牌 target_kind）。
@@ -71,7 +75,7 @@ const (
 	refuseUnknownTaskAction     = "UNKNOWN_TASK_ACTION"
 )
 
-// normalizeTaskAction 把入参动作码归一为六个细码之一（大小写与空白不敏感）。
+// normalizeTaskAction 把入参动作码归一为七个细码之一（大小写与空白不敏感）。
 func normalizeTaskAction(raw string) (string, error) {
 	action := strings.ToLower(strings.TrimSpace(raw))
 	for _, code := range TaskActionCodes() {
@@ -80,7 +84,7 @@ func normalizeTaskAction(raw string) (string, error) {
 		}
 	}
 	return "", status.Errorf(codes.InvalidArgument,
-		"%s: 未知任务动作 %q（取值 task.cancel/task.pause/task.resume/task.reassign/takeover.create/takeover.confirm）",
+		"%s: 未知任务动作 %q（取值 task.cancel/task.pause/task.resume/task.reassign/takeover.create/takeover.confirm/takeover.recover）",
 		refuseUnknownTaskAction, raw)
 }
 
@@ -183,7 +187,9 @@ func (s *Service) ApplyTaskAction(ctx context.Context,
 			"reason 超过长度上限", nil)
 	}
 	taskID := strings.TrimSpace(req.GetTaskId())
-	if action != consoleActionTakeoverOK && taskID == "" {
+	// takeover.confirm / takeover.recover 以工单为目标，taskId 由工单反查。
+	if action != consoleActionTakeoverOK && action != consoleActionTakeoverRecover &&
+		taskID == "" {
 		return nil, consoleError(codes.InvalidArgument, "INVALID_REQUEST", "缺少 taskId", nil)
 	}
 	if _, err := s.store.checkRequest(ctx, s.siteID, optionalEpoch(req.GetContext()),
@@ -194,7 +200,7 @@ func (s *Service) ApplyTaskAction(ctx context.Context,
 	if err != nil {
 		// 业务拒绝逐条落审计（A25-2：双人确认与越权拒绝可按主体/动作/对象检索）。
 		s.recordTaskActionDenied(ctx, req.GetContext().GetRequestId(), principal, action,
-			actionObjectKey(taskID, req.GetTakeoverId()), err)
+			actionObjectKey(taskID, req.GetTakeoverId()), actionObjectType(taskID, req.GetTakeoverId()), err)
 		return nil, err
 	}
 	return reply, nil
@@ -250,11 +256,29 @@ func (s *Service) dispatchTaskAction(ctx context.Context, req *rcsv1.ApplyTaskAc
 		}
 		reply.Takeover = view
 		reply.TaskId = view.GetTaskId()
+	case consoleActionTakeoverRecover:
+		takeoverID := strings.TrimSpace(req.GetTakeoverId())
+		if takeoverID == "" {
+			return nil, consoleError(codes.InvalidArgument, "INVALID_REQUEST", "缺少 takeoverId", nil)
+		}
+		view, err := s.store.RecoverTakeover(ctx, TakeoverRecoverInput{
+			SiteID: s.siteID, TakeoverID: takeoverID, PrincipalID: principal,
+			RequestID: req.GetContext().GetRequestId(), OperationID: operationID,
+			ForceNote: req.GetForceNote(), EvidenceRefs: req.GetEvidenceRefs(),
+			ConfirmationToken:   req.GetConfirmationToken(),
+			ExpectedTaskVersion: req.ExpectedTaskVersion,
+		})
+		if err != nil {
+			return nil, wrapStoreErr(err, "接管工单强制恢复")
+		}
+		reply.Takeover = view
+		reply.TaskId = view.GetTaskId()
 	}
 	return reply, nil
 }
 
 // actionObjectKey 返回拒绝审计的对象键：优先任务，接管确认退到工单 ID。
+// §4.6：object_key 只落裸 ID，对象类型由 detail.objectType 区分。
 func actionObjectKey(taskID, takeoverID string) string {
 	if id := strings.TrimSpace(takeoverID); id != "" {
 		return id
@@ -262,9 +286,20 @@ func actionObjectKey(taskID, takeoverID string) string {
 	return taskID
 }
 
+// actionObjectType 返回拒绝审计的对象类型（与 actionObjectKey 同口径）。
+func actionObjectType(taskID, takeoverID string) string {
+	if strings.TrimSpace(takeoverID) != "" {
+		return auditObjectTypeTakeover
+	}
+	if strings.TrimSpace(taskID) != "" {
+		return takeoverTargetTask
+	}
+	return ""
+}
+
 // recordTaskActionDenied 尽力登记一次任务动作拒绝审计（结果码取稳定原因码）。
 func (s *Service) recordTaskActionDenied(ctx context.Context, requestID, principal,
-	action, objectKey string, err error) {
+	action, objectKey, objectType string, err error) {
 	result := "denied"
 	if st, ok := status.FromError(err); ok {
 		reason := st.Message()
@@ -274,7 +309,7 @@ func (s *Service) recordTaskActionDenied(ctx context.Context, requestID, princip
 		result = "denied:" + reason
 	}
 	s.recordAudit(ctx, requestID, principal, action, objectKey, result,
-		map[string]any{"action": action, "object": objectKey})
+		map[string]any{"action": action, "object": objectKey, "objectType": objectType})
 }
 
 // controlActionOf 把动作细码映射为 ControlTaskRequest 的动作枚举。
@@ -408,7 +443,8 @@ func (s *Store) CreateTakeover(ctx context.Context,
 	}
 	// §4.6 审计：两段都只写工单与审计；本段只登记，不改任务状态（前后一致）。
 	detail := takeoverAuditDetail{
-		Action: consoleActionTakeoverNew, TakeoverID: takeoverID, TaskID: in.TaskID,
+		Action: consoleActionTakeoverNew, ObjectType: auditObjectTypeTakeover,
+		TakeoverID: takeoverID, TaskID: in.TaskID,
 		Kind: kind, Forced: in.Forced, StateBefore: "", StateAfter: takeoverStatePending,
 		TaskStateBefore: taskStateName(int32(before)), TaskStateAfter: taskStateName(int32(before)),
 		DegradedChecks: []string{}, EvidenceRefs: []string{},
@@ -522,7 +558,8 @@ func (s *Store) ConfirmTakeover(ctx context.Context,
 		Reason: &rcsv1.Issue{Message: "接管工单 " + in.TakeoverID + " 已现场确认"},
 	}
 	detail := takeoverAuditDetail{
-		Action: consoleActionTakeoverOK, TakeoverID: in.TakeoverID, TaskID: taskID,
+		Action: consoleActionTakeoverOK, ObjectType: auditObjectTypeTakeover,
+		TakeoverID: in.TakeoverID, TaskID: taskID,
 		Kind: kind, Forced: kind == takeoverKindForced,
 		StateBefore: takeoverStatePending, StateAfter: "ACKNOWLEDGED",
 		TaskStateBefore: taskStateName(int32(taskState)),

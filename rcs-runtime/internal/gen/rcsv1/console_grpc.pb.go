@@ -84,11 +84,12 @@ type ConsoleOpsClient interface {
 	GetWaitingGraph(ctx context.Context, in *GetWaitingGraphRequest, opts ...grpc.CallOption) (*WaitingGraphView, error)
 	ListAlarms(ctx context.Context, in *ListAlarmsRequest, opts ...grpc.CallOption) (*ListAlarmsReply, error)
 	GetProductionState(ctx context.Context, in *GetProductionStateRequest, opts ...grpc.CallOption) (*ProductionStateView, error)
-	// D23/D24 控制台处置写入口（V1.2）：六个任务动作细码
+	// D23/D24 控制台处置写入口（V1.2）：七个任务动作细码
 	// （task.cancel / task.pause / task.resume / task.reassign /
-	//  takeover.create / takeover.confirm）。授权仍按动作码查 console_grants
-	// （单人实名 + 逐条审计）；**双人确认只限三类**：载货取消、已载货腿改派、
-	// 强制接管。其余动作必须单人执行，携带令牌也不改变判定。
+	//  takeover.create / takeover.confirm / takeover.recover）。授权仍按动作码查
+	// console_grants（单人实名 + 逐条审计）；**双人确认只限四类**：载货取消、
+	// 已载货腿改派、强制接管、强制恢复（N04 第三段，2026-12-22 由三类扩为四类）。
+	// 其余动作必须单人执行，携带令牌也不改变判定。
 	//
 	// 令牌由第二操作者调用 IssueTaskActionToken 取得，按「动作 + 目标」维度绑定，
 	// 一次性、短时有效；ApplyTaskAction 的 confirmationToken 原样透传到核心校验。
@@ -374,11 +375,12 @@ type ConsoleOpsServer interface {
 	GetWaitingGraph(context.Context, *GetWaitingGraphRequest) (*WaitingGraphView, error)
 	ListAlarms(context.Context, *ListAlarmsRequest) (*ListAlarmsReply, error)
 	GetProductionState(context.Context, *GetProductionStateRequest) (*ProductionStateView, error)
-	// D23/D24 控制台处置写入口（V1.2）：六个任务动作细码
+	// D23/D24 控制台处置写入口（V1.2）：七个任务动作细码
 	// （task.cancel / task.pause / task.resume / task.reassign /
-	//  takeover.create / takeover.confirm）。授权仍按动作码查 console_grants
-	// （单人实名 + 逐条审计）；**双人确认只限三类**：载货取消、已载货腿改派、
-	// 强制接管。其余动作必须单人执行，携带令牌也不改变判定。
+	//  takeover.create / takeover.confirm / takeover.recover）。授权仍按动作码查
+	// console_grants（单人实名 + 逐条审计）；**双人确认只限四类**：载货取消、
+	// 已载货腿改派、强制接管、强制恢复（N04 第三段，2026-12-22 由三类扩为四类）。
+	// 其余动作必须单人执行，携带令牌也不改变判定。
 	//
 	// 令牌由第二操作者调用 IssueTaskActionToken 取得，按「动作 + 目标」维度绑定，
 	// 一次性、短时有效；ApplyTaskAction 的 confirmationToken 原样透传到核心校验。

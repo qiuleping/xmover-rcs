@@ -1,10 +1,10 @@
 package api
 
-// D23/D24 控制台处置写路由（V1.2）：取消/暂停/恢复/改派与接管两段，以及双人确认
-// 令牌的签发入口。
+// D23/D24 控制台处置写路由（V1.2）：取消/暂停/恢复/改派、接管创建/确认/强制恢复，
+// 以及双人确认令牌的签发入口。
 //
 // 鉴权与只读路由一致：只接受 RCS_API_CONSOLE_TOKENS 登记的 Bearer 令牌，路径站点
-// 必须与令牌站点一致；动作级授权由核心按 `console_grants` 判定（六个细码，单人
+// 必须与令牌站点一致；动作级授权由核心按 `console_grants` 判定（七个细码，单人
 // 实名 + 逐条审计）。本层只做接入认证、参数校验、禁止字段拒绝与错误映射：
 //   - 403：动作码未授权 / 站点越权（核心 ACTION_ACCESS_DENIED / SITE_ACCESS_DENIED）；
 //   - 409：状态冲突、边界冲突、双人确认缺失或无效（FailedPrecondition/Aborted）；
@@ -22,7 +22,7 @@ import (
 	rcsv1 "rcs.local/runtime/internal/gen/rcsv1"
 )
 
-// registerConsoleWriteRoutes 挂载 D23/D24 六个动作与令牌签发路由。
+// registerConsoleWriteRoutes 挂载 D23/D24 七个动作与令牌签发路由。
 func (h *AdminHandler) registerConsoleWriteRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/sites/{siteId}/console/tasks/{taskId}/cancel",
 		h.consoleTaskAction("task.cancel"))
@@ -37,6 +37,9 @@ func (h *AdminHandler) registerConsoleWriteRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/sites/{siteId}/console/takeovers", h.consoleCreateTakeover)
 	mux.HandleFunc("POST /api/v1/sites/{siteId}/console/takeovers/{takeoverId}/confirm",
 		h.consoleConfirmTakeover)
+	// N04 第三段强制恢复：双人确认 + 必填 forceNote，成功后工单 SETTLED、任务回 READY。
+	mux.HandleFunc("POST /api/v1/sites/{siteId}/console/takeovers/{takeoverId}/recover",
+		h.consoleRecoverTakeover)
 }
 
 // consoleForbiddenTaskFields 是任务动作请求体禁止出现的字段：客户端不得声明
@@ -204,5 +207,48 @@ func (h *AdminHandler) consoleConfirmTakeover(w http.ResponseWriter, r *http.Req
 	}
 	h.logger.Info("console takeover confirmed", "siteId", reqCtx.GetSiteId(),
 		"takeoverId", takeoverID)
+	h.writeConsoleJSON(w, http.StatusOK, reply, false)
+}
+
+// consoleRecoverBody 是接管工单强制恢复请求体（takeover.recover，N04 第三段）。
+type consoleRecoverBody struct {
+	OperationId         string   `json:"operationId"`
+	ForceNote           string   `json:"forceNote"`
+	EvidenceRefs        []string `json:"evidenceRefs"`
+	ExpectedTaskVersion *uint64  `json:"expectedTaskVersion"`
+	ConfirmationToken   string   `json:"confirmationToken"`
+}
+
+// consoleRecoverTakeover 强制恢复接管工单（takeover.recover，N04 第三段）。
+func (h *AdminHandler) consoleRecoverTakeover(w http.ResponseWriter, r *http.Request) {
+	reqCtx, actor, ok := h.openConsole(w, r, "takeover.recover")
+	if !ok {
+		return
+	}
+	var in consoleRecoverBody
+	if _, err := decodeConsoleBody(w, r, &in, "override", "force", "payload",
+		"skipEvidence", "state", "confirmedBy", "clearUnknown", "markFree"); err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	if strings.TrimSpace(in.OperationId) == "" {
+		h.writeErr(w, consoleHTTPError(codes.InvalidArgument, "INVALID_REQUEST",
+			"缺少 operationId", nil))
+		return
+	}
+	takeoverID := r.PathValue("takeoverId")
+	reply, err := h.consoleClient.ApplyTaskAction(r.Context(), &rcsv1.ApplyTaskActionRequest{
+		Context: reqCtx, Actor: actor, OperationId: in.OperationId,
+		Action: "takeover.recover", TakeoverId: takeoverID,
+		ForceNote: in.ForceNote, EvidenceRefs: in.EvidenceRefs,
+		ExpectedTaskVersion: in.ExpectedTaskVersion,
+		ConfirmationToken:   in.ConfirmationToken,
+	})
+	if err != nil {
+		h.writeErr(w, err)
+		return
+	}
+	h.logger.Info("console takeover recovered", "siteId", reqCtx.GetSiteId(),
+		"takeoverId", takeoverID, "taskId", reply.GetTaskId())
 	h.writeConsoleJSON(w, http.StatusOK, reply, false)
 }
