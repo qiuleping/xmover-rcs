@@ -697,6 +697,75 @@ func (s *Store) recordOrderContractEvent(ctx context.Context, siteID, taskID, ob
 	}
 }
 
+// recordOrderGrantRenewedEvent 写“已下发段授权证据原地续期”台账（窗口过期重建）。
+//
+// 授权版本不是执行语义，续期不改几何/资源集合，但审计必须能看出“这一段被续过”：
+// 台账与冻结/拒绝同走 order_contract 动作，result=renewed，detail 带版本迁移。
+func (s *Store) recordOrderGrantRenewedEvent(ctx context.Context, siteID, taskID,
+	orderKey string, fromVer, toVer uint64) {
+	detail, err := json.Marshal(map[string]any{
+		"reason":           orderErrGrantRenewed,
+		"fromGrantVersion": fromVer,
+		"toGrantVersion":   toVer,
+	})
+	if err != nil {
+		detail = []byte(`{}`)
+	}
+	if _, err := s.db.Exec(ctx,
+		`INSERT INTO rcs_core.audit_log
+		 (site_id, request_id, principal_id, action, object_key, result, detail)
+		 VALUES ($1,$2,'rcs-core','order_contract',$3,'renewed',$4::jsonb)`,
+		siteID, newID(), taskID+"/"+orderKey, string(detail)); err != nil {
+		s.logger().Warn("order grant renewed ledger write failed", "siteId", siteID,
+			"taskId", taskID, "orderKey", orderKey, "error", err.Error())
+	}
+}
+
+// TaskLastProgress 返回任务最近一次“可见进展”时间：最近一次发送尝试登记或最近
+// 一条命令意图提交（两者都是 append-only 的业务事实）。
+//
+// 只看业务推进证据，不看 order_authorization.updated_at：授权窗口过期重建会周期性
+// 续期证据行，若把它算作进展，真正停摆的任务永远不会被看门狗发现。无任何进展
+// 记录时返回零值。
+func (s *Store) TaskLastProgress(ctx context.Context, siteID, taskID string) (time.Time, error) {
+	var at time.Time
+	err := s.db.QueryRow(ctx,
+		`SELECT GREATEST(
+		     COALESCE((SELECT max(sent_at) FROM rcs_core.send_attempts
+		                WHERE site_id=$1 AND task_id=$2), 'epoch'::timestamptz),
+		     COALESCE((SELECT max(committed_at) FROM rcs_core.command_intents
+		                WHERE site_id=$1 AND task_id=$2), 'epoch'::timestamptz))`,
+		siteID, taskID).Scan(&at)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !at.After(time.Unix(0, 0)) {
+		return time.Time{}, nil
+	}
+	return at, nil
+}
+
+// recordTaskStallEvent 写任务级停摆台账（D，可观测）：action=task_stall、
+// result=stalled，detail 带命令、步骤与已停摆时长，供运维告警与事后定位。
+func (s *Store) recordTaskStallEvent(ctx context.Context, siteID, taskID, commandID,
+	stepKey string, idle time.Duration) {
+	detail, err := json.Marshal(map[string]any{
+		"reason": taskStallReason, "commandId": commandID, "stepKey": stepKey,
+		"idleSeconds": int(idle.Seconds()),
+	})
+	if err != nil {
+		detail = []byte(`{}`)
+	}
+	if _, err := s.db.Exec(ctx,
+		`INSERT INTO rcs_core.audit_log
+		 (site_id, request_id, principal_id, action, object_key, result, detail)
+		 VALUES ($1,$2,'rcs-core','task_stall',$3,'stalled',$4::jsonb)`,
+		siteID, newID(), taskID, string(detail)); err != nil {
+		s.logger().Warn("task stall ledger write failed", "siteId", siteID,
+			"taskId", taskID, "commandId", commandID, "error", err.Error())
+	}
+}
+
 // FreezeIntentResult 把命令意图结果冻结为 unknown（R05 对账冻结）：只改写未终态
 // 的结果，幂等；同事务复核租约与代次（R08），旧代次零业务写。
 //

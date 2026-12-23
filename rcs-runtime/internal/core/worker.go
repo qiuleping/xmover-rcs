@@ -909,6 +909,14 @@ func (w *Worker) driveTask(ctx context.Context, taskID, externalID string) error
 		reason := "步骤 " + failed.stepKey + " 执行失败"
 		return w.st.CompleteTaskExecution(ctx, w.cfg.SiteID, taskID, false, reason)
 	}
+	// D：任务级停摆看门狗。活动/冻结意图长时间既无新发送尝试也无新证据时写
+	// TASK_STALLED 台账并告警（只做可观测，不自动恢复），覆盖“任务永久 RUNNING
+	// 且没有任何运维信号”的盲区（编译阻断型错误曾整体绕过许可阶梯）。
+	if it := firstWorkerIntent(active, frozen); it != nil && !takeoverFrozen {
+		if err := w.watchTaskStall(ctx, taskID, it); err != nil {
+			return err
+		}
+	}
 	if active != nil {
 		return w.driveIntent(ctx, taskID, vehicleID, active, false, takeoverFrozen)
 	}
@@ -966,6 +974,60 @@ func (w *Worker) probeFrozenIntent(ctx context.Context, taskID, vehicleID string
 // permitUnfreezeInterval 返回冻结意图的复核周期：预算用尽后的下一档退避（上限 30s）。
 func permitUnfreezeInterval(cfg WorkerConfig) time.Duration {
 	return permitResendBackoff(cfg.ResendAfter, cfg.ResendBudget)
+}
+
+const (
+	// taskStallReason 是任务级停摆台账/告警的原因码（只做可观测，不自动恢复）。
+	taskStallReason = "TASK_STALLED"
+)
+
+// taskStallWindow 返回任务停摆判定窗口：max(2×冻结复核周期, 段末停摆阈值)。
+// 取两者较大值，避免正常的退避/复核周期被误判为停摆。
+func taskStallWindow(cfg WorkerConfig) time.Duration {
+	window := 2 * permitUnfreezeInterval(cfg)
+	if cfg.SegmentStallTimeout > window {
+		window = cfg.SegmentStallTimeout
+	}
+	return window
+}
+
+// watchTaskStall 是任务级停摆看门狗：活动/冻结意图在停摆窗口内既无新发送尝试
+// 也无新证据时，写一条 TASK_STALLED 台账 + WARN 告警（按契约台账限频）。
+//
+// 只做可见性，不自动恢复：停摆原因可能是许可故障、证据缺失或编译阻断，
+// 自动动作必须由既有恢复链（许可阶梯冻结/复核、段末停摆恢复）决定。
+func (w *Worker) watchTaskStall(ctx context.Context, taskID string, it *workerIntent) error {
+	if it == nil || it.commandID == "" {
+		return nil
+	}
+	progressAt, err := w.st.TaskLastProgress(ctx, w.cfg.SiteID, taskID)
+	if err != nil || progressAt.IsZero() {
+		return err
+	}
+	idle := time.Since(progressAt)
+	window := taskStallWindow(w.cfg)
+	if idle < window {
+		return nil
+	}
+	if !w.contractLedgerAllowed(OrderContractObserve, taskID, "task-stalled:"+it.commandID) {
+		return nil
+	}
+	w.st.recordTaskStallEvent(ctx, w.cfg.SiteID, taskID, it.commandID, it.stepKey, idle)
+	w.cfg.Logger.Warn("TASK_STALLED: 任务长时间无进展（无新发送尝试/无新证据）",
+		"taskId", taskID, "stepKey", it.stepKey, "commandId", it.commandID,
+		"idleSeconds", int(idle.Seconds()), "windowSeconds", int(window.Seconds()),
+		"reason", taskStallReason)
+	return nil
+}
+
+// firstWorkerIntent 返回第一个非空意图（活动优先于冻结）。
+func firstWorkerIntent(intents ...*workerIntent) *workerIntent {
+	for _, it := range intents {
+		if it != nil {
+			return it
+		}
+	}
+	return nil
 }
 
 // assignedVehicle 查询任务当前绑定的车辆（车辆唯一分配是我们权威）。
@@ -1101,6 +1163,18 @@ func (w *Worker) driveIntent(ctx context.Context, taskID, vehicleID string, it *
 			// 证据核对与停摆恢复，reconcile 在无订单时也不会重发。
 			return w.reconcilePendingIntent(ctx, taskID, deviceID, deviceAction,
 				isRobot, it, nil, 0, probe)
+		}
+	}
+	// C：许可阶梯门禁前移。订单编译可能因段授权不可用/证据不可变等结构性原因失败
+	// （SEGMENT_UNAVAILABLE、SEGMENT_AUTHORIZATION_IMMUTABLE 等），此前这些错误在
+	// permitRetryGate 之前直接返回：没有新发送尝试 ⇒ 连续失败段不再增长 ⇒ 退避与
+	// 预算冻结永不触发，任务静默停在 RUNNING。这里对已下发命令先过许可闸，
+	// 使“编译阻断型错误”也受同一退避/冻结/复核约束（streak=0 时是 no-op）。
+	if it.commandID != "" {
+		if skip, gerr := w.permitRetryGate(ctx, taskID, deviceID, it, it.commandID, probe); gerr != nil {
+			return gerr
+		} else if skip {
+			return nil
 		}
 	}
 	// 机器人步骤生成类型化订单（序号、释放边界与业务阶段），外设步骤沿用设备动作。
