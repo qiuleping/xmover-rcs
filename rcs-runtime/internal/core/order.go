@@ -47,6 +47,8 @@ const (
 	orderErrSegmentHold = "SEGMENT_UNAVAILABLE"
 	// orderErrSegmentEnd 表示已规划段的终点不是合法续段点（无法安全停车并重新授权）。
 	orderErrSegmentEnd = "SEGMENT_END_NOT_CONTINUABLE"
+	// orderErrGrantRenewed 是已下发段授权证据原地续期的台账原因码（授权窗口过期重建）。
+	orderErrGrantRenewed = "GRANT_WINDOW_RENEWED"
 )
 
 // segmentPoseSourceMap 是订单位姿来源：激活发布投影到执行域的地图几何。
@@ -969,11 +971,34 @@ func (s *Store) RecordOrderAuthorization(ctx context.Context, siteID, orderKey, 
 		}
 	}
 	if err == nil && (attempts > 0 || resultState != nil) {
-		if !orderAuthJSONEqual(curPose, poseJSON) || !orderAuthJSONEqual(curSegments, segmentsJSON) {
+		// R04-03 的护栏对象是“执行语义”（几何、段区间、资源集合、段边界）：这些
+		// 被重编译改写会让证据与车端实际执行的订单不一致。
+		if !orderAuthJSONEqual(curPose, poseJSON) ||
+			!orderAuthSegmentsExecutionEqual(curSegments, segmentsJSON) {
 			return status.Errorf(codes.FailedPrecondition,
 				"SEGMENT_AUTHORIZATION_IMMUTABLE: 订单 %s 已下发（尝试 %d 次），"+
 					"授权段与目标位姿不可被重编译覆盖；请为新版本另起订单键",
 				orderKey, attempts)
+		}
+		// 执行语义相同、只有授权版本/有效期不同：授权窗口过期后重建必然推进授权
+		// 版本（CommitContinuationSegment），若把它算作内容变更，已下发证据会与每次
+		// 重编译永远不等——编译在许可阶梯（permitRetryGate）之前失败，退避/冻结/复核
+		// 整条链被绕过，任务永久 RUNNING。授权续期不是执行语义变更，原地刷新证据并
+		// 留一条 renewed 台账（审计仍能看出“这一段被续过”）。
+		if !orderAuthJSONEqual(curSegments, segmentsJSON) {
+			if _, uerr := tx.Exec(ctx,
+				`UPDATE rcs_core.order_authorization
+				 SET authorized_segments=$3::jsonb, authorization_version=$4, updated_at=now()
+				 WHERE site_id=$1 AND order_key=$2`,
+				siteID, orderKey, segmentsJSON, int64(grantVersion)); uerr != nil {
+				return uerr
+			}
+			if cerr := tx.Commit(ctx); cerr != nil {
+				return cerr
+			}
+			s.recordOrderGrantRenewedEvent(ctx, siteID, taskID, orderKey,
+				orderAuthGrantVersion(curSegments), grantVersion)
+			return nil
 		}
 		return tx.Commit(ctx)
 	}
@@ -1028,6 +1053,54 @@ func orderAuthJSONEqual(a, b string) bool {
 		return false
 	}
 	return reflect.DeepEqual(x, y)
+}
+
+// orderAuthSegmentsExecutionEqual 比较两段授权 JSON 的“执行语义”是否等价：
+// 授权版本（grantVersion）与有效期（expiresAt）是可续期的元数据，不参与比较；
+// 段标识、序号区间、出入口节点、资源集合等其余字段一律参与（新增字段默认属于
+// 执行语义，宁可拒绝也不静默改写已下发证据）。
+func orderAuthSegmentsExecutionEqual(a, b string) bool {
+	x, okX := orderAuthStripGrantMeta(a)
+	y, okY := orderAuthStripGrantMeta(b)
+	if !okX || !okY {
+		return false
+	}
+	return reflect.DeepEqual(x, y)
+}
+
+// orderAuthStripGrantMeta 解析段授权 JSON 并去掉可续期元数据；解析失败返回 ok=false
+// （调用方按“不等价”处理，绝不因坏数据放行覆盖）。
+func orderAuthStripGrantMeta(raw string) (any, bool) {
+	var v any
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		return nil, false
+	}
+	segs, ok := v.([]any)
+	if !ok {
+		return v, true
+	}
+	for _, seg := range segs {
+		if m, ok := seg.(map[string]any); ok {
+			delete(m, "grantVersion")
+			delete(m, "expiresAt")
+		}
+	}
+	return v, true
+}
+
+// orderAuthGrantVersion 返回段授权 JSON 中最大的授权版本（无该字段返回 0）。
+func orderAuthGrantVersion(raw string) uint64 {
+	var segs []map[string]any
+	if err := json.Unmarshal([]byte(raw), &segs); err != nil {
+		return 0
+	}
+	var out uint64
+	for _, seg := range segs {
+		if v, ok := seg["grantVersion"].(float64); ok && v > 0 && uint64(v) > out {
+			out = uint64(v)
+		}
+	}
+	return out
 }
 
 // orderPoseSource 标注订单节点位姿来源：所有订单的终点位姿都来自地图几何
