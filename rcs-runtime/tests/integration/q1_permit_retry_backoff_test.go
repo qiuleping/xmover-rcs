@@ -224,38 +224,61 @@ func q1PermitAssertRunning(t *testing.T, testURL, taskID string) {
 // TestQ1PermitFrozenIntentUnfreezesAfterRecovery 冻结不是单向门：许可中断恢复后，
 // 冻结意图在复核时点（预算用尽后的下一档退避，上限 30s）被解冻并按同一命令重派，
 // 复核成功即恢复正常推进（任务不因冻结永久卡死）。
+//
+// 与 BudgetFreezes 同源：result_state='frozen' 只在该窗口内可见（本例约 0.15s），
+// 因此前置条件等冻结台账、解冻证据等追加的发送尝试行，不再做瞬时单点断言。
 func TestQ1PermitFrozenIntentUnfreezesAfterRecovery(t *testing.T) {
 	const budget = 3
 	// ResendAfter=50ms、预算 3 → 复核周期 min(50ms×2^(3-1), 30s)=200ms。
 	_, testURL, taskID, robot := q1PermitRejectWorker(t, "EXT-Q1-PERMIT-THAW",
 		50*time.Millisecond, budget, true)
 
-	frozenSQL := `SELECT count(*) FROM rcs_core.command_intents
-	 WHERE task_id=$1 AND result_state='frozen'`
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && queryCount(t, testURL, frozenSQL, taskID) == 0 {
-		time.Sleep(20 * time.Millisecond)
+	// 前置条件：等冻结台账（由 FreezePermitIntent 返回 changed 才写、解冻不删除），
+	// 等价于“命令结果确实迁移到 frozen”，且不依赖可见窗口。
+	frozenLedgerSQL := `SELECT count(*) FROM rcs_core.audit_log
+	 WHERE site_id='site-a' AND action='order_contract' AND result='frozen'
+	   AND detail->>'reason'='PERMIT_RESEND_BUDGET_EXHAUSTED'`
+	conn := pgxMustConn(t, testURL)
+	var ledger int
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := conn.QueryRow(context.Background(), frozenLedgerSQL).Scan(&ledger); err != nil {
+			t.Fatalf("读取 frozen 台账失败: %v", err)
+		}
+		if ledger > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if n := queryCount(t, testURL, frozenSQL, taskID); n != 1 {
-		t.Fatalf("前置不成立：预算用尽后应有 1 条 frozen 意图，实际 %d 条", n)
+	if ledger != 1 {
+		t.Fatalf("前置不成立：预算用尽必须写一条 frozen/PERMIT_RESEND_BUDGET_EXHAUSTED 台账，实际 %d 条", ledger)
 	}
 	// 许可恢复：后续下发可被受理并回证。
 	robot.setAllow(true)
 
-	thawedSQL := `SELECT count(*) FROM rcs_core.command_intents
-	 WHERE task_id=$1 AND result_state='frozen'`
+	// 解冻的持久证据是同一命令上追加的发送尝试行（append-only）：worker 在复核时点
+	// 解冻后于下一 tick 复用原 commandId 重派。带 deadline 等待，不在解冻瞬间单点断言。
+	attemptSQL := `SELECT count(*) FROM rcs_core.send_attempts
+	 WHERE site_id='site-a' AND device_id='V-1' AND step_id='load-1'`
+	var attempts int
 	deadline = time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) && queryCount(t, testURL, thawedSQL, taskID) > 0 {
-		time.Sleep(20 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if err := conn.QueryRow(context.Background(), attemptSQL).Scan(&attempts); err != nil {
+			t.Fatalf("读取 load-1 发送尝试失败: %v", err)
+		}
+		if attempts > budget {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if n := queryCount(t, testURL, thawedSQL, taskID); n != 0 {
-		t.Errorf("许可恢复后冻结意图必须解冻，实际仍冻结 %d 条", n)
+	if attempts <= budget {
+		t.Errorf("解冻后应在同一命令上重派，load-1 发送尝试 %d 次（预算 %d）", attempts, budget)
 	}
-	// 解冻后继续用同一命令重派（不换键），发送尝试超过预算次数。
+	// 重派已发生：意图不得再停留在冻结（许可已恢复，复核成功即回到正常推进）。
 	if n := queryCount(t, testURL,
-		`SELECT count(*) FROM rcs_core.send_attempts
-		 WHERE site_id='site-a' AND device_id='V-1' AND step_id='load-1'`); n <= budget {
-		t.Errorf("解冻后应在同一命令上重派，load-1 发送尝试 %d 次（预算 %d）", n, budget)
+		`SELECT count(*) FROM rcs_core.command_intents
+		 WHERE task_id=$1 AND result_state='frozen'`, taskID); n != 0 {
+		t.Errorf("许可恢复后冻结意图必须解冻，实际仍冻结 %d 条", n)
 	}
 	if n := queryCount(t, testURL,
 		`SELECT count(DISTINCT command_id) FROM rcs_core.send_attempts
