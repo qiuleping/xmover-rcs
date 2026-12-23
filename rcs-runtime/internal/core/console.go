@@ -83,6 +83,9 @@ var consoleActions = map[string]bool{
 	consoleActionTakeoverNew:     true,
 	consoleActionTakeoverOK:      true,
 	consoleActionTakeoverRecover: true,
+	// D18/L-01 降级授权授予与撤销：高风险显式授权，不进入默认集合。
+	consoleActionDegradeGrant:  true,
+	consoleActionDegradeRevoke: true,
 }
 
 // optionalEpoch 返回请求上下文声明的站点代次（缺省 nil，由站点策略判定）。

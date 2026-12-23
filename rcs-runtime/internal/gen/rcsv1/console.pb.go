@@ -7441,6 +7441,289 @@ func (x *TakeoverView) GetUpdatedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+// DegradedGrantScope 是降级授权范围（20 §7.1 规则 2 / §9.3 第 3 条）：
+// 默认只保已受理/在途任务，按调度域/设施组/区域白名单扩展；
+// 禁止通过本入口扩大新任务类型、新区域、新设备组。
+type DegradedGrantScope struct {
+	state         protoimpl.MessageState
+	sizeCache     protoimpl.SizeCache
+	unknownFields protoimpl.UnknownFields
+
+	Domains        []string `protobuf:"bytes,1,rep,name=domains,proto3" json:"domains,omitempty"`               // 允许的调度域白名单
+	FacilityGroups []string `protobuf:"bytes,2,rep,name=facilityGroups,proto3" json:"facilityGroups,omitempty"` // 允许的设施组白名单
+	Areas          []string `protobuf:"bytes,3,rep,name=areas,proto3" json:"areas,omitempty"`                   // 允许的区域白名单
+	InFlightOnly   bool     `protobuf:"varint,4,opt,name=inFlightOnly,proto3" json:"inFlightOnly,omitempty"`    // 只保已受理/在途任务
+	// 允许的关键动作：ingress.accept / dispatch / release.activate / outbox /
+	// observe / query；为空时按 U5 默认只放行在途派发、观测与已提交 Outbox。
+	AllowedActions []string `protobuf:"bytes,5,rep,name=allowedActions,proto3" json:"allowedActions,omitempty"`
+}
+
+func (x *DegradedGrantScope) Reset() {
+	*x = DegradedGrantScope{}
+	if protoimpl.UnsafeEnabled {
+		mi := &file_rcs_v1_console_proto_msgTypes[70]
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		ms.StoreMessageInfo(mi)
+	}
+}
+
+func (x *DegradedGrantScope) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DegradedGrantScope) ProtoMessage() {}
+
+func (x *DegradedGrantScope) ProtoReflect() protoreflect.Message {
+	mi := &file_rcs_v1_console_proto_msgTypes[70]
+	if protoimpl.UnsafeEnabled && x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DegradedGrantScope.ProtoReflect.Descriptor instead.
+func (*DegradedGrantScope) Descriptor() ([]byte, []int) {
+	return file_rcs_v1_console_proto_rawDescGZIP(), []int{70}
+}
+
+func (x *DegradedGrantScope) GetDomains() []string {
+	if x != nil {
+		return x.Domains
+	}
+	return nil
+}
+
+func (x *DegradedGrantScope) GetFacilityGroups() []string {
+	if x != nil {
+		return x.FacilityGroups
+	}
+	return nil
+}
+
+func (x *DegradedGrantScope) GetAreas() []string {
+	if x != nil {
+		return x.Areas
+	}
+	return nil
+}
+
+func (x *DegradedGrantScope) GetInFlightOnly() bool {
+	if x != nil {
+		return x.InFlightOnly
+	}
+	return false
+}
+
+func (x *DegradedGrantScope) GetAllowedActions() []string {
+	if x != nil {
+		return x.AllowedActions
+	}
+	return nil
+}
+
+// GrantDegradedAuthorizationRequest 授予降级授权。
+type GrantDegradedAuthorizationRequest struct {
+	state         protoimpl.MessageState
+	sizeCache     protoimpl.SizeCache
+	unknownFields protoimpl.UnknownFields
+
+	Context *RequestContext `protobuf:"bytes,1,opt,name=context,proto3" json:"context,omitempty"` // 站点与追踪；代次由服务端绑定当前站点代次
+	// 申请人（认证身份）。服务端从接入层派生，请求体不得覆盖；自批校验以此为准。
+	Actor *BusinessActor `protobuf:"bytes,2,opt,name=actor,proto3" json:"actor,omitempty"`
+	// 幂等键：同 grantId 同参重放返回原授权，异参返回幂等冲突；
+	// 续期必须使用新 grantId 并重新审批（20 §7.1 规则 4）。
+	GrantId string              `protobuf:"bytes,3,opt,name=grantId,proto3" json:"grantId,omitempty"`
+	Scope   *DegradedGrantScope `protobuf:"bytes,4,opt,name=scope,proto3" json:"scope,omitempty"`
+	// 保护档：只允许 DEGRADED（留空由服务端补 DEGRADED）。
+	ProtectionLevel string `protobuf:"bytes,5,opt,name=protectionLevel,proto3" json:"protectionLevel,omitempty"`
+	Reason          string `protobuf:"bytes,6,opt,name=reason,proto3" json:"reason,omitempty"` // 必填，去空白后 4..512
+	// 双签审批人：至少两名不同主体，且不得包含申请人（20 §7.1 规则 1）。
+	ApprovedBy []string `protobuf:"bytes,7,rep,name=approvedBy,proto3" json:"approvedBy,omitempty"`
+	Ticket     string   `protobuf:"bytes,8,opt,name=ticket,proto3" json:"ticket,omitempty"` // 关联工单，可选
+	// 有效期秒数：0 = 默认 30 分钟；上限 3600 秒（60 分钟）。
+	TtlSeconds uint32 `protobuf:"varint,9,opt,name=ttlSeconds,proto3" json:"ttlSeconds,omitempty"`
+	// 审计补充证据：演练/故障 ID、预期 RPO、数据保护档位说明等（只记录不解释）。
+	Evidence map[string]string `protobuf:"bytes,10,rep,name=evidence,proto3" json:"evidence,omitempty" protobuf_key:"bytes,1,opt,name=key,proto3" protobuf_val:"bytes,2,opt,name=value,proto3"`
+}
+
+func (x *GrantDegradedAuthorizationRequest) Reset() {
+	*x = GrantDegradedAuthorizationRequest{}
+	if protoimpl.UnsafeEnabled {
+		mi := &file_rcs_v1_console_proto_msgTypes[71]
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		ms.StoreMessageInfo(mi)
+	}
+}
+
+func (x *GrantDegradedAuthorizationRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GrantDegradedAuthorizationRequest) ProtoMessage() {}
+
+func (x *GrantDegradedAuthorizationRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rcs_v1_console_proto_msgTypes[71]
+	if protoimpl.UnsafeEnabled && x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GrantDegradedAuthorizationRequest.ProtoReflect.Descriptor instead.
+func (*GrantDegradedAuthorizationRequest) Descriptor() ([]byte, []int) {
+	return file_rcs_v1_console_proto_rawDescGZIP(), []int{71}
+}
+
+func (x *GrantDegradedAuthorizationRequest) GetContext() *RequestContext {
+	if x != nil {
+		return x.Context
+	}
+	return nil
+}
+
+func (x *GrantDegradedAuthorizationRequest) GetActor() *BusinessActor {
+	if x != nil {
+		return x.Actor
+	}
+	return nil
+}
+
+func (x *GrantDegradedAuthorizationRequest) GetGrantId() string {
+	if x != nil {
+		return x.GrantId
+	}
+	return ""
+}
+
+func (x *GrantDegradedAuthorizationRequest) GetScope() *DegradedGrantScope {
+	if x != nil {
+		return x.Scope
+	}
+	return nil
+}
+
+func (x *GrantDegradedAuthorizationRequest) GetProtectionLevel() string {
+	if x != nil {
+		return x.ProtectionLevel
+	}
+	return ""
+}
+
+func (x *GrantDegradedAuthorizationRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *GrantDegradedAuthorizationRequest) GetApprovedBy() []string {
+	if x != nil {
+		return x.ApprovedBy
+	}
+	return nil
+}
+
+func (x *GrantDegradedAuthorizationRequest) GetTicket() string {
+	if x != nil {
+		return x.Ticket
+	}
+	return ""
+}
+
+func (x *GrantDegradedAuthorizationRequest) GetTtlSeconds() uint32 {
+	if x != nil {
+		return x.TtlSeconds
+	}
+	return 0
+}
+
+func (x *GrantDegradedAuthorizationRequest) GetEvidence() map[string]string {
+	if x != nil {
+		return x.Evidence
+	}
+	return nil
+}
+
+// RevokeDegradedAuthorizationRequest 撤销降级授权（单人实名 + 逐条审计）。
+type RevokeDegradedAuthorizationRequest struct {
+	state         protoimpl.MessageState
+	sizeCache     protoimpl.SizeCache
+	unknownFields protoimpl.UnknownFields
+
+	Context *RequestContext `protobuf:"bytes,1,opt,name=context,proto3" json:"context,omitempty"`
+	Actor   *BusinessActor  `protobuf:"bytes,2,opt,name=actor,proto3" json:"actor,omitempty"`     // 撤销人（认证身份）
+	GrantId string          `protobuf:"bytes,3,opt,name=grantId,proto3" json:"grantId,omitempty"` // 路径参数
+	Reason  string          `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`   // 必填，去空白后 4..512
+}
+
+func (x *RevokeDegradedAuthorizationRequest) Reset() {
+	*x = RevokeDegradedAuthorizationRequest{}
+	if protoimpl.UnsafeEnabled {
+		mi := &file_rcs_v1_console_proto_msgTypes[72]
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		ms.StoreMessageInfo(mi)
+	}
+}
+
+func (x *RevokeDegradedAuthorizationRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RevokeDegradedAuthorizationRequest) ProtoMessage() {}
+
+func (x *RevokeDegradedAuthorizationRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rcs_v1_console_proto_msgTypes[72]
+	if protoimpl.UnsafeEnabled && x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RevokeDegradedAuthorizationRequest.ProtoReflect.Descriptor instead.
+func (*RevokeDegradedAuthorizationRequest) Descriptor() ([]byte, []int) {
+	return file_rcs_v1_console_proto_rawDescGZIP(), []int{72}
+}
+
+func (x *RevokeDegradedAuthorizationRequest) GetContext() *RequestContext {
+	if x != nil {
+		return x.Context
+	}
+	return nil
+}
+
+func (x *RevokeDegradedAuthorizationRequest) GetActor() *BusinessActor {
+	if x != nil {
+		return x.Actor
+	}
+	return nil
+}
+
+func (x *RevokeDegradedAuthorizationRequest) GetGrantId() string {
+	if x != nil {
+		return x.GrantId
+	}
+	return ""
+}
+
+func (x *RevokeDegradedAuthorizationRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
 var File_rcs_v1_console_proto protoreflect.FileDescriptor
 
 var file_rcs_v1_console_proto_rawDesc = []byte{
@@ -8914,7 +9197,62 @@ var file_rcs_v1_console_proto_rawDesc = []byte{
 	0x41, 0x74, 0x12, 0x38, 0x0a, 0x09, 0x75, 0x70, 0x64, 0x61, 0x74, 0x65, 0x64, 0x41, 0x74, 0x18,
 	0x0d, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x1a, 0x2e, 0x67, 0x6f, 0x6f, 0x67, 0x6c, 0x65, 0x2e, 0x70,
 	0x72, 0x6f, 0x74, 0x6f, 0x62, 0x75, 0x66, 0x2e, 0x54, 0x69, 0x6d, 0x65, 0x73, 0x74, 0x61, 0x6d,
-	0x70, 0x52, 0x09, 0x75, 0x70, 0x64, 0x61, 0x74, 0x65, 0x64, 0x41, 0x74, 0x32, 0xda, 0x0e, 0x0a,
+	0x70, 0x52, 0x09, 0x75, 0x70, 0x64, 0x61, 0x74, 0x65, 0x64, 0x41, 0x74, 0x22, 0xb8, 0x01, 0x0a,
+	0x12, 0x44, 0x65, 0x67, 0x72, 0x61, 0x64, 0x65, 0x64, 0x47, 0x72, 0x61, 0x6e, 0x74, 0x53, 0x63,
+	0x6f, 0x70, 0x65, 0x12, 0x18, 0x0a, 0x07, 0x64, 0x6f, 0x6d, 0x61, 0x69, 0x6e, 0x73, 0x18, 0x01,
+	0x20, 0x03, 0x28, 0x09, 0x52, 0x07, 0x64, 0x6f, 0x6d, 0x61, 0x69, 0x6e, 0x73, 0x12, 0x26, 0x0a,
+	0x0e, 0x66, 0x61, 0x63, 0x69, 0x6c, 0x69, 0x74, 0x79, 0x47, 0x72, 0x6f, 0x75, 0x70, 0x73, 0x18,
+	0x02, 0x20, 0x03, 0x28, 0x09, 0x52, 0x0e, 0x66, 0x61, 0x63, 0x69, 0x6c, 0x69, 0x74, 0x79, 0x47,
+	0x72, 0x6f, 0x75, 0x70, 0x73, 0x12, 0x14, 0x0a, 0x05, 0x61, 0x72, 0x65, 0x61, 0x73, 0x18, 0x03,
+	0x20, 0x03, 0x28, 0x09, 0x52, 0x05, 0x61, 0x72, 0x65, 0x61, 0x73, 0x12, 0x22, 0x0a, 0x0c, 0x69,
+	0x6e, 0x46, 0x6c, 0x69, 0x67, 0x68, 0x74, 0x4f, 0x6e, 0x6c, 0x79, 0x18, 0x04, 0x20, 0x01, 0x28,
+	0x08, 0x52, 0x0c, 0x69, 0x6e, 0x46, 0x6c, 0x69, 0x67, 0x68, 0x74, 0x4f, 0x6e, 0x6c, 0x79, 0x12,
+	0x26, 0x0a, 0x0e, 0x61, 0x6c, 0x6c, 0x6f, 0x77, 0x65, 0x64, 0x41, 0x63, 0x74, 0x69, 0x6f, 0x6e,
+	0x73, 0x18, 0x05, 0x20, 0x03, 0x28, 0x09, 0x52, 0x0e, 0x61, 0x6c, 0x6c, 0x6f, 0x77, 0x65, 0x64,
+	0x41, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x73, 0x22, 0xfa, 0x03, 0x0a, 0x21, 0x47, 0x72, 0x61, 0x6e,
+	0x74, 0x44, 0x65, 0x67, 0x72, 0x61, 0x64, 0x65, 0x64, 0x41, 0x75, 0x74, 0x68, 0x6f, 0x72, 0x69,
+	0x7a, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x12, 0x30, 0x0a,
+	0x07, 0x63, 0x6f, 0x6e, 0x74, 0x65, 0x78, 0x74, 0x18, 0x01, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x16,
+	0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x43,
+	0x6f, 0x6e, 0x74, 0x65, 0x78, 0x74, 0x52, 0x07, 0x63, 0x6f, 0x6e, 0x74, 0x65, 0x78, 0x74, 0x12,
+	0x2b, 0x0a, 0x05, 0x61, 0x63, 0x74, 0x6f, 0x72, 0x18, 0x02, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x15,
+	0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x42, 0x75, 0x73, 0x69, 0x6e, 0x65, 0x73, 0x73,
+	0x41, 0x63, 0x74, 0x6f, 0x72, 0x52, 0x05, 0x61, 0x63, 0x74, 0x6f, 0x72, 0x12, 0x18, 0x0a, 0x07,
+	0x67, 0x72, 0x61, 0x6e, 0x74, 0x49, 0x64, 0x18, 0x03, 0x20, 0x01, 0x28, 0x09, 0x52, 0x07, 0x67,
+	0x72, 0x61, 0x6e, 0x74, 0x49, 0x64, 0x12, 0x30, 0x0a, 0x05, 0x73, 0x63, 0x6f, 0x70, 0x65, 0x18,
+	0x04, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x1a, 0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x44,
+	0x65, 0x67, 0x72, 0x61, 0x64, 0x65, 0x64, 0x47, 0x72, 0x61, 0x6e, 0x74, 0x53, 0x63, 0x6f, 0x70,
+	0x65, 0x52, 0x05, 0x73, 0x63, 0x6f, 0x70, 0x65, 0x12, 0x28, 0x0a, 0x0f, 0x70, 0x72, 0x6f, 0x74,
+	0x65, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x4c, 0x65, 0x76, 0x65, 0x6c, 0x18, 0x05, 0x20, 0x01, 0x28,
+	0x09, 0x52, 0x0f, 0x70, 0x72, 0x6f, 0x74, 0x65, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x4c, 0x65, 0x76,
+	0x65, 0x6c, 0x12, 0x16, 0x0a, 0x06, 0x72, 0x65, 0x61, 0x73, 0x6f, 0x6e, 0x18, 0x06, 0x20, 0x01,
+	0x28, 0x09, 0x52, 0x06, 0x72, 0x65, 0x61, 0x73, 0x6f, 0x6e, 0x12, 0x1e, 0x0a, 0x0a, 0x61, 0x70,
+	0x70, 0x72, 0x6f, 0x76, 0x65, 0x64, 0x42, 0x79, 0x18, 0x07, 0x20, 0x03, 0x28, 0x09, 0x52, 0x0a,
+	0x61, 0x70, 0x70, 0x72, 0x6f, 0x76, 0x65, 0x64, 0x42, 0x79, 0x12, 0x16, 0x0a, 0x06, 0x74, 0x69,
+	0x63, 0x6b, 0x65, 0x74, 0x18, 0x08, 0x20, 0x01, 0x28, 0x09, 0x52, 0x06, 0x74, 0x69, 0x63, 0x6b,
+	0x65, 0x74, 0x12, 0x1e, 0x0a, 0x0a, 0x74, 0x74, 0x6c, 0x53, 0x65, 0x63, 0x6f, 0x6e, 0x64, 0x73,
+	0x18, 0x09, 0x20, 0x01, 0x28, 0x0d, 0x52, 0x0a, 0x74, 0x74, 0x6c, 0x53, 0x65, 0x63, 0x6f, 0x6e,
+	0x64, 0x73, 0x12, 0x53, 0x0a, 0x08, 0x65, 0x76, 0x69, 0x64, 0x65, 0x6e, 0x63, 0x65, 0x18, 0x0a,
+	0x20, 0x03, 0x28, 0x0b, 0x32, 0x37, 0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x47, 0x72,
+	0x61, 0x6e, 0x74, 0x44, 0x65, 0x67, 0x72, 0x61, 0x64, 0x65, 0x64, 0x41, 0x75, 0x74, 0x68, 0x6f,
+	0x72, 0x69, 0x7a, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x2e,
+	0x45, 0x76, 0x69, 0x64, 0x65, 0x6e, 0x63, 0x65, 0x45, 0x6e, 0x74, 0x72, 0x79, 0x52, 0x08, 0x65,
+	0x76, 0x69, 0x64, 0x65, 0x6e, 0x63, 0x65, 0x1a, 0x3b, 0x0a, 0x0d, 0x45, 0x76, 0x69, 0x64, 0x65,
+	0x6e, 0x63, 0x65, 0x45, 0x6e, 0x74, 0x72, 0x79, 0x12, 0x10, 0x0a, 0x03, 0x6b, 0x65, 0x79, 0x18,
+	0x01, 0x20, 0x01, 0x28, 0x09, 0x52, 0x03, 0x6b, 0x65, 0x79, 0x12, 0x14, 0x0a, 0x05, 0x76, 0x61,
+	0x6c, 0x75, 0x65, 0x18, 0x02, 0x20, 0x01, 0x28, 0x09, 0x52, 0x05, 0x76, 0x61, 0x6c, 0x75, 0x65,
+	0x3a, 0x02, 0x38, 0x01, 0x22, 0xb5, 0x01, 0x0a, 0x22, 0x52, 0x65, 0x76, 0x6f, 0x6b, 0x65, 0x44,
+	0x65, 0x67, 0x72, 0x61, 0x64, 0x65, 0x64, 0x41, 0x75, 0x74, 0x68, 0x6f, 0x72, 0x69, 0x7a, 0x61,
+	0x74, 0x69, 0x6f, 0x6e, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x12, 0x30, 0x0a, 0x07, 0x63,
+	0x6f, 0x6e, 0x74, 0x65, 0x78, 0x74, 0x18, 0x01, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x16, 0x2e, 0x72,
+	0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x43, 0x6f, 0x6e,
+	0x74, 0x65, 0x78, 0x74, 0x52, 0x07, 0x63, 0x6f, 0x6e, 0x74, 0x65, 0x78, 0x74, 0x12, 0x2b, 0x0a,
+	0x05, 0x61, 0x63, 0x74, 0x6f, 0x72, 0x18, 0x02, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x15, 0x2e, 0x72,
+	0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x42, 0x75, 0x73, 0x69, 0x6e, 0x65, 0x73, 0x73, 0x41, 0x63,
+	0x74, 0x6f, 0x72, 0x52, 0x05, 0x61, 0x63, 0x74, 0x6f, 0x72, 0x12, 0x18, 0x0a, 0x07, 0x67, 0x72,
+	0x61, 0x6e, 0x74, 0x49, 0x64, 0x18, 0x03, 0x20, 0x01, 0x28, 0x09, 0x52, 0x07, 0x67, 0x72, 0x61,
+	0x6e, 0x74, 0x49, 0x64, 0x12, 0x16, 0x0a, 0x06, 0x72, 0x65, 0x61, 0x73, 0x6f, 0x6e, 0x18, 0x04,
+	0x20, 0x01, 0x28, 0x09, 0x52, 0x06, 0x72, 0x65, 0x61, 0x73, 0x6f, 0x6e, 0x32, 0xa4, 0x10, 0x0a,
 	0x0a, 0x43, 0x6f, 0x6e, 0x73, 0x6f, 0x6c, 0x65, 0x4f, 0x70, 0x73, 0x12, 0x5c, 0x0a, 0x15, 0x50,
 	0x72, 0x65, 0x76, 0x69, 0x65, 0x77, 0x43, 0x61, 0x6c, 0x6c, 0x62, 0x61, 0x63, 0x6b, 0x52, 0x65,
 	0x73, 0x65, 0x6e, 0x64, 0x12, 0x24, 0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x50, 0x72,
@@ -9022,20 +9360,33 @@ var file_rcs_v1_console_proto_rawDesc = []byte{
 	0x50, 0x72, 0x6f, 0x64, 0x75, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x53, 0x74, 0x61, 0x74, 0x65, 0x52,
 	0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x1b, 0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e,
 	0x50, 0x72, 0x6f, 0x64, 0x75, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x53, 0x74, 0x61, 0x74, 0x65, 0x56,
-	0x69, 0x65, 0x77, 0x12, 0x58, 0x0a, 0x14, 0x49, 0x73, 0x73, 0x75, 0x65, 0x54, 0x61, 0x73, 0x6b,
-	0x41, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x54, 0x6f, 0x6b, 0x65, 0x6e, 0x12, 0x23, 0x2e, 0x72, 0x63,
-	0x73, 0x2e, 0x76, 0x31, 0x2e, 0x49, 0x73, 0x73, 0x75, 0x65, 0x54, 0x61, 0x73, 0x6b, 0x41, 0x63,
-	0x74, 0x69, 0x6f, 0x6e, 0x54, 0x6f, 0x6b, 0x65, 0x6e, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74,
-	0x1a, 0x1b, 0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x54, 0x61, 0x73, 0x6b, 0x41, 0x63,
-	0x74, 0x69, 0x6f, 0x6e, 0x54, 0x6f, 0x6b, 0x65, 0x6e, 0x56, 0x69, 0x65, 0x77, 0x12, 0x4a, 0x0a,
-	0x0f, 0x41, 0x70, 0x70, 0x6c, 0x79, 0x54, 0x61, 0x73, 0x6b, 0x41, 0x63, 0x74, 0x69, 0x6f, 0x6e,
-	0x12, 0x1e, 0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x41, 0x70, 0x70, 0x6c, 0x79, 0x54,
-	0x61, 0x73, 0x6b, 0x41, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74,
-	0x1a, 0x17, 0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x54, 0x61, 0x73, 0x6b, 0x41, 0x63,
-	0x74, 0x69, 0x6f, 0x6e, 0x52, 0x65, 0x70, 0x6c, 0x79, 0x42, 0x26, 0x5a, 0x24, 0x72, 0x63, 0x73,
-	0x2e, 0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x2f, 0x72, 0x75, 0x6e, 0x74, 0x69, 0x6d, 0x65, 0x2f, 0x69,
-	0x6e, 0x74, 0x65, 0x72, 0x6e, 0x61, 0x6c, 0x2f, 0x67, 0x65, 0x6e, 0x2f, 0x72, 0x63, 0x73, 0x76,
-	0x31, 0x62, 0x06, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x33,
+	0x69, 0x65, 0x77, 0x12, 0x62, 0x0a, 0x1a, 0x47, 0x72, 0x61, 0x6e, 0x74, 0x44, 0x65, 0x67, 0x72,
+	0x61, 0x64, 0x65, 0x64, 0x41, 0x75, 0x74, 0x68, 0x6f, 0x72, 0x69, 0x7a, 0x61, 0x74, 0x69, 0x6f,
+	0x6e, 0x12, 0x29, 0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x47, 0x72, 0x61, 0x6e, 0x74,
+	0x44, 0x65, 0x67, 0x72, 0x61, 0x64, 0x65, 0x64, 0x41, 0x75, 0x74, 0x68, 0x6f, 0x72, 0x69, 0x7a,
+	0x61, 0x74, 0x69, 0x6f, 0x6e, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x19, 0x2e, 0x72,
+	0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x44, 0x65, 0x67, 0x72, 0x61, 0x64, 0x65, 0x64, 0x47, 0x72,
+	0x61, 0x6e, 0x74, 0x56, 0x69, 0x65, 0x77, 0x12, 0x64, 0x0a, 0x1b, 0x52, 0x65, 0x76, 0x6f, 0x6b,
+	0x65, 0x44, 0x65, 0x67, 0x72, 0x61, 0x64, 0x65, 0x64, 0x41, 0x75, 0x74, 0x68, 0x6f, 0x72, 0x69,
+	0x7a, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x12, 0x2a, 0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e,
+	0x52, 0x65, 0x76, 0x6f, 0x6b, 0x65, 0x44, 0x65, 0x67, 0x72, 0x61, 0x64, 0x65, 0x64, 0x41, 0x75,
+	0x74, 0x68, 0x6f, 0x72, 0x69, 0x7a, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x52, 0x65, 0x71, 0x75, 0x65,
+	0x73, 0x74, 0x1a, 0x19, 0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x44, 0x65, 0x67, 0x72,
+	0x61, 0x64, 0x65, 0x64, 0x47, 0x72, 0x61, 0x6e, 0x74, 0x56, 0x69, 0x65, 0x77, 0x12, 0x58, 0x0a,
+	0x14, 0x49, 0x73, 0x73, 0x75, 0x65, 0x54, 0x61, 0x73, 0x6b, 0x41, 0x63, 0x74, 0x69, 0x6f, 0x6e,
+	0x54, 0x6f, 0x6b, 0x65, 0x6e, 0x12, 0x23, 0x2e, 0x72, 0x63, 0x73, 0x2e, 0x76, 0x31, 0x2e, 0x49,
+	0x73, 0x73, 0x75, 0x65, 0x54, 0x61, 0x73, 0x6b, 0x41, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x54, 0x6f,
+	0x6b, 0x65, 0x6e, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x1b, 0x2e, 0x72, 0x63, 0x73,
+	0x2e, 0x76, 0x31, 0x2e, 0x54, 0x61, 0x73, 0x6b, 0x41, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x54, 0x6f,
+	0x6b, 0x65, 0x6e, 0x56, 0x69, 0x65, 0x77, 0x12, 0x4a, 0x0a, 0x0f, 0x41, 0x70, 0x70, 0x6c, 0x79,
+	0x54, 0x61, 0x73, 0x6b, 0x41, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x12, 0x1e, 0x2e, 0x72, 0x63, 0x73,
+	0x2e, 0x76, 0x31, 0x2e, 0x41, 0x70, 0x70, 0x6c, 0x79, 0x54, 0x61, 0x73, 0x6b, 0x41, 0x63, 0x74,
+	0x69, 0x6f, 0x6e, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x17, 0x2e, 0x72, 0x63, 0x73,
+	0x2e, 0x76, 0x31, 0x2e, 0x54, 0x61, 0x73, 0x6b, 0x41, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x52, 0x65,
+	0x70, 0x6c, 0x79, 0x42, 0x26, 0x5a, 0x24, 0x72, 0x63, 0x73, 0x2e, 0x6c, 0x6f, 0x63, 0x61, 0x6c,
+	0x2f, 0x72, 0x75, 0x6e, 0x74, 0x69, 0x6d, 0x65, 0x2f, 0x69, 0x6e, 0x74, 0x65, 0x72, 0x6e, 0x61,
+	0x6c, 0x2f, 0x67, 0x65, 0x6e, 0x2f, 0x72, 0x63, 0x73, 0x76, 0x31, 0x62, 0x06, 0x70, 0x72, 0x6f,
+	0x74, 0x6f, 0x33,
 }
 
 var (
@@ -9050,7 +9401,7 @@ func file_rcs_v1_console_proto_rawDescGZIP() []byte {
 	return file_rcs_v1_console_proto_rawDescData
 }
 
-var file_rcs_v1_console_proto_msgTypes = make([]protoimpl.MessageInfo, 70)
+var file_rcs_v1_console_proto_msgTypes = make([]protoimpl.MessageInfo, 74)
 var file_rcs_v1_console_proto_goTypes = []any{
 	(*PreviewCallbackResendRequest)(nil),       // 0: rcs.v1.PreviewCallbackResendRequest
 	(*CallbackResendPreview)(nil),              // 1: rcs.v1.CallbackResendPreview
@@ -9122,154 +9473,158 @@ var file_rcs_v1_console_proto_goTypes = []any{
 	(*ApplyTaskActionRequest)(nil),             // 67: rcs.v1.ApplyTaskActionRequest
 	(*TaskActionReply)(nil),                    // 68: rcs.v1.TaskActionReply
 	(*TakeoverView)(nil),                       // 69: rcs.v1.TakeoverView
-	(*RequestContext)(nil),                     // 70: rcs.v1.RequestContext
-	(*BusinessActor)(nil),                      // 71: rcs.v1.BusinessActor
-	(*timestamppb.Timestamp)(nil),              // 72: google.protobuf.Timestamp
-	(SubmissionDisposition)(0),                 // 73: rcs.v1.SubmissionDisposition
-	(*Issue)(nil),                              // 74: rcs.v1.Issue
-	(*WmsTaskStatus)(nil),                      // 75: rcs.v1.WmsTaskStatus
-	(*VersionSet)(nil),                         // 76: rcs.v1.VersionSet
-	(*Pose)(nil),                               // 77: rcs.v1.Pose
-	(*ObservedLoad)(nil),                       // 78: rcs.v1.ObservedLoad
-	(*OperationView)(nil),                      // 79: rcs.v1.OperationView
+	(*DegradedGrantScope)(nil),                 // 70: rcs.v1.DegradedGrantScope
+	(*GrantDegradedAuthorizationRequest)(nil),  // 71: rcs.v1.GrantDegradedAuthorizationRequest
+	(*RevokeDegradedAuthorizationRequest)(nil), // 72: rcs.v1.RevokeDegradedAuthorizationRequest
+	nil,                           // 73: rcs.v1.GrantDegradedAuthorizationRequest.EvidenceEntry
+	(*RequestContext)(nil),        // 74: rcs.v1.RequestContext
+	(*BusinessActor)(nil),         // 75: rcs.v1.BusinessActor
+	(*timestamppb.Timestamp)(nil), // 76: google.protobuf.Timestamp
+	(SubmissionDisposition)(0),    // 77: rcs.v1.SubmissionDisposition
+	(*Issue)(nil),                 // 78: rcs.v1.Issue
+	(*WmsTaskStatus)(nil),         // 79: rcs.v1.WmsTaskStatus
+	(*VersionSet)(nil),            // 80: rcs.v1.VersionSet
+	(*Pose)(nil),                  // 81: rcs.v1.Pose
+	(*ObservedLoad)(nil),          // 82: rcs.v1.ObservedLoad
+	(*OperationView)(nil),         // 83: rcs.v1.OperationView
 }
 var file_rcs_v1_console_proto_depIdxs = []int32{
-	70,  // 0: rcs.v1.PreviewCallbackResendRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 1: rcs.v1.PreviewCallbackResendRequest.actor:type_name -> rcs.v1.BusinessActor
-	72,  // 2: rcs.v1.CallbackResendPreview.confirmationExpiresAt:type_name -> google.protobuf.Timestamp
-	70,  // 3: rcs.v1.ResendCallbackEventRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 4: rcs.v1.ResendCallbackEventRequest.actor:type_name -> rcs.v1.BusinessActor
-	73,  // 5: rcs.v1.ResendCallbackEventReply.disposition:type_name -> rcs.v1.SubmissionDisposition
-	72,  // 6: rcs.v1.ResendCallbackEventReply.nextAttemptAt:type_name -> google.protobuf.Timestamp
-	70,  // 7: rcs.v1.ListCallbackEventsRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 8: rcs.v1.ListCallbackEventsRequest.actor:type_name -> rcs.v1.BusinessActor
-	72,  // 9: rcs.v1.ListCallbackEventsRequest.from:type_name -> google.protobuf.Timestamp
-	72,  // 10: rcs.v1.ListCallbackEventsRequest.to:type_name -> google.protobuf.Timestamp
-	72,  // 11: rcs.v1.CallbackEventView.occurredAt:type_name -> google.protobuf.Timestamp
-	72,  // 12: rcs.v1.CallbackEventView.nextAttemptAt:type_name -> google.protobuf.Timestamp
+	74,  // 0: rcs.v1.PreviewCallbackResendRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 1: rcs.v1.PreviewCallbackResendRequest.actor:type_name -> rcs.v1.BusinessActor
+	76,  // 2: rcs.v1.CallbackResendPreview.confirmationExpiresAt:type_name -> google.protobuf.Timestamp
+	74,  // 3: rcs.v1.ResendCallbackEventRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 4: rcs.v1.ResendCallbackEventRequest.actor:type_name -> rcs.v1.BusinessActor
+	77,  // 5: rcs.v1.ResendCallbackEventReply.disposition:type_name -> rcs.v1.SubmissionDisposition
+	76,  // 6: rcs.v1.ResendCallbackEventReply.nextAttemptAt:type_name -> google.protobuf.Timestamp
+	74,  // 7: rcs.v1.ListCallbackEventsRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 8: rcs.v1.ListCallbackEventsRequest.actor:type_name -> rcs.v1.BusinessActor
+	76,  // 9: rcs.v1.ListCallbackEventsRequest.from:type_name -> google.protobuf.Timestamp
+	76,  // 10: rcs.v1.ListCallbackEventsRequest.to:type_name -> google.protobuf.Timestamp
+	76,  // 11: rcs.v1.CallbackEventView.occurredAt:type_name -> google.protobuf.Timestamp
+	76,  // 12: rcs.v1.CallbackEventView.nextAttemptAt:type_name -> google.protobuf.Timestamp
 	5,   // 13: rcs.v1.ListCallbackEventsReply.items:type_name -> rcs.v1.CallbackEventView
-	70,  // 14: rcs.v1.GetCallbackEventRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 15: rcs.v1.GetCallbackEventRequest.actor:type_name -> rcs.v1.BusinessActor
+	74,  // 14: rcs.v1.GetCallbackEventRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 15: rcs.v1.GetCallbackEventRequest.actor:type_name -> rcs.v1.BusinessActor
 	5,   // 16: rcs.v1.CallbackEventDetail.event:type_name -> rcs.v1.CallbackEventView
-	70,  // 17: rcs.v1.ListHandoverEvidenceRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 18: rcs.v1.ListHandoverEvidenceRequest.actor:type_name -> rcs.v1.BusinessActor
-	72,  // 19: rcs.v1.ListHandoverEvidenceRequest.from:type_name -> google.protobuf.Timestamp
-	72,  // 20: rcs.v1.ListHandoverEvidenceRequest.to:type_name -> google.protobuf.Timestamp
-	72,  // 21: rcs.v1.HandoverEvidence.occurredAt:type_name -> google.protobuf.Timestamp
-	74,  // 22: rcs.v1.HandoverEvidence.reason:type_name -> rcs.v1.Issue
+	74,  // 17: rcs.v1.ListHandoverEvidenceRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 18: rcs.v1.ListHandoverEvidenceRequest.actor:type_name -> rcs.v1.BusinessActor
+	76,  // 19: rcs.v1.ListHandoverEvidenceRequest.from:type_name -> google.protobuf.Timestamp
+	76,  // 20: rcs.v1.ListHandoverEvidenceRequest.to:type_name -> google.protobuf.Timestamp
+	76,  // 21: rcs.v1.HandoverEvidence.occurredAt:type_name -> google.protobuf.Timestamp
+	78,  // 22: rcs.v1.HandoverEvidence.reason:type_name -> rcs.v1.Issue
 	10,  // 23: rcs.v1.ListHandoverEvidenceReply.items:type_name -> rcs.v1.HandoverEvidence
-	70,  // 24: rcs.v1.GetHandoverEvidenceRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 25: rcs.v1.GetHandoverEvidenceRequest.actor:type_name -> rcs.v1.BusinessActor
-	70,  // 26: rcs.v1.ListCommandEvidenceRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 27: rcs.v1.ListCommandEvidenceRequest.actor:type_name -> rcs.v1.BusinessActor
-	72,  // 28: rcs.v1.ListCommandEvidenceRequest.from:type_name -> google.protobuf.Timestamp
-	72,  // 29: rcs.v1.ListCommandEvidenceRequest.to:type_name -> google.protobuf.Timestamp
-	72,  // 30: rcs.v1.CommandEvidence.sentAt:type_name -> google.protobuf.Timestamp
-	72,  // 31: rcs.v1.CommandEvidence.lastEvidenceAt:type_name -> google.protobuf.Timestamp
-	74,  // 32: rcs.v1.CommandEvidence.reason:type_name -> rcs.v1.Issue
+	74,  // 24: rcs.v1.GetHandoverEvidenceRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 25: rcs.v1.GetHandoverEvidenceRequest.actor:type_name -> rcs.v1.BusinessActor
+	74,  // 26: rcs.v1.ListCommandEvidenceRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 27: rcs.v1.ListCommandEvidenceRequest.actor:type_name -> rcs.v1.BusinessActor
+	76,  // 28: rcs.v1.ListCommandEvidenceRequest.from:type_name -> google.protobuf.Timestamp
+	76,  // 29: rcs.v1.ListCommandEvidenceRequest.to:type_name -> google.protobuf.Timestamp
+	76,  // 30: rcs.v1.CommandEvidence.sentAt:type_name -> google.protobuf.Timestamp
+	76,  // 31: rcs.v1.CommandEvidence.lastEvidenceAt:type_name -> google.protobuf.Timestamp
+	78,  // 32: rcs.v1.CommandEvidence.reason:type_name -> rcs.v1.Issue
 	14,  // 33: rcs.v1.ListCommandEvidenceReply.items:type_name -> rcs.v1.CommandEvidence
-	70,  // 34: rcs.v1.CreateEvidenceExportRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 35: rcs.v1.CreateEvidenceExportRequest.actor:type_name -> rcs.v1.BusinessActor
-	72,  // 36: rcs.v1.CreateEvidenceExportRequest.from:type_name -> google.protobuf.Timestamp
-	72,  // 37: rcs.v1.CreateEvidenceExportRequest.to:type_name -> google.protobuf.Timestamp
-	73,  // 38: rcs.v1.EvidenceExportView.disposition:type_name -> rcs.v1.SubmissionDisposition
-	72,  // 39: rcs.v1.EvidenceExportView.createdAt:type_name -> google.protobuf.Timestamp
-	72,  // 40: rcs.v1.EvidenceExportView.completedAt:type_name -> google.protobuf.Timestamp
-	72,  // 41: rcs.v1.EvidenceExportView.expiresAt:type_name -> google.protobuf.Timestamp
-	70,  // 42: rcs.v1.GetEvidenceExportRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 43: rcs.v1.GetEvidenceExportRequest.actor:type_name -> rcs.v1.BusinessActor
-	70,  // 44: rcs.v1.DownloadEvidenceExportRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 45: rcs.v1.DownloadEvidenceExportRequest.actor:type_name -> rcs.v1.BusinessActor
-	70,  // 46: rcs.v1.RequestDispatchReevaluationRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 47: rcs.v1.RequestDispatchReevaluationRequest.actor:type_name -> rcs.v1.BusinessActor
-	73,  // 48: rcs.v1.DispatchReevaluationView.disposition:type_name -> rcs.v1.SubmissionDisposition
-	72,  // 49: rcs.v1.DispatchReevaluationView.requestedAt:type_name -> google.protobuf.Timestamp
-	72,  // 50: rcs.v1.DispatchReevaluationView.startedAt:type_name -> google.protobuf.Timestamp
-	72,  // 51: rcs.v1.DispatchReevaluationView.decidedAt:type_name -> google.protobuf.Timestamp
-	72,  // 52: rcs.v1.DispatchReevaluationView.expiresAt:type_name -> google.protobuf.Timestamp
-	72,  // 53: rcs.v1.DispatchReevaluationView.nextEligibleAt:type_name -> google.protobuf.Timestamp
+	74,  // 34: rcs.v1.CreateEvidenceExportRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 35: rcs.v1.CreateEvidenceExportRequest.actor:type_name -> rcs.v1.BusinessActor
+	76,  // 36: rcs.v1.CreateEvidenceExportRequest.from:type_name -> google.protobuf.Timestamp
+	76,  // 37: rcs.v1.CreateEvidenceExportRequest.to:type_name -> google.protobuf.Timestamp
+	77,  // 38: rcs.v1.EvidenceExportView.disposition:type_name -> rcs.v1.SubmissionDisposition
+	76,  // 39: rcs.v1.EvidenceExportView.createdAt:type_name -> google.protobuf.Timestamp
+	76,  // 40: rcs.v1.EvidenceExportView.completedAt:type_name -> google.protobuf.Timestamp
+	76,  // 41: rcs.v1.EvidenceExportView.expiresAt:type_name -> google.protobuf.Timestamp
+	74,  // 42: rcs.v1.GetEvidenceExportRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 43: rcs.v1.GetEvidenceExportRequest.actor:type_name -> rcs.v1.BusinessActor
+	74,  // 44: rcs.v1.DownloadEvidenceExportRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 45: rcs.v1.DownloadEvidenceExportRequest.actor:type_name -> rcs.v1.BusinessActor
+	74,  // 46: rcs.v1.RequestDispatchReevaluationRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 47: rcs.v1.RequestDispatchReevaluationRequest.actor:type_name -> rcs.v1.BusinessActor
+	77,  // 48: rcs.v1.DispatchReevaluationView.disposition:type_name -> rcs.v1.SubmissionDisposition
+	76,  // 49: rcs.v1.DispatchReevaluationView.requestedAt:type_name -> google.protobuf.Timestamp
+	76,  // 50: rcs.v1.DispatchReevaluationView.startedAt:type_name -> google.protobuf.Timestamp
+	76,  // 51: rcs.v1.DispatchReevaluationView.decidedAt:type_name -> google.protobuf.Timestamp
+	76,  // 52: rcs.v1.DispatchReevaluationView.expiresAt:type_name -> google.protobuf.Timestamp
+	76,  // 53: rcs.v1.DispatchReevaluationView.nextEligibleAt:type_name -> google.protobuf.Timestamp
 	23,  // 54: rcs.v1.DispatchReevaluationView.gate:type_name -> rcs.v1.GateReason
 	24,  // 55: rcs.v1.DispatchReevaluationView.checks:type_name -> rcs.v1.GateCheck
-	72,  // 56: rcs.v1.GateCheck.evidenceAt:type_name -> google.protobuf.Timestamp
-	70,  // 57: rcs.v1.GetDispatchReevaluationRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 58: rcs.v1.GetDispatchReevaluationRequest.actor:type_name -> rcs.v1.BusinessActor
-	70,  // 59: rcs.v1.ListTasksRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 60: rcs.v1.ListTasksRequest.actor:type_name -> rcs.v1.BusinessActor
-	72,  // 61: rcs.v1.ListTasksRequest.from:type_name -> google.protobuf.Timestamp
-	72,  // 62: rcs.v1.ListTasksRequest.to:type_name -> google.protobuf.Timestamp
-	75,  // 63: rcs.v1.TaskListItem.wmsStatus:type_name -> rcs.v1.WmsTaskStatus
-	72,  // 64: rcs.v1.TaskListItem.createdAt:type_name -> google.protobuf.Timestamp
-	72,  // 65: rcs.v1.TaskListItem.updatedAt:type_name -> google.protobuf.Timestamp
+	76,  // 56: rcs.v1.GateCheck.evidenceAt:type_name -> google.protobuf.Timestamp
+	74,  // 57: rcs.v1.GetDispatchReevaluationRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 58: rcs.v1.GetDispatchReevaluationRequest.actor:type_name -> rcs.v1.BusinessActor
+	74,  // 59: rcs.v1.ListTasksRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 60: rcs.v1.ListTasksRequest.actor:type_name -> rcs.v1.BusinessActor
+	76,  // 61: rcs.v1.ListTasksRequest.from:type_name -> google.protobuf.Timestamp
+	76,  // 62: rcs.v1.ListTasksRequest.to:type_name -> google.protobuf.Timestamp
+	79,  // 63: rcs.v1.TaskListItem.wmsStatus:type_name -> rcs.v1.WmsTaskStatus
+	76,  // 64: rcs.v1.TaskListItem.createdAt:type_name -> google.protobuf.Timestamp
+	76,  // 65: rcs.v1.TaskListItem.updatedAt:type_name -> google.protobuf.Timestamp
 	28,  // 66: rcs.v1.ListTasksReply.items:type_name -> rcs.v1.TaskListItem
 	26,  // 67: rcs.v1.ListTasksReply.page:type_name -> rcs.v1.ConsolePage
-	70,  // 68: rcs.v1.GetTaskDetailRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 69: rcs.v1.GetTaskDetailRequest.actor:type_name -> rcs.v1.BusinessActor
-	72,  // 70: rcs.v1.TaskStep.committedAt:type_name -> google.protobuf.Timestamp
+	74,  // 68: rcs.v1.GetTaskDetailRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 69: rcs.v1.GetTaskDetailRequest.actor:type_name -> rcs.v1.BusinessActor
+	76,  // 70: rcs.v1.TaskStep.committedAt:type_name -> google.protobuf.Timestamp
 	32,  // 71: rcs.v1.TaskPayloadView.plannedActions:type_name -> rcs.v1.PlannedAction
-	75,  // 72: rcs.v1.TaskDetailSummary.wmsStatus:type_name -> rcs.v1.WmsTaskStatus
-	72,  // 73: rcs.v1.TaskDetailSummary.createdAt:type_name -> google.protobuf.Timestamp
-	72,  // 74: rcs.v1.TaskDetailSummary.updatedAt:type_name -> google.protobuf.Timestamp
+	79,  // 72: rcs.v1.TaskDetailSummary.wmsStatus:type_name -> rcs.v1.WmsTaskStatus
+	76,  // 73: rcs.v1.TaskDetailSummary.createdAt:type_name -> google.protobuf.Timestamp
+	76,  // 74: rcs.v1.TaskDetailSummary.updatedAt:type_name -> google.protobuf.Timestamp
 	35,  // 75: rcs.v1.TaskDetailView.summary:type_name -> rcs.v1.TaskDetailSummary
 	33,  // 76: rcs.v1.TaskDetailView.steps:type_name -> rcs.v1.TaskStep
-	76,  // 77: rcs.v1.TaskDetailView.versions:type_name -> rcs.v1.VersionSet
+	80,  // 77: rcs.v1.TaskDetailView.versions:type_name -> rcs.v1.VersionSet
 	34,  // 78: rcs.v1.TaskDetailView.payload:type_name -> rcs.v1.TaskPayloadView
 	10,  // 79: rcs.v1.TaskDetailView.handovers:type_name -> rcs.v1.HandoverEvidence
 	31,  // 80: rcs.v1.TaskDetailView.blockErrors:type_name -> rcs.v1.BlockError
-	70,  // 81: rcs.v1.ListDevicesRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 82: rcs.v1.ListDevicesRequest.actor:type_name -> rcs.v1.BusinessActor
-	72,  // 83: rcs.v1.DispatchGate.checkedAt:type_name -> google.protobuf.Timestamp
-	72,  // 84: rcs.v1.DeviceView.sessionFrozenAt:type_name -> google.protobuf.Timestamp
-	77,  // 85: rcs.v1.DeviceView.pose:type_name -> rcs.v1.Pose
-	78,  // 86: rcs.v1.DeviceView.load:type_name -> rcs.v1.ObservedLoad
-	74,  // 87: rcs.v1.DeviceView.faults:type_name -> rcs.v1.Issue
-	72,  // 88: rcs.v1.DeviceView.observedAt:type_name -> google.protobuf.Timestamp
+	74,  // 81: rcs.v1.ListDevicesRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 82: rcs.v1.ListDevicesRequest.actor:type_name -> rcs.v1.BusinessActor
+	76,  // 83: rcs.v1.DispatchGate.checkedAt:type_name -> google.protobuf.Timestamp
+	76,  // 84: rcs.v1.DeviceView.sessionFrozenAt:type_name -> google.protobuf.Timestamp
+	81,  // 85: rcs.v1.DeviceView.pose:type_name -> rcs.v1.Pose
+	82,  // 86: rcs.v1.DeviceView.load:type_name -> rcs.v1.ObservedLoad
+	78,  // 87: rcs.v1.DeviceView.faults:type_name -> rcs.v1.Issue
+	76,  // 88: rcs.v1.DeviceView.observedAt:type_name -> google.protobuf.Timestamp
 	38,  // 89: rcs.v1.DeviceView.gate:type_name -> rcs.v1.DispatchGate
-	72,  // 90: rcs.v1.DeviceView.updatedAt:type_name -> google.protobuf.Timestamp
+	76,  // 90: rcs.v1.DeviceView.updatedAt:type_name -> google.protobuf.Timestamp
 	39,  // 91: rcs.v1.ListDevicesReply.items:type_name -> rcs.v1.DeviceView
 	26,  // 92: rcs.v1.ListDevicesReply.page:type_name -> rcs.v1.ConsolePage
 	31,  // 93: rcs.v1.ListDevicesReply.blockErrors:type_name -> rcs.v1.BlockError
-	70,  // 94: rcs.v1.ListFacilitiesRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 95: rcs.v1.ListFacilitiesRequest.actor:type_name -> rcs.v1.BusinessActor
-	72,  // 96: rcs.v1.FacilityPendingAction.committedAt:type_name -> google.protobuf.Timestamp
-	72,  // 97: rcs.v1.FacilityView.observedAt:type_name -> google.protobuf.Timestamp
+	74,  // 94: rcs.v1.ListFacilitiesRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 95: rcs.v1.ListFacilitiesRequest.actor:type_name -> rcs.v1.BusinessActor
+	76,  // 96: rcs.v1.FacilityPendingAction.committedAt:type_name -> google.protobuf.Timestamp
+	76,  // 97: rcs.v1.FacilityView.observedAt:type_name -> google.protobuf.Timestamp
 	42,  // 98: rcs.v1.FacilityView.pendingActions:type_name -> rcs.v1.FacilityPendingAction
 	43,  // 99: rcs.v1.ListFacilitiesReply.items:type_name -> rcs.v1.FacilityView
 	26,  // 100: rcs.v1.ListFacilitiesReply.page:type_name -> rcs.v1.ConsolePage
-	70,  // 101: rcs.v1.GetResourceLedgerRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 102: rcs.v1.GetResourceLedgerRequest.actor:type_name -> rcs.v1.BusinessActor
-	72,  // 103: rcs.v1.ResourceReservationView.windowStart:type_name -> google.protobuf.Timestamp
-	72,  // 104: rcs.v1.ResourceReservationView.windowEnd:type_name -> google.protobuf.Timestamp
-	72,  // 105: rcs.v1.ResourceReservationView.releasedAt:type_name -> google.protobuf.Timestamp
-	72,  // 106: rcs.v1.ResourceLedgerItem.occupancyObservedAt:type_name -> google.protobuf.Timestamp
+	74,  // 101: rcs.v1.GetResourceLedgerRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 102: rcs.v1.GetResourceLedgerRequest.actor:type_name -> rcs.v1.BusinessActor
+	76,  // 103: rcs.v1.ResourceReservationView.windowStart:type_name -> google.protobuf.Timestamp
+	76,  // 104: rcs.v1.ResourceReservationView.windowEnd:type_name -> google.protobuf.Timestamp
+	76,  // 105: rcs.v1.ResourceReservationView.releasedAt:type_name -> google.protobuf.Timestamp
+	76,  // 106: rcs.v1.ResourceLedgerItem.occupancyObservedAt:type_name -> google.protobuf.Timestamp
 	46,  // 107: rcs.v1.ResourceLedgerItem.reservations:type_name -> rcs.v1.ResourceReservationView
-	72,  // 108: rcs.v1.ResourceLedgerItem.updatedAt:type_name -> google.protobuf.Timestamp
+	76,  // 108: rcs.v1.ResourceLedgerItem.updatedAt:type_name -> google.protobuf.Timestamp
 	47,  // 109: rcs.v1.ResourceLedgerView.items:type_name -> rcs.v1.ResourceLedgerItem
 	26,  // 110: rcs.v1.ResourceLedgerView.page:type_name -> rcs.v1.ConsolePage
-	70,  // 111: rcs.v1.GetWaitingGraphRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 112: rcs.v1.GetWaitingGraphRequest.actor:type_name -> rcs.v1.BusinessActor
-	72,  // 113: rcs.v1.WaitEdgeView.createdAt:type_name -> google.protobuf.Timestamp
+	74,  // 111: rcs.v1.GetWaitingGraphRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 112: rcs.v1.GetWaitingGraphRequest.actor:type_name -> rcs.v1.BusinessActor
+	76,  // 113: rcs.v1.WaitEdgeView.createdAt:type_name -> google.protobuf.Timestamp
 	50,  // 114: rcs.v1.WaitingGraphView.edges:type_name -> rcs.v1.WaitEdgeView
 	26,  // 115: rcs.v1.WaitingGraphView.page:type_name -> rcs.v1.ConsolePage
-	70,  // 116: rcs.v1.ListAlarmsRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 117: rcs.v1.ListAlarmsRequest.actor:type_name -> rcs.v1.BusinessActor
-	72,  // 118: rcs.v1.AlarmView.startedAt:type_name -> google.protobuf.Timestamp
-	72,  // 119: rcs.v1.AlarmView.lastSeenAt:type_name -> google.protobuf.Timestamp
+	74,  // 116: rcs.v1.ListAlarmsRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 117: rcs.v1.ListAlarmsRequest.actor:type_name -> rcs.v1.BusinessActor
+	76,  // 118: rcs.v1.AlarmView.startedAt:type_name -> google.protobuf.Timestamp
+	76,  // 119: rcs.v1.AlarmView.lastSeenAt:type_name -> google.protobuf.Timestamp
 	53,  // 120: rcs.v1.ListAlarmsReply.items:type_name -> rcs.v1.AlarmView
 	26,  // 121: rcs.v1.ListAlarmsReply.page:type_name -> rcs.v1.ConsolePage
 	54,  // 122: rcs.v1.ListAlarmsReply.thresholds:type_name -> rcs.v1.AlarmThresholds
-	70,  // 123: rcs.v1.GetProductionStateRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 124: rcs.v1.GetProductionStateRequest.actor:type_name -> rcs.v1.BusinessActor
-	72,  // 125: rcs.v1.ProductionModeView.updatedAt:type_name -> google.protobuf.Timestamp
-	72,  // 126: rcs.v1.EpochView.promotedAt:type_name -> google.protobuf.Timestamp
-	72,  // 127: rcs.v1.LeaseView.heartbeatAt:type_name -> google.protobuf.Timestamp
-	72,  // 128: rcs.v1.LeaseView.expiresAt:type_name -> google.protobuf.Timestamp
-	72,  // 129: rcs.v1.LocalGateView.approvedAt:type_name -> google.protobuf.Timestamp
-	72,  // 130: rcs.v1.LocalGateView.expiresAt:type_name -> google.protobuf.Timestamp
-	72,  // 131: rcs.v1.DegradedGrantView.grantedAt:type_name -> google.protobuf.Timestamp
-	72,  // 132: rcs.v1.DegradedGrantView.expiresAt:type_name -> google.protobuf.Timestamp
-	72,  // 133: rcs.v1.DegradedGrantView.revokedAt:type_name -> google.protobuf.Timestamp
-	72,  // 134: rcs.v1.IsolationEvidenceView.readAt:type_name -> google.protobuf.Timestamp
-	72,  // 135: rcs.v1.ReconciliationView.checkedAt:type_name -> google.protobuf.Timestamp
+	74,  // 123: rcs.v1.GetProductionStateRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 124: rcs.v1.GetProductionStateRequest.actor:type_name -> rcs.v1.BusinessActor
+	76,  // 125: rcs.v1.ProductionModeView.updatedAt:type_name -> google.protobuf.Timestamp
+	76,  // 126: rcs.v1.EpochView.promotedAt:type_name -> google.protobuf.Timestamp
+	76,  // 127: rcs.v1.LeaseView.heartbeatAt:type_name -> google.protobuf.Timestamp
+	76,  // 128: rcs.v1.LeaseView.expiresAt:type_name -> google.protobuf.Timestamp
+	76,  // 129: rcs.v1.LocalGateView.approvedAt:type_name -> google.protobuf.Timestamp
+	76,  // 130: rcs.v1.LocalGateView.expiresAt:type_name -> google.protobuf.Timestamp
+	76,  // 131: rcs.v1.DegradedGrantView.grantedAt:type_name -> google.protobuf.Timestamp
+	76,  // 132: rcs.v1.DegradedGrantView.expiresAt:type_name -> google.protobuf.Timestamp
+	76,  // 133: rcs.v1.DegradedGrantView.revokedAt:type_name -> google.protobuf.Timestamp
+	76,  // 134: rcs.v1.IsolationEvidenceView.readAt:type_name -> google.protobuf.Timestamp
+	76,  // 135: rcs.v1.ReconciliationView.checkedAt:type_name -> google.protobuf.Timestamp
 	57,  // 136: rcs.v1.ProductionStateView.mode:type_name -> rcs.v1.ProductionModeView
 	58,  // 137: rcs.v1.ProductionStateView.epoch:type_name -> rcs.v1.EpochView
 	60,  // 138: rcs.v1.ProductionStateView.gates:type_name -> rcs.v1.LocalGateView
@@ -9278,64 +9633,74 @@ var file_rcs_v1_console_proto_depIdxs = []int32{
 	62,  // 141: rcs.v1.ProductionStateView.isolationEvidence:type_name -> rcs.v1.IsolationEvidenceView
 	63,  // 142: rcs.v1.ProductionStateView.reconciliation:type_name -> rcs.v1.ReconciliationView
 	31,  // 143: rcs.v1.ProductionStateView.blockErrors:type_name -> rcs.v1.BlockError
-	70,  // 144: rcs.v1.IssueTaskActionTokenRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 145: rcs.v1.IssueTaskActionTokenRequest.actor:type_name -> rcs.v1.BusinessActor
-	72,  // 146: rcs.v1.TaskActionTokenView.expiresAt:type_name -> google.protobuf.Timestamp
-	70,  // 147: rcs.v1.ApplyTaskActionRequest.context:type_name -> rcs.v1.RequestContext
-	71,  // 148: rcs.v1.ApplyTaskActionRequest.actor:type_name -> rcs.v1.BusinessActor
-	79,  // 149: rcs.v1.TaskActionReply.operation:type_name -> rcs.v1.OperationView
+	74,  // 144: rcs.v1.IssueTaskActionTokenRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 145: rcs.v1.IssueTaskActionTokenRequest.actor:type_name -> rcs.v1.BusinessActor
+	76,  // 146: rcs.v1.TaskActionTokenView.expiresAt:type_name -> google.protobuf.Timestamp
+	74,  // 147: rcs.v1.ApplyTaskActionRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 148: rcs.v1.ApplyTaskActionRequest.actor:type_name -> rcs.v1.BusinessActor
+	83,  // 149: rcs.v1.TaskActionReply.operation:type_name -> rcs.v1.OperationView
 	69,  // 150: rcs.v1.TaskActionReply.takeover:type_name -> rcs.v1.TakeoverView
-	72,  // 151: rcs.v1.TakeoverView.createdAt:type_name -> google.protobuf.Timestamp
-	72,  // 152: rcs.v1.TakeoverView.updatedAt:type_name -> google.protobuf.Timestamp
-	0,   // 153: rcs.v1.ConsoleOps.PreviewCallbackResend:input_type -> rcs.v1.PreviewCallbackResendRequest
-	2,   // 154: rcs.v1.ConsoleOps.ResendCallbackEvent:input_type -> rcs.v1.ResendCallbackEventRequest
-	4,   // 155: rcs.v1.ConsoleOps.ListCallbackEvents:input_type -> rcs.v1.ListCallbackEventsRequest
-	7,   // 156: rcs.v1.ConsoleOps.GetCallbackEvent:input_type -> rcs.v1.GetCallbackEventRequest
-	9,   // 157: rcs.v1.ConsoleOps.ListHandoverEvidence:input_type -> rcs.v1.ListHandoverEvidenceRequest
-	12,  // 158: rcs.v1.ConsoleOps.GetHandoverEvidence:input_type -> rcs.v1.GetHandoverEvidenceRequest
-	13,  // 159: rcs.v1.ConsoleOps.ListCommandEvidence:input_type -> rcs.v1.ListCommandEvidenceRequest
-	16,  // 160: rcs.v1.ConsoleOps.CreateEvidenceExport:input_type -> rcs.v1.CreateEvidenceExportRequest
-	18,  // 161: rcs.v1.ConsoleOps.GetEvidenceExport:input_type -> rcs.v1.GetEvidenceExportRequest
-	19,  // 162: rcs.v1.ConsoleOps.DownloadEvidenceExport:input_type -> rcs.v1.DownloadEvidenceExportRequest
-	21,  // 163: rcs.v1.ConsoleOps.RequestDispatchReevaluation:input_type -> rcs.v1.RequestDispatchReevaluationRequest
-	25,  // 164: rcs.v1.ConsoleOps.GetDispatchReevaluation:input_type -> rcs.v1.GetDispatchReevaluationRequest
-	27,  // 165: rcs.v1.ConsoleOps.ListTasks:input_type -> rcs.v1.ListTasksRequest
-	30,  // 166: rcs.v1.ConsoleOps.GetTaskDetail:input_type -> rcs.v1.GetTaskDetailRequest
-	37,  // 167: rcs.v1.ConsoleOps.ListDevices:input_type -> rcs.v1.ListDevicesRequest
-	41,  // 168: rcs.v1.ConsoleOps.ListFacilities:input_type -> rcs.v1.ListFacilitiesRequest
-	45,  // 169: rcs.v1.ConsoleOps.GetResourceLedger:input_type -> rcs.v1.GetResourceLedgerRequest
-	49,  // 170: rcs.v1.ConsoleOps.GetWaitingGraph:input_type -> rcs.v1.GetWaitingGraphRequest
-	52,  // 171: rcs.v1.ConsoleOps.ListAlarms:input_type -> rcs.v1.ListAlarmsRequest
-	56,  // 172: rcs.v1.ConsoleOps.GetProductionState:input_type -> rcs.v1.GetProductionStateRequest
-	65,  // 173: rcs.v1.ConsoleOps.IssueTaskActionToken:input_type -> rcs.v1.IssueTaskActionTokenRequest
-	67,  // 174: rcs.v1.ConsoleOps.ApplyTaskAction:input_type -> rcs.v1.ApplyTaskActionRequest
-	1,   // 175: rcs.v1.ConsoleOps.PreviewCallbackResend:output_type -> rcs.v1.CallbackResendPreview
-	3,   // 176: rcs.v1.ConsoleOps.ResendCallbackEvent:output_type -> rcs.v1.ResendCallbackEventReply
-	6,   // 177: rcs.v1.ConsoleOps.ListCallbackEvents:output_type -> rcs.v1.ListCallbackEventsReply
-	8,   // 178: rcs.v1.ConsoleOps.GetCallbackEvent:output_type -> rcs.v1.CallbackEventDetail
-	11,  // 179: rcs.v1.ConsoleOps.ListHandoverEvidence:output_type -> rcs.v1.ListHandoverEvidenceReply
-	10,  // 180: rcs.v1.ConsoleOps.GetHandoverEvidence:output_type -> rcs.v1.HandoverEvidence
-	15,  // 181: rcs.v1.ConsoleOps.ListCommandEvidence:output_type -> rcs.v1.ListCommandEvidenceReply
-	17,  // 182: rcs.v1.ConsoleOps.CreateEvidenceExport:output_type -> rcs.v1.EvidenceExportView
-	17,  // 183: rcs.v1.ConsoleOps.GetEvidenceExport:output_type -> rcs.v1.EvidenceExportView
-	20,  // 184: rcs.v1.ConsoleOps.DownloadEvidenceExport:output_type -> rcs.v1.EvidenceExportChunk
-	22,  // 185: rcs.v1.ConsoleOps.RequestDispatchReevaluation:output_type -> rcs.v1.DispatchReevaluationView
-	22,  // 186: rcs.v1.ConsoleOps.GetDispatchReevaluation:output_type -> rcs.v1.DispatchReevaluationView
-	29,  // 187: rcs.v1.ConsoleOps.ListTasks:output_type -> rcs.v1.ListTasksReply
-	36,  // 188: rcs.v1.ConsoleOps.GetTaskDetail:output_type -> rcs.v1.TaskDetailView
-	40,  // 189: rcs.v1.ConsoleOps.ListDevices:output_type -> rcs.v1.ListDevicesReply
-	44,  // 190: rcs.v1.ConsoleOps.ListFacilities:output_type -> rcs.v1.ListFacilitiesReply
-	48,  // 191: rcs.v1.ConsoleOps.GetResourceLedger:output_type -> rcs.v1.ResourceLedgerView
-	51,  // 192: rcs.v1.ConsoleOps.GetWaitingGraph:output_type -> rcs.v1.WaitingGraphView
-	55,  // 193: rcs.v1.ConsoleOps.ListAlarms:output_type -> rcs.v1.ListAlarmsReply
-	64,  // 194: rcs.v1.ConsoleOps.GetProductionState:output_type -> rcs.v1.ProductionStateView
-	66,  // 195: rcs.v1.ConsoleOps.IssueTaskActionToken:output_type -> rcs.v1.TaskActionTokenView
-	68,  // 196: rcs.v1.ConsoleOps.ApplyTaskAction:output_type -> rcs.v1.TaskActionReply
-	175, // [175:197] is the sub-list for method output_type
-	153, // [153:175] is the sub-list for method input_type
-	153, // [153:153] is the sub-list for extension type_name
-	153, // [153:153] is the sub-list for extension extendee
-	0,   // [0:153] is the sub-list for field type_name
+	76,  // 151: rcs.v1.TakeoverView.createdAt:type_name -> google.protobuf.Timestamp
+	76,  // 152: rcs.v1.TakeoverView.updatedAt:type_name -> google.protobuf.Timestamp
+	74,  // 153: rcs.v1.GrantDegradedAuthorizationRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 154: rcs.v1.GrantDegradedAuthorizationRequest.actor:type_name -> rcs.v1.BusinessActor
+	70,  // 155: rcs.v1.GrantDegradedAuthorizationRequest.scope:type_name -> rcs.v1.DegradedGrantScope
+	73,  // 156: rcs.v1.GrantDegradedAuthorizationRequest.evidence:type_name -> rcs.v1.GrantDegradedAuthorizationRequest.EvidenceEntry
+	74,  // 157: rcs.v1.RevokeDegradedAuthorizationRequest.context:type_name -> rcs.v1.RequestContext
+	75,  // 158: rcs.v1.RevokeDegradedAuthorizationRequest.actor:type_name -> rcs.v1.BusinessActor
+	0,   // 159: rcs.v1.ConsoleOps.PreviewCallbackResend:input_type -> rcs.v1.PreviewCallbackResendRequest
+	2,   // 160: rcs.v1.ConsoleOps.ResendCallbackEvent:input_type -> rcs.v1.ResendCallbackEventRequest
+	4,   // 161: rcs.v1.ConsoleOps.ListCallbackEvents:input_type -> rcs.v1.ListCallbackEventsRequest
+	7,   // 162: rcs.v1.ConsoleOps.GetCallbackEvent:input_type -> rcs.v1.GetCallbackEventRequest
+	9,   // 163: rcs.v1.ConsoleOps.ListHandoverEvidence:input_type -> rcs.v1.ListHandoverEvidenceRequest
+	12,  // 164: rcs.v1.ConsoleOps.GetHandoverEvidence:input_type -> rcs.v1.GetHandoverEvidenceRequest
+	13,  // 165: rcs.v1.ConsoleOps.ListCommandEvidence:input_type -> rcs.v1.ListCommandEvidenceRequest
+	16,  // 166: rcs.v1.ConsoleOps.CreateEvidenceExport:input_type -> rcs.v1.CreateEvidenceExportRequest
+	18,  // 167: rcs.v1.ConsoleOps.GetEvidenceExport:input_type -> rcs.v1.GetEvidenceExportRequest
+	19,  // 168: rcs.v1.ConsoleOps.DownloadEvidenceExport:input_type -> rcs.v1.DownloadEvidenceExportRequest
+	21,  // 169: rcs.v1.ConsoleOps.RequestDispatchReevaluation:input_type -> rcs.v1.RequestDispatchReevaluationRequest
+	25,  // 170: rcs.v1.ConsoleOps.GetDispatchReevaluation:input_type -> rcs.v1.GetDispatchReevaluationRequest
+	27,  // 171: rcs.v1.ConsoleOps.ListTasks:input_type -> rcs.v1.ListTasksRequest
+	30,  // 172: rcs.v1.ConsoleOps.GetTaskDetail:input_type -> rcs.v1.GetTaskDetailRequest
+	37,  // 173: rcs.v1.ConsoleOps.ListDevices:input_type -> rcs.v1.ListDevicesRequest
+	41,  // 174: rcs.v1.ConsoleOps.ListFacilities:input_type -> rcs.v1.ListFacilitiesRequest
+	45,  // 175: rcs.v1.ConsoleOps.GetResourceLedger:input_type -> rcs.v1.GetResourceLedgerRequest
+	49,  // 176: rcs.v1.ConsoleOps.GetWaitingGraph:input_type -> rcs.v1.GetWaitingGraphRequest
+	52,  // 177: rcs.v1.ConsoleOps.ListAlarms:input_type -> rcs.v1.ListAlarmsRequest
+	56,  // 178: rcs.v1.ConsoleOps.GetProductionState:input_type -> rcs.v1.GetProductionStateRequest
+	71,  // 179: rcs.v1.ConsoleOps.GrantDegradedAuthorization:input_type -> rcs.v1.GrantDegradedAuthorizationRequest
+	72,  // 180: rcs.v1.ConsoleOps.RevokeDegradedAuthorization:input_type -> rcs.v1.RevokeDegradedAuthorizationRequest
+	65,  // 181: rcs.v1.ConsoleOps.IssueTaskActionToken:input_type -> rcs.v1.IssueTaskActionTokenRequest
+	67,  // 182: rcs.v1.ConsoleOps.ApplyTaskAction:input_type -> rcs.v1.ApplyTaskActionRequest
+	1,   // 183: rcs.v1.ConsoleOps.PreviewCallbackResend:output_type -> rcs.v1.CallbackResendPreview
+	3,   // 184: rcs.v1.ConsoleOps.ResendCallbackEvent:output_type -> rcs.v1.ResendCallbackEventReply
+	6,   // 185: rcs.v1.ConsoleOps.ListCallbackEvents:output_type -> rcs.v1.ListCallbackEventsReply
+	8,   // 186: rcs.v1.ConsoleOps.GetCallbackEvent:output_type -> rcs.v1.CallbackEventDetail
+	11,  // 187: rcs.v1.ConsoleOps.ListHandoverEvidence:output_type -> rcs.v1.ListHandoverEvidenceReply
+	10,  // 188: rcs.v1.ConsoleOps.GetHandoverEvidence:output_type -> rcs.v1.HandoverEvidence
+	15,  // 189: rcs.v1.ConsoleOps.ListCommandEvidence:output_type -> rcs.v1.ListCommandEvidenceReply
+	17,  // 190: rcs.v1.ConsoleOps.CreateEvidenceExport:output_type -> rcs.v1.EvidenceExportView
+	17,  // 191: rcs.v1.ConsoleOps.GetEvidenceExport:output_type -> rcs.v1.EvidenceExportView
+	20,  // 192: rcs.v1.ConsoleOps.DownloadEvidenceExport:output_type -> rcs.v1.EvidenceExportChunk
+	22,  // 193: rcs.v1.ConsoleOps.RequestDispatchReevaluation:output_type -> rcs.v1.DispatchReevaluationView
+	22,  // 194: rcs.v1.ConsoleOps.GetDispatchReevaluation:output_type -> rcs.v1.DispatchReevaluationView
+	29,  // 195: rcs.v1.ConsoleOps.ListTasks:output_type -> rcs.v1.ListTasksReply
+	36,  // 196: rcs.v1.ConsoleOps.GetTaskDetail:output_type -> rcs.v1.TaskDetailView
+	40,  // 197: rcs.v1.ConsoleOps.ListDevices:output_type -> rcs.v1.ListDevicesReply
+	44,  // 198: rcs.v1.ConsoleOps.ListFacilities:output_type -> rcs.v1.ListFacilitiesReply
+	48,  // 199: rcs.v1.ConsoleOps.GetResourceLedger:output_type -> rcs.v1.ResourceLedgerView
+	51,  // 200: rcs.v1.ConsoleOps.GetWaitingGraph:output_type -> rcs.v1.WaitingGraphView
+	55,  // 201: rcs.v1.ConsoleOps.ListAlarms:output_type -> rcs.v1.ListAlarmsReply
+	64,  // 202: rcs.v1.ConsoleOps.GetProductionState:output_type -> rcs.v1.ProductionStateView
+	61,  // 203: rcs.v1.ConsoleOps.GrantDegradedAuthorization:output_type -> rcs.v1.DegradedGrantView
+	61,  // 204: rcs.v1.ConsoleOps.RevokeDegradedAuthorization:output_type -> rcs.v1.DegradedGrantView
+	66,  // 205: rcs.v1.ConsoleOps.IssueTaskActionToken:output_type -> rcs.v1.TaskActionTokenView
+	68,  // 206: rcs.v1.ConsoleOps.ApplyTaskAction:output_type -> rcs.v1.TaskActionReply
+	183, // [183:207] is the sub-list for method output_type
+	159, // [159:183] is the sub-list for method input_type
+	159, // [159:159] is the sub-list for extension type_name
+	159, // [159:159] is the sub-list for extension extendee
+	0,   // [0:159] is the sub-list for field type_name
 }
 
 func init() { file_rcs_v1_console_proto_init() }
@@ -10186,6 +10551,42 @@ func file_rcs_v1_console_proto_init() {
 				return nil
 			}
 		}
+		file_rcs_v1_console_proto_msgTypes[70].Exporter = func(v any, i int) any {
+			switch v := v.(*DegradedGrantScope); i {
+			case 0:
+				return &v.state
+			case 1:
+				return &v.sizeCache
+			case 2:
+				return &v.unknownFields
+			default:
+				return nil
+			}
+		}
+		file_rcs_v1_console_proto_msgTypes[71].Exporter = func(v any, i int) any {
+			switch v := v.(*GrantDegradedAuthorizationRequest); i {
+			case 0:
+				return &v.state
+			case 1:
+				return &v.sizeCache
+			case 2:
+				return &v.unknownFields
+			default:
+				return nil
+			}
+		}
+		file_rcs_v1_console_proto_msgTypes[72].Exporter = func(v any, i int) any {
+			switch v := v.(*RevokeDegradedAuthorizationRequest); i {
+			case 0:
+				return &v.state
+			case 1:
+				return &v.sizeCache
+			case 2:
+				return &v.unknownFields
+			default:
+				return nil
+			}
+		}
 	}
 	file_rcs_v1_console_proto_msgTypes[1].OneofWrappers = []any{}
 	file_rcs_v1_console_proto_msgTypes[2].OneofWrappers = []any{}
@@ -10200,7 +10601,7 @@ func file_rcs_v1_console_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: file_rcs_v1_console_proto_rawDesc,
 			NumEnums:      0,
-			NumMessages:   70,
+			NumMessages:   74,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

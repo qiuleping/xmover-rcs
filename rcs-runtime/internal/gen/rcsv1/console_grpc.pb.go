@@ -39,6 +39,8 @@ const (
 	ConsoleOps_GetWaitingGraph_FullMethodName             = "/rcs.v1.ConsoleOps/GetWaitingGraph"
 	ConsoleOps_ListAlarms_FullMethodName                  = "/rcs.v1.ConsoleOps/ListAlarms"
 	ConsoleOps_GetProductionState_FullMethodName          = "/rcs.v1.ConsoleOps/GetProductionState"
+	ConsoleOps_GrantDegradedAuthorization_FullMethodName  = "/rcs.v1.ConsoleOps/GrantDegradedAuthorization"
+	ConsoleOps_RevokeDegradedAuthorization_FullMethodName = "/rcs.v1.ConsoleOps/RevokeDegradedAuthorization"
 	ConsoleOps_IssueTaskActionToken_FullMethodName        = "/rcs.v1.ConsoleOps/IssueTaskActionToken"
 	ConsoleOps_ApplyTaskAction_FullMethodName             = "/rcs.v1.ConsoleOps/ApplyTaskAction"
 )
@@ -84,6 +86,17 @@ type ConsoleOpsClient interface {
 	GetWaitingGraph(ctx context.Context, in *GetWaitingGraphRequest, opts ...grpc.CallOption) (*WaitingGraphView, error)
 	ListAlarms(ctx context.Context, in *ListAlarmsRequest, opts ...grpc.CallOption) (*ListAlarmsReply, error)
 	GetProductionState(ctx context.Context, in *GetProductionStateRequest, opts ...grpc.CallOption) (*ProductionStateView, error)
+	// D18/L-01 降级授权受控入口（V1.1 CLOSE 缺口）：授予与撤销。
+	//
+	// 授予把原先只能由内部 Store.GrantDegradedAuthorization 写入的
+	// degradation_grants 开放为受控写路由：两名不同审批人双签（申请人不得自批）、
+	// 绑定当前站点代次与 timeline、默认 TTL 30 分钟、最长 60 分钟、不续期；
+	// 撤销立即生效，站点处于 ACTIVE_DEGRADED 时转为 WRITE_PAUSED。
+	// 动作码 ha.degrade.grant / ha.degrade.revoke 与 20 §12.2 C10 审计动作同名，
+	// 均属高风险显式授权，不进入默认授权集合。两条路由不改变「运营只读版」定位：
+	// 它们是 V1.1 闭项 L-01 的受控写入口，不是常规运营写能力。
+	GrantDegradedAuthorization(ctx context.Context, in *GrantDegradedAuthorizationRequest, opts ...grpc.CallOption) (*DegradedGrantView, error)
+	RevokeDegradedAuthorization(ctx context.Context, in *RevokeDegradedAuthorizationRequest, opts ...grpc.CallOption) (*DegradedGrantView, error)
 	// D23/D24 控制台处置写入口（V1.2）：七个任务动作细码
 	// （task.cancel / task.pause / task.resume / task.reassign /
 	//  takeover.create / takeover.confirm / takeover.recover）。授权仍按动作码查
@@ -314,6 +327,26 @@ func (c *consoleOpsClient) GetProductionState(ctx context.Context, in *GetProduc
 	return out, nil
 }
 
+func (c *consoleOpsClient) GrantDegradedAuthorization(ctx context.Context, in *GrantDegradedAuthorizationRequest, opts ...grpc.CallOption) (*DegradedGrantView, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DegradedGrantView)
+	err := c.cc.Invoke(ctx, ConsoleOps_GrantDegradedAuthorization_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *consoleOpsClient) RevokeDegradedAuthorization(ctx context.Context, in *RevokeDegradedAuthorizationRequest, opts ...grpc.CallOption) (*DegradedGrantView, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DegradedGrantView)
+	err := c.cc.Invoke(ctx, ConsoleOps_RevokeDegradedAuthorization_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *consoleOpsClient) IssueTaskActionToken(ctx context.Context, in *IssueTaskActionTokenRequest, opts ...grpc.CallOption) (*TaskActionTokenView, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(TaskActionTokenView)
@@ -375,6 +408,17 @@ type ConsoleOpsServer interface {
 	GetWaitingGraph(context.Context, *GetWaitingGraphRequest) (*WaitingGraphView, error)
 	ListAlarms(context.Context, *ListAlarmsRequest) (*ListAlarmsReply, error)
 	GetProductionState(context.Context, *GetProductionStateRequest) (*ProductionStateView, error)
+	// D18/L-01 降级授权受控入口（V1.1 CLOSE 缺口）：授予与撤销。
+	//
+	// 授予把原先只能由内部 Store.GrantDegradedAuthorization 写入的
+	// degradation_grants 开放为受控写路由：两名不同审批人双签（申请人不得自批）、
+	// 绑定当前站点代次与 timeline、默认 TTL 30 分钟、最长 60 分钟、不续期；
+	// 撤销立即生效，站点处于 ACTIVE_DEGRADED 时转为 WRITE_PAUSED。
+	// 动作码 ha.degrade.grant / ha.degrade.revoke 与 20 §12.2 C10 审计动作同名，
+	// 均属高风险显式授权，不进入默认授权集合。两条路由不改变「运营只读版」定位：
+	// 它们是 V1.1 闭项 L-01 的受控写入口，不是常规运营写能力。
+	GrantDegradedAuthorization(context.Context, *GrantDegradedAuthorizationRequest) (*DegradedGrantView, error)
+	RevokeDegradedAuthorization(context.Context, *RevokeDegradedAuthorizationRequest) (*DegradedGrantView, error)
 	// D23/D24 控制台处置写入口（V1.2）：七个任务动作细码
 	// （task.cancel / task.pause / task.resume / task.reassign /
 	//  takeover.create / takeover.confirm / takeover.recover）。授权仍按动作码查
@@ -455,6 +499,12 @@ func (UnimplementedConsoleOpsServer) ListAlarms(context.Context, *ListAlarmsRequ
 }
 func (UnimplementedConsoleOpsServer) GetProductionState(context.Context, *GetProductionStateRequest) (*ProductionStateView, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetProductionState not implemented")
+}
+func (UnimplementedConsoleOpsServer) GrantDegradedAuthorization(context.Context, *GrantDegradedAuthorizationRequest) (*DegradedGrantView, error) {
+	return nil, status.Error(codes.Unimplemented, "method GrantDegradedAuthorization not implemented")
+}
+func (UnimplementedConsoleOpsServer) RevokeDegradedAuthorization(context.Context, *RevokeDegradedAuthorizationRequest) (*DegradedGrantView, error) {
+	return nil, status.Error(codes.Unimplemented, "method RevokeDegradedAuthorization not implemented")
 }
 func (UnimplementedConsoleOpsServer) IssueTaskActionToken(context.Context, *IssueTaskActionTokenRequest) (*TaskActionTokenView, error) {
 	return nil, status.Error(codes.Unimplemented, "method IssueTaskActionToken not implemented")
@@ -836,6 +886,42 @@ func _ConsoleOps_GetProductionState_Handler(srv interface{}, ctx context.Context
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ConsoleOps_GrantDegradedAuthorization_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GrantDegradedAuthorizationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConsoleOpsServer).GrantDegradedAuthorization(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConsoleOps_GrantDegradedAuthorization_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConsoleOpsServer).GrantDegradedAuthorization(ctx, req.(*GrantDegradedAuthorizationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ConsoleOps_RevokeDegradedAuthorization_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RevokeDegradedAuthorizationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConsoleOpsServer).RevokeDegradedAuthorization(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConsoleOps_RevokeDegradedAuthorization_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConsoleOpsServer).RevokeDegradedAuthorization(ctx, req.(*RevokeDegradedAuthorizationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _ConsoleOps_IssueTaskActionToken_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(IssueTaskActionTokenRequest)
 	if err := dec(in); err != nil {
@@ -954,6 +1040,14 @@ var ConsoleOps_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetProductionState",
 			Handler:    _ConsoleOps_GetProductionState_Handler,
+		},
+		{
+			MethodName: "GrantDegradedAuthorization",
+			Handler:    _ConsoleOps_GrantDegradedAuthorization_Handler,
+		},
+		{
+			MethodName: "RevokeDegradedAuthorization",
+			Handler:    _ConsoleOps_RevokeDegradedAuthorization_Handler,
 		},
 		{
 			MethodName: "IssueTaskActionToken",

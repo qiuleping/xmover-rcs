@@ -432,19 +432,7 @@ func (s *Service) GetProductionState(ctx context.Context, req *rcsv1.GetProducti
 		} else if !found {
 			view.DegradedGrant = &rcsv1.DegradedGrantView{Found: false}
 		} else {
-			valid, reason := grant.ValidAt(now, snap.Epoch, snap.TimelineID)
-			scopeJSON := "{}"
-			if raw, err := json.Marshal(grant.Scope); err == nil {
-				scopeJSON = string(raw)
-			}
-			view.DegradedGrant = &rcsv1.DegradedGrantView{
-				Found: true, GrantId: grant.GrantID, State: grant.State,
-				ProtectionLevel: grant.ProtectionLevel, ApprovedBy: grant.ApprovedBy,
-				RequestedBy: grant.RequestedBy, Ticket: grant.Ticket,
-				GrantedAt: tsOrNil(grant.GrantedAt), ExpiresAt: tsOrNil(grant.ExpiresAt),
-				RevokedAt: tsOrNilPtr(grant.RevokedAt), ValidNow: valid,
-				InvalidReason: reason, ScopeJson: scopeJSON,
-			}
+			view.DegradedGrant = degradedGrantView(grant, now, snap.Epoch, snap.TimelineID)
 		}
 	} else {
 		view.BlockErrors = append(view.BlockErrors, mapBlockError("degradedGrant", err))

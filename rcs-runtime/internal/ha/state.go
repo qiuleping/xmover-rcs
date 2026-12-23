@@ -51,6 +51,10 @@ const (
 	OpConsoleResend     = "console.resend"     // 回传单条重投（已提交结果的投递）
 	OpConsoleExport     = "console.export"     // 证据导出（数据外带）
 	OpConsoleReevaluate = "console.reevaluate" // 派发门禁人工复核
+	// D18/L-01 降级授权授予与撤销：属于“恢复前的授权登记”而非业务写入，
+	// 必须在 WRITE_PAUSED 与 ACTIVE_DEGRADED 下可用（否则无法用受控入口恢复）。
+	OpDegradeGrant  = "ha.degrade.grant"  // 授予降级授权（双签 + 审计）
+	OpDegradeRevoke = "ha.degrade.revoke" // 撤销降级授权（立即生效）
 )
 
 // 降级授权动作名（scope.allowedActions）：授权显式列出允许的关键动作。
@@ -212,7 +216,23 @@ func ValidOp(op string) bool {
 	switch op {
 	case OpQuery, OpObservation, OpSessionRegister, OpIngressAccept,
 		OpDispatch, OpOutboxClaim, OpOutboxConfirm, OpActivate,
-		OpConsoleRead, OpConsoleResend, OpConsoleExport, OpConsoleReevaluate:
+		OpConsoleRead, OpConsoleResend, OpConsoleExport, OpConsoleReevaluate,
+		OpDegradeGrant, OpDegradeRevoke:
+		return true
+	}
+	return false
+}
+
+// isDegradeAdminOp 判断是否为降级授权的授予/撤销（授权登记类操作）：
+// 不受降级范围约束，且在 WRITE_PAUSED / ACTIVE_DEGRADED 下必须放行。
+func isDegradeAdminOp(op string) bool {
+	return op == OpDegradeGrant || op == OpDegradeRevoke
+}
+
+// ValidAction 判断是否为已登记的降级授权允许动作（scope.allowedActions）。
+func ValidAction(action string) bool {
+	switch action {
+	case ActionIngress, ActionDispatch, ActionRelease, ActionOutbox, ActionObserve, ActionQuery:
 		return true
 	}
 	return false
@@ -294,6 +314,10 @@ func Allow(d Decision, op string) error {
 			OpConsoleRead, OpConsoleResend, OpConsoleExport:
 			// 22 契约 §1.4：停写期证据查询、导出与单条重投仍可用（只读或已提交结果投递）。
 			return nil
+		case OpDegradeGrant, OpDegradeRevoke:
+			// 20 §9.3：停写期必须能授予/撤销降级授权，否则恢复路径无受控入口
+			// （L-01）。授予只登记授权，不改变生产模式；撤销立即生效。
+			return nil
 		default:
 			return Deny(CodeWritePaused, "站点处于 WRITE_PAUSED，拒绝 %s", op)
 		}
@@ -302,6 +326,11 @@ func Allow(d Decision, op string) error {
 		return nil
 
 	case ModeActiveDegraded:
+		// 授权登记类操作不受降级范围约束：撤销必须始终可用（20 §7.1 规则 5），
+		// 授予用于到期前的重新审批换证（规则 4）。
+		if isDegradeAdminOp(op) {
+			return nil
+		}
 		if !d.DegradedValid {
 			return degradedDenial(d, op)
 		}

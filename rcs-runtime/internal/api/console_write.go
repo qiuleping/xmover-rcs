@@ -40,6 +40,8 @@ func (h *AdminHandler) registerConsoleWriteRoutes(mux *http.ServeMux) {
 	// N04 第三段强制恢复：双人确认 + 必填 forceNote，成功后工单 SETTLED、任务回 READY。
 	mux.HandleFunc("POST /api/v1/sites/{siteId}/console/takeovers/{takeoverId}/recover",
 		h.consoleRecoverTakeover)
+	// D18/L-01 降级授权授予与撤销：V1.1 闭项的受控写入口（显式授权，非默认能力）。
+	h.registerConsoleDegradedRoutes(mux)
 }
 
 // consoleForbiddenTaskFields 是任务动作请求体禁止出现的字段：客户端不得声明

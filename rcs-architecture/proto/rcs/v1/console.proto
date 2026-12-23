@@ -49,6 +49,18 @@ service ConsoleOps {
   rpc ListAlarms(ListAlarmsRequest) returns (ListAlarmsReply);
   rpc GetProductionState(GetProductionStateRequest) returns (ProductionStateView);
 
+  // D18/L-01 降级授权受控入口（V1.1 CLOSE 缺口）：授予与撤销。
+  //
+  // 授予把原先只能由内部 Store.GrantDegradedAuthorization 写入的
+  // degradation_grants 开放为受控写路由：两名不同审批人双签（申请人不得自批）、
+  // 绑定当前站点代次与 timeline、默认 TTL 30 分钟、最长 60 分钟、不续期；
+  // 撤销立即生效，站点处于 ACTIVE_DEGRADED 时转为 WRITE_PAUSED。
+  // 动作码 ha.degrade.grant / ha.degrade.revoke 与 20 §12.2 C10 审计动作同名，
+  // 均属高风险显式授权，不进入默认授权集合。两条路由不改变「运营只读版」定位：
+  // 它们是 V1.1 闭项 L-01 的受控写入口，不是常规运营写能力。
+  rpc GrantDegradedAuthorization(GrantDegradedAuthorizationRequest) returns (DegradedGrantView);
+  rpc RevokeDegradedAuthorization(RevokeDegradedAuthorizationRequest) returns (DegradedGrantView);
+
   // D23/D24 控制台处置写入口（V1.2）：七个任务动作细码
   // （task.cancel / task.pause / task.resume / task.reassign /
   //  takeover.create / takeover.confirm / takeover.recover）。授权仍按动作码查
@@ -901,4 +913,48 @@ message TakeoverView {
   string positionNode = 11;   // 载货场景的货物位置快照节点
   google.protobuf.Timestamp createdAt = 12;
   google.protobuf.Timestamp updatedAt = 13;
+}
+
+// ---------- D18/L-01 降级授权授予与撤销 ----------
+
+// DegradedGrantScope 是降级授权范围（20 §7.1 规则 2 / §9.3 第 3 条）：
+// 默认只保已受理/在途任务，按调度域/设施组/区域白名单扩展；
+// 禁止通过本入口扩大新任务类型、新区域、新设备组。
+message DegradedGrantScope {
+  repeated string domains = 1;         // 允许的调度域白名单
+  repeated string facilityGroups = 2;  // 允许的设施组白名单
+  repeated string areas = 3;           // 允许的区域白名单
+  bool inFlightOnly = 4;               // 只保已受理/在途任务
+  // 允许的关键动作：ingress.accept / dispatch / release.activate / outbox /
+  // observe / query；为空时按 U5 默认只放行在途派发、观测与已提交 Outbox。
+  repeated string allowedActions = 5;
+}
+
+// GrantDegradedAuthorizationRequest 授予降级授权。
+message GrantDegradedAuthorizationRequest {
+  RequestContext context = 1;   // 站点与追踪；代次由服务端绑定当前站点代次
+  // 申请人（认证身份）。服务端从接入层派生，请求体不得覆盖；自批校验以此为准。
+  BusinessActor actor = 2;
+  // 幂等键：同 grantId 同参重放返回原授权，异参返回幂等冲突；
+  // 续期必须使用新 grantId 并重新审批（20 §7.1 规则 4）。
+  string grantId = 3;
+  DegradedGrantScope scope = 4;
+  // 保护档：只允许 DEGRADED（留空由服务端补 DEGRADED）。
+  string protectionLevel = 5;
+  string reason = 6;            // 必填，去空白后 4..512
+  // 双签审批人：至少两名不同主体，且不得包含申请人（20 §7.1 规则 1）。
+  repeated string approvedBy = 7;
+  string ticket = 8;            // 关联工单，可选
+  // 有效期秒数：0 = 默认 30 分钟；上限 3600 秒（60 分钟）。
+  uint32 ttlSeconds = 9;
+  // 审计补充证据：演练/故障 ID、预期 RPO、数据保护档位说明等（只记录不解释）。
+  map<string, string> evidence = 10;
+}
+
+// RevokeDegradedAuthorizationRequest 撤销降级授权（单人实名 + 逐条审计）。
+message RevokeDegradedAuthorizationRequest {
+  RequestContext context = 1;
+  BusinessActor actor = 2;      // 撤销人（认证身份）
+  string grantId = 3;           // 路径参数
+  string reason = 4;            // 必填，去空白后 4..512
 }
