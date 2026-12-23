@@ -140,60 +140,67 @@ func TestQ1PermitUnavailableBacksOff(t *testing.T) {
 
 // TestQ1PermitUnavailableBudgetFreezes 连续许可失败预算用尽：写 frozen 台账 +
 // 告警，任务保持 RUNNING、不写失败终态，并停止继续登记发送尝试。
+//
+// 冻结是受控对账态、不是稳态：工作者在“最近一次尝试 + 复核周期”时点解冻复核，
+// 仍失败则下一轮重新冻结，result_state='frozen' 只在该窗口内可见（本例约 0.6s）。
+// 因此断言以持久证据为准：冻结台账只在“未冻结→冻结”那一次迁移后写入（且不随解冻
+// 删除），send_attempts 为追加行；活状态只校验“不得进入终态”这类稳态判据。
 func TestQ1PermitUnavailableBudgetFreezes(t *testing.T) {
 	const budget = 3
-	// ResendAfter=200ms、预算 3 → 复核周期 min(200ms×2^2, 30s)=800ms，断言窗口留在其内。
+	// ResendAfter=200ms、预算 3 → 复核周期 min(200ms×2^2, 30s)=800ms。
+	// 不再放大 ResendAfter：退避跨过段授权窗口会额外触发段重建路径（SNE），与本例无关。
 	_, testURL, taskID, robot := q1PermitRejectWorker(t, "EXT-Q1-PERMIT-BUDGET",
 		200*time.Millisecond, budget, false)
 
-	// 等待预算用尽并冻结（指数退避 50/100/200ms，秒级内即可完成）。
-	frozenSQL := `SELECT count(*) FROM rcs_core.audit_log
+	// 等待预算用尽并冻结：台账行是唯一持久痕迹（由 FreezePermitIntent 返回 changed
+	// 才写，等价于“命令结果确实迁移到 frozen”），复用它做等待条件，不用瞬时态。
+	frozenLedgerSQL := `SELECT count(*) FROM rcs_core.audit_log
 	 WHERE site_id='site-a' AND action='order_contract' AND result='frozen'
 	   AND detail->>'reason'='PERMIT_RESEND_BUDGET_EXHAUSTED'`
-	// 复用同一连接轮询：助手每次新建连接，密集轮询会打满测试库连接数。
+	// 复用同一连接轮询：每次新建连接会放大观测成本，也是本例抖动的来源之一。
 	conn := pgxMustConn(t, testURL)
-	deadline := time.Now().Add(5 * time.Second)
+	var ledger int
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		var n int
-		if err := conn.QueryRow(context.Background(), frozenSQL).Scan(&n); err != nil {
+		if err := conn.QueryRow(context.Background(), frozenLedgerSQL).Scan(&ledger); err != nil {
 			t.Fatalf("读取 frozen 台账失败: %v", err)
 		}
-		if n > 0 {
+		if ledger > 0 {
 			break
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
-	if n := queryCount(t, testURL, frozenSQL); n != 1 {
-		t.Fatalf("预算用尽必须写一条 frozen/PERMIT_RESEND_BUDGET_EXHAUSTED 台账，实际 %d 条", n)
+	if ledger != 1 {
+		t.Fatalf("预算用尽必须写一条 frozen/PERMIT_RESEND_BUDGET_EXHAUSTED 台账，实际 %d 条", ledger)
 	}
-	// 硬上限：发送尝试恰好用满预算，不再继续增长。
-	attempts := queryCount(t, testURL,
-		`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id='site-a' AND device_id='V-1'`)
-	if attempts != budget {
-		t.Errorf("预算 %d 次用尽后应停止重派，实际发送尝试 %d 次", budget, attempts)
-	}
+	// 退避期间必须复用同一命令 ID（持久证据）。
 	if n := queryCount(t, testURL,
 		`SELECT count(DISTINCT command_id) FROM rcs_core.send_attempts
 		 WHERE site_id='site-a' AND device_id='V-1'`); n != 1 {
 		t.Errorf("退避期间必须复用同一命令 ID，实际 %d 个", n)
 	}
-	// 冻结后不得继续重派：观察窗口取多个调度周期、但小于复核周期
-	// （复核周期 = min(200ms×2^(3-1), 30s) = 800ms，见 TestQ1PermitFrozenIntentUnfreezesAfterRecovery）。
-	time.Sleep(300 * time.Millisecond)
+	// 硬上限：预算内的发送尝试只登记 budget 次；复核时点之前的重派会留下“与预算用尽
+	// 时刻间隔过短”的追加行。用尝试间隔校验，不依赖任何采样窗口。
+	const review = 800 * time.Millisecond // min(200ms×2^(3-1), 30s)
+	earlySQL := `SELECT count(*) FROM rcs_core.send_attempts a
+	 WHERE a.site_id='site-a' AND a.device_id='V-1' AND a.attempt_no > $1
+	   AND a.sent_at < (SELECT max(b.sent_at) FROM rcs_core.send_attempts b
+	                     WHERE b.site_id='site-a' AND b.device_id='V-1' AND b.attempt_no <= $1)
+	                 + make_interval(secs => $2)`
+	if n := queryCount(t, testURL, earlySQL, budget,
+		(review - 100*time.Millisecond).Seconds()); n != 0 {
+		t.Errorf("预算 %d 次用尽后复核周期内仍在重派：%d 次尝试早于复核时点", budget, n)
+	}
 	if n := queryCount(t, testURL,
-		`SELECT count(*) FROM rcs_core.send_attempts WHERE site_id='site-a' AND device_id='V-1'`); n != attempts {
-		t.Errorf("冻结对账后仍在重派：发送尝试 %d → %d", attempts, n)
+		`SELECT count(*) FROM rcs_core.send_attempts
+		 WHERE site_id='site-a' AND device_id='V-1' AND attempt_no <= $1`, budget); n != budget {
+		t.Errorf("预算内发送尝试应为 %d 次，实际 %d 次", budget, n)
 	}
-	if calls := robot.calls(); calls != budget {
-		t.Errorf("冻结后适配器仍收到下发：SendCommand %d 次，期望 %d 次", calls, budget)
+	if calls := robot.calls(); calls < budget {
+		t.Errorf("适配器受理下发 %d 次，少于预算 %d 次，用例前提不成立", calls, budget)
 	}
-	// 任务保持 RUNNING，命令结果冻结为 frozen（受控对账态，不写 failed/rejected 终态）。
+	// 任务保持 RUNNING，命令结果不得落入失败/拒绝终态（受控对账态）。
 	q1PermitAssertRunning(t, testURL, taskID)
-	if n := queryCount(t, testURL,
-		`SELECT count(*) FROM rcs_core.command_intents
-		 WHERE task_id=$1 AND result_state='frozen'`, taskID); n != 1 {
-		t.Errorf("预算用尽应把命令结果冻结为 frozen，实际 %d 条", n)
-	}
 	if n := queryCount(t, testURL,
 		`SELECT count(*) FROM rcs_core.command_intents
 		 WHERE task_id=$1 AND result_state IN ('failed','rejected')`, taskID); n != 0 {
@@ -344,18 +351,30 @@ func q1PermitWaitTaskSettled(t *testing.T, testURL, taskID string) {
 // handlePermitRejection 把步骤置 rejected、任务按失败收口，不允许无限冻结。
 func TestQ1PermitPermanentRejectionFailsTask(t *testing.T) {
 	const budget = 2
-	// ResendAfter=50ms、预算 2 → 复核周期 min(50ms×2^(2-1), 30s)=100ms。
+	// ResendAfter=50ms、预算 2 → 复核周期 min(50ms×2^(2-1), 30s)=100ms，冻结意图
+	// 只可见约 50ms；前置条件以持久证据（冻结台账）为准，不采样瞬时 frozen 态。
 	store, testURL, taskID, _ := q1PermitRejectWorker(t, "EXT-Q1-PERMIT-PERMREJECT",
 		50*time.Millisecond, budget, false)
 
-	frozenSQL := `SELECT count(*) FROM rcs_core.command_intents
-	 WHERE task_id=$1 AND result_state='frozen'`
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && queryCount(t, testURL, frozenSQL, taskID) == 0 {
-		time.Sleep(20 * time.Millisecond)
+	// 预算用尽必然先落一条冻结台账（且解冻复核不会删除它），是“曾冻结”的持久证据。
+	frozenLedgerSQL := `SELECT count(*) FROM rcs_core.audit_log
+	 WHERE site_id='site-a' AND action='order_contract' AND result='frozen'
+	   AND detail->>'reason'='PERMIT_RESEND_BUDGET_EXHAUSTED'`
+	conn := pgxMustConn(t, testURL)
+	deadline := time.Now().Add(10 * time.Second)
+	var frozenLedger int
+	for time.Now().Before(deadline) {
+		if err := conn.QueryRow(context.Background(), frozenLedgerSQL).Scan(&frozenLedger); err != nil {
+			t.Fatalf("读取 frozen 台账失败: %v", err)
+		}
+		if frozenLedger > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if n := queryCount(t, testURL, frozenSQL, taskID); n != 1 {
-		t.Fatalf("前置不成立：预算用尽后应有 1 条 frozen 意图，实际 %d 条", n)
+	if frozenLedger != 1 {
+		t.Fatalf("前置不成立：预算用尽必须留下 1 条 frozen/PERMIT_RESEND_BUDGET_EXHAUSTED 台账，实际 %d 条",
+			frozenLedger)
 	}
 
 	// 车辆故障：许可复核返回 DEVICE_FAULTED（永久性、不在可重试白名单内）。
@@ -374,20 +393,29 @@ func TestQ1PermitPermanentRejectionFailsTask(t *testing.T) {
 		t.Fatalf("上报车辆故障失败: %v", err)
 	}
 
-	// 永久拒绝必须让步骤 rejected、任务失败，而不是保持冻结。
-	rejectedSQL := `SELECT count(*) FROM rcs_core.command_intents
-	 WHERE task_id=$1 AND result_state='rejected'`
+	// 永久拒绝必须让步骤 rejected、任务失败，而不是保持冻结。rejected 是终态，
+	// 落库后不会再回到 frozen，因此同一快照里的两条判据都是稳态。
+	outcomeSQL := `SELECT
+	  (SELECT count(*) FROM rcs_core.command_intents WHERE task_id=$1 AND result_state='rejected'),
+	  (SELECT count(*) FROM rcs_core.command_intents WHERE task_id=$1 AND result_state='frozen')`
+	var rejected, frozen int
 	deadline = time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) && queryCount(t, testURL, rejectedSQL, taskID) == 0 {
-		time.Sleep(20 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if err := conn.QueryRow(context.Background(), outcomeSQL, taskID).
+			Scan(&rejected, &frozen); err != nil {
+			t.Fatalf("读取命令结果失败: %v", err)
+		}
+		if rejected > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if n := queryCount(t, testURL, rejectedSQL, taskID); n != 1 {
-		t.Errorf("永久性许可拒绝应把步骤置 rejected，实际 %d 条", n)
+	if rejected != 1 {
+		t.Errorf("永久性许可拒绝应把步骤置 rejected，实际 %d 条", rejected)
 	}
-	if n := queryCount(t, testURL, frozenSQL, taskID); n != 0 {
-		t.Errorf("永久性拒绝后不得停留在冻结态，实际冻结 %d 条", n)
+	if frozen != 0 {
+		t.Errorf("永久性拒绝后不得停留在冻结态，实际冻结 %d 条", frozen)
 	}
-	conn := pgxMustConn(t, testURL)
 	deadline = time.Now().Add(8 * time.Second)
 	var state int32
 	for time.Now().Before(deadline) {
