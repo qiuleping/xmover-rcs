@@ -488,9 +488,17 @@ func TestD23CargoCancelThreeConditions(t *testing.T) {
 	if got := h.scalar(t, `SELECT cargo_id||'@'||cargo_position_node FROM rcs_core.tasks WHERE task_id='g-task'`); got != "C-77@WP-7" {
 		t.Fatalf("货物位置快照不符，实际 %s", got)
 	}
-	if n := h.count(t, `SELECT count(*) FROM rcs_core.cargo_drop_takeovers
-	 WHERE site_id=$1 AND task_id='g-task' AND cargo_id='C-77' AND state='PENDING'`, h.site); n != 1 {
+	// 0035 起待落货工单并入 manual_takeovers(kind=CARGO_DROP)，旧表不再写入。
+	if n := h.count(t, `SELECT count(*) FROM rcs_core.manual_takeovers
+	 WHERE site_id=$1 AND task_id='g-task' AND kind='CARGO_DROP'
+	   AND cargo_id='C-77' AND state='PENDING'
+	   AND stop_point_id='WP-7' AND created_by='core:cargo-cancel'
+	   AND operation_id='cargo-drop:g-task'`, h.site); n != 1 {
 		t.Fatalf("应自动开 1 张待落货工单，实际 %d", n)
+	}
+	if n := h.count(t, `SELECT count(*) FROM rcs_core.cargo_drop_takeovers
+	 WHERE site_id=$1 AND task_id='g-task'`, h.site); n != 0 {
+		t.Fatalf("旧表自 0035 起只读，不应写入新行，实际 %d", n)
 	}
 	// 持货标记不得被取消路径清除。
 	if got := h.scalar(t, `SELECT hold_state FROM rcs_core.resource_reservations WHERE reservation_id='g-hold'`); got != "CARGO_HELD" {
