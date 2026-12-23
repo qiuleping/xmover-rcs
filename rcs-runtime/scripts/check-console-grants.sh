@@ -35,16 +35,16 @@ check_eq() {
 
 DEFAULTS="$(resolve ops-console)"
 DEFAULT_COUNT="$(as_lines "$DEFAULTS" | wc -l | tr -d ' ')"
-check_eq "默认集合包含 16 类动作码" "16" "$DEFAULT_COUNT"
-# D23/D24 六细码必须在默认集合内（在途控制入口按这些码判定授权）。
-for code in task.cancel task.pause task.resume task.reassign takeover.create takeover.confirm; do
+check_eq "默认集合包含 17 类动作码" "17" "$DEFAULT_COUNT"
+# D23/D24 七细码必须在默认集合内（在途控制入口按这些码判定授权）。
+for code in task.cancel task.pause task.resume task.reassign takeover.create takeover.confirm takeover.recover; do
   if as_lines "$DEFAULTS" | grep -qx "$code"; then
     continue
   fi
   echo "失败: 默认集合缺少任务动作码 $code" >&2
   fail=1
 done
-echo "通过: 任务在途控制六细码在默认集合内"
+echo "通过: 任务在途控制七细码在默认集合内"
 if as_lines "$DEFAULTS" | grep -qx 'system.read.sensitive'; then
   echo "失败: 敏感动作码不得进入默认集合" >&2
   fail=1

@@ -2,9 +2,11 @@ package core
 
 // D24 控制台任务动作码、双人确认策略与泛化后的确认令牌（22 契约 Q9/Q10 扩展）。
 //
-// 六细码（P4 定案）：`task.cancel` / `task.pause` / `task.resume` / `task.reassign` /
-// `takeover.create` / `takeover.confirm`。授权仍是站点级 `console_grants` 行，
-// 单人实名 + 逐条审计；**双人确认只限三类**：载货取消、已载货腿改派、强制接管。
+// 七细码（N04 第三段起）：`task.cancel` / `task.pause` / `task.resume` /
+// `task.reassign` / `takeover.create` / `takeover.confirm` / `takeover.recover`。
+// 授权仍是站点级 `console_grants` 行，单人实名 + 逐条审计；**双人确认只限四类**：
+// 载货取消、已载货腿改派、强制接管、强制恢复（04 §4.6，2026-12-22 由三类扩为四类）。
+// 四类的双人确认窗口与令牌有效期一致，均为 10 分钟。
 //
 // 令牌维度泛化（迁移 0033）：原 `console_confirmation_tokens` 只表达“回传事件重投”
 // 维度（event_id + destination_id + payload_digest + delivery_attempt）；任务动作需要
@@ -35,25 +37,32 @@ const (
 	consoleActionTaskReassign = "task.reassign"
 	consoleActionTakeoverNew  = "takeover.create"
 	consoleActionTakeoverOK   = "takeover.confirm"
+	// consoleActionTakeoverRecover 是 N04 第三段的强制恢复（§4.4）：
+	// 双人确认 + 必填 forceNote，成功后工单 SETTLED、任务回 READY。
+	consoleActionTakeoverRecover = "takeover.recover"
 )
 
-// TaskActionCodes 返回六个任务动作细码（登记/校验用，顺序稳定）。
+// TaskActionCodes 返回七个任务动作细码（登记/校验用，顺序稳定）。
 func TaskActionCodes() []string {
 	return []string{
 		consoleActionTaskCancel, consoleActionTaskPause, consoleActionTaskResume,
 		consoleActionTaskReassign, consoleActionTakeoverNew, consoleActionTakeoverOK,
+		consoleActionTakeoverRecover,
 	}
 }
 
-// requiresDualConfirm 判定动作是否需要双人确认（P4：只限三类）。
+// requiresDualConfirm 判定动作是否需要双人确认（P4 四类）。
 //
 //   - task.cancel：仅载货取消（cargoOnBoard=true）需要；
 //   - task.reassign：仅已载货腿改派需要；
-//   - takeover.create：仅强制接管需要（forced=true 由 takeover 入口传入）。
+//   - takeover.create：仅强制接管需要（forced=true 由 takeover 入口传入）；
+//   - takeover.recover：强制恢复恒需双人确认（§4.4 第 2 条，与现场事实无关）。
 //
 // 其余动作单人实名 + 审计。
 func requiresDualConfirm(action string, riskyContext bool) bool {
 	switch action {
+	case consoleActionTakeoverRecover:
+		return true
 	case consoleActionTaskCancel, consoleActionTaskReassign, consoleActionTakeoverNew:
 		return riskyContext
 	}
@@ -70,16 +79,18 @@ const auditResultIssued = "issued"
 // TaskActionTokenTTL 返回任务动作确认令牌的有效期（控制台写入口向调用方回显）。
 func TaskActionTokenTTL() time.Duration { return actionTokenTTL }
 
-// DualConfirmActionCodes 返回可能出现双人确认的三个动作码（P4 定案）。
-// 令牌只签发这三个动作：其余动作码单人实名 + 审计，令牌不参与判定。
+// DualConfirmActionCodes 返回可能出现双人确认的四个动作码（04 §4.6 四类）。
+// 令牌只签发这四个动作：其余动作码单人实名 + 审计，令牌不参与判定。
 func DualConfirmActionCodes() []string {
-	return []string{consoleActionTaskCancel, consoleActionTaskReassign, consoleActionTakeoverNew}
+	return []string{consoleActionTaskCancel, consoleActionTaskReassign,
+		consoleActionTakeoverNew, consoleActionTakeoverRecover}
 }
 
-// requiresActionToken 判断动作码是否属于“可能双人确认”的三个动作码。
+// requiresActionToken 判断动作码是否属于“可能双人确认”的四个动作码。
 func requiresActionToken(action string) bool {
 	switch action {
-	case consoleActionTaskCancel, consoleActionTaskReassign, consoleActionTakeoverNew:
+	case consoleActionTaskCancel, consoleActionTaskReassign, consoleActionTakeoverNew,
+		consoleActionTakeoverRecover:
 		return true
 	}
 	return false
@@ -137,6 +148,9 @@ func (s *Store) IssueActionConfirmationTokenWithExpiry(ctx context.Context, site
 	}
 	detail, err := json.Marshal(map[string]any{
 		"action": action, "targetKind": targetKind, "targetId": targetID,
+		// objectType 与裸 ID 的对象键同口径：审计 object_key 只落裸 ID，
+		// 类型由 detail.objectType 区分（TASK/TAKEOVER，04 §4.6）。
+		"objectType": targetKind,
 		"tokenEvent": "issued", "dualConfirmIssuer": principalID,
 		"dualConfirmIssuedAt": now, "dualConfirmExpiresAt": expiresAt,
 		"dualConfirmAttempts": prior + 1,

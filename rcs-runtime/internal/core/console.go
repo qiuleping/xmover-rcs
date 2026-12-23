@@ -75,13 +75,14 @@ var consoleActions = map[string]bool{
 	consoleActionSystemRead: true,
 	// D-06：生产态势敏感字段（仅运维授权）。
 	consoleActionSystemReadSensitive: true,
-	// D23/D24 任务在途控制六细码（写入口仅限控制台令牌；双人确认只限三类）。
-	consoleActionTaskCancel:   true,
-	consoleActionTaskPause:    true,
-	consoleActionTaskResume:   true,
-	consoleActionTaskReassign: true,
-	consoleActionTakeoverNew:  true,
-	consoleActionTakeoverOK:   true,
+	// D23/D24 任务在途控制七细码（写入口仅限控制台令牌；双人确认只限四类）。
+	consoleActionTaskCancel:      true,
+	consoleActionTaskPause:       true,
+	consoleActionTaskResume:      true,
+	consoleActionTaskReassign:    true,
+	consoleActionTakeoverNew:     true,
+	consoleActionTakeoverOK:      true,
+	consoleActionTakeoverRecover: true,
 }
 
 // optionalEpoch 返回请求上下文声明的站点代次（缺省 nil，由站点策略判定）。

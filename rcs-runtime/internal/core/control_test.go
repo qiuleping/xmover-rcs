@@ -85,7 +85,7 @@ func TestWmsProjectionAdvanceMonotonic(t *testing.T) {
 	}
 }
 
-// TestRequiresDualConfirm 双人确认只限三类（载货取消、已载货腿改派、强制接管）。
+// TestRequiresDualConfirm 双人确认只限四类（载货取消、已载货腿改派、强制接管、强制恢复）。
 func TestRequiresDualConfirm(t *testing.T) {
 	cases := []struct {
 		action string
@@ -99,6 +99,8 @@ func TestRequiresDualConfirm(t *testing.T) {
 		{consoleActionTaskReassign, false, "空载改派单人", false},
 		{consoleActionTakeoverNew, true, "强制接管需双人确认", true},
 		{consoleActionTakeoverNew, false, "常规接管创建单人", false},
+		{consoleActionTakeoverRecover, true, "强制恢复恒需双人确认", true},
+		{consoleActionTakeoverRecover, false, "强制恢复与现场事实无关", true},
 		{consoleActionTaskPause, true, "暂停不需要双人确认", false},
 		{consoleActionTaskResume, true, "恢复不需要双人确认", false},
 		{consoleActionTakeoverOK, true, "现场确认不需要双人确认", false},
@@ -109,8 +111,17 @@ func TestRequiresDualConfirm(t *testing.T) {
 		}
 	}
 	codes := TaskActionCodes()
-	if len(codes) != 6 {
-		t.Fatalf("任务动作细码应为 6 个，实际 %d", len(codes))
+	if len(codes) != 7 {
+		t.Fatalf("任务动作细码应为 7 个，实际 %d", len(codes))
+	}
+	tokens := DualConfirmActionCodes()
+	if len(tokens) != 4 {
+		t.Fatalf("双人确认动作码应为 4 个，实际 %d", len(tokens))
+	}
+	for _, code := range tokens {
+		if !requiresActionToken(code) {
+			t.Errorf("双人确认动作码 %s 应允许签发令牌", code)
+		}
 	}
 }
 

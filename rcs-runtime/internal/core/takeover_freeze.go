@@ -9,10 +9,9 @@ package core
 //   - **只停派发**：不改任务状态、不写 `pending_control`、不取消在途命令、
 //     不释放车辆绑定与占用，与 `task.pause` 两套机制可叠加；
 //   - **解冻任一先到**：现场确认（`ACKNOWLEDGED`）、超时兜底（`created_at` +
-//     站点参数）、强制恢复（`SETTLED`，第二批实现）、工单作废（`CANCELED`，
-//     本期未开放动作码）。后两条在本批只保留判定入口，不伪造实现；
-//   - **强制恢复只留判定入口**：站点开关 `RCS_N04_FORCED_RECOVERY`（默认 on）
-//     与解冻原因 `SETTLED` 在此定义，动作码 `takeover.recover` 由第二批落地。
+//     站点参数）、强制恢复（`SETTLED`）、工单作废（`CANCELED`，本期未开放动作码）。
+//     强制恢复的判定入口（站点开关与解冻原因）在本文件，动作码
+//     `takeover.recover` 的实现在 takeover_recover.go（第二批）。
 
 import (
 	"context"
@@ -42,7 +41,7 @@ const (
 	freezeEndReasonConfirmed = "CONFIRMED"
 	// freezeEndReasonTimeout 超时兜底解冻（工单仍 PENDING，不代操作者确认）。
 	freezeEndReasonTimeout = "TIMEOUT"
-	// freezeEndReasonSettled 强制恢复即解冻（takeover.recover，第二批实现）。
+	// freezeEndReasonSettled 强制恢复即解冻（takeover.recover，§4.3 解冻表）。
 	freezeEndReasonSettled = "SETTLED"
 	// freezeEndReasonCanceled 工单作废即解冻（CANCELED 预留，本期未开放动作码）。
 	freezeEndReasonCanceled = "CANCELED"
@@ -105,10 +104,10 @@ func ParseForcedRecovery(raw string) (bool, error) {
 }
 
 // SetForcedRecoveryEnabled 装配强制恢复站点开关（默认开启）。
-// 本批只保留判定入口：动作码 takeover.recover 由第二批实现。
+// 关闭时 takeover.recover 返回 FORCED_RECOVERY_DISABLED（§4.4 第 4 条）。
 func (s *Store) SetForcedRecoveryEnabled(on bool) { s.forcedRecoveryOff = !on }
 
-// ForcedRecoveryEnabled 返回强制恢复开关状态（第二批的判定入口，本批不产生动作）。
+// ForcedRecoveryEnabled 返回强制恢复开关状态（takeover.recover 的判定入口）。
 func (s *Store) ForcedRecoveryEnabled() bool { return !s.forcedRecoveryOff }
 
 // takeoverFreeze 是一次生效中的任务冻结（由工单派生，不落新列）。
@@ -185,10 +184,15 @@ func (s *Store) loadSnapshotFrozenTasks(ctx context.Context, siteID string,
 	return rows.Err()
 }
 
+// auditObjectTypeTakeover 是接管工单审计的对象类型（04 §4.6）：审计 `object_key`
+// 只落裸 ID，对象类型由 detail.objectType 区分（工单 TAKEOVER / 任务 TASK）。
+const auditObjectTypeTakeover = "TAKEOVER"
+
 // takeoverAuditDetail 是接管工单审计的固定字段集（§4.6：落 audit_log.detail，
 // 不新增列）。不适用的字段输出 null，保证同一动作的字段集稳定可解析。
 type takeoverAuditDetail struct {
 	Action               string             `json:"action"`
+	ObjectType           string             `json:"objectType"`
 	TakeoverID           string             `json:"takeoverId"`
 	TaskID               string             `json:"taskId"`
 	Kind                 string             `json:"kind"`
@@ -284,7 +288,7 @@ func (s *Store) MarkFreezeExpired(ctx context.Context, siteID, principalID strin
 		}
 		from, to := it.createdAt, it.createdAt.Add(timeout)
 		detail := takeoverAuditDetail{
-			Action:     freezeTimeoutAuditAction,
+			Action: freezeTimeoutAuditAction, ObjectType: auditObjectTypeTakeover,
 			TakeoverID: it.takeoverID, TaskID: it.taskID,
 			Kind: takeoverKindForced, Forced: true,
 			StateBefore: takeoverStatePending, StateAfter: takeoverStatePending,
