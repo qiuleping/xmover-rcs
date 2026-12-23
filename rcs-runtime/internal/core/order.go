@@ -977,6 +977,23 @@ func (s *Store) RecordOrderAuthorization(ctx context.Context, siteID, orderKey, 
 		}
 		return tx.Commit(ctx)
 	}
+	// 写库护栏：目标订单键不存在、但同一 command_id 已有发送尝试时拒绝插入。
+	// 一个命令只对应一个订单键（同段重试复用原键），新键只能由新命令创建；出现这种
+	// 组合说明“意图快照落后于执行证据”，插入即产生永不外发的幽灵段，挡在写库之前。
+	if err == store.ErrNoRows && commandID != "" {
+		var sent int
+		if qerr := tx.QueryRow(ctx,
+			`SELECT count(*) FROM rcs_core.send_attempts
+			 WHERE site_id=$1 AND command_id=$2`, siteID, commandID).Scan(&sent); qerr != nil {
+			return qerr
+		}
+		if sent > 0 {
+			return status.Errorf(codes.FailedPrecondition,
+				"SEGMENT_AUTHORIZATION_ORPHAN: 命令 %s 已有 %d 次发送尝试，"+
+					"订单键 %s 却不存在；同一命令不得换键，新段须由新命令创建",
+				commandID, sent, orderKey)
+		}
+	}
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO rcs_core.order_authorization
 		 (site_id, order_key, task_id, command_id, task_version, step_key, segment_seq,
