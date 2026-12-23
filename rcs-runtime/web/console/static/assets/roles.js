@@ -44,6 +44,7 @@ export const PERMISSIONS = [
   { code: 'task.reassign', label: '腿级改派' },
   { code: 'takeover.create', label: '创建接管工单' },
   { code: 'takeover.confirm', label: '接管现场确认' },
+  { code: 'takeover.recover', label: '接管强制恢复' },
 ];
 
 const ALL = PERMISSIONS.map((p) => p.code);

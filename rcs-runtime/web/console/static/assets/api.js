@@ -251,6 +251,10 @@ export const consoleActionApi = {
   confirmTakeover: (takeoverId, body, meta) => request(
     `/console/takeovers/${encodeURIComponent(takeoverId)}/confirm`, { method: 'POST', body, meta },
   ),
+  // N04 第三段强制恢复：FORCED + ACKNOWLEDGED，双人确认 + 必填 forceNote（≥8 字符）。
+  recoverTakeover: (takeoverId, body, meta) => request(
+    `/console/takeovers/${encodeURIComponent(takeoverId)}/recover`, { method: 'POST', body, meta },
+  ),
   // token 传入第二操作者自己的控制台令牌：本请求的 principal 就是签发人。
   issueActionToken: (body, token) => request('/console/task-action-tokens', {
     method: 'POST', body, token,
