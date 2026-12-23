@@ -571,11 +571,17 @@ func (s *Store) checkCargoDropReadyTx(ctx context.Context, tx store.Tx, r contro
 		cargoID, node, r.taskID, r.siteID); err != nil {
 		return false, nil, err
 	}
+	// 工单写入合并后的事实源（0035）：待落货按 kind=CARGO_DROP 落 manual_takeovers，
+	// takeover_id 语义不变。operation_id 以任务为键，与
+	// manual_takeovers_cargo_drop_task_uq（同任务永久唯一）一起保证重复收尾幂等。
+	// 旧表 cargo_drop_takeovers 自 0035 起只读，不再写入。
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO rcs_core.cargo_drop_takeovers
-		 (takeover_id, site_id, task_id, cargo_id, position_node, stop_point_id, state, reason)
-		 VALUES ($1,$2,$3,$4,$5,$6,'PENDING','D23_CARGO_CANCEL')
-		 ON CONFLICT (site_id, task_id) DO NOTHING`,
+		`INSERT INTO rcs_core.manual_takeovers
+		 (takeover_id, site_id, task_id, kind, forced, state, reason,
+		  cargo_id, position_node, stop_point_id, created_by, operation_id)
+		 VALUES ($1,$2,$3,'CARGO_DROP',false,'PENDING','D23_CARGO_CANCEL',
+		         $4,$5,$6,'core:cargo-cancel','cargo-drop:'||$3)
+		 ON CONFLICT DO NOTHING`,
 		newID(), r.siteID, r.taskID, cargoID, node, nullableString(stopPoint)); err != nil {
 		return false, nil, err
 	}

@@ -408,11 +408,15 @@ func (s *Store) CreateTakeover(ctx context.Context,
 		dual = consumed
 		kind = takeoverKindForced
 	}
-	// 同一任务同时只允许一张未收尾工单（0034 部分唯一索引，这里预判给出稳定码）。
+	// 同一任务同时只允许一张未收尾的**控制台**工单（0035 起为
+	// manual_takeovers_open_manual_task_uq，这里预判给出稳定码）。
+	// CARGO_DROP 由载货取消链路按任务永久唯一开单，与控制台工单不互斥——与
+	// 0033/0034 并存期行为一致，合并表不改变开单判定。
 	var openID string
 	switch err := tx.QueryRow(ctx,
 		`SELECT takeover_id FROM rcs_core.manual_takeovers
-		 WHERE site_id=$1 AND task_id=$2 AND state IN ('PENDING','ACKNOWLEDGED')`,
+		 WHERE site_id=$1 AND task_id=$2 AND state IN ('PENDING','ACKNOWLEDGED')
+		   AND kind IN ('FORCED','ASSIST')`,
 		in.SiteID, in.TaskID).Scan(&openID); err {
 	case nil:
 		return nil, status.Errorf(codes.FailedPrecondition,
