@@ -1,0 +1,4 @@
+ rcs-runtime/web/console/static/assets/api.js       |    4 +
+ .../web/console/static/assets/pages/takeover.js    | 1356 +++++++++++++++++++-
+ rcs-runtime/web/console/static/assets/roles.js     |    1 +
+ 3 files changed, 1315 insertions(+), 46 deletions(-)

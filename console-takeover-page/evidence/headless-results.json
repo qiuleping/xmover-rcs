@@ -1,0 +1,325 @@
+{
+  "generatedAt": "2026-12-23T01:38:31.836Z",
+  "base": "origin/master",
+  "viewport": "1440x1000",
+  "screenshots": [
+    "01-takeover-list.png",
+    "02-takeover-detail.png",
+    "03-confirm-recheck.png",
+    "04-create-dual-confirm.png",
+    "05-recover-dual-confirm.png",
+    "06-error-access-denied.png",
+    "07-error-dual-invalid.png",
+    "08-error-read-disabled.png",
+    "09-error-task-not-found.png",
+    "10-empty-task.png"
+  ],
+  "results": [
+    {
+      "name": "初始列表渲染 5 张工单",
+      "pass": true,
+      "detail": "工单 / 创建人\t类型\t状态\t发起原因\t签发人 / 签发时间\t有效期倒计时\t确认人 / 确认时间\t操作\ntk-f1\nalice · 2026-12-23 09:"
+    },
+    {
+      "name": "列表含签发人/有效期/确认人字段",
+      "pass": true,
+      "detail": "工单 / 创建人\t类型\t状态\t发起原因\t签发人 / 签发时间\t有效期倒计时\t确认人 / 确认时间\t操作\ntk-f1\nalice · 2026-12-23 09:36:25\n\t强制接管\nforced=true\n\t待现场确认\t强制接管：人工避障"
+    },
+    {
+      "name": "任务概要渲染 TASK_RUNNING 与 v7",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "存在未收尾工单时创建按钮置灰",
+      "pass": true,
+      "detail": "该任务已有未收尾工单 tk-f1（预计 TAKEOVER_ALREADY_OPEN）"
+    },
+    {
+      "name": "有效期倒计时每秒递减",
+      "pass": true,
+      "detail": "剩 08:59 -> 剩 08:57"
+    },
+    {
+      "name": "类型过滤 FORCED 命中 3 张",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "类型+状态组合过滤命中 1 张",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "PENDING 工单现场确认可用",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "SETTLED 工单现场确认置灰",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "FORCED/ACKNOWLEDGED 工单强制恢复可用",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "PENDING FORCED 工单强制恢复置灰（TAKEOVER_NOT_ACKNOWLEDGED）",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "ASSIST 工单强制恢复置灰（FORCED_RECOVERY_NOT_APPLICABLE）",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "详情抽屉显示签发人 bob-issuer",
+      "pass": true,
+      "detail": "接管工单 · tk-f1\n×\ntakeoverId\ntk-f1\ntaskId\nT-DEMO-1\n类型 / 状态\n强制接管\nforced=true\n· 待现场确认\n发起人 / 创建时间\nalice\n20"
+    },
+    {
+      "name": "详情抽屉显示有效期倒计时与未确认",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "现场确认弹窗展示 takeoiver.confirm 口径与签发人",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "确认回执含确认人 field-lead-2",
+      "pass": true,
+      "detail": "现场确认已受理 · tk-f1\n×\n动作码\ntakeover.confirm\ntaskId\nT-DEMO-1\ntakeoverId\ntk-f1\nkind / state\n强制接管\nforced=true\n· 已现场确认\ncreatedBy "
+    },
+    {
+      "name": "确认后重新查询显示已现场确认 + 确认时间",
+      "pass": true,
+      "detail": "tk-f1\nalice · 2026-12-23 09:36:25\n\t强制接管\nforced=true\n\t已现场确认\t强制接管：人工避障\tbob-issuer\n2026-12-23 09:37:25\n"
+    },
+    {
+      "name": "无未收尾工单时创建按钮可用",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "双人确认弹窗写明 A 发起 → B 签发 → A 提交",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "首次创建请求未携带 confirmationToken",
+      "pass": true,
+      "detail": "[{\"method\":\"POST\",\"path\":\"/console/takeovers\",\"body\":{\"operationId\":\"takeover-mxzgrpjd-3f4bea09\",\"taskId\":\"T-CREATE-1\",\"reason\":\"强制接管：mock 双人确认流程\",\"forced\":true},\"token\":\"tok-a\"}]"
+    },
+    {
+      "name": "创建后重查出现 FORCED/PENDING 新工单",
+      "pass": true,
+      "detail": "tk-new-1\nalice · 2026-12-23 09:38:30\n\t强制接管\nforced=true\n\t待现场确认\t强制接管：mock 双人确认流程\tbob\n2026-12-23 09:38:"
+    },
+    {
+      "name": "创建后重查显示第二操作者签发人 bob",
+      "pass": true,
+      "detail": "tk-new-1\nalice · 2026-12-23 09:38:30\n\t强制接管\nforced=true\n\t待现场确认\t强制接管：mock 双人确认流程\tbob\n2026-12-23 09:38:"
+    },
+    {
+      "name": "第二次创建请求携带 confirmationToken",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "令牌签发请求使用第二操作者令牌 tok-b",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "强制恢复弹窗展示 takeoiver.recover 口径",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "forceNote 少于 8 字符时前端拦截并提示",
+      "pass": true,
+      "detail": "forceNote 去空白后不得少于 8 个字符（服务端会返回 FORCE_NOTE_REQUIRED）"
+    },
+    {
+      "name": "强制恢复恒需双人确认（弹窗含 DUAL_CONFIRMATION_REQUIRED）",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "强制恢复后重查工单为已收尾",
+      "pass": true,
+      "detail": "tk-rec-1\nalice · 2026-12-23 09:29:25\n\t强制接管\nforced=true\n\t已收尾\t强制接管：等待恢复\tbob-issuer\n2026-12-23 09:30:25"
+    },
+    {
+      "name": "强制恢复先 409 再带令牌提交",
+      "pass": true,
+      "detail": "[false,true]"
+    },
+    {
+      "name": "强制恢复请求包含 forceNote 与 evidenceRefs",
+      "pass": true,
+      "detail": "{\"operationId\":\"takeover-recover-mxzgrpvi-0fe440c8\",\"forceNote\":\"现场已人工复位车辆与货物，确认安全\",\"evidenceRefs\":[\"photo://inc-1/1\",\"workorder://INC-1\"],\"expectedTaskVersion\":12,\"confirmationToken\":\"cfm-ok-2\"}"
+    },
+    {
+      "name": "ACTION_ACCESS_DENIED 独立文案并点名动作码",
+      "pass": true,
+      "detail": "发起接管被拒绝\n×\n拒绝码 ACTION_ACCESS_DENIED\n无权限：缺少动作码 takeover.create\n服务端在 console_grants 中未找到当前主体对本站点的 takeover.create 授权行。\n下一步：联系站点管理员补齐动作码后重试；本次请求在授权校验阶段被拒，未写工单、未改任务状态。\nHTTP 403 · code PermissionDenied · re"
+    },
+    {
+      "name": "DUAL_CONFIRMATION_INVALID 独立文案",
+      "pass": true,
+      "detail": "DUAL_CONFIRMATION_INVALID\n确认令牌不可用\n令牌可能已过期、已被使用、动作/目标不匹配，或签发人与提交人相同。\n下一步：由另一名操作者重新签发；旧令牌不可复用，本页不会缓存令牌原文。\nHTTP 409 · requestId req-dual-invalid"
+    },
+    {
+      "name": "CONSOLE_TAKEOVER_READ_DISABLED 独立文案",
+      "pass": true,
+      "detail": "本环境未开启接管查询（503）\n服务端未配置 RCS_CONSOLE_TAKEOVER_DSN，接管工单只读查询单独关闭。\n下一步：任务其它只读子块不受影响；请运维配置只读数据库 DSN 后再查询。\nHTTP 503 · reason CONSOLE_TAKEOVER_READ_DISABLED · code Unavailable · requestId req-read-disabled\n重新"
+    },
+    {
+      "name": "TASK_NOT_FOUND 独立文案",
+      "pass": true,
+      "detail": "任务与工单查询失败\nGET /console/tasks/{taskId} · task.read\n任务不存在（404）\n服务端按 TASK_NOT_FOUND 判定 taskId 不存在，可能已过保留期或输入有误。\n下一步：回到任务列表重新确认任务号；页面不会伪造空工单列表。\nHTTP 404 · reason TASK_NOT_FOUND · code NotFound · requestId"
+    },
+    {
+      "name": "任务不存在时不请求工单列表",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "未输入任务号时提示等待输入且创建置灰",
+      "pass": true,
+      "detail": ""
+    }
+  ],
+  "passed": 36,
+  "failed": 0,
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/console/takeovers",
+      "body": {
+        "operationId": "takeover-mxzgrpjd-3f4bea09",
+        "taskId": "T-CREATE-1",
+        "reason": "强制接管：mock 双人确认流程",
+        "forced": true
+      },
+      "token": "tok-a"
+    },
+    {
+      "method": "POST",
+      "path": "/console/task-action-tokens",
+      "body": {
+        "operationId": "token-mxzgrpn4-6bef13d4",
+        "action": "takeover.create",
+        "targetKind": "TASK",
+        "targetId": "T-CREATE-1"
+      },
+      "token": "tok-b",
+      "issuer": "bob"
+    },
+    {
+      "method": "POST",
+      "path": "/console/takeovers",
+      "body": {
+        "operationId": "takeover-mxzgrpjd-3f4bea09",
+        "taskId": "T-CREATE-1",
+        "reason": "强制接管：mock 双人确认流程",
+        "forced": true,
+        "confirmationToken": "cfm-ok-1"
+      },
+      "token": "tok-a"
+    },
+    {
+      "method": "POST",
+      "path": "/console/takeovers/tk-rec-1/recover",
+      "body": {
+        "operationId": "takeover-recover-mxzgrpvi-0fe440c8",
+        "forceNote": "现场已人工复位车辆与货物，确认安全",
+        "evidenceRefs": [
+          "photo://inc-1/1",
+          "workorder://INC-1"
+        ],
+        "expectedTaskVersion": 12
+      },
+      "token": "tok-a"
+    },
+    {
+      "method": "POST",
+      "path": "/console/task-action-tokens",
+      "body": {
+        "operationId": "token-mxzgrpvr-99dbed3a",
+        "action": "takeover.recover",
+        "targetKind": "TASK",
+        "targetId": "T-RECOVER-1"
+      },
+      "token": "tok-b",
+      "issuer": "bob"
+    },
+    {
+      "method": "POST",
+      "path": "/console/takeovers/tk-rec-1/recover",
+      "body": {
+        "operationId": "takeover-recover-mxzgrpvi-0fe440c8",
+        "forceNote": "现场已人工复位车辆与货物，确认安全",
+        "evidenceRefs": [
+          "photo://inc-1/1",
+          "workorder://INC-1"
+        ],
+        "expectedTaskVersion": 12,
+        "confirmationToken": "cfm-ok-2"
+      },
+      "token": "tok-a"
+    },
+    {
+      "method": "POST",
+      "path": "/console/takeovers",
+      "body": {
+        "operationId": "takeover-mxzgrq3h-ee536ddb",
+        "taskId": "T-DENY-1",
+        "reason": "权限拒绝场景验证",
+        "forced": false
+      },
+      "token": "tok-a"
+    },
+    {
+      "method": "POST",
+      "path": "/console/takeovers",
+      "body": {
+        "operationId": "takeover-mxzgrqb6-57de47be",
+        "taskId": "T-BADTOKEN-1",
+        "reason": "令牌失效场景验证",
+        "forced": true
+      },
+      "token": "tok-a"
+    },
+    {
+      "method": "POST",
+      "path": "/console/task-action-tokens",
+      "body": {
+        "operationId": "token-mxzgrqeo-4b810af3",
+        "action": "takeover.create",
+        "targetKind": "TASK",
+        "targetId": "T-BADTOKEN-1"
+      },
+      "token": "tok-b",
+      "issuer": "bob"
+    },
+    {
+      "method": "POST",
+      "path": "/console/takeovers",
+      "body": {
+        "operationId": "takeover-mxzgrqb6-57de47be",
+        "taskId": "T-BADTOKEN-1",
+        "reason": "令牌失效场景验证",
+        "forced": true,
+        "confirmationToken": "cfm-bad"
+      },
+      "token": "tok-a"
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+M	rcs-runtime/web/console/static/assets/api.js
+M	rcs-runtime/web/console/static/assets/pages/takeover.js
+M	rcs-runtime/web/console/static/assets/roles.js
