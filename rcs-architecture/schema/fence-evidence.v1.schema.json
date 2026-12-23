@@ -1,0 +1,451 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://xmover.local/rcs-architecture/schema/fence-evidence.v1.schema.json",
+  "title": "RCS 双机接管隔离证据 fence-evidence（v1）",
+  "description": "D18 双机接管/演练的旧主隔离证据。文件路径固定为 $RCS_HA_GATE_DIR/fence-evidence.json（默认 /run/rcs-ha），归档副本位于 drill/<日期>-<场景>/fence-evidence.json。本 schema 是写入端与评审端契约；rcs-core 运行时仍按不透明 JSON 透传，不依赖字段语义。契约说明见 26隔离证据与fence-evidence契约.md。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "evidenceId",
+    "siteId",
+    "scenario",
+    "recordedAt",
+    "operator",
+    "ticket",
+    "targetNode",
+    "bootId",
+    "result",
+    "isolation",
+    "layers",
+    "gates"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "pattern": "^1\\.[0-9]+$",
+      "description": "证据格式版本，MAJOR.MINOR。当前冻结值 1.0；只增可选字段或枚举值升 MINOR，破坏性变更升 MAJOR。"
+    },
+    "evidenceId": {
+      "$ref": "#/$defs/identifier",
+      "description": "证据唯一标识，建议 FE-<YYYYMMDD>-<序号或随机短码>；同一事故/演练的多份证据用它关联 timeline.json 与 signoff.md。"
+    },
+    "siteId": {
+      "$ref": "#/$defs/identifier",
+      "description": "站点 ID，必须与门禁文件 siteId、站点代次表一致。"
+    },
+    "scenario": {
+      "type": "string",
+      "enum": [
+        "PLANNED_SWITCHOVER",
+        "FAILOVER",
+        "BRAIN_SPLIT",
+        "DISASTER_RECOVERY",
+        "DRILL"
+      ],
+      "description": "触发场景：计划切换、故障切换、脑裂处置、灾难恢复、演练。"
+    },
+    "recordedAt": {
+      "$ref": "#/$defs/utcTimestamp",
+      "description": "证据定稿时间（UTC）。应不早于 isolation.completedAt；用数据库时间校正时同时声明 timeAuthority=DB_CLOCK。"
+    },
+    "timeAuthority": {
+      "type": "string",
+      "enum": ["NODE_CLOCK", "DB_CLOCK"],
+      "default": "NODE_CLOCK",
+      "description": "recordedAt 的时间权威：节点时钟或数据库 now()。节点 NTP 偏差超过 1000 ms 时必须用 DB_CLOCK 并填写 clockSkewNote。"
+    },
+    "clockSkewMs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 600000,
+      "description": "记录时观测到的节点与权威时间偏差（毫秒，绝对值）。缺省视为 0。"
+    },
+    "clockSkewNote": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "description": "时钟偏差说明与校正方式（偏差 > 1000 ms 时必填）。"
+    },
+    "operator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "role"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "隔离执行人可读标识（姓名/工号/账号）。"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["OPS_ONCALL", "DBA", "SITE_ENGINEER", "TEST_ENGINEER", "BUSINESS_OWNER", "OTHER"],
+          "description": "执行人角色。"
+        },
+        "contact": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "可选联系方式（电话/值班群），不得写入密钥或令牌。"
+        }
+      },
+      "description": "隔离执行人。"
+    },
+    "approvers": {
+      "type": "array",
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": {"type": "string", "minLength": 1, "maxLength": 64},
+      "description": "审批人列表。演练与计划切换应至少两人；故障切换允许事后补签，但必须在 signoff.md 记录。"
+    },
+    "approvedAt": {
+      "$ref": "#/$defs/utcTimestamp",
+      "description": "审批时间（UTC）；事后补签时晚于 recordedAt。"
+    },
+    "ticket": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "关联工单/变更单/审批 ID，必填。"
+    },
+    "targetNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["nodeId", "role"],
+      "properties": {
+        "nodeId": {
+          "$ref": "#/$defs/identifier",
+          "description": "被隔离节点 ID（与部署清单/门禁节点标识一致）。"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["OLD_PRIMARY", "OLD_STANDBY", "UNKNOWN"],
+          "description": "隔离前角色。"
+        },
+        "hostname": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "可选主机名；不代替 nodeId。"
+        },
+        "rack": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["room", "rackId", "ru"],
+          "properties": {
+            "room": {"type": "string", "minLength": 1, "maxLength": 64},
+            "rackId": {"type": "string", "minLength": 1, "maxLength": 64},
+            "ru": {"type": "integer", "minimum": 1, "maximum": 48}
+          },
+          "description": "节点机柜逻辑坐标；v1 不使用经纬度。"
+        }
+      },
+      "description": "隔离目标节点。"
+    },
+    "bootId": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F][0-9a-fA-F-]{7,63}$",
+      "description": "被隔离节点隔离前的 boot_id（/proc/sys/kernel/random/boot_id，或容器注入的 RCS_HA_BOOT_ID）。用于证明旧门禁/旧租约在重启后不可复用。"
+    },
+    "siteEpoch": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "可选：本证据关联的站点代次。隔离完成时尚未分配代次可省略。"
+    },
+    "timelineId": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "可选：本证据关联的 PostgreSQL timeline。"
+    },
+    "result": {
+      "type": "string",
+      "enum": ["PASSED", "FAILED", "UNKNOWN"],
+      "description": "隔离结论。UNKNOWN 表示证据不足或隔离状态不可判定，按未通过处理（B 保持 STANDBY）。"
+    },
+    "isolation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["method", "startedAt"],
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": ["BMC_POWER_OFF", "PDU_POWER_OFF", "SITE_DUAL_PSU_CUT"],
+          "description": "节点层隔离方式：BMC 带外断电、受控 PDU 断电、现场双路电源隔离。网络/数据库/应用/设备/上游层的补充证据写入 layers[]。"
+        },
+        "startedAt": {
+          "$ref": "#/$defs/utcTimestamp",
+          "description": "隔离动作开始时间（UTC）。"
+        },
+        "completedAt": {
+          "$ref": "#/$defs/utcTimestamp",
+          "description": "隔离动作完成时间（UTC）；result=PASSED 时必填。"
+        },
+        "bmc": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["address", "serial", "powerPort"],
+          "properties": {
+            "address": {"type": "string", "minLength": 1, "maxLength": 128, "description": "BMC 管理地址（IP/FQDN）。"},
+            "serial": {"type": "string", "minLength": 1, "maxLength": 64, "description": "BMC/服务器序列号，需与资产台账一致。"},
+            "powerPort": {"type": "string", "minLength": 1, "maxLength": 64, "description": "电源端口标签（面板/铭牌标识，不是顺序号）。"},
+            "model": {"type": "string", "minLength": 1, "maxLength": 64}
+          },
+          "description": "BMC 操作记录；method=BMC_POWER_OFF 时必填。"
+        },
+        "pdu": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["address", "serial", "outlet"],
+          "properties": {
+            "address": {"type": "string", "minLength": 1, "maxLength": 128, "description": "PDU 管理地址（IP/FQDN）。"},
+            "serial": {"type": "string", "minLength": 1, "maxLength": 64, "description": "PDU 序列号。"},
+            "outlet": {"type": "string", "minLength": 1, "maxLength": 64, "description": "PDU 插座标签。多路供电时每路一条 PDU 记录。"},
+            "model": {"type": "string", "minLength": 1, "maxLength": 64}
+          },
+          "description": "PDU 操作记录；method=PDU_POWER_OFF 时必填。"
+        },
+        "psu": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["pathAOff", "pathBOff"],
+          "properties": {
+            "pathAOff": {"type": "boolean", "description": "A 路电源已确认断电。"},
+            "pathBOff": {"type": "boolean", "description": "B 路电源已确认断电。"},
+            "verifiedAt": {"$ref": "#/$defs/utcTimestamp"},
+            "note": {"type": "string", "maxLength": 512}
+          },
+          "description": "双路 PSU 状态；method=SITE_DUAL_PSU_CUT 时必填且两路必须为 true。"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "隔离方式补充说明；不得包含密码/令牌/私钥。"
+        }
+      },
+      "description": "节点层隔离方式与带外操作记录。",
+      "allOf": [
+        {
+          "if": {"properties": {"method": {"const": "BMC_POWER_OFF"}}, "required": ["method"]},
+          "then": {"required": ["bmc"]}
+        },
+        {
+          "if": {"properties": {"method": {"const": "PDU_POWER_OFF"}}, "required": ["method"]},
+          "then": {"required": ["pdu"]}
+        },
+        {
+          "if": {"properties": {"method": {"const": "SITE_DUAL_PSU_CUT"}}, "required": ["method"]},
+          "then": {
+            "required": ["psu"],
+            "properties": {
+              "psu": {
+                "properties": {
+                  "pathAOff": {"const": true},
+                  "pathBOff": {"const": true}
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "layers": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["layer", "verified", "checkedAt"],
+        "properties": {
+          "layer": {
+            "type": "string",
+            "enum": ["NODE", "NETWORK", "DATABASE", "APPLICATION", "DEVICE", "UPSTREAM"],
+            "description": "隔离层级（20 §5.1）。每个层级最多一条记录；NODE 层必填。"
+          },
+          "method": {
+            "type": "string",
+            "pattern": "^[A-Z][A-Z0-9_]{2,63}$",
+            "description": "该层使用的具体手段或检查项，如 BMC_POWER_OFF、SWITCH_PORT_DISABLE、PG_DEMOTE、GATE_FILE_REMOVED、MQTT_DISCONNECT。"
+          },
+          "verified": {
+            "type": "boolean",
+            "description": "该层隔离是否已验证。result=PASSED 时 NODE 层必须为 true。"
+          },
+          "evidence": {
+            "type": "string",
+            "maxLength": 2048,
+            "description": "校验输出摘要（命令、关键输出、计数），不得贴密钥。"
+          },
+          "checkedAt": {
+            "$ref": "#/$defs/utcTimestamp",
+            "description": "该层隔离验证时间（UTC）。"
+          }
+        }
+      },
+      "description": "六层隔离证据。NODE 层必填；其余层按实际采用的隔离手段补填。"
+    },
+    "gates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["gate", "operation", "path", "at"],
+        "properties": {
+          "gate": {"type": "string", "enum": ["ingress", "dispatch"]},
+          "operation": {
+            "type": "string",
+            "enum": ["CREATED", "REMOVED", "REVOKED", "REJECTED"],
+            "description": "门禁文件操作：创建、删除、撤销、拒绝（复核不通过）。"
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "门禁文件绝对路径，通常为 /run/rcs-ha/{ingress,dispatch}.approved。"
+          },
+          "at": {"$ref": "#/$defs/utcTimestamp"},
+          "bootId": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F][0-9a-fA-F-]{7,63}$",
+            "description": "文件写入/删除时的节点 boot_id。"
+          },
+          "actor": {"type": "string", "minLength": 1, "maxLength": 64},
+          "ticket": {"type": "string", "minLength": 1, "maxLength": 128},
+          "scope": {"type": "string", "minLength": 1, "maxLength": 128, "description": "授权范围，口径见 20 §4.3。"},
+          "approvers": {
+            "type": "array",
+            "maxItems": 8,
+            "uniqueItems": true,
+            "items": {"type": "string", "minLength": 1, "maxLength": 64}
+          },
+          "expiresAt": {"$ref": "#/$defs/utcTimestamp"},
+          "reason": {"type": "string", "maxLength": 512}
+        }
+      },
+      "description": "门禁文件创建/删除/撤销/拒绝记录（20 §4.3 规则 6）。演练建议至少记录 dispatch 门的撤销与重建。"
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "passed", "checkedAt"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z][A-Za-z0-9_.:-]{1,63}$",
+            "description": "检查项稳定名，如 ping_target、ssh_target、pg_is_in_recovery。"
+          },
+          "passed": {"type": "boolean"},
+          "output": {"type": "string", "maxLength": 4096, "description": "校验输出摘要。"},
+          "checkedAt": {"$ref": "#/$defs/utcTimestamp"}
+        }
+      },
+      "description": "可选：关键校验项结果，用于补充 isolation/layers 的判定依据。"
+    },
+    "failures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "detail"],
+        "properties": {
+          "code": {
+            "type": "string",
+            "pattern": "^[A-Z][A-Z0-9_]{2,63}$",
+            "description": "稳定失败码，如 BMC_UNREACHABLE、PSU_PATH_B_UNCONFIRMED、NETWORK_PARTITION_UNVERIFIED。"
+          },
+          "detail": {"type": "string", "minLength": 1, "maxLength": 2048},
+          "layer": {
+            "type": "string",
+            "enum": ["NODE", "NETWORK", "DATABASE", "APPLICATION", "DEVICE", "UPSTREAM"]
+          }
+        }
+      },
+      "description": "失败/未知原因列表。result=FAILED 或 UNKNOWN 时至少一条；result=PASSED 时必须为空或省略。"
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "path", "kind"],
+        "properties": {
+          "name": {"type": "string", "minLength": 1, "maxLength": 128},
+          "path": {"type": "string", "minLength": 1, "maxLength": 512},
+          "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+          "kind": {
+            "type": "string",
+            "enum": ["LOG", "SCREENSHOT", "CONFIG", "PLC_LOG", "VEHICLE_LOG", "OTHER"]
+          }
+        }
+      },
+      "description": "可选：随证据归档的附件（日志、截图、PLC/车辆日志）。"
+    },
+    "notes": {
+      "type": "string",
+      "maxLength": 4096,
+      "description": "补充说明；不得包含密码、令牌、私钥。"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {"result": {"enum": ["FAILED", "UNKNOWN"]}},
+        "required": ["result"]
+      },
+      "then": {
+        "required": ["failures"],
+        "properties": {"failures": {"minItems": 1}}
+      }
+    },
+    {
+      "if": {
+        "properties": {"result": {"const": "PASSED"}},
+        "required": ["result"]
+      },
+      "then": {
+        "properties": {
+          "isolation": {"required": ["completedAt"]},
+          "layers": {
+            "contains": {
+              "type": "object",
+              "required": ["layer", "verified"],
+              "properties": {
+                "layer": {"const": "NODE"},
+                "verified": {"const": true}
+              }
+            },
+            "minContains": 1
+          },
+          "failures": {"maxItems": 0}
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {"clockSkewMs": {"exclusiveMinimum": 1000}},
+        "required": ["clockSkewMs"]
+      },
+      "then": {
+        "required": ["timeAuthority", "clockSkewNote"],
+        "properties": {"timeAuthority": {"const": "DB_CLOCK"}}
+      }
+    }
+  ],
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+    },
+    "utcTimestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$",
+      "description": "RFC3339 UTC 时间，必须以 Z 结尾；禁止 +08:00 等本地偏移。"
+    }
+  }
+}
