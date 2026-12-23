@@ -51,6 +51,21 @@ if as_lines "$DEFAULTS" | grep -qx 'system.read.sensitive'; then
 else
   echo "通过: 敏感动作码不在默认集合"
 fi
+# L-01 降级授权授予/撤销是高风险显式授权，不得进入默认集合。
+for code in ha.degrade.grant ha.degrade.revoke; do
+  if as_lines "$DEFAULTS" | grep -qx "$code"; then
+    echo "失败: 降级授权动作码 $code 不得进入默认集合" >&2
+    fail=1
+  fi
+done
+echo "通过: 降级授权动作码不在默认集合"
+
+# 显式追加降级授权动作码后仍保留全部默认动作码。
+DEGRADE="$(resolve ops-console ha.degrade.grant ha.degrade.revoke)"
+check_eq "追加降级授权动作码 = 默认集合 + 两项" \
+  "$(as_lines "$DEFAULTS
+ha.degrade.grant
+ha.degrade.revoke")" "$(as_lines "$DEGRADE")"
 
 # 核心回归：单条追加不得削掉任何默认动作码。
 APPENDED="$(resolve ops-console system.read.sensitive)"

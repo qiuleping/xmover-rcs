@@ -822,8 +822,10 @@ func (g *HAGuard) ActivateProduction(ctx context.Context, actor, tier string) er
 // gateForOp 把操作映射到门禁文件（20 §4.3/§14.3）；只读查询不要求门禁。
 func gateForOp(op string) string {
 	switch op {
-	case ha.OpQuery, ha.OpConsoleRead, ha.OpConsoleExport:
-		// 只读查询与导出不要求 HA 门禁文件，只要求生产状态与租约。
+	case ha.OpQuery, ha.OpConsoleRead, ha.OpConsoleExport,
+		ha.OpDegradeGrant, ha.OpDegradeRevoke:
+		// 只读查询、导出与降级授权授予/撤销不要求 HA 门禁文件，只要求生产状态与租约：
+		// 恢复降级授权的目的恰是门禁被撤销/同步丢失后的受控回调，不能反向依赖门禁文件。
 		return ""
 	case ha.OpIngressAccept, ha.OpSessionRegister, ha.OpObservation:
 		return ha.GateIngress
